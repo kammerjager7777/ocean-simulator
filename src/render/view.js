@@ -569,8 +569,11 @@ vec4 seafloorShade() {
   // Horizontal radiance just under the surface is a few times the upwelling the top shows (WALL_SIDE).
   // Deep down only the scattered blue of the open column is left: the top's plunge tint, dimmer.
   const float WALL_SIDE = 2.2;
-  vec3 topC = body3 * WALL_SIDE;
-  vec3 deepC = body3 * vec3(0.38, 0.55, 0.95) * 0.45;
+  // Both a little toward the surface's own deep green-teal, so the cut-away volume matches the water on
+  // top: the old deep push (0.38, 0.55, 0.95) read cooler and bluer than the surface. Same darkness
+  // (deep luma within ~5% of before), never the pale cyan glass.
+  vec3 topC = body3 * WALL_SIDE * vec3(0.97, 1.04, 0.95);
+  vec3 deepC = body3 * vec3(0.40, 0.70, 0.82) * 0.40;
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
   // Light shafts, sun-projected (causShaft): no slices, no march. The face point itself, at its real
   // depth zR, takes the live focusing of the surface point its refracted sun ray came from, so on the
@@ -599,7 +602,7 @@ vec4 seafloorShade() {
   }
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
   // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
-  linW = mix(linW, SF_SKY * vec3(0.45, 0.75, 1.0), min(F, 0.04));
+  linW = mix(linW, SF_SKY * vec3(0.45, 0.85, 0.85), min(F, 0.04));
   vec3 linE = linW * PHYS_EXPO;
   linE = linE / (1.0 + 0.35 * linE);
   vec3 outc = pow(max(linE, 0.0), vec3(1.0 / 2.2));
