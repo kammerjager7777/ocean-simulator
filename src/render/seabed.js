@@ -29,6 +29,10 @@ export function bedRelief(x, z, S, D) {
   return Math.min(r, D - 0.3);
 }
 export const bedY = (x, z, S, D) => -D + bedRelief(x, z, S, D);
+// The block's drawn floor and wall bottoms sit at this share of the real column (fftView: the 38% visual
+// cut), so the side is not a 40 m slab. Physics, the buoy and the depth gauge stay on the real bed.
+export const VISUAL_CUT = 0.38;
+export const visualBedY = (x, z, S, D) => VISUAL_CUT * bedY(x, z, S, D);
 // GLSL: float bedRelief(vec2 xz) with uniforms uBedS (block size) and depth (already declared by callers).
 export const BED_GLSL = `
 uniform float uBedS;

@@ -459,7 +459,7 @@ uniform mat4 uMVP;
 uniform float depth;
 void main() {
   float r = inst0.z;
-  float h = min(1.8 * inst0.w, 0.8 * depth);
+  float h = 1.8 * inst0.w; // the same height and seat the reef draw uses (fitted to the visual column)
   float aspect = inst1.z;
   float c = cos(inst1.w), s = sin(inst1.w);
   vec2 l = vec2(pos.x * aspect * r, pos.z * r);

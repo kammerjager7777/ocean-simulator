@@ -3,7 +3,7 @@ import { currentIsland, useIslandSize, sandbarBed } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
-import { BED_GLSL, bedRelief, setBedRippleDir } from "./seabed.js";
+import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY } from "./seabed.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
@@ -1821,19 +1821,20 @@ layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(locatio
 uniform mat4 viewProj; uniform float depth;
 out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
 void main() {
-  float r = inst0.z, h = min(1.8 * inst0.w, 0.8 * depth), a = r * inst1.z;
+  // inst0.w is the stored height; buildClusters already fitted it to the drawn (visual) water column.
+  float r = inst0.z, h = 1.8 * inst0.w, a = r * inst1.z;
   float c = cos(inst1.w), s = sin(inst1.w);
   vec2 l = vec2(pos.x * a, pos.z * r); l = vec2(c * l.x - s * l.y, s * l.x + c * l.y);
   vec3 nl = vec3(pos.x / a, pos.y / h, pos.z / r); nl.xz = vec2(c * nl.x - s * nl.z, s * nl.x + c * nl.z);
   // inst2.x is the seat. Spawn sets it so this mesh's lowest vertex
-  // (pos.y * h + 0.02) meets the rendered sand and sinks a few centimetres.
+  // (pos.y * h + 0.02) meets the drawn sand (the 38% visual floor and the
+  // island lift, at every depth) and sinks a few centimetres. No second
+  // compression here: the old y < -4 m squash moved heads off a floor that
+  // was already drawn at 38%, so shallow beds (5 m, 9 m) phased through it.
   float fy = inst2.x;
   // (x, height, z). A vertex above still water is pulled back under it: a tip
   // at y > 0 is drawn at full colour on top of the sea (the floating reef).
   float y = min(fy + pos.y * h + 0.02, -0.04);
-  // Same visual compression as the drawn floor, so a deep head is not left
-  // hanging under the shortened cut. Shallow heads stay on the real bank.
-  if (y < -4.0) y = mix(0.0, y, 0.38);
   vW = vec3(inst0.x + l.x, y, inst0.y + l.y);
   vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
   gl_Position = viewProj * vec4(vW, 1.0);
@@ -2319,13 +2320,14 @@ export function createView(canvas) {
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.activeTexture(gl.TEXTURE0);
   }
-  function buildClusters(L, N) {
+  function buildClusters(L, N, depthIn, islandIn) {
     const C = CLUSTER_CELL, n = Math.ceil(L / C), x0 = -n * C / 2, half = L / 2, GAP = 10;
     const cells = new Uint8Array(n * n * 4), heads = [];
     let st = 0x5eaf1009 >>> 0;
     const rng = () => { st = (st + 0x6d2b79f5) >>> 0; let t = st; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-    const depth = Number(document.querySelector("#depth") && document.querySelector("#depth").value) || 40;
-    const islandOn = fftParams.get("island") === "1";
+    // The same depth and island state the draw uses (and the rebuild key holds).
+    const depth = Number(depthIn) > 0 ? Number(depthIn) : 40;
+    const islandOn = !!islandIn && fftParams.get("island") === "1";
     const shore = islandOn ? useIslandSize(L) : null;
     const sc = shore ? Math.min(1.7, Math.max(0.6, shore.scale)) : 1;
     // Lowest local y of each mesh. The shader puts that vertex at
@@ -2343,12 +2345,12 @@ export function createView(canvas) {
     const SINK = 0.04; // metres the lowest vertex is set into the sand
     const SLOPE_MAX = 0.5; // rise/run; steeper than this and a head cannot rest
     const smooth = (e0, e1, x) => { let t = (x - e0) / (e1 - e0); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); };
-    // One floor vertex, the same y the block mesh writes.
-    // Island on: open relief, then the bank lift in fftView (yBed - 0.08,
-    // held at -0.14 where the analytic bed is still under 0.2 m).
+    // One floor vertex, the same y the block mesh writes: the visual cut
+    // (VISUAL_CUT of the real column), then, island on, the bank lift in
+    // fftView (yBed - 0.08, held at -0.14 where the bed is still under 0.2 m).
     // Island off: that vertex is only the centre and the rim; the span is the fan.
     const vertBed = (x, z) => {
-      const yOpen = -depth + bedRelief(x, z, L, depth);
+      const yOpen = visualBedY(x, z, L, depth);
       if (!shore) return yOpen;
       const yBed = sandbarBed(x, z, depth, shore);
       const lift = smooth(-depth + 0.2, -depth + 2.2, yBed);
@@ -2424,17 +2426,25 @@ export function createView(canvas) {
         }
       }
       if (steep > SLOPE_MAX) return null;
+      // Height is limited by the drawn column over the seat, not the real
+      // depth: a 5 m sea draws a 1.9 m column, which cannot host a 4 m head.
+      // The tallest mesh point (1.25 h above its base) stays under the
+      // surface cap, and a head takes at most 70% of the column it stands in.
       const rise = Math.max(1.25 - baseY, 0.2);
       const hCap = (-0.06 - lowest + SINK) / rise;
-      let hShader = Math.min(1.8 * hWant * sc, 0.8 * depth, hCap);
+      let hShader = Math.min(1.8 * hWant * sc, 0.7 * -lowest, hCap);
       if (!(hShader >= 0.22)) return null;
       const stored = hShader / 1.8;
       const seat = lowest - SINK - baseY * hShader - 0.02;
       return { bed: lowest, bedC, seat, stored, hShader, steep };
     };
+    // Real still-water depth (what grows where), not the drawn one.
     const stillAt = (x, z) => {
-      if (shore && sandbarBed(x, z, depth, shore) >= 0) return 0;
-      return Math.max(0, -renderedBed(x, z));
+      const open = -depth + bedRelief(x, z, L, depth);
+      if (!shore) return Math.max(0, -open);
+      const b = sandbarBed(x, z, depth, shore);
+      if (b >= 0) return 0;
+      return Math.max(0, -Math.max(open, b));
     };
     const CORAL = {
       brain: [[0.55, 0.28, 0.42], [0.62, 0.34, 0.26], [0.48, 0.30, 0.22], [0.72, 0.48, 0.36], [0.70, 0.32, 0.38], [0.80, 0.76, 0.68]],
@@ -2520,7 +2530,7 @@ export function createView(canvas) {
       part.count = data.length / 12;
       headN += part.count;
     }
-    clusters.count = headN; clusters.grid = [x0, C, n]; clusters.key = `${L}/${N}/${depth}/${islandOn ? 1 : 0}`;
+    clusters.count = headN; clusters.grid = [x0, C, n]; clusters.key = `${L}/${N}/${depth}/${islandIn ? 1 : 0}/${VISUAL_CUT}`;
     let maxGap = -Infinity, above = 0, nan = 0;
     for (const a of audit) {
       if (!Number.isFinite(a.gap) || !Number.isFinite(a.base) || !Number.isFinite(a.bed)) nan += 1;
@@ -3200,7 +3210,8 @@ export function createView(canvas) {
         gl.bindBuffer(gl.ARRAY_BUFFER, blockMesh.meta);
         gl.vertexAttribPointer(locs.meta, 4, gl.FLOAT, false, 0, 0);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blockMesh.index);
-        const reefKey = `${fft.L}/${fft.N}/${state.depth}/${state.island && state.island.on ? 1 : 0}`;
+        // Everything the seat depends on: size, grid, depth, island, and the visual cut.
+        const reefKey = `${fft.L}/${fft.N}/${state.depth}/${state.island && state.island.on ? 1 : 0}/${VISUAL_CUT}`;
         // The reef's caustics read the same live surface as the sand: the FFT slopes (units 10, 11) and
         // the chop and fine patches (units 0, 1), all already bound for the sea draw.
         const bindClusterWaves = () => {
@@ -3215,7 +3226,7 @@ export function createView(canvas) {
           gl.uniform1f(W.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
           gl.uniform1f(W.uCausPix, (Math.PI / 4) / canvas.height); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
         };
-        if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N);
+        if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, state.depth, state.island && state.island.on);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
         gl.uniform1i(locs.clusterTex, 14);
         gl.activeTexture(gl.TEXTURE21); gl.bindTexture(gl.TEXTURE_2D, seabedTex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.seabedLut, 21);
