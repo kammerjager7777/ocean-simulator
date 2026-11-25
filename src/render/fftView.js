@@ -158,6 +158,10 @@ import { RIPPLE_GLSL } from "../physics/ripples.js";
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
 const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
+// A0: draw the existing SWE η on the reef (D < 2 m, blend 2–6 m). ?refract=0 restores the
+// film-only path. ?crestdir=1 colours the water by surface slope direction (bending debug).
+const REFRACT_A0 = FFT_ISLAND && (typeof location === "undefined" || new URLSearchParams(location.search).get("refract") !== "0");
+export const CREST_DIR = typeof location !== "undefined" && new URLSearchParams(location.search).get("crestdir") === "1";
 // ?hazedbg=surf,aer,wet,rip,sheen,film,fog (or all): shoreline grey-band bisect. Each named layer is
 // turned off; unknown names are ignored. With no hazedbg every hazeOff() is false and no shader text changes.
 const HAZE_OFF = new Set(typeof location !== "undefined" ? (new URLSearchParams(location.search).get("hazedbg") ?? "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean) : []);
@@ -260,21 +264,42 @@ const ISLAND_VERT_MAIN = FFT_ISLAND ? `
     float yWave = yWave0 * join;
     float cap = max(uR2, 0.15);
     float film = 0.0;
+    vec3 sws = vec3(0.0);
+    // A0: sample the solver across its domain (full weight D < uDLo, blend to uDHi),
+    // not only the 0.7 m film strip. ?refract=0 keeps the old film-only path.
+    bool wantSwe = ${REFRACT_A0 ? "true" : "false"} || (yBed > -0.7 && yBed < cap + 0.08);
+    if (wantSwe && (D < uDHi + 0.5 || (yBed > -0.7 && yBed < cap + 0.08))) {
+      sws = sweBlur(xz);
+    }
+    float sweH = (sws.z > 0.5) ? max(sws.x, 0.0) : 0.0;
+    float sweOk = (sws.z > 0.5) ? 1.0 : 0.0;
     if (yBed > -0.7 && yBed < cap + 0.08) {
-      vec3 sws = sweBlur(xz);
-      film = (sws.z > 0.5) ? max(sws.x, 0.0) : 0.0;
+      film = sweOk * sweH;
       if (yBed > cap) film = 0.0;
       vWet = yBed > cap ? 0.0 : sws.y;
 ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}      shad = coastShadow(xz);
     }
     float ySea = max(yWave, yBed + 0.02);
     float ySheet = yBed + min(film, max(0.0, cap - yBed));
-    // Through the waterline the sheet becomes the FFT surface. No step.
-    float y = mix(ySheet, ySea, smoothstep(-0.06, 0.4, D));
+    float tS = clamp((D - uDLo) / max(uDHi - uDLo, 0.01), 0.0, 1.0);
+    float sweWgt = ${REFRACT_A0 ? "sweOk * (1.0 - tS * tS * (3.0 - 2.0 * tS))" : "0.0"};
+    float yReef = mix(ySea, yBed + sweH, sweWgt);
+    // Through the waterline the capped sheet becomes the reef (SWE) / FFT blend. No step.
+    float y = mix(ySheet, ${REFRACT_A0 ? "yReef" : "ySea"}, smoothstep(-0.06, 0.4, D));
     // (x, height, z). vec3(xz, y) is (x, z, height) and stood the sheet on end.
     vWorld = vec3(xz.x, y, xz.y);
     vEta = y;
     vCoast = vec4(yBed, wI, shad, film);
+    // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
+    if (sweWgt * smoothstep(-0.06, 0.4, D) > 0.05) {
+      float eS = 1.0;
+      vec3 sx = sweBlur(xz + vec2(eS, 0.0));
+      vec3 sz = sweBlur(xz + vec2(0.0, eS));
+      float yx = (sx.z > 0.5) ? islandBed(xz + vec2(eS, 0.0)) + max(sx.x, 0.0) : y;
+      float yz = (sz.z > 0.5) ? islandBed(xz + vec2(0.0, eS)) + max(sz.x, 0.0) : y;
+      vec3 nSwe = normalize(vec3(-(yx - y), eS, -(yz - y)));
+      vNormal = normalize(mix(vNormal, nSwe, clamp(sweWgt, 0.0, 1.0)));
+    }
     // Smooth onto the bed normal through the waterline. A hard yBed test
     // switched the normal per vertex and drew the mesh along the join.
     float nK = smoothstep(-0.4, -0.02, yBed) * (1.0 - join);

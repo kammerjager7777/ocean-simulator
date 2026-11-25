@@ -1,4 +1,4 @@
-import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff } from "./fftView.js";
+import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR } from "./fftView.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -1897,7 +1897,15 @@ ${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}    if (cover > 0.00
       vec3 surfC = mix(mix(color, vec3(0.60, 0.86, 0.85), 0.5), foamWhiteG * (0.9 + 0.1 * ndl), smoothstep(0.15, 0.7, surf) * mix(0.75, 1.0, lip));
       color = mix(color, surfC, clamp(surfA, 0.0, 0.78));
     }
-  }` : ""}
+${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope direction so reef-crest bending is obvious.
+    {
+      vec2 sl = vNormal.xz;
+      float ang = atan(sl.y, sl.x);
+      vec3 wheel = 0.5 + 0.5 * vec3(cos(ang), cos(ang + 2.094395), cos(ang + 4.18879));
+      float wC = 0.62 * (1.0 - smoothstep(0.2, 0.85, cover));
+      color = mix(color, wheel, wC);
+    }
+` : ""}  }` : ""}
   color *= dayTint;
   gl_FragColor = vec4(color, 1.0);`)
     .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
