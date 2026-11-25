@@ -158,6 +158,10 @@ import { RIPPLE_GLSL } from "../physics/ripples.js";
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
 const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
+// ?hazedbg=surf,aer,wet,rip,sheen,film,fog (or all): shoreline grey-band bisect. Each named layer is
+// turned off; unknown names are ignored. With no hazedbg every hazeOff() is false and no shader text changes.
+const HAZE_OFF = new Set(typeof location !== "undefined" ? (new URLSearchParams(location.search).get("hazedbg") ?? "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean) : []);
+export const hazeOff = (name) => HAZE_OFF.has("all") || HAZE_OFF.has(name);
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
 uniform vec2 uMapOrigin;
@@ -303,7 +307,7 @@ const ISLAND_VERT_MAIN = FFT_ISLAND ? `
       film = (sws.z > 0.5) ? max(sws.x, 0.0) : 0.0;
       if (yBed > cap) film = 0.0;
       vWet = yBed > cap ? 0.0 : sws.y;
-      shad = coastShadow(xz);
+${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}      shad = coastShadow(xz);
     }
     float ySea = max(yWave, yBed + 0.02);
     float ySheet = yBed + min(film, max(0.0, cap - yBed));

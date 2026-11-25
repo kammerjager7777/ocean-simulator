@@ -1,4 +1,4 @@
-import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges } from "./fftView.js";
+import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff } from "./fftView.js";
 import { currentIsland, useIslandSize, sandbarBed, sandbarBedVisual, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -344,7 +344,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     vec2 puv = sp + vd.xz * eta * amp * 4.0;
     grain = sfNoise(puv * gScale);
     float wet = smoothstep(0.7, -0.9, bedY);
-    vec3 dryC = vec3(0.84, 0.80, 0.72);
+${hazeOff("wet") ? "    wet *= 1.0 - smoothstep(-3.0, -2.5, bedY); // ?hazedbg=wet: no wet tint in the first metres\n" : ""}    vec3 dryC = vec3(0.84, 0.80, 0.72);
     // Dry sand, then slightly darker warm wet sand (water in the pores darkens and saturates it), then
     // the sand under clear water. The old wet tint (0.90, 0.92, 0.91) and a neutral sky sheen on the
     // wet film cooled it toward grey: the grey band between the beach and the turquoise.
@@ -357,7 +357,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     vec3 Ls0 = normalize(lightDir);
     float flatS = 0.78 + 0.22 * clamp(Ls0.y, 0.0, 1.0);
     float ripS = 0.78 + 0.22 * clamp(dot(normalize(vec3(-dir * slope, 1.0)), Ls0), 0.0, 1.0);
-    col *= mix(flatS, ripS, smoothstep(0.15, 1.1, h));
+${hazeOff("rip") ? "    ripS = mix(flatS, ripS, smoothstep(2.0, 2.6, h)); // ?hazedbg=rip\n" : ""}    col *= mix(flatS, ripS, smoothstep(0.15, 1.1, h));
     col = mix(col, carbonate * 0.96, 0.5 * soften);
     // The seabed.js bedforms as light and shade: the dunes always, the ~2.4 m megaripple until it is
     // under a pixel. These carry the pattern at the distances a side view sees the floor from.
@@ -366,7 +366,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     vec2 gB = bedReliefGrad(worldXZ, depth, 0.35 * (1.0 - smoothstep(0.5, 1.6, fp)) * mix(1.0, 0.5, smoothstep(4.0, 15.0, h)));
     vec3 Lb = normalize(lightDir);
     float shadeB = clamp(dot(normalize(vec3(-gB.x, 1.0, -gB.y)), Lb) / max(Lb.y, 0.3), 0.55, 1.5);
-    col *= mix(1.0, shadeB, 0.85 * smoothstep(-0.3, -1.2, bedY));
+${hazeOff("rip") ? "    shadeB = mix(1.0, shadeB, smoothstep(2.0, 2.6, h)); // ?hazedbg=rip\n" : ""}    col *= mix(1.0, shadeB, 0.85 * smoothstep(-0.3, -1.2, bedY));
   }
   float faceY = abs(normalize(cross(dFdx(vWorld), dFdy(vWorld))).y);
   float onWall = 1.0 - smoothstep(0.22, 0.62, faceY);
@@ -804,7 +804,7 @@ const PHYS_SEA = String.raw`
     // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
     float veil = smoothstep(0.2, 1.7, H);
-    float plunge = smoothstep(6.0, 22.0, H);
+${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear see-through under ~3 m\n" : ""}    float plunge = smoothstep(6.0, 22.0, H);
     vec3 Rcol = mix(Rinf, Rinf * vec3(0.38, 0.55, 0.95), plunge);
     vec3 Rw;
     // v30.5 see-through: the view ray refracted at the wave normal (Snell, n = 1.33) is traced to the
@@ -858,7 +858,7 @@ const PHYS_SEA = String.raw`
       // the white and dies with it, never lingering over empty sea. The lift is of this
       // water's own backscatter, so a weak crash stays a small lightening.
       float aer = halo * uAirOn;
-      vec3 bbA = bb + aer * vec3(0.02, 0.16, 0.13) * (0.35 + 0.65 * aer);
+${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bubble lift under ~3 m\n" : ""}      vec3 bbA = bb + aer * vec3(0.02, 0.16, 0.13) * (0.35 + 0.65 * aer);
       vec3 RinfA = 0.33 * bbA / (1.15 * aW + bbA);
       Rw = mix(Rw, RinfA, aer * 0.75 * (1.0 - exp(-2.0 * Kd * 2.0)));
     }
@@ -922,7 +922,7 @@ const PHYS_SEA = String.raw`
     }
     // reflections aimed below the horizon see the next wave's face (the water body), not black
     vec3 lin = (1.0 - Fr) * body + Fr * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
-    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
+${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?hazedbg=sheen: no Fresnel sky under ~3 m\n" : ""}    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
     // sky reaches the water as a broad sheen (a rough sea reflects the low sky over a wide band of facets), strongest on
     // facets turned toward the sun and on glancing views; weight uWarm.w is 0 above ~24 deg of sun, so noon is unchanged.
     {
@@ -1842,7 +1842,7 @@ export function seaFragmentSources(derivatives, island) {
     // clear shallows. It never replaces the sea colour.
     float damp = smoothstep(0.0, 0.2, bedN) * (1.0 - smoothstep(0.34, 0.6, bedN));
     damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
-    // Surf: a wide analytic band around the waterline that runs up and back
+${hazeOff("wet") ? "    damp = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide analytic band around the waterline that runs up and back
     // with a slow swash, broken into rounded blobs that drift. No film texel.
     float swPh = foamT * 0.75 + dot(rest, vec2(0.09, 0.06)) + grit2 * 2.5;
     float swash = sin(swPh);
@@ -1864,11 +1864,11 @@ export function seaFragmentSources(derivatives, island) {
     float lip = smoothstep(c0 - 0.14, c0 - 0.04, bedN) * (1.0 - smoothstep(c0 - 0.02, c0 + 0.1, bedN))
               * smoothstep(0.0, 0.7, cos(swPh)) * blobs * (1.0 - inland) * surfOn;
     float surfA = surf * mix(0.4, 0.78, lip);
-    // White -> turquoise aeration skirt on the water side of the surf (the open-ocean halo's
+${hazeOff("surf") ? "    surf = 0.0; surfA = 0.0; // ?hazedbg=surf (aerS kept)\n" : ""}    // White -> turquoise aeration skirt on the water side of the surf (the open-ocean halo's
     // milky turquoise), broken by the drifting noise, dying out into the clear shallows.
     float aerS = smoothstep(c0 - 0.7, c0 - 0.3, bedN) * (1.0 - smoothstep(c0 - 0.1, c0 + 0.05, bedN))
                * mix(0.3, 1.0, smoothstep(0.3, 0.7, foamN)) * (1.0 - inland) * surfOn;
-    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
+${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
       // Dry and wet sand blended on the smooth contour, not the vertex height.
       vec3 sand = sfSandShore(rest, bedN, bedN);
       vec3 nBed = normalize(vec3(-(bPP + bPM - bMP - bMM) * 0.5, 2.0 * eB, -(bPP + bMP - bPM - bMM) * 0.5));
