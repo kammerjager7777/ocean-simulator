@@ -606,13 +606,21 @@ vec4 seafloorShade() {
     vec3 d = refract(-v, nW, 1.0 / 1.333);
     float sP = d.y < -1e-3 ? (yVis - vWorld.y) / d.y : 1e3;
     float Tp = clamp(dot(exp(-Kd3 * max(sP, 0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    wallA = clamp(1.0 - (1.0 - F) * Tp, 0.35, 0.97);
+    // Eased, and never below 0.55: just above the strip the floor behind used to come through at up to
+    // 65%, and its regular ripple rows read as horizontal blinds across the bottom of the face. The sand
+    // still shows through, softened by the water in front of it.
+    wallA = clamp(1.0 - (1.0 - F) * smoothstep(0.0, 1.0, Tp) * 0.8, 0.55, 0.97);
   }
   // Strip top, softened over a few centimetres (and at least a pixel) so it
   // is not a hard line and does not shimmer when the strip gets thin on screen.
-  float stripTop = yVis + min(SF_SLICE, max(vSurfY - yVis - 0.05, 0.0));
-  float soft = max(0.04, 1.5 * fwidth(vWorld.y));
-  float sandW = 1.0 - smoothstep(stripTop - soft, stripTop + 0.5 * soft, vWorld.y);
+  // The edge wanders a few centimetres along the face (noise on the undisplaced perimeter), and its width
+  // follows the screen size of the height above the strip top, not of the chop-displaced vertex height,
+  // whose fwidth stepped from one mesh row to the next and drew a striped edge.
+  float alongW = abs(pW.x) > abs(pW.y) ? pW.y : pW.x;
+  float stripTop = yVis + min(SF_SLICE, max(vSurfY - yVis - 0.05, 0.0)) + 0.06 * (sfNoise(vec2(alongW * 1.7, 5.0)) - 0.5);
+  float above = vWorld.y - stripTop;
+  float soft = clamp(2.0 * fwidth(above), 0.06, 0.4);
+  float sandW = 1.0 - smoothstep(-0.5 * soft, soft, above);
   if (sandW > 0.001) {
     // Sand in the wall plane. The horizontal coordinate is the undisplaced
     // perimeter, so the pattern stays put while the waves shift the vertices.
@@ -640,6 +648,11 @@ vec4 seafloorShade() {
   // A barely-visible edge cue on the corner line, still ocean-coloured (not the old pale wash).
   outc = mix(outc, min(outc * 1.3 + vec3(0.0, 0.025, 0.035), vec3(1.0)), clamp(corner * 0.5, 0.0, 0.5));
   if (corner > 0.65) wallA = 1.0;
+  // Dark smooth gradients quantise into 8-bit rows on a tall face. One LSB of triangular screen dither
+  // (interleaved gradient noise, two taps) breaks the rows without visible grain.
+  float dA = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float dB = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+  outc += (dA + dB - 1.0) / 255.0;
   return vec4(max(outc, vec3(0.0)), wallA);
 }
 // Share of the surface pixel that lets the floor through: (1 - Fresnel) x the floor's own luma
