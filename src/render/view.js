@@ -383,8 +383,9 @@ float sfFloorZ(float dReal) { return min(dReal, max(3.0, 0.6164 * dReal)); }
 uniform float sfRaw;
 #define SAND_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("sanddbg") === "1" ? "true" : "false"}
 #define SAND_DBG2 SAND_DBG
-// ?shaftdbg=1: the cut-away wall's water shows only the raw shaft term added into linW (its luma, linear,
-// no body colour / exposure / shoulder / gamma) as magenta on black; dark green where the shaft branch is skipped.
+// ?shaftdbg=1: the cut-away wall's water shows only the shaft mask shaftM (production adds it after the shoulder
+// as SHAFT_COL * SHAFT_VIS * shaftM), raw, as magenta on black (no body colour / exposure / shoulder / gamma);
+// dark green where the shaft branch is skipped. The sand strip stays sand.
 #define SHAFT_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftdbg") === "1" ? "true" : "false"}
 #ifdef ISLAND_ON
 uniform float uIsland;
@@ -476,6 +477,7 @@ float shadowVis(vec3 w) {
 uniform float uCausPix;
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
 float causShaft(vec3 pR, vec3 sunDir, float fp);
+vec2 causFftSlope(vec2 xz, float lod);
 vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
   float col = max(0.0, -bedP.y);
@@ -572,60 +574,83 @@ vec4 seafloorShade() {
   // Horizontal radiance just under the surface is a few times the upwelling the top shows (WALL_SIDE).
   // Deep down only the scattered blue of the open column is left: the top's plunge tint, dimmer.
   const float WALL_SIDE = 2.2;
-  // Both a little toward the surface's own deep green-teal, so the cut-away volume matches the water on
-  // top: the old deep push (0.38, 0.55, 0.95) read cooler and bluer than the surface. Same darkness
-  // (deep luma within ~5% of before), never the pale cyan glass.
-  vec3 topC = body3 * WALL_SIDE * vec3(0.97, 1.04, 0.95);
+  // v32-sidewater3: the top of the cut is the surface's own green-teal, not navy. The old tint
+  // (0.97, 1.04, 0.95) left it at about sRGB (15, 52, 66) at the default clarity, much darker and bluer
+  // than the surface beside it; this lifts it to about (29, 84, 89). The deep end (deepC) is unchanged,
+  // and the falloff runs at 1.6x the drawn depth (not the full 2.63x of zR), so the top third of the cut
+  // still reads as the surface water and it only darkens with depth below that.
+  vec3 topC = body3 * WALL_SIDE * vec3(3.2, 3.0, 1.9);
   vec3 deepC = body3 * vec3(0.40, 0.70, 0.82) * 0.40;
-  vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
-  float dbgShaft = 0.0;
+  vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * (1.6 * z));
+  float shaftM = 0.0;  // the 0..~1.5 beam mask added (after the shoulder) as SHAFT_COL * SHAFT_VIS * shaftM
   bool dbgIn = false; // SHAFT_DBG: was the shaft branch below entered
-  // Light shafts, sun-projected (causShaft): no slices, no march. The face point itself, at its real
-  // depth zR, takes the live focusing of the surface point its refracted sun ray came from, so on the
-  // cut the shafts lean with the sun and move with the waves. A second, blurrier read a few metres into
-  // the volume along the refracted view ray gives the shafts behind the face (depth parallax), so the
-  // light reads in the volume and not only as a decal. The beam fades with the drawn column (below),
-  // shown by the backscatter (turbid water shows it more, and blurs it), and fades with
-  // depth, clarity and the day. 12 FFT taps in all (the old 6-step march was 36).
+  // Light shafts, stylised. causShaft's filtered Jacobian alone was measured on Metal (?shaftdbg=1) as
+  // soft horizontal mottling about 1/255 bright at review range, so the beams are drawn as a field in the
+  // wall plane instead: a coordinate u across the beams (constant along each beam, so the streaks lean at
+  // the refracted sun), one irregular beam per ~13 m cell of u (hashed centre, 2-5 m wide, some cells dark),
+  // with a narrow Gaussian profile so the gaps stay dark. Each beam's centre, width and strength take the
+  // live FFT slope (lod 1) at the surface point it enters from, and the pixel's own entry point (lod 0)
+  // gives fine streaks inside the beam, so the field shimmers with the waves instead of sliding as a
+  // rigid pattern. causShaft only modulates which beams are brighter. 8 + 6 FFT taps, no loop.
   if (cosV > 0.0 && uCausDay > 0.01 && !(uBisect > 0.5 && uBisect < 1.5)) {
     vec3 RfS = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
     float lean = RfS.y < -0.02 ? length(RfS.xz) / -RfS.y : 0.0;
     float turbRaw = bb3.g / 0.0072;
-    float turbid = clamp(turbRaw, 0.75, 1.6);
     float fpW = max(uCausPix * length(eye - vWorld), 0.002) * (1.0 + lean / 0.38) * mix(1.0, 2.5, smoothstep(1.2, 2.5, turbRaw));
     float shF = causShaft(vec3(vWorld.x, -zR, vWorld.z), lightDir, fpW);
-    vec3 dS = refract(-v, nW, 1.0 / 1.333);
+    // Wall-plane frame: the along-wall axis tW (horizontal, in the face) and the coordinate along it.
+    vec2 tW = abs(pW.x) > abs(pW.y) ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
+    float along = dot(pW, tW);
+    // The slant on the face: the refracted sun projected into the wall plane. When the sun shines
+    // almost straight into the face (the 09:00 review views look west at the east face), that projection
+    // is nearly vertical; the beams then keep the in-plane sign but take ~90% of the full refracted lean
+    // (~30 deg from vertical for a 42 deg sun), so they always read as slanted rays.
+    float ry = min(RfS.y, -0.05);
+    float inLean = dot(RfS.xz, tW) / -ry;
+    float slant = (inLean >= 0.0 ? 1.0 : -1.0) * clamp(max(abs(inLean), 0.9 * lean), 0.3, 1.0);
+    float Dv = max(-vWorld.y, 0.0);                    // drawn depth below still water
+    float u = along - slant * Dv;                      // where this point's beam enters at the surface
+    vec2 wallN = pW - tW * along;                      // the face's fixed coordinate, as an xz offset
+    const float SH_CELL = 13.0;
+    float k0 = floor(u / SH_CELL);
+    float beams = 0.0;
+    for (int k = -1; k <= 1; k++) {
+      float ci = k0 + float(k);
+      float h1 = fract(sin(ci * 12.9898 + 4.13) * 43758.5453);
+      float h2 = fract(sin(ci * 78.233 + 1.71) * 24634.6345);
+      float h3 = fract(sin(ci * 39.425 + 7.37) * 31871.2297);
+      float c = (ci + 0.5 + 0.6 * (h1 - 0.5)) * SH_CELL;
+      vec2 sl = causFftSlope(wallN + tW * c, 1.0);     // live slope where this beam enters
+      c += 6.0 * dot(sl, tW);
+      float sig = mix(0.85, 2.1, h2) * clamp(1.0 + 2.0 * (sl.x - sl.y), 0.7, 1.3); // FWHM ~2-5 m
+      float amp = (h3 < 0.18 ? 0.0 : mix(0.45, 1.0, h3)) * clamp(0.8 + 3.0 * (sl.x + sl.y), 0.35, 1.4);
+      float dx = (u - c) / sig;
+      beams += amp * exp(-0.5 * dx * dx);
+    }
+    vec2 sp = causFftSlope(wallN + tW * u, 0.0);        // fine streaks inside a beam, along its length
+    float fineS = clamp(1.0 + 2.5 * (sp.x - sp.y), 0.6, 1.4);
+    float alongN = mix(0.8, 1.1, valueNoise(vec2(u * 0.35, Dv * 0.12)));
+    float focus = clamp(1.0 + 0.6 * shF, 0.7, 1.5);
+    // Height ramp on the VISUAL cut: full in the top 40%, a ~30% leftover mid-column, none on the strip.
     float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
-    float sMax = dS.y < -1e-3 ? min((yFloorV - vWorld.y) / dS.y, 36.0) : 36.0;
-    float sV = clamp(0.3 * sMax, 0.0, 4.0);
-    vec3 pV = vWorld + dS * sV;
-    float zV = max(-pV.y, 0.0) / 0.38;
-    float shV = causShaft(vec3(pV.x, -zV, pV.z), lightDir, fpW * 2.5 + 0.1 * sV);
-    // Fade with the VISUAL column, not the real one. exp(-Kd zR) at zR = z / 0.38 treated a point a few
-    // metres down the cut as 2.6x that much water, so the shafts were gone in the upper third of the face
-    // and mid-column was a flat gradient. The drawn depth z (and the drawn path into the volume) keeps
-    // them bright under the surface and visible mid-column; a height ramp takes them down to 35% toward
-    // the sand strip and to nothing on it. The lean and the focusing still use the real depth zR.
     float colV = max(vSurfY - yFloorV, 0.5);
     float hF = clamp((vWorld.y - yFloorV) / colV, 0.0, 1.0);
-    float toStrip = (0.35 + 0.65 * hF) * smoothstep(0.0, 0.6, vWorld.y - yFloorV);
-    float zVis = max(-pV.y, 0.0);
-    // Contrast: gathered beams up, the gaps between them down, the bright side eased so it never clips
-    // to a neon slab.
-    float bF = shF / (1.0 + 0.35 * max(shF, 0.0));
-    float bV = shV / (1.0 + 0.35 * max(shV, 0.0));
-    vec3 lit = exp(-Kd3 * z) * bF * toStrip + 0.6 * exp(-Kd3 * (zVis + sV)) * bV * toStrip;
-    vec3 shaftW = topC * 0.75 * lit * turbid * clamp(uCausDay, 0.0, 1.0);
-    linW += shaftW;
-    dbgShaft = dot(shaftW, vec3(0.2126, 0.7152, 0.0722));
+    float ramp = mix(0.3, 1.0, smoothstep(0.35, 0.65, hF)) * smoothstep(SF_SLICE, SF_SLICE + 0.8, vWorld.y - yFloorV);
+    shaftM = min(beams, 1.3) * fineS * alongN * focus * ramp
+           * clamp(turbRaw, 0.8, 1.3) * clamp(uCausDay, 0.0, 1.0);
     dbgIn = true;
-    linW = max(linW, deepC * 0.6);
   }
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
   // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
   linW = mix(linW, SF_SKY * vec3(0.45, 0.85, 0.85), min(F, 0.04));
   vec3 linE = linW * PHYS_EXPO;
   linE = linE / (1.0 + 0.35 * linE);
+  // Shafts go on AFTER the absorption, the exposure and the shoulder, so neither the body colour nor the
+  // shoulder can swallow them: a pale cyan-white add on the wall water only. SHAFT_VIS 0.075 lifts a beam
+  // core about 35% in luma over the ~sRGB 73 water under the surface; mid-column the ramp keeps it at ~30%.
+  const vec3 SHAFT_COL = vec3(0.75, 0.95, 1.0);
+  const float SHAFT_VIS = 0.075;
+  linE += SHAFT_COL * SHAFT_VIS * shaftM;
   vec3 outc = pow(max(linE, 0.0), vec3(1.0 / 2.2));
   // The drawn cut is 38% of the real water column (the vertex shader), so the
   // side is not a 40 m slab. The opaque sand on that cut is only a thin strip,
@@ -695,7 +720,7 @@ vec4 seafloorShade() {
   float dB = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
   outc += (dA + dB - 1.0) / 255.0;
   if (SHAFT_DBG) {
-    vec3 dbgC = !dbgIn ? vec3(0.0, 0.25, 0.0) : vec3(1.0, 0.0, 1.0) * max(dbgShaft, 0.0);
+    vec3 dbgC = !dbgIn ? vec3(0.0, 0.25, 0.0) : vec3(1.0, 0.0, 1.0) * max(shaftM, 0.0);
     return vec4(mix(dbgC, max(outc, vec3(0.0)), sandW), 1.0); // the sand strip stays sand
   }
   return vec4(max(outc, vec3(0.0)), wallA);
