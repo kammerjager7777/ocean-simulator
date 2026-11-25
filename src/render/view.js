@@ -455,7 +455,7 @@ float shadowVis(vec3 w) {
 // further down, where the FFT samplers are declared). fp is the bed's pixel footprint.
 uniform float uCausPix;
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
-float causShaft(vec3 pR, vec3 sunDir);
+float causShaft(vec3 pR, vec3 sunDir, float fp);
 vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
   float col = max(0.0, -bedP.y);
@@ -555,30 +555,29 @@ vec4 seafloorShade() {
   vec3 topC = body3 * WALL_SIDE;
   vec3 deepC = body3 * vec3(0.38, 0.55, 0.95) * 0.45;
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
-  // Light shafts in the volume behind the cut. March the refracted view ray into the water (6 steps,
-  // dithered, early out), and at each point ask how strongly the live waves focus the sun there
-  // (causShaft). Shafts lean with the sun and move with the waves; the face itself is never painted with
-  // an x/z map, so there are no vertical bars. Each step's light is what reaches that depth,
-  // exp(-Kd zReal), times what survives the way back out, exp(-Kd s); more backscatter (turbid water)
-  // shows them more, and they fade with depth, clarity and the day.
+  // Light shafts, sun-projected (causShaft): no slices, no march. The face point itself, at its real
+  // depth zR, takes the live focusing of the surface point its refracted sun ray came from, so on the
+  // cut the shafts lean with the sun and move with the waves. A second, blurrier read a few metres into
+  // the volume along the refracted view ray gives the shafts behind the face (depth parallax), so the
+  // light reads in the volume and not only as a decal. The beam is lit by what reaches its depth,
+  // exp(-Kd zR), shown by the backscatter (turbid water shows it more, and blurs it), and fades with
+  // depth, clarity and the day. 12 FFT taps in all (the old 6-step march was 36).
   if (cosV > 0.0 && uCausDay > 0.01 && !(uBisect > 0.5 && uBisect < 1.5)) {
+    vec3 RfS = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+    float lean = RfS.y < -0.02 ? length(RfS.xz) / -RfS.y : 0.0;
+    float turbRaw = bb3.g / 0.0072;
+    float turbid = clamp(turbRaw, 0.75, 1.6);
+    float fpW = max(uCausPix * length(eye - vWorld), 0.002) * (1.0 + lean / 0.38) * mix(1.0, 2.5, smoothstep(1.2, 2.5, turbRaw));
+    float shF = causShaft(vec3(vWorld.x, -zR, vWorld.z), lightDir, fpW);
     vec3 dS = refract(-v, nW, 1.0 / 1.333);
     float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
     float sMax = dS.y < -1e-3 ? min((yFloorV - vWorld.y) / dS.y, 36.0) : 36.0;
-    const int SHAFT_N = 6;
-    float ds = max(sMax, 0.0) / float(SHAFT_N);
-    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    vec3 acc = vec3(0.0);
-    for (int i = 0; i < SHAFT_N; i++) {
-      float s = (float(i) + jit) * ds;
-      vec3 p = vWorld + dS * s;
-      float zP = max(-p.y, 0.0) / 0.38;           // real depth of this point of the shortened column
-      vec3 att = exp(-Kd3 * (zP + s));
-      if (att.b < 0.02) break;
-      acc += att * (causShaft(vec3(p.x, -zP, p.z), lightDir) - 0.8) * ds;
-    }
-    float turbid = clamp(bb3.g / 0.0072, 0.6, 2.5);
-    linW += topC * acc * Kd3 * 0.9 * turbid * clamp(uCausDay, 0.0, 1.0);   // acc x Kd: the mean of the shaft gain along the lit path
+    float sV = clamp(0.3 * sMax, 0.0, 4.0);
+    vec3 pV = vWorld + dS * sV;
+    float zV = max(-pV.y, 0.0) / 0.38;
+    float shV = causShaft(vec3(pV.x, -zV, pV.z), lightDir, fpW * 2.5 + 0.1 * sV);
+    vec3 lit = exp(-Kd3 * zR) * shF + 0.6 * exp(-Kd3 * (zV + sV)) * shV;
+    linW += topC * 0.32 * lit * turbid * clamp(uCausDay, 0.0, 1.0);
     linW = max(linW, deepC * 0.6);
   }
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
