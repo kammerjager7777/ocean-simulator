@@ -471,16 +471,9 @@ float shaftSoft(float f) {
   float g = 2.5 * f / (1.0 + 2.5 * abs(f));
   return g > 0.0 ? g : 0.5 * g;
 }
-// Band limit: the two samples stand for ~3.6 m segments of the 9 m window, so on a long true path
-// (len: the deep column, or the wall's 9 m) each causShaft is pre-blurred to a 2.5 m footprint, the
-// default 250 m sea's own FFT floor (2 * 250 / 192 = 2.6 m). That floor already holds there, so the
-// default sea is unchanged; a smaller sea (floor 2 L / 192, ~1 m at 100 m) no longer point-samples its
-// finer net into vertical rain. Short paths (< 4 m: shallows, a near bed) keep the caller's fp exactly.
-float shaftFp(float fp, float len) { return max(fp, mix(fp, 2.5, smoothstep(4.0, 8.0, len))); }
 vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
   float L = clamp(len, 0.05, 9.0);
-  fp = shaftFp(fp, len);
   vec3 acc = vec3(0.0);
   vec3 wsum = vec3(0.0);
   for (int i = 0; i < 2; i++) {
