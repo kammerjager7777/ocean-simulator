@@ -82,11 +82,15 @@ const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(l
 export function causLiveGlsl() {
   return `
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
-#define CAUS_DISP_GAIN 2.5
-#define CAUS_FRINGE 0.03
-#define CAUS_FRINGE_MAX 0.04
-#define CAUS_CHROMA 0.55
-#define CAUS_CHROMA_SH 0.7
+// v32-light-subtle: a slight rainbow edge back on the bright shallow lines (sidewater2 look, not the
+// 09bd7fd grease outline: that was gain 5.0, fringe 0.075 / max 0.09, chroma 0.8 / 1.4). The shallows
+// (0.3-3 m) split red and blue 5% of the focal length either side of green at full chroma; past ~5 m it
+// falls back to gain 3.0 (4% split) at 0.6 chroma, so deep folds stay near grey.
+#define CAUS_DISP_GAIN 3.0
+#define CAUS_FRINGE 0.05
+#define CAUS_FRINGE_MAX 0.065
+#define CAUS_CHROMA 0.6
+#define CAUS_CHROMA_SH 1.0
 #define CAUS_FOCAL0 2.5
 #define CAUS_FOCAL_K 4.4
 #define CAUS_FOCAL_MAX 12.0
@@ -146,7 +150,8 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fp, out vec2 xzS) {
   xzS = bedP.xz + d * Rn.xz / Rn.y;
   vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, fp);
 #if CAUS_CHOP
-  H += chopOn * CAUS_CHOP_GAIN * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fp);
+  // Its weight is 0 below 6 m: skip the 3 taps there (the open floor and the deep slope).
+  if (d < 6.0) H += chopOn * CAUS_CHOP_GAIN * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fp);
 #endif
   return H;
 }
