@@ -1900,7 +1900,7 @@ ${hazeOff("surf") ? "    surf = 0.0; surfA = 0.0; // ?hazedbg=surf (aerS kept)\n
                * mix(0.3, 1.0, smoothstep(0.3, 0.7, foamN)) * (1.0 - inland) * surfOn;
 ${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}${SHORE_SMUDGE ? "" : "    damp = 0.0; surf = 0.0; surfA = 0.0; aerS = 0.0; // the painted shore ring is off (?smudge=1 draws it)\n"}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
       // Dry and wet sand blended on the smooth contour, not the vertex height.
-      vec3 sand = sfSandShore(rest, bedN, bedN);
+      vec3 sand = sfSandShore(rest, bedN${SHORE_SMUDGE ? "" : " + 0.45"}, bedN);
       vec3 nBed = normalize(vec3(-(bPP + bPM - bMP - bMM) * 0.5, 2.0 * eB, -(bPP + bMP - bPM - bMM) * 0.5));
       float ndl = clamp(dot(nBed, normalize(lightDir)), 0.0, 1.0);
       sand *= 0.94 + 0.1 * ndl;
