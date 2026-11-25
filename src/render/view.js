@@ -789,8 +789,8 @@ const PHYS_SEA = String.raw`
     vec3 bb = (vec3(0.0005, 0.0011, 0.0024) + (0.0035 + 0.012 * WATER_TURB) * vec3(0.75, 1.75, 0.9)) * WATER_SB; // backscatter 1/m
     vec3 Kd = 1.15 * aW + bb;                         // diffuse attenuation (mean cosine ~0.87)
     float H = block > 0.5 || depth < 200.0 ? max(depth + vWorld.y, 0.0) : 1e4;
-    // v32 shore: 1 in the first ~2 m of water on the island bank, 0 by 3 m and off the bank (open sea,
-    // walls and deep water never see it). The grey band between the beach and the turquoise was a
+    // v32 shore: a tight waterline band, 1 in the first ~0.7 m of water on the island bank, 0 by 1.3 m
+    // (where the turquoise was already right) and off the bank (open sea, walls and deep water never see it). The grey band between the beach and the turquoise was a
     // grazing see-through ray (tb up to H / 0.08) landing off the beach or off-screen on the cool
     // SAND_ALBEDO, broken into dashes and milky blotches by full Fresnel sky on ankle-deep facets.
     float shoreK = 0.0;
@@ -803,15 +803,13 @@ const PHYS_SEA = String.raw`
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIRbank - 6.0, uIRbank + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
-      shoreK = toe * (1.0 - smoothstep(2.0, 3.0, H)) * step(0.5, uIsland);
+      shoreK = toe * (1.0 - smoothstep(0.7, 1.3, H)) * step(0.5, uIsland);
     }
 #endif
     vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
     // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
-    // Shore (B): the first metre stays clear so the warm sand reads through; the in-scatter takes
-    // over toward the turquoise by ~2.4 m, where shoreK has already handed back to the open ramp.
-    float veil = mix(smoothstep(0.2, 1.7, H), smoothstep(0.6, 2.4, H), shoreK);
+    float veil = smoothstep(0.2, 1.7, H);
 ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear see-through under ~3 m\n" : ""}    float plunge = smoothstep(6.0, 22.0, H);
     vec3 Rcol = mix(Rinf, Rinf * vec3(0.38, 0.55, 0.95), plunge);
     vec3 Rw;
@@ -960,6 +958,15 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     lin *= PHYS_EXPO;
     lin = lin / (1.0 + 0.35 * lin);                   // gentle shoulder
     vec3 water = pow(max(lin, 0.0), vec3(1.0 / 2.2));
+    // Shore warmth: the sand albedo through exposure, shoulder and gamma comes out a desaturated grey,
+    // while the beach overlay shows the same sand as a display colour. In the first ~0.9 m the water is
+    // lifted toward that overlay sand, a little darker and warmer (wet), keeping a share of the water's
+    // own colour as a light turquoise wash. Before the foam, so the swash stays white on top.
+    {
+      float warmW = 0.7 * shoreK * (1.0 - smoothstep(0.1, 0.9, H));
+      vec3 sandD = (albShore / SAND_K) * vec3(0.86, 0.82, 0.76) * mix(0.7, 1.0, shB);
+      water = mix(water, sandD, warmW);
+    }
     // --- foam (v32: one soft mask, revealed through the lace; Sea of Thieves / Tessendorf 2020) ---
     // The 30 Hz sim (gpuSurface COVER_FS) is the mask: fresh whitewater, residual foam and the
     // crest tip. The detail texture (assets/foam-lace.png: a bubble-raft power diagram, R/G/B/A at
