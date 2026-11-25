@@ -194,7 +194,11 @@ function frame(now) {
   // Next frame first: an exception in this one must not stop the loop (v27.1; a stopped
   // loop is why a ?perf=1 run could end without its __perf line).
   requestAnimationFrame(frame);
-  const dt = fixDt > 0 ? fixDt : Math.min(0.05, (now - last) / 1000);
+  // Never negative. `last` starts as performance.now() at module load, and the first frame's
+  // timestamp is the start of that frame, which on a slow start is earlier (measured -0.37 s).
+  // One backwards step of that size is what blew the island's shallow-water solver up to
+  // 1e24 m columns (drawn on the reef since A0 as spikes into the sky).
+  const dt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, (now - last) / 1000));
   applySteepness();
   const waitCard = surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG;
   if (!waitCard) last = now;
@@ -262,7 +266,7 @@ function frame(now) {
       // cMax is the swash solver's own: still depth below dHi (6 m) plus the 0.45 D crest cap
       // and 3 m/s of flow, about 12.2 m/s. At dx ≈ 0.89 m a 0.018 s step is the limit, so a
       // 60 fps frame needs one; a long capture frame (dt capped at 0.05 s) needs three.
-      const seaDt = fixDt > 0 ? fixDt : Math.min(0.05, dt);
+      const seaDt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, dt));
       const cMax = islandGpu.cMax;
       const dtCfl = 0.25 * islandGpu.dx / cMax;
       const nCfl = Math.max(1, Math.ceil(seaDt / Math.max(dtCfl, 1e-4)));
@@ -271,7 +275,7 @@ function frame(now) {
       const sub = seaDt / nSub;
       globalThis.__swashCfl = { seaDt, dtCfl, nSub, sub, dx: islandGpu.dx, cMax };
       const dir = state.fx ? state.fx.dir : Math.PI / 2;
-      for (let s = 0; s < nSub; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp);
+      for (let s = 0; s < nSub && sub > 0; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp);
     }
     const shore = islandGpu.profile || useIsland(scenario.size, depth);
     const r2 = stockdonR2(H0, Tp, shore.faceSlope);

@@ -200,7 +200,11 @@ vec3 sweCell(ivec2 c) {
   if (c.x < 0 || c.y < 0 || float(c.x) > uSweN - 1.0 || float(c.y) > uSweN - 1.0) return vec3(0.0);
   vec2 uv = vec2((float(c.x) + 1.0) / max(uAtlasW, 1.0), (uHm + float(c.y) + 1.0) / max(uAtlasH, 1.0));
   vec4 s = textureLod(coastState, uv, 0.0);
-  return vec3(max(s.r, 0.0), clamp(s.a, 0.0, 1.0), 1.0);
+  // Finite, whatever the solver holds: a NaN fails both tests and reads as dry, an
+  // infinity as the 1 km limit, so the bilinear mix below can never make a NaN of them.
+  float h = s.r > 0.0 ? (s.r < 1.0e3 ? s.r : 1.0e3) : 0.0;
+  float wt = s.a > 0.0 ? (s.a < 1.0 ? s.a : 1.0) : 0.0;
+  return vec3(h, wt, 1.0);
 }
 vec3 sweBlur(vec2 world) {
   vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN - 0.5;
@@ -271,7 +275,13 @@ const ISLAND_VERT_MAIN = FFT_ISLAND ? `
     if (wantSwe && (D < uDHi + 0.5 || (yBed > -0.7 && yBed < cap + 0.08))) {
       sws = sweBlur(xz);
     }
-    float sweH = (sws.z > 0.5) ? max(sws.x, 0.0) : 0.0;
+    // The drawn solver surface never stands higher above still water than the solver's own
+    // physics allows: its crest cap on the shelf (0.45 D, D <= uDHi) or the run-up limit,
+    // plus the sea state and a metre of margin (4.8 m at 12 m/s). It does not bind on a
+    // healthy solver. It is what keeps a blown-up cell (1e24 m after a backwards first step,
+    // before the frame clock was fixed) on the sea instead of a column into the sky.
+    float sweTop = max(0.45 * uDHi, uR2) + uHs + 1.0;
+    float sweH = (sws.z > 0.5) ? min(max(sws.x, 0.0), max(0.0, sweTop - yBed)) : 0.0;
     float sweOk = (sws.z > 0.5) ? 1.0 : 0.0;
     if (yBed > -0.7 && yBed < cap + 0.08) {
       film = sweOk * sweH;
@@ -313,8 +323,11 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
       vec3 szp = sweBlur(xz + vec2(0.0, eS));
       vec3 szm = sweBlur(xz - vec2(0.0, eS));
       float okN = step(3.5, sxp.z + sxm.z + szp.z + szm.z);
-      float gx = (islandBed(xz + vec2(eS, 0.0)) + sxp.x) - (islandBed(xz - vec2(eS, 0.0)) + sxm.x);
-      float gz = (islandBed(xz + vec2(0.0, eS)) + szp.x) - (islandBed(xz - vec2(0.0, eS)) + szm.x);
+      // The same bound as the drawn height, on each tap.
+      float bxp = islandBed(xz + vec2(eS, 0.0)), bxm = islandBed(xz - vec2(eS, 0.0));
+      float bzp = islandBed(xz + vec2(0.0, eS)), bzm = islandBed(xz - vec2(0.0, eS));
+      float gx = (bxp + min(sxp.x, max(0.0, sweTop - bxp))) - (bxm + min(sxm.x, max(0.0, sweTop - bxm)));
+      float gz = (bzp + min(szp.x, max(0.0, sweTop - bzp))) - (bzm + min(szm.x, max(0.0, sweTop - bzm)));
       vec3 nSwe = normalize(vec3(-gx, 2.0 * eS, -gz));
       vNormal = normalize(mix(vNormal, nSwe, clamp(nS * okN, 0.0, 1.0)));
     }

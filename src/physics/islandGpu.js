@@ -384,6 +384,9 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   }
 
   function step(dt, oceanTex, L, windX, windZ, windSpeed, hs, tp) {
+    // Forward in time only. The scheme is unstable for dt < 0 (anti-diffusion): one -0.37 s
+    // step on a slow first frame left columns of 1e24 m that took over 10 s to drain.
+    if (!(dt > 0)) return;
     const period = Math.max(2, Number(tp) || 5);
     lastR2 = stockdonR2(hs || 0.8, period, profile.faceSlope);
     const mid = (cur + 1) % 3, nxt = (cur + 2) % 3;
