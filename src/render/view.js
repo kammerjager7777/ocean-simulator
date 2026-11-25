@@ -304,7 +304,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
   // the height) wherever the sea has cut the megaripple (uBedRip: not in a dead calm, no bullseye).
   float soften = sheet * (1.0 - smoothstep(1.5, 4.0, h));
   float live = (1.0 - 0.6 * soften) * (1.0 - below) * smoothstep(0.06, 0.45, uHsRip);
-  float relict = 0.45 * clamp(uBedRip, 0.0, 1.0);
+  float relict = 0.3 * clamp(uBedRip, 0.0, 1.0);
   float rip = max(live, relict);
   lam = mix(lam, max(lam, 0.35), (1.0 - live / max(rip, 1e-4)));
   vec3 vd = normalize(eye - vWorld);
@@ -325,11 +325,19 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     float slope = amp * 6.2831853 / spacing * cos(6.2831853 * ph);
     col *= 0.72 + 0.28 * clamp(dot(normalize(vec3(-wind * slope, 1.0)), normalize(lightDir)), 0.0, 1.0);
   } else {
-    float ph = dot(sp, dir) / lam;
+    // Natural bedforms, not a grating: the phase (in wavelengths) is warped at three scales (metres,
+    // a few crests, about one crest), so crests curve and the spacing drifts; a half-wave slip across
+    // a noise contour makes crests end and fork (defects, Y-junctions); the height is patchy. All of it
+    // is static noise on the sea position, so the field is deterministic and only its heading eases.
+    float ph = dot(sp, dir) / lam + 1.6 * sfNoise(sp * 0.21) + 0.45 * sfNoise(sp * 0.9 + 9.0)
+             + 0.35 * sfNoise(sp / (lam * 3.0) + 17.0);
+    ph += 0.5 * smoothstep(0.42, 0.58, sfNoise(sp / (lam * 6.0) + 31.0));
     eta = sin(6.2831853 * ph);
     float cross = lee * sin(6.2831853 * dot(sp, vec2(-dir.y, dir.x)) / (lam * 1.7));
     eta = mix(eta, eta * 0.45 + cross, lee);
     amp = 0.15 * lam * rip * mix(1.0, 0.4, lee);
+    amp *= mix(0.3, 1.0, smoothstep(0.2, 0.8, sfNoise(sp * 0.45 + 4.0)));   // patchy height
+    amp *= mix(1.0, 0.4, smoothstep(3.0, 15.0, h));                          // low contrast through deep water
     amp *= 1.0 - smoothstep(lam * 0.3, lam * 1.25, fp);
     float asym = uCurSpd > 0.05 ? 0.35 * sign(dot(dir, uCurDir)) : 0.0;
     eta += asym * 0.35 * sin(12.5663706 * ph);
@@ -346,7 +354,9 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     col = mix(col, carbonate * 0.96, 0.5 * soften);
     // The seabed.js bedforms as light and shade: the dunes always, the ~2.4 m megaripple until it is
     // under a pixel. These carry the pattern at the distances a side view sees the floor from.
-    vec2 gB = bedReliefGrad(worldXZ, depth, 1.0 - smoothstep(0.5, 1.6, fp));
+    // The megaripple is a subtle bedform under the orbital ripples, not a scanline field: a third of its
+    // slope, less again in deep water.
+    vec2 gB = bedReliefGrad(worldXZ, depth, 0.35 * (1.0 - smoothstep(0.5, 1.6, fp)) * mix(1.0, 0.5, smoothstep(4.0, 15.0, h)));
     vec3 Lb = normalize(lightDir);
     float shadeB = clamp(dot(normalize(vec3(-gB.x, 1.0, -gB.y)), Lb) / max(Lb.y, 0.3), 0.55, 1.5);
     col *= mix(1.0, shadeB, 0.85 * smoothstep(-0.1, -0.6, bedY));

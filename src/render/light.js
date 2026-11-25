@@ -1,3 +1,4 @@
+import { MEGA_GLSL } from "./seabed.js";
 // Caustics and sun shadows for the underwater scene.
 // Caustics: Evan Wallace. A coarse grid of the live surface is refracted along
 // the clock sun and drawn into a small map; triangles that shrink are brighter.
@@ -384,6 +385,7 @@ float islandBed(vec2 xz) {
   }
   return clamp(y, yFloor, -0.05);
 }
+${MEGA_GLSL}
 float bedRelief(vec2 xz, float D) {
   if (uBedS < 1.0) return 0.0;
   float S = uBedS, amp = min(0.22 * D, 5.0);
@@ -392,8 +394,7 @@ float bedRelief(vec2 xz, float D) {
   float b = 0.0172 * (xz.x * -0.41 + xz.y * 0.91);
   r += amp * 0.32 * sin(6.2831853 * a + 0.7 * sin(6.2831853 * 0.004 * xz.y));
   r += amp * 0.14 * sin(6.2831853 * b + 1.3);
-  float along = dot(xz, uRipDir);
-  r += uBedRip * min(0.1, 0.02 * D) * sin(6.2831853 * along / 2.4);
+  r += uBedRip * min(0.1, 0.02 * D) * bedMega(xz, uRipDir);
   return min(r, D - 0.3);
 }
 float bedAt(vec2 xz) {
