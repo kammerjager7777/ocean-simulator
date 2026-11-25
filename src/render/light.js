@@ -173,7 +173,13 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   net = mix(vec3(dot(net, vec3(1.0 / 3.0))), net, mix(CAUS_CHROMA, CAUS_CHROMA_SH, shK));
   // C3 (Dera, via Tessendorf): a rougher sea smears the focused lines past the first few tens of cm.
   float c3 = mix(1.0, 0.45, clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d));
-  return max(vec3(0.9) + net * 0.8 * c3, vec3(0.45));
+  // Light under a diverging trough. The long FFT troughs run for tens of metres along the swell, and
+  // taking them down to ~0.5 (with a hard clamp at 0.45) drew long, hard-edged dark-navy streaks on the
+  // water over the slope; 09bd7fd's net never went below 0.84. The spread side is compressed smoothly
+  // (at most ~0.15 under the flat-sea level, no clamp edge); the bright folds keep their full gain.
+  vec3 v = net * 0.8 * c3;
+  vec3 dark = 0.15 * (1.0 - exp(min(v, 0.0) / 0.15));
+  return vec3(0.9) + max(v, 0.0) - dark;
 }
 // v32 side water: light shafts, by sun projection. For a point pR of the real water column (y below still
 // water), the refracted sun ray through pR leaves the surface at xzS, up-sun of pR, and the light along
