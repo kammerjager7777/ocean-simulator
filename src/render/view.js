@@ -383,6 +383,9 @@ float sfFloorZ(float dReal) { return min(dReal, max(3.0, 0.6164 * dReal)); }
 uniform float sfRaw;
 #define SAND_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("sanddbg") === "1" ? "true" : "false"}
 #define SAND_DBG2 SAND_DBG
+// ?shaftdbg=1: the cut-away wall's water shows only the raw shaft term added into linW (its luma, linear,
+// no body colour / exposure / shoulder / gamma) as magenta on black; dark green where the shaft branch is skipped.
+#define SHAFT_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftdbg") === "1" ? "true" : "false"}
 #ifdef ISLAND_ON
 uniform float uIsland;
 uniform vec2 uIslandC;
@@ -575,6 +578,8 @@ vec4 seafloorShade() {
   vec3 topC = body3 * WALL_SIDE * vec3(0.97, 1.04, 0.95);
   vec3 deepC = body3 * vec3(0.40, 0.70, 0.82) * 0.40;
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
+  float dbgShaft = 0.0;
+  bool dbgIn = false; // SHAFT_DBG: was the shaft branch below entered
   // Light shafts, sun-projected (causShaft): no slices, no march. The face point itself, at its real
   // depth zR, takes the live focusing of the surface point its refracted sun ray came from, so on the
   // cut the shafts lean with the sun and move with the waves. A second, blurrier read a few metres into
@@ -610,7 +615,10 @@ vec4 seafloorShade() {
     float bF = shF / (1.0 + 0.35 * max(shF, 0.0));
     float bV = shV / (1.0 + 0.35 * max(shV, 0.0));
     vec3 lit = exp(-Kd3 * z) * bF * toStrip + 0.6 * exp(-Kd3 * (zVis + sV)) * bV * toStrip;
-    linW += topC * 0.75 * lit * turbid * clamp(uCausDay, 0.0, 1.0);
+    vec3 shaftW = topC * 0.75 * lit * turbid * clamp(uCausDay, 0.0, 1.0);
+    linW += shaftW;
+    dbgShaft = dot(shaftW, vec3(0.2126, 0.7152, 0.0722));
+    dbgIn = true;
     linW = max(linW, deepC * 0.6);
   }
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
@@ -686,6 +694,10 @@ vec4 seafloorShade() {
   float dA = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   float dB = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
   outc += (dA + dB - 1.0) / 255.0;
+  if (SHAFT_DBG) {
+    vec3 dbgC = !dbgIn ? vec3(0.0, 0.25, 0.0) : vec3(1.0, 0.0, 1.0) * max(dbgShaft, 0.0);
+    return vec4(mix(dbgC, max(outc, vec3(0.0)), sandW), 1.0); // the sand strip stays sand
+  }
   return vec4(max(outc, vec3(0.0)), wallA);
 }
 // Share of the surface pixel that lets the floor through: (1 - Fresnel) x the floor's own luma
