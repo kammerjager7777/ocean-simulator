@@ -22,6 +22,20 @@ const BASE_SIZE = 250;
 // A 1000 m sea must not grow an 9 m dune. Below the cap, heights scale with
 // the radii, so the beach slope stays 0.08. Above it the slope only gets gentler.
 const PEAK_CAP = 4;
+// Small seas only: open floor left between the foot of the ramp and the wall, and the
+// shortest ramp allowed when the island almost fills the box, both as a share of L.
+const FIT_MARGIN = 0.04;
+const FIT_MIN_RUN = 0.04;
+// Largest outward reach of the lumpy outline (sandbarBed), so the floor lands inside the
+// box on every lobe.
+const LUMP_MAX = (() => {
+  let v = 0;
+  for (let i = 0; i < 7200; i += 1) {
+    const th = (i / 7200) * 2 * Math.PI;
+    v = Math.max(v, 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4));
+  }
+  return v + 1e-4;
+})();
 
 export const ISLAND_TYPES = Object.freeze(["reef", "beach"]);
 export function islandTypeOf(v) {
@@ -112,6 +126,18 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     m = foreslope;
   }
   const drop = Math.max(yT0 + D, 0.01);
+  // A sea smaller than the default crops the island mid-ramp, so the depth slider
+  // did nothing inside the box. There the ramp steepens just enough to land on the
+  // floor a flat margin before the wall, on every lobe of the outline; the toe keeps
+  // its shoulders, so the join stays C1. At 250 m and above m is untouched (0.20),
+  // and Rbank may sit past the wall.
+  let needed = 0;
+  if (L < BASE_SIZE) {
+    const margin = FIT_MARGIN * L;
+    const run = Math.max((L / 2 - margin) / (1 + LUMP_MAX) - Rt0, FIT_MIN_RUN * L);
+    needed = drop / run;
+    m = Math.max(m, needed);
+  }
   const Rbank = Rt0 + drop / m;
   const shoulder = Math.max(1, Number(P.toeShoulder) || 24) * s;
   const B = Math.min(0.25, Math.max(0.02, shoulder / Math.max(Rbank - Rt0, 1)));
@@ -142,7 +168,8 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     mapOriginX: CX - mapSpan / 2,
     mapOriginZ: CZ - mapSpan / 2,
     // Parameters (the builder knobs, resolved for this sea).
-    foreslope,
+    foreslope: Math.max(foreslope, needed),
+    slopeNeeded: needed,
     toeShoulder: B,
     toeShoulderM: shoulder,
     reefWidth,

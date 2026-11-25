@@ -55,8 +55,8 @@ const TH0 = (Math.PI - 0.8) / 7;
 const ANGLES = [TH0, 0.3, 1.9, 3.4, 4.8];
 const slopeAt = (f, r, h = 1e-3) => (f(r + h) - f(r - h)) / (2 * h);
 
-const DEPTHS = [5, 10, 40, 80];
-const SIZES = [100, 250, 1000];
+const DEPTHS = [5, 10, 20, 40, 80];
+const SIZES = [60, 100, 180, 250, 1000];
 const TYPES = ["reef", "beach"];
 
 for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
@@ -93,13 +93,15 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       const e = 1e-5;
       const step = Math.abs(f(R + e) - f(R - e));
       if (step > 1e-3) fail(`${tag} th=${th.toFixed(2)}: step ${step.toFixed(4)} m at ${name}`);
-      const sl = slopeAt(f, R - 0.02, 0.01), sr = slopeAt(f, R + 0.02, 0.01);
+      // One-sided slopes 0.1 mm off the join: a small sea's steep toe curves fast, and a wider
+      // window would read that curvature as a kink.
+      const sl = slopeAt(f, R - 1e-4, 5e-5), sr = slopeAt(f, R + 1e-4, 5e-5);
       if (Math.abs(sl - sr) > 0.01) fail(`${tag} th=${th.toFixed(2)}: kink ${sl.toFixed(4)} -> ${sr.toFixed(4)} at ${name}`);
     }
     // Floor at Rbank, slope ~0 there.
     const yb = f(I.Rbank - 1e-6);
     if (Math.abs(yb + Math.max(D, 0.5)) > 1e-3) fail(`${tag}: bed at Rbank is ${yb.toFixed(4)}, not the floor`);
-    const sb = slopeAt(f, I.Rbank - 0.01, 0.008);
+    const sb = slopeAt(f, I.Rbank - 2e-5, 1e-5);
     if (Math.abs(sb) > 0.005) fail(`${tag}: slope ${sb.toFixed(4)} where the toe lands on the floor`);
     // No step anywhere: a dense radial walk, max change per 5 cm.
     let maxJump = 0, peakSlope = 0;
@@ -108,7 +110,8 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       maxJump = Math.max(maxJump, d);
       if (r > I.Rt0) peakSlope = Math.max(peakSlope, d / 0.05);
     }
-    if (maxJump > 0.05 * 0.6) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over 5 cm (a cliff)`);
+    // A small sea steepens its toe to reach the floor in the box, so the cliff line follows the toe's own peak.
+    if (maxJump > 0.05 * Math.max(0.6, 1.6 * I.toeSlope + 0.02)) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over 5 cm (a cliff)`);
     if (peakSlope > 1.6 * I.toeSlope + 0.02) fail(`${tag}: toe peak slope ${peakSlope.toFixed(3)} > 1.6 x mean ${I.toeSlope.toFixed(3)}`);
   }
   // Shape of each type on the bare angle.
@@ -128,9 +131,22 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       worst = Math.max(worst, Math.abs(f(r) - want));
     }
     if (worst > 1e-3) fail(`${tag}: shoreface off its Dean curve by ${worst.toFixed(4)} m`);
-    // Concave from the waterline to the floor: the downslope never steepens.
+    // Concave from the waterline to the floor: the downslope never steepens. When a small sea
+    // has to steepen the toe past the shoreface slope to reach the floor in the box, only the
+    // shoreface must be concave; the toe then rises once to its shoulder slope and falls to 0.
+    const fitted = I.toeSlope > Math.min(0.2, 0.85 * I.toeA0 * I.toeSlope) + 1e-9;
+    if (fitted) {
+      let up = true, last = -Infinity;
+      const span = I.Rbank - I.Rt0, h = Math.min(0.05, span / 400);
+      for (let r = I.Rt0 + h; r < I.Rbank - h; r += span / 200) {
+        const s = -slopeAt(f, r, h);
+        if (up && s < last - 2e-3) up = false;
+        else if (!up && s > last + 2e-3) { fail(`${tag}: fitted toe slope not single-peaked at r=${r.toFixed(1)}`); break; }
+        last = s;
+      }
+    }
     let prev = Infinity;
-    for (let r = I.Rbeach; r < I.Rbank; r += 0.5) {
+    for (let r = I.Rbeach; r < (fitted ? I.Rt0 : I.Rbank); r += 0.5) {
       const s = -slopeAt(f, r, 0.05);
       if (s > prev + 2e-3) { fail(`${tag}: beach steepens offshore at r=${r.toFixed(1)} (${prev.toFixed(4)} -> ${s.toFixed(4)})`); break; }
       prev = s;
@@ -166,6 +182,40 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       worstC1 = Math.max(worstC1, Math.abs(sA - sB));
     }
     if (worstC1 > 0.01) fail(`${tag}: visual map kinks at the keep depth (${worstC1.toFixed(4)})`);
+  }
+}
+
+// ---- reached vs set depth --------------------------------------------------------------
+// Physics bed on the square inset a flat margin (0.04 L) inside the wall, over 720 angles:
+// the shallowest point is what the box shows as its floor.
+{
+  const rows = [["type", "L", "set", "foreslope", "needed", "toe m", "Rt0", "Rbank", "reached (min..max)", "ok"]];
+  for (const type of TYPES) for (const size of [60, 100, 180, 250, 1000]) for (const D of [5, 20, 40, 80]) {
+    const I = islandAt(size, D, type);
+    const inset = size / 2 - 0.04 * size;
+    let lo = Infinity, hi = -Infinity;
+    for (let a = 0; a < 720; a += 1) {
+      const th = (a * Math.PI) / 360, c = Math.cos(th), sn = Math.sin(th);
+      const t = inset / Math.max(Math.abs(c), Math.abs(sn));
+      const y = sandbarBed(c * t, sn * t, D, I);
+      lo = Math.min(lo, -y); hi = Math.max(hi, -y);
+    }
+    const reaches = lo >= D - 0.03;
+    const room = (size / 2 - 0.04 * size) / 1.1021 - I.Rt0 > 0.04 * size;
+    let ok;
+    if (size >= 250) {
+      ok = Math.abs(I.foreslope - 0.2) < 1e-12 ? "0.20 kept" : "foreslope changed";
+      if (!ok.startsWith("0.20")) fail(`${type} L=${size} D=${D}: foreslope ${I.foreslope} on a big sea`);
+    } else if (room) {
+      ok = reaches ? "reached" : "SHORT";
+      if (!reaches) fail(`${type} L=${size} D=${D}: small sea reaches only ${lo.toFixed(3)} of ${D} m`);
+    } else ok = "no run (shoreface past wall), min run";
+    rows.push([type, size, D, I.foreslope.toFixed(3), I.slopeNeeded ? I.slopeNeeded.toFixed(3) : "-", I.toeSlope.toFixed(3),
+      I.Rt0.toFixed(1), I.Rbank.toFixed(1), `${lo.toFixed(2)}..${hi.toFixed(2)}`, ok]);
+  }
+  if (process.argv.includes("--report") || process.argv.includes("--reach")) {
+    const w = rows[0].map((_, i) => Math.max(...rows.map((r) => String(r[i]).length)));
+    console.log(rows.map((r) => r.map((v, i) => String(v).padEnd(w[i])).join("  ")).join("\n") + "\n");
   }
 }
 
