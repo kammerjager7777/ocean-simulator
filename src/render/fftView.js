@@ -282,7 +282,12 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     float ySea = max(yWave, yBed + 0.02);
     float ySheet = yBed + min(film, max(0.0, cap - yBed));
     float tS = clamp((D - uDLo) / max(uDHi - uDLo, 0.01), 0.0, 1.0);
-    float sweWgt = ${REFRACT_A0 ? "sweOk * (1.0 - tS * tS * (3.0 - 2.0 * tS))" : "0.0"};
+    // A0b: the solver grid is a square that ends in ~1.6 m of water on the reef flat, where
+    // the depth weight is still 1, so the square printed through as straight seams. Fade the
+    // drawn SWE to 0 on a circle well inside the square (0.80 -> 0.96 of the half span): the
+    // swash and the inner flat keep the solver, the rim of the grid is the FFT sea again.
+    float sweEdge = 1.0 - smoothstep(0.80, 0.96, length(xz - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0));
+    float sweWgt = ${REFRACT_A0 ? "sweOk * sweEdge * (1.0 - tS * tS * (3.0 - 2.0 * tS))" : "0.0"};
     float yReef = mix(ySea, yBed + sweH, sweWgt);
     // Through the waterline the capped sheet becomes the reef (SWE) / FFT blend. No step.
     float y = mix(ySheet, ${REFRACT_A0 ? "yReef" : "ySea"}, smoothstep(-0.06, 0.4, D));
@@ -298,14 +303,20 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     vEta = y - max(yBed, 0.0);
     vCoast = vec4(yBed, wI, shad, film);
     // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
-    if (sweWgt * smoothstep(-0.06, 0.4, D) > 0.05) {
-      float eS = 1.0;
-      vec3 sx = sweBlur(xz + vec2(eS, 0.0));
-      vec3 sz = sweBlur(xz + vec2(0.0, eS));
-      float yx = (sx.z > 0.5) ? islandBed(xz + vec2(eS, 0.0)) + max(sx.x, 0.0) : y;
-      float yz = (sz.z > 0.5) ? islandBed(xz + vec2(0.0, eS)) + max(sz.x, 0.0) : y;
-      vec3 nSwe = normalize(vec3(-(yx - y), eS, -(yz - y)));
-      vNormal = normalize(mix(vNormal, nSwe, clamp(sweWgt, 0.0, 1.0)));
+    // A0b: central differences over 3 m of the solver's own surface (bed + h). The one-sided
+    // 1 m step against the blended y picked up cell-scale steps and drew the reef in blotches.
+    float nS = sweWgt * smoothstep(-0.06, 0.4, D);
+    if (nS > 0.02) {
+      float eS = 1.5;
+      vec3 sxp = sweBlur(xz + vec2(eS, 0.0));
+      vec3 sxm = sweBlur(xz - vec2(eS, 0.0));
+      vec3 szp = sweBlur(xz + vec2(0.0, eS));
+      vec3 szm = sweBlur(xz - vec2(0.0, eS));
+      float okN = step(3.5, sxp.z + sxm.z + szp.z + szm.z);
+      float gx = (islandBed(xz + vec2(eS, 0.0)) + sxp.x) - (islandBed(xz - vec2(eS, 0.0)) + sxm.x);
+      float gz = (islandBed(xz + vec2(0.0, eS)) + szp.x) - (islandBed(xz - vec2(0.0, eS)) + szm.x);
+      vec3 nSwe = normalize(vec3(-gx, 2.0 * eS, -gz));
+      vNormal = normalize(mix(vNormal, nSwe, clamp(nS * okN, 0.0, 1.0)));
     }
     // Smooth onto the bed normal through the waterline. A hard yBed test
     // switched the normal per vertex and drew the mesh along the join.
