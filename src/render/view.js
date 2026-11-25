@@ -465,35 +465,55 @@ vec3 floorMul(vec3 bedP) {
 // (gone by a Secchi depth of ~5 m) and SHAFT_K set the amplitude: SHAFT_K is the linear lift, before
 // exposure, of a fully gathered beam in clear water (~6% over the shallow body). Returns rgb (not yet
 // lit by the sun colour) and S raw, for ?shaftdbg=1.
-#define SHAFT_K 0.012
+#define SHAFT_K 0.024
 float shaftSoft(float f) {
   f = clamp(f, -0.6, 3.0);
   float g = 2.5 * f / (1.0 + 2.5 * abs(f));
   return g > 0.0 ? g : 0.5 * g;
 }
+// Refracted sun in the water (Snell at the still surface, n = 1.333). Shafts follow this
+// and therefore the time-of-day sun, the same Rf causShaft already uses for the entry point.
+vec3 shaftSunRf(vec3 sunDir) {
+  vec3 Rf = refract(-normalize(sunDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  return normalize(Rf);
+}
 vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
   float L = clamp(len, 0.05, 9.0);
+  // Broaden the caustic footprint so the wall cannot show a fine rain of streaks;
+  // the beams are the long-wave gathers, visible as faint shafts from above too.
+  float fpS = max(fp, 2.0);
+  vec3 Rf = shaftSunRf(lightDir);
   vec3 acc = vec3(0.0);
   vec3 wsum = vec3(0.0);
-  for (int i = 0; i < 2; i++) {
-    float t = L * (i == 0 ? 0.22 : 0.62);
-    vec3 p = p0 + dr * t;
-    vec3 w = exp(-Kd * (max(-p.y, 0.0) + t));
-    acc += w * shaftSoft(causShaft(p, lightDir, fp));
+  // Three samples along the refracted sun beam through p0: that is the shaft axis.
+  for (int i = 0; i < 3; i++) {
+    float t = float(i - 1) * 3.0;
+    vec3 p = p0 + Rf * t;
+    if (p.y > 0.0) p -= Rf * (p.y / max(Rf.y, 1e-3));
+    vec3 w = exp(-Kd * (max(-p.y, 0.0) + abs(t)));
+    acc += w * shaftSoft(causShaft(p, lightDir, fpS));
     wsum += w;
   }
-  // The column just above the bed, when the bed is inside the integrated range (the shallows); half
-  // weight, so the fine floor net only nudges the column.
+  // A lighter view-path sample keeps the sea-from-above and the wall slice in the
+  // same volume term, without letting a long wall march become streaks.
+  {
+    float t = L * 0.35;
+    vec3 p = p0 + dr * t;
+    vec3 w = 0.35 * exp(-Kd * (max(-p.y, 0.0) + t));
+    acc += w * shaftSoft(causShaft(p, lightDir, fpS));
+    wsum += w;
+  }
   if (len < 9.0) {
-    vec3 pB = p0 + dr * len;
-    vec3 w = 0.5 * exp(-Kd * (max(-pB.y, 0.0) + len));
+    vec3 pB = p0 + dr * min(len, 4.0);
+    vec3 w = 0.35 * exp(-Kd * (max(-pB.y, 0.0) + min(len, 4.0)));
     acc += w * shaftSoft(bedF);
     wsum += w;
   }
-  vec3 S = acc / max(wsum.g, 1e-4);   // red's own weight is lower: the deeper samples go cyan
-  float clarK = exp(-6.0 * Kd.g);     // ~0.63 at the default water, ~0.77 at clarity 40, ~0.13 by Zsd 5 m
-  float k = SHAFT_K * clarK * (1.0 - exp(-len / 2.5)) * clamp(uCausDay, 0.0, 1.0);
+  vec3 S = acc / max(wsum.g, 1e-4);
+  float clarK = exp(-6.0 * Kd.g);
+  float k = SHAFT_K * clarK * (1.0 - exp(-L / 2.5)) * clamp(uCausDay, 0.0, 1.0);
   return vec4(S * k, S.g);
 }
 // Sun on the floor under the sea. The caustic sparkle needs the sun, so it
