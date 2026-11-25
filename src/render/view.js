@@ -579,8 +579,8 @@ vec4 seafloorShade() {
   // depth zR, takes the live focusing of the surface point its refracted sun ray came from, so on the
   // cut the shafts lean with the sun and move with the waves. A second, blurrier read a few metres into
   // the volume along the refracted view ray gives the shafts behind the face (depth parallax), so the
-  // light reads in the volume and not only as a decal. The beam is lit by what reaches its depth,
-  // exp(-Kd zR), shown by the backscatter (turbid water shows it more, and blurs it), and fades with
+  // light reads in the volume and not only as a decal. The beam fades with the drawn column (below),
+  // shown by the backscatter (turbid water shows it more, and blurs it), and fades with
   // depth, clarity and the day. 12 FFT taps in all (the old 6-step march was 36).
   if (cosV > 0.0 && uCausDay > 0.01 && !(uBisect > 0.5 && uBisect < 1.5)) {
     vec3 RfS = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
@@ -596,8 +596,21 @@ vec4 seafloorShade() {
     vec3 pV = vWorld + dS * sV;
     float zV = max(-pV.y, 0.0) / 0.38;
     float shV = causShaft(vec3(pV.x, -zV, pV.z), lightDir, fpW * 2.5 + 0.1 * sV);
-    vec3 lit = exp(-Kd3 * zR) * shF + 0.6 * exp(-Kd3 * (zV + sV)) * shV;
-    linW += topC * 0.32 * lit * turbid * clamp(uCausDay, 0.0, 1.0);
+    // Fade with the VISUAL column, not the real one. exp(-Kd zR) at zR = z / 0.38 treated a point a few
+    // metres down the cut as 2.6x that much water, so the shafts were gone in the upper third of the face
+    // and mid-column was a flat gradient. The drawn depth z (and the drawn path into the volume) keeps
+    // them bright under the surface and visible mid-column; a height ramp takes them down to 35% toward
+    // the sand strip and to nothing on it. The lean and the focusing still use the real depth zR.
+    float colV = max(vSurfY - yFloorV, 0.5);
+    float hF = clamp((vWorld.y - yFloorV) / colV, 0.0, 1.0);
+    float toStrip = (0.35 + 0.65 * hF) * smoothstep(0.0, 0.6, vWorld.y - yFloorV);
+    float zVis = max(-pV.y, 0.0);
+    // Contrast: gathered beams up, the gaps between them down, the bright side eased so it never clips
+    // to a neon slab.
+    float bF = shF / (1.0 + 0.35 * max(shF, 0.0));
+    float bV = shV / (1.0 + 0.35 * max(shV, 0.0));
+    vec3 lit = exp(-Kd3 * z) * bF * toStrip + 0.6 * exp(-Kd3 * (zVis + sV)) * bV * toStrip;
+    linW += topC * 0.75 * lit * turbid * clamp(uCausDay, 0.0, 1.0);
     linW = max(linW, deepC * 0.6);
   }
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge

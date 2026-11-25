@@ -91,7 +91,7 @@ export function causLiveGlsl() {
 #define CAUS_FOCAL_MAX 12.0
 #define CAUS_FFT_GAIN ${CAUS_CHOP ? "4.0" : "6.0"}
 #define CAUS_CHOP_GAIN 1.0
-#define SHAFT_FFT_GAIN 4.0
+#define SHAFT_FFT_GAIN 6.0
 #define CAUS_LINE 4.5
 #if CAUS_CHOP
 // One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
@@ -200,7 +200,7 @@ float causShaft(vec3 pR, vec3 sunDir, float fp) {
   float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
   float g = min(1.0 / max(abs(det), 0.25), 3.5);
   float ridge = pow(max(1.0 - abs(det) * 2.2, 0.0), 3.0);
-  return clamp(g - 1.0 + 0.9 * ridge, -0.55, 3.0);
+  return clamp(g - 1.0 + 1.2 * ridge, -0.6, 3.0);
 }
 `;
 }
