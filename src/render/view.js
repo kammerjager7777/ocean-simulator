@@ -345,12 +345,19 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     grain = sfNoise(puv * gScale);
     float wet = smoothstep(0.7, -0.9, bedY);
     vec3 dryC = vec3(0.84, 0.80, 0.72);
-    // Dry sand, then a wide damp band, then the sand under clear water. No hard moat edge.
-    vec3 carbonate = mix(dryC, dryC * vec3(0.90, 0.92, 0.91), wet * 0.28);
+    // Dry sand, then slightly darker warm wet sand (water in the pores darkens and saturates it), then
+    // the sand under clear water. The old wet tint (0.90, 0.92, 0.91) and a neutral sky sheen on the
+    // wet film cooled it toward grey: the grey band between the beach and the turquoise.
+    vec3 carbonate = mix(dryC, dryC * vec3(0.86, 0.81, 0.72), wet * 0.3);
     col = carbonate * (0.88 + 0.24 * (grain - 0.5));
-    col += vec3(wet * 0.05 * pow(clamp(vd.y, 0.0, 1.0), 6.0));
     float slope = amp * 6.2831853 / max(lam, 0.05) * cos(6.2831853 * ph);
-    col *= 0.78 + 0.22 * clamp(dot(normalize(vec3(-dir * slope, 1.0)), normalize(lightDir)), 0.0, 1.0);
+    // Ripple light and shade, faded in over the first metre of water: the swash and sheet-flow zone is
+    // smooth, and a thin film over high-contrast ripple shading read as grey bars below the sand. The
+    // fade goes to the flat sand's own shade, so the shallows neither brighten nor dim.
+    vec3 Ls0 = normalize(lightDir);
+    float flatS = 0.78 + 0.22 * clamp(Ls0.y, 0.0, 1.0);
+    float ripS = 0.78 + 0.22 * clamp(dot(normalize(vec3(-dir * slope, 1.0)), Ls0), 0.0, 1.0);
+    col *= mix(flatS, ripS, smoothstep(0.15, 1.1, h));
     col = mix(col, carbonate * 0.96, 0.5 * soften);
     // The seabed.js bedforms as light and shade: the dunes always, the ~2.4 m megaripple until it is
     // under a pixel. These carry the pattern at the distances a side view sees the floor from.
@@ -359,7 +366,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     vec2 gB = bedReliefGrad(worldXZ, depth, 0.35 * (1.0 - smoothstep(0.5, 1.6, fp)) * mix(1.0, 0.5, smoothstep(4.0, 15.0, h)));
     vec3 Lb = normalize(lightDir);
     float shadeB = clamp(dot(normalize(vec3(-gB.x, 1.0, -gB.y)), Lb) / max(Lb.y, 0.3), 0.55, 1.5);
-    col *= mix(1.0, shadeB, 0.85 * smoothstep(-0.1, -0.6, bedY));
+    col *= mix(1.0, shadeB, 0.85 * smoothstep(-0.3, -1.2, bedY));
   }
   float faceY = abs(normalize(cross(dFdx(vWorld), dFdy(vWorld))).y);
   float onWall = 1.0 - smoothstep(0.22, 0.62, faceY);
