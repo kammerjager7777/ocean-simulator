@@ -152,7 +152,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 `;
 
 import { BED_GLSL } from "./seabed.js";
-import { currentIsland } from "../physics/island.js";
+import { currentIsland, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
@@ -327,13 +327,16 @@ const ISLAND_VERT_MAIN = FFT_ISLAND ? `
   } else if (meta.w > 5.5) {
     // Floor grid only. Wall bottoms stay on the open-sea relief, so the
     // cut face matches the island-off block: one flat bottom, one colour.
+    // The drawn bank (islandBedVis) is the physics bed out to the reef-shelf
+    // edge, then a gentle talus that ends exactly on the drawn 38% floor
+    // (yOpen) with zero slope, so the join has no step and no hole.
     float yOpen = vWorld.y;
-    float lift = smoothstep(-depth + 0.2, -depth + 2.2, yBed);
-    float yF = max(yOpen, yBed - 0.08);
+    float yIsV = islandBedVis(p);
+    float yF = max(yOpen, yIsV - 0.08);
     // Stay under the free surface at the waterline. A floor that met the
     // wave there z-fought a bright ring around the shore.
-    if (yBed < 0.2) yF = min(yF, -0.14);
-    vWorld.y = mix(yOpen, yF, lift);
+    if (yIsV < 0.2) yF = min(yF, -0.14);
+    vWorld.y = yF;
     vCoast = vec4(yBed, wI, shad, 0.0);
   } else {
     vCoast = vec4(-depth, wI, 1.0, 0.0);
@@ -377,6 +380,7 @@ uniform float block;     // v29: 1 = the cut-away block (tile only, physics fiel
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 ${ISLAND_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}
+${FFT_ISLAND ? ISLAND_VIS_GLSL : ""}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
 uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band

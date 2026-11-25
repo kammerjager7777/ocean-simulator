@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges } from "./fftView.js";
-import { currentIsland, useIslandSize, sandbarBed } from "../physics/island.js";
+import { currentIsland, useIslandSize, sandbarBed, sandbarBedVisual, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
@@ -397,6 +397,7 @@ float islandBed(vec2 xz) {
   y += 0.55 * uIPeak * sin(7.0 * th + 0.8) * sin(3.14159265 * uB);
   return y < yFloor ? yFloor : y;
 }
+${ISLAND_VIS_GLSL}
 // The same ripples and grain the scene pass puts on the open floor, so the
 // beach, the bank and the seabed are one sand.
 // sfSandTex switches between dry and wet sand on a hard height test. Fed
@@ -551,17 +552,16 @@ vec4 seafloorShade() {
   vec3 linE = linW * PHYS_EXPO;
   linE = linE / (1.0 + 0.35 * linE);
   vec3 outc = pow(max(linE, 0.0), vec3(1.0 / 2.2));
-  // Floor line under this face: the open relief (and the bank, island on), drawn at 38% of the real column.
-  float bedLine = -depth + bedRelief(vWorld.xz, depth);
-#ifdef ISLAND_ON
-  if (uHasIsland > 0.5) bedLine = max(bedLine, islandBed(vWorld.xz));
-#endif
   // The drawn cut is 38% of the real water column (the vertex shader), so the
   // side is not a 40 m slab. The opaque sand on that cut is only a thin strip,
   // SF_SLICE (0.4 m) at its bottom, as before the cut: the bottom 22% of the
   // face was ~3.3 m of tan on a 40 m sea and read as a sand plinth under the
   // water. The strip sits at the visual cut, not at the full depth.
-  float yVis = mix(0.0, bedLine, 0.38);
+  // Floor line under this face: the open relief drawn at 38% of the real column, and the drawn bank.
+  float yVis = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
+#ifdef ISLAND_ON
+  if (uHasIsland > 0.5) yVis = max(yVis, islandBedVis(vWorld.xz));
+#endif
   float zCol = clamp(vSurfY - vWorld.y, 0.0, 16.0);
   // Opacity. The outer face is blended over the floor and the reef drawn behind it. What gets through is
   // what the water along the refracted view ray to that floor lets through (luma of exp(-Kd s)), times
@@ -2344,7 +2344,6 @@ export function createView(canvas) {
     };
     const SINK = 0.04; // metres the lowest vertex is set into the sand
     const SLOPE_MAX = 0.5; // rise/run; steeper than this and a head cannot rest
-    const smooth = (e0, e1, x) => { let t = (x - e0) / (e1 - e0); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); };
     // One floor vertex, the same y the block mesh writes: the visual cut
     // (VISUAL_CUT of the real column), then, island on, the bank lift in
     // fftView (yBed - 0.08, held at -0.14 where the bed is still under 0.2 m).
@@ -2352,11 +2351,10 @@ export function createView(canvas) {
     const vertBed = (x, z) => {
       const yOpen = visualBedY(x, z, L, depth);
       if (!shore) return yOpen;
-      const yBed = sandbarBed(x, z, depth, shore);
-      const lift = smooth(-depth + 0.2, -depth + 2.2, yBed);
-      let yF = Math.max(yOpen, yBed - 0.08);
-      if (yBed < 0.2) yF = Math.min(yF, -0.14);
-      return yOpen * (1 - lift) + yF * lift;
+      const yIsV = sandbarBedVisual(x, z, depth, shore, yOpen);
+      let yF = Math.max(yOpen, yIsV - 0.08);
+      if (yIsV < 0.2) yF = Math.min(yF, -0.14);
+      return yF;
     };
     const rimXZ = (k) => {
       const hh = L / 2, s = L / N, P = 4 * N;

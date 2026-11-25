@@ -187,6 +187,59 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   return y;
 }
 
+// v32 side water: the DRAWN island. The block draws its floor at VISUAL_CUT (38%) of the real column, but
+// the physics bank above drops from the reef shelf to the real -depth over ~48 m (a ~0.8 near-cliff) and
+// the cut turned that into a step down into a hole. The drawn bank is the physics bed out to the reef-
+// shelf edge Rs (so the waterline, swash and run-up are untouched), then a talus that eases into the
+// drawn floor yOpenV over the rest of the block: a ramp with soft shoulders (peak slope 1.33x the mean),
+// the lumpy outline relaxing to a circle so every side reaches the floor by the wall, and milder spurs.
+// islandBedVis in fftView.js (vertex) and view.js (fragment) is this same curve. Physics never reads it.
+const VIS_SHOULDER = 0.25;
+export function talusRamp(u) {
+  const B = VIS_SHOULDER, M = 1 / (1 - B);
+  if (u < B) return (M * u * u) / (2 * B);
+  if (u > 1 - B) return 1 - (M * (1 - u) * (1 - u)) / (2 * B);
+  return M * (u - 0.5 * B);
+}
+export function sandbarBedVisual(x, z, depth, I, yOpenV) {
+  const dx = x - I.cx, dz = z - I.cz;
+  const th = Math.atan2(dz, dx);
+  const lump = 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4);
+  const r = Math.hypot(dx, dz) / Math.max(1 + lump, 0.75);
+  if (r <= I.Rshelf) return Math.max(sandbarBed(x, z, depth, I), yOpenV);
+  const RbV = Math.max(I.Rshelf + 20, 0.4925 * I.size - Math.hypot(I.cx, I.cz));
+  const span = RbV - I.Rshelf;
+  const u1 = Math.min(1, Math.max(0, (r - I.Rshelf) / span));
+  const rr = r * (1 + lump * u1 * u1 * (3 - 2 * u1));
+  const u = Math.min(1, Math.max(0, (rr - I.Rshelf) / span));
+  let y = I.yShelf + (yOpenV - I.yShelf) * talusRamp(u);
+  y += 0.3 * I.peak * Math.sin(7 * th + 0.8) * Math.sin(Math.PI * u);
+  return Math.max(y, yOpenV);
+}
+export const ISLAND_VIS_GLSL = `
+// The drawn island (sandbarBedVisual in island.js): islandBed to the reef-shelf edge, then a talus into
+// the drawn ${"38%"} floor. Needs islandBed, bedRelief, depth, uBedS and the island uniforms.
+float islandBedVis(vec2 xz) {
+  vec2 rel = xz - uIslandC;
+  float th = atan(rel.y, rel.x);
+  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
+  float r = length(rel) / max(1.0 + lump, 0.75);
+  float yOpenV = 0.38 * (-depth + bedRelief(xz, depth));
+  if (r <= uIRs) return max(islandBed(xz), yOpenV);
+  float RbV = max(uIRs + 20.0, 0.4925 * uBedS - length(uIslandC));
+  float span = RbV - uIRs;
+  float u1 = clamp((r - uIRs) / span, 0.0, 1.0);
+  float rr = r * (1.0 + lump * u1 * u1 * (3.0 - 2.0 * u1));
+  float u = clamp((rr - uIRs) / span, 0.0, 1.0);
+  const float B = ${VIS_SHOULDER.toFixed(4)};
+  const float M = 1.0 / (1.0 - B);
+  float P = u < B ? M * u * u / (2.0 * B) : (u > 1.0 - B ? 1.0 - M * (1.0 - u) * (1.0 - u) / (2.0 * B) : M * (u - 0.5 * B));
+  float y = mix(uIYs, yOpenV, P);
+  y += 0.3 * uIPeak * sin(7.0 * th + 0.8) * sin(3.14159265 * u);
+  return max(y, yOpenV);
+}
+`;
+
 export function coastWeight(depthStill, I = currentIsland()) {
   if (depthStill >= I.dHi) return 0;
   if (depthStill <= I.dLo) return 1;
