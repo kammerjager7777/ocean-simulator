@@ -3135,13 +3135,25 @@ export function createView(canvas) {
       builtSize = state.size;
     }
     const sizeK = Math.max(0.1, (state.size || DISPLAY_SIZE) / DISPLAY_SIZE); // v30.20 display scale
-    const camDist = camera.distance * sizeK; lastSizeK = sizeK;
+    // v32: camera.distance is in 250 m display units (* sizeK). A low camtarget
+    // plus a short scaled camDist can put the orbit eye under the water
+    // (SIDE100 at 100 m: y ≈ -6.25, 2.3 m inside the box). This sim is an
+    // above-water aquarium view, so push camDist along the existing orbit ray
+    // until the eye is in air. Flat or downward pitch cannot climb; clamp y.
+    const EYE_MIN_Y = 0.5;
+    let camDist = camera.distance * sizeK; lastSizeK = sizeK;
+    if (!topView) {
+      const s = Math.sin(camera.pitch);
+      const eyeY = camTarget[1] + s * camDist;
+      if (eyeY < EYE_MIN_Y && s > 1e-3) camDist = (EYE_MIN_Y - camTarget[1]) / s;
+    }
     globalThis.__oceanCamDist = camDist; // v30.22e: the curl size boost (curlx) follows the camera distance
     const eye = topView ? [0, topHeight, 0] : [
       camTarget[0] + Math.cos(camera.pitch) * Math.sin(camera.yaw) * camDist,
       camTarget[1] + Math.sin(camera.pitch) * camDist,
       camTarget[2] + Math.cos(camera.pitch) * Math.cos(camera.yaw) * camDist,
     ];
+    if (!topView && eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
     const view = lookAt(eye, topView ? [0, 0, 0] : camTarget, topView ? [0, 0, -1] : [0, 1, 0]);
     globalThis.__oceanCam = topView ? [0, 0] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
