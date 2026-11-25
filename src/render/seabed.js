@@ -51,4 +51,19 @@ float bedRelief(vec2 xz, float D) {
 ${ROCKS.map(([rx, rz, h]) => `  { vec2 d = xz - vec2(${rx.toFixed(3)}, ${rz.toFixed(3)}) * S; float w = 0.035 * S; r += amp * ${(0.55 * h).toFixed(4)} * exp(-dot(d, d) / (w * w)); }`).join("\n")}
   return min(r, D - 0.3);
 }
+// Analytic slope (d/dx, d/dz) of the bedforms above: the cross-block slope, the two dune sets and the
+// ~2.4 m megaripple (rocks left out). The drawn floor mesh is far too coarse to carry a 2.4 m form, so
+// the floor shades with this instead; megaripple = 0 drops the 2.4 m term (a pixel wider than it).
+vec2 bedReliefGrad(vec2 xz, float D, float megaripple) {
+  if (${BED_ON ? "false" : "true"} || uBedS < 1.0) return vec2(0.0);
+  float S = uBedS, amp = min(0.22 * D, 5.0), tau = 6.2831853;
+  vec2 g = amp * 0.45 * vec2(0.6, -0.8) / S;
+  float a = 0.0105 * (xz.x * 0.83 + xz.y * 0.56), b = 0.0172 * (xz.x * -0.41 + xz.y * 0.91);
+  float pa = tau * a + 0.7 * sin(tau * 0.004 * xz.y);
+  g += amp * 0.32 * cos(pa) * (tau * 0.0105 * vec2(0.83, 0.56) + vec2(0.0, 0.7 * cos(tau * 0.004 * xz.y) * tau * 0.004));
+  g += amp * 0.14 * cos(tau * b + 1.3) * tau * 0.0172 * vec2(-0.41, 0.91);
+  float along = dot(xz, uRipDir);
+  g += megaripple * uBedRip * min(0.1, 0.02 * D) * cos(tau * along / 2.4) * (tau / 2.4) * uRipDir;
+  return g;
+}
 `;

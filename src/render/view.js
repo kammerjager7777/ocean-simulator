@@ -298,8 +298,15 @@ vec3 sfSandTex(vec2 sp, float bedY) {
   float shields = (0.5 * 1025.0 * 0.04 * ub * ub) / (1650.0 * 9.81 * 0.0002);
   float sheet = smoothstep(0.55, 0.95, shields);
   float below = smoothstep(0.85, 1.15, h / max(L * 0.5, 1.0));
-  // No wind and no waves: orbital ripples are absent, not a bullseye.
-  float rip = (1.0 - sheet) * (1.0 - below) * smoothstep(0.06, 0.45, uHsRip);
+  // v32 side water: neither the depth cut-off nor sheet flow leaves the bed bare any more. Sheet flow
+  // only softens the ripples in the energetic shallows (h < ~4 m); deeper, and under water the waves
+  // no longer reach, the last sea's ripples stay as relict ripples (~0.35 m, same heading, a share of
+  // the height) wherever the sea has cut the megaripple (uBedRip: not in a dead calm, no bullseye).
+  float soften = sheet * (1.0 - smoothstep(1.5, 4.0, h));
+  float live = (1.0 - 0.6 * soften) * (1.0 - below) * smoothstep(0.06, 0.45, uHsRip);
+  float relict = 0.45 * clamp(uBedRip, 0.0, 1.0);
+  float rip = max(live, relict);
+  lam = mix(lam, max(lam, 0.35), (1.0 - live / max(rip, 1e-4)));
   vec3 vd = normalize(eye - vWorld);
   float fp = max(length(dFdx(sp)), length(dFdy(sp)));
   float gScale = clamp(2.8 / max(fp, 0.03), 0.45, 32.0);
@@ -336,7 +343,13 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     col += vec3(wet * 0.05 * pow(clamp(vd.y, 0.0, 1.0), 6.0));
     float slope = amp * 6.2831853 / max(lam, 0.05) * cos(6.2831853 * ph);
     col *= 0.78 + 0.22 * clamp(dot(normalize(vec3(-dir * slope, 1.0)), normalize(lightDir)), 0.0, 1.0);
-    col = mix(col, carbonate * 0.96, sheet);
+    col = mix(col, carbonate * 0.96, 0.5 * soften);
+    // The seabed.js bedforms as light and shade: the dunes always, the ~2.4 m megaripple until it is
+    // under a pixel. These carry the pattern at the distances a side view sees the floor from.
+    vec2 gB = bedReliefGrad(worldXZ, depth, 1.0 - smoothstep(0.5, 1.6, fp));
+    vec3 Lb = normalize(lightDir);
+    float shadeB = clamp(dot(normalize(vec3(-gB.x, 1.0, -gB.y)), Lb) / max(Lb.y, 0.3), 0.55, 1.5);
+    col *= mix(1.0, shadeB, 0.85 * smoothstep(-0.1, -0.6, bedY));
   }
   float faceY = abs(normalize(cross(dFdx(vWorld), dFdy(vWorld))).y);
   float onWall = 1.0 - smoothstep(0.22, 0.62, faceY);
@@ -348,6 +361,8 @@ vec3 sfSandTex(vec2 sp, float bedY) {
 vec3 sfCap(vec3 o) { o = min(o, vec3(194.0 / 255.0)); float l = dot(o, vec3(0.2126, 0.7152, 0.0722)); return l > 150.0 / 255.0 ? o * (150.0 / 255.0) / l : o; }
 // floor: the baked spectral lookup, A(z) + GAIN rho T(z) (exact for the sand spectrum)
 vec3 sfFloor(float z, vec3 rho) { return sbRow(z, 0.0) + SF_GAIN * rho * sbRow(z, 1.0); }
+// Water in front of the drawn floor: the real depth in the shallows, sqrt(0.38) of it once deep.
+float sfFloorZ(float dReal) { return min(dReal, max(3.0, 0.6164 * dReal)); }
 uniform float sfRaw;
 #define SAND_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("sanddbg") === "1" ? "true" : "false"}
 #define SAND_DBG2 SAND_DBG
@@ -398,6 +413,13 @@ float islandBed(vec2 xz) {
   return y < yFloor ? yFloor : y;
 }
 ${ISLAND_VIS_GLSL}
+// The real bed under a drawn floor point. The floor is drawn at 38% of the column (and the bank eased
+// into it), but the sand's waves, Shields and wet/dry answer to the real water depth.
+float sfRealBed(vec2 xz) {
+  float b = -depth + bedRelief(xz, depth);
+  if (uHasIsland > 0.5) b = max(b, islandBed(xz));
+  return b;
+}
 // The same ripples and grain the scene pass puts on the open floor, so the
 // beach, the bank and the seabed are one sand.
 // sfSandTex switches between dry and wet sand on a hard height test. Fed
@@ -412,8 +434,8 @@ vec3 sfSandShore(vec2 sp, float b, float y) {
   return mix(sfSandTex(sp, min(b, 0.0)), sfSandTex(sp, max(b, 0.05)), w);
 }
 vec3 sfSandDetail(vec2 sp) {
-  if (uIsland < 0.5) return sfSandTex(sp, vWorld.y);
-  return sfSandShore(sp, islandBed(sp) + (sfNoise(sp * 3.4 + 4.0) - 0.5) * 0.1, vWorld.y);
+  if (uIsland < 0.5) return sfSandTex(sp, sfRealBed(sp));
+  return sfSandShore(sp, islandBed(sp) + (sfNoise(sp * 3.4 + 4.0) - 0.5) * 0.1, sfRealBed(sp));
 }
 #endif
 ${lightSampleGlsl()}
@@ -481,7 +503,7 @@ vec4 seafloorShade() {
 #ifdef ISLAND_ON
     vec3 al = sfSandDetail(vWorld.xz);
 #else
-    vec3 al = sfSandTex(vWorld.xz, vWorld.y);
+    vec3 al = sfSandTex(vWorld.xz, -depth + bedRelief(vWorld.xz, depth));
 #endif
     if (SAND_DBG) {
       vec2 sp = vWorld.xz;
@@ -492,7 +514,19 @@ vec4 seafloorShade() {
     }
     return vec4(sfEncode(clamp(al, 0.0, 1.0)), 0.0);
   }
-  if (vKind > 1.5) return vec4(sfCap(sfEncode(SF_UPWELL * sfFloor(depth, sfSandTex(vWorld.xz, vWorld.y)))), 1.0);
+  if (vKind > 1.5) {
+    // The floor seen from the side (through the cut). At the full real depth the lookup is all fog, so
+    // the sand pattern vanished. Its water is taken at the geometric mean of the drawn and the real
+    // column (0.62 x real past ~5 m; the real depth in the shallows), so the sand reads as sand.
+#ifdef ISLAND_ON
+    float bedR = sfRealBed(vWorld.xz);
+    vec3 alF = sfSandDetail(vWorld.xz);
+#else
+    float bedR = -depth + bedRelief(vWorld.xz, depth);
+    vec3 alF = sfSandTex(vWorld.xz, bedR);
+#endif
+    return vec4(sfCap(sfEncode(SF_UPWELL * sfFloor(sfFloorZ(max(-bedR, 0.0)), alF))), 1.0);
+  }
   // Wall. The cut-away side is the same water as the top: the surface's own Beer-Lambert absorption
   // aW, backscatter bb (with the clarity slider), Rinf = 0.33 bb / (1.15 aW + bb), the 0.54 body scale,
   // the sun colour, then the same exposure, shoulder and gamma as PHYS_SEA. Seen sideways at depth z the
@@ -1791,7 +1825,7 @@ void main() {
       float risen = smoothstep(0.45, 6.0, depth - D);
       if (risen > 0.002) {
         vec3 al = sfSandDetail(vWorld.xz);
-        vec3 lit = sfCap(sfEncode(SF_UPWELL * sfFloor(max(D, 0.25), al)));
+        vec3 lit = sfCap(sfEncode(SF_UPWELL * sfFloor(sfFloorZ(max(D, 0.25)), al)));
         gl_FragColor.rgb = mix(gl_FragColor.rgb, lit, risen);
       }
     }` : ""}
