@@ -5,7 +5,8 @@ import { arrange } from "./controls.js";
 import { textRow, inside, seaHides, showM } from "./geometry.js";
 import { cancel } from "./coast.js";
 import { bedY } from "../../render/seabed.js";
-import { sandbarBed, useIsland } from "../../physics/island.js";
+import { sandbarBed, useIsland, currentIsland } from "../../physics/island.js";
+import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, snapDepth, depthAxis, depthFromPixel, bedFor, depthArrow } from "./depthDrag.js";
 import { rippleHeight } from "../../physics/ripples.js";
 const num = (k) => Number(ui.inputs[k].value), clamp = (v) => Math.min(1, Math.max(0, v)), T = ui.theme;
 export const zsdBand = (z) => z < 6 ? "Murky" : z < 15 ? "Coastal" : z < 30 ? "Open ocean" : "Clear tropical";
@@ -156,13 +157,17 @@ let edgeCache = null, edgeFrame = -1;
 // During a size drag the overlay leads the sim: domain edges paint at this
 // displayed size (metres). Null means use the drawn / input size as usual.
 let paintSize = null;
+// The same lead for a depth drag: the eased shown depth (metres), or null.
+let paintDepth = null;
 function cornerPx() { return ui.HIT > 18 ? 26 : 16; }
 function shaftPx() { return ui.HIT > 18 ? 18 : 11; }
 function domainEdges() {
-  const S = paintSize != null ? paintSize : ui.S(), D = ui.D(), h = S / 2;
-  if (edgeCache && edgeFrame === ui.now && edgeCache.S === S) return edgeCache;
+  const S = paintSize != null ? paintSize : ui.S(), D = paintDepth != null ? paintDepth : ui.D(), h = S / 2;
+  if (edgeCache && edgeFrame === ui.now && edgeCache.S === S && edgeCache.D === D) return edgeCache;
   edgeFrame = ui.now;
-  const bedAt = (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIsland(S, D)) : bedY(x, z, S, D);
+  // A depth drag paints at the shown depth without moving the live island the sim reads.
+  const bedAt = paintDepth != null ? bedFor(S, D, ui.P.get("island") === "1", currentIsland().type)
+    : (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIsland(S, D)) : bedY(x, z, S, D);
   const st = globalThis.__oceanState;
   const pd = st && st.probe && st.probe.data;
   const have = pd && pd.length >= PROBE_EDGE * 4 + 4 * EDGE_N;
@@ -406,12 +411,16 @@ function make(o) {
       } else if (o.key === "depth") {
         const i = Number(String(h).slice(1));
         const v = g.verts[i];
-        st.axis = null;
-        if (v && v.top.p && v.bot) {
-          const dx = v.bot[0] - v.top.p[0], dy = v.bot[1] - v.top.p[1];
-          const span = Math.hypot(dx, dy);
-          st.axis = { ux: span >= 4 ? dx / span : 0, uy: span >= 4 ? dy / span : 1, px: Math.max(span, 78) / Math.max(st.value, 2) };
-        }
+        st.grabDepth = o.get();
+        st.shown = st.grabDepth;
+        st.target = st.grabDepth;
+        st.vel = 0;
+        st.grabX = x; st.grabY = y;
+        st.settleAt = ui.now;
+        // Locked for the whole drag: the vertical at this corner, surface toward bed,
+        // measured once from the column reached there.
+        st.axis = v ? depthAxis(ui.proj, v.top.x, v.top.z, -v.bed) : depthAxis(() => null, 0, 0, 0);
+        paintDepth = st.shown;
       }
     },
     move(h, x, y, e) {
@@ -438,9 +447,9 @@ function make(o) {
         if (next !== st.target) st.settleAt = ui.now;
         st.target = next;
       } else if (o.key === "depth" && st.axis) {
-        const along = (x - st.x) * st.axis.ux + (y - st.y) * st.axis.uy;
-        const next = st.value + along / st.axis.px;
-        ui.set("depth", Math.max(2, Math.min(80, Math.round(next))));
+        const next = snapDepth(depthFromPixel(st.axis, st.grabDepth, st.grabX, st.grabY, x, y), DEPTH_STEP);
+        if (next !== st.target) st.settleAt = ui.now;
+        st.target = next;
       }
       kb.upd();
     },
@@ -452,7 +461,14 @@ function make(o) {
         st.vel = 0;
         st.lastSet = applied;
       }
+      if (o.key === "depth" && st.target != null && st.axis) {
+        const applied = snapDepth(st.target, DEPTH_STEP);
+        if (applied !== num("depth")) ui.set("depth", applied);
+        st.shown = applied;
+        st.vel = 0;
+      }
       if (o.key === "size") paintSize = null;
+      if (o.key === "depth") { paintDepth = null; st.axis = null; }
       if (o.key === "size" || o.key === "depth") cancel(o.key);
       if (st.dragging) st.fade = 1;
       st.dragging = null;
@@ -467,6 +483,17 @@ function make(o) {
     },
     draw() {
       if (o.key !== "size" && o.key !== "depth") { delete ui.debug[o.key]; return; }
+      if (o.key === "depth" && st.dragging && st.target != null && st.axis) {
+        if (ui.reduced) { st.shown = st.target; st.vel = 0; }
+        else {
+          const step = critDamp(st.shown, st.vel || 0, st.target, ui.dt || 0.016, DEPTH_TAU);
+          st.shown = step[0];
+          st.vel = step[1];
+        }
+        paintDepth = st.shown;
+        // The sim rebuilds only once the cursor has settled, or on pointerup.
+        if (ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.target !== num("depth")) ui.set("depth", st.target);
+      }
       const g = domainEdges();
       const live = st.dragging ? "drag" : (ui.hover && ui.hover.obj === obj) ? "hover" : "idle";
       if (live === "drag") st.fade = 1;
@@ -527,13 +554,16 @@ function make(o) {
           ctx.stroke();
           ctx.restore();
           if (mine) {
-            const my = (v.top.y + v.bed) / 2;
-            const span = 7 * showM();
-            paintDoubleArrow(ctx, ui.proj(v.top.x, my + span, v.top.z), ui.proj(v.top.x, my - span, v.top.z));
+            // The real column here: still water to the bed reached at this corner (live
+            // with the shown depth while dragging), not the slider value.
+            const arrow = depthArrow(ui.proj, v.top.x, v.top.z, v.bed);
+            if (arrow) paintDoubleArrow(ctx, arrow.a, arrow.b);
+            if (st.dragging === "v" + i) ui.debug.depthDrag = { target: st.target, shown: st.shown, reached: arrow ? arrow.reached : 0 };
           }
         });
       }
-      if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
+      if (o.key === "depth" && st.dragging && st.target != null && cursor) dragValue(ctx, cursor[0], cursor[1], `${st.target} m`, 1);
+      else if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
       ui.debug[o.key] = { v: o.get(), live, mode: o.key === "size" ? (st.mode || "edge") : "edge" };
     },
   });
