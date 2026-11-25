@@ -4,9 +4,8 @@ import { ui } from "./core.js";
 import { arrange } from "./controls.js";
 import { textRow, inside, seaHides, showM } from "./geometry.js";
 import { cancel } from "./coast.js";
-import { bedY } from "../../render/seabed.js";
-import { sandbarBed, useIsland, currentIsland } from "../../physics/island.js";
-import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, snapDepth, depthAxis, depthFromPixel, bedFor, depthArrow } from "./depthDrag.js";
+import { useIsland, currentIsland } from "../../physics/island.js";
+import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, ARROW_HEADS_MIN, snapDepth, depthAxis, depthFromPixel, bedFor, cornerBed, depthArrow } from "./depthDrag.js";
 import { rippleHeight } from "../../physics/ripples.js";
 const num = (k) => Number(ui.inputs[k].value), clamp = (v) => Math.min(1, Math.max(0, v)), T = ui.theme;
 export const zsdBand = (z) => z < 6 ? "Murky" : z < 15 ? "Coastal" : z < 30 ? "Open ocean" : "Clear tropical";
@@ -166,8 +165,11 @@ function domainEdges() {
   if (edgeCache && edgeFrame === ui.now && edgeCache.S === S && edgeCache.D === D) return edgeCache;
   edgeFrame = ui.now;
   // A depth drag paints at the shown depth without moving the live island the sim reads.
-  const bedAt = paintDepth != null ? bedFor(S, D, ui.P.get("island") === "1", currentIsland().type)
-    : (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIsland(S, D)) : bedY(x, z, S, D);
+  // Each corner has the real bed (physics: metres, surface clamp) and the drawn one (the
+  // wall's sand line: the shaft, arrow and hit test).
+  const islandOn = ui.P.get("island") === "1";
+  const bedAt2 = paintDepth != null ? bedFor(S, D, islandOn, currentIsland().type) : cornerBed(S, D, islandOn ? useIsland(S, D) : null);
+  const bedAt = (x, z) => bedAt2(x, z).real;
   const st = globalThis.__oceanState;
   const pd = st && st.probe && st.probe.data;
   const have = pd && pd.length >= PROBE_EDGE * 4 + 4 * EDGE_N;
@@ -194,11 +196,11 @@ function domainEdges() {
   const corners = [[0, 0, -1, 1], [0, EDGE_N - 1, 1, 1], [1, 0, 1, -1], [1, EDGE_N - 1, -1, -1]]
     .map(([edge, i, sx, sz]) => ({ ...pick(edge, i), sx, sz }));
   const verts = corners.map((c) => {
-    const bed = bedAt(c.x, c.z);
-    const w = [c.x, bed, c.z];
+    const { real: bed, drawn } = bedAt2(c.x, c.z);
+    const w = [c.x, drawn, c.z];
     // The bed point sits inside the water column, so the hull test hides every
     // wall. If the surface corner is on screen, the wall under it is the one to drag.
-    return { top: c, bed, bot: c.p ? ui.proj(c.x, bed, c.z) : null, w };
+    return { top: c, bed, drawn, bot: c.p ? ui.proj(c.x, drawn, c.z) : null, w };
   });
   edgeCache = { tops, corners, verts, S, D };
   ui.debug.edges = { have: !!have, corners: corners.map((c) => c.p), S, D };
@@ -300,27 +302,35 @@ function rayOnPlane(sx, sy, level = 0) {
 function paintDoubleArrow(ctx, a, b) {
   if (!a || !b) return;
   const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
-  if (l < 8) return;
+  if (l < 1) return;
   const ux = dx / l, uy = dy / l;
+  // Both heads (7 px long, 6 px inset) on any shaft of 14 px or more. A shorter one, such
+  // as the drawn column of a 20 m sea seen from far off, keeps both heads scaled to fit;
+  // only a shaft under ARROW_HEADS_MIN (the head inset) draws as a bare stroke.
+  const heads = l >= ARROW_HEADS_MIN;
+  const k = Math.min(1, l / 14);
+  const inset = heads ? 6 * k : 0, hl = 7 * k, hw = Math.max(1.6, 3.1 * k);
   ctx.save();
   ctx.strokeStyle = "rgba(226, 230, 234, 0.92)";
   ctx.fillStyle = "rgba(226, 230, 234, 0.92)";
   ctx.lineWidth = 1.35;
   ctx.beginPath();
-  ctx.moveTo(a[0] + ux * 6, a[1] + uy * 6);
-  ctx.lineTo(b[0] - ux * 6, b[1] - uy * 6);
+  ctx.moveTo(a[0] + ux * inset, a[1] + uy * inset);
+  ctx.lineTo(b[0] - ux * inset, b[1] - uy * inset);
   ctx.stroke();
   const head = (tip, dirx, diry) => {
     const px = -diry, py = dirx;
     ctx.beginPath();
     ctx.moveTo(tip[0], tip[1]);
-    ctx.lineTo(tip[0] - dirx * 7 + px * 3.1, tip[1] - diry * 7 + py * 3.1);
-    ctx.lineTo(tip[0] - dirx * 7 - px * 3.1, tip[1] - diry * 7 - py * 3.1);
+    ctx.lineTo(tip[0] - dirx * hl + px * hw, tip[1] - diry * hl + py * hw);
+    ctx.lineTo(tip[0] - dirx * hl - px * hw, tip[1] - diry * hl - py * hw);
     ctx.closePath();
     ctx.fill();
   };
-  head(b, ux, uy);
-  head(a, -ux, -uy);
+  if (heads) {
+    head(b, ux, uy);
+    head(a, -ux, -uy);
+  }
   ctx.restore();
 }
 function sizeCursor(sign) {
@@ -417,9 +427,9 @@ function make(o) {
         st.vel = 0;
         st.grabX = x; st.grabY = y;
         st.settleAt = ui.now;
-        // Locked for the whole drag: the vertical at this corner, surface toward bed,
-        // measured once from the column reached there.
-        st.axis = v ? depthAxis(ui.proj, v.top.x, v.top.z, -v.bed) : depthAxis(() => null, 0, 0, 0);
+        // Locked for the whole drag: the vertical at this corner, surface toward the drawn
+        // sand line, with that visible column mapped onto the real one reached there.
+        st.axis = v ? depthAxis(ui.proj, v.top.x, v.top.z, -v.bed, v.drawn) : depthAxis(() => null, 0, 0, 0, 0);
         paintDepth = st.shown;
       }
     },
@@ -554,9 +564,10 @@ function make(o) {
           ctx.stroke();
           ctx.restore();
           if (mine) {
-            // The real column here: still water to the bed reached at this corner (live
-            // with the shown depth while dragging), not the slider value.
-            const arrow = depthArrow(ui.proj, v.top.x, v.top.z, v.bed);
+            // Still water down to the sand line drawn on this wall face, the same vertex the
+            // wall renders (live with the shown depth while dragging); its metres are the
+            // real column reached here, not the slider value.
+            const arrow = depthArrow(ui.proj, v.top.x, v.top.z, v.bed, v.drawn);
             if (arrow) paintDoubleArrow(ctx, arrow.a, arrow.b);
             if (st.dragging === "v" + i) ui.debug.depthDrag = { target: st.target, shown: st.shown, reached: arrow ? arrow.reached : 0 };
           }

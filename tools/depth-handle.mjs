@@ -1,13 +1,19 @@
 // Seabed-depth handle self-check. node tools/depth-handle.mjs
 // 1. The drag is monotone from the frozen grab axis, deeper toward the bed and shallower
-//    toward the surface, for several cameras and all four corners, and roughly 1:1 in metres.
-// 2. The arrow at a corner is the reached water column (surface to sandbarBed there), not
-//    the slider. After slope-fit every sea reaches the set depth at the wall, so it equals it.
+//    toward the surface, for several cameras and all four corners. Dragging from the surface
+//    to the drawn sand line changes the depth by the real column there.
+// 2. The arrow at a corner runs from still water to the sand line the wall draws there
+//    (islandFloorVisual, or visualBedY with the island off), and reads the real column
+//    (sandbarBed / bedY). After slope-fit every sea reaches the set depth at the wall.
+// 3. From the oblique, low and side cameras the arrow at 20 / 40 / 80 m is long enough
+//    for both heads. (The top-down camera sees a vertical column end-on, the far one sees
+//    the whole box as a few hundred pixels; those legitimately draw short shafts.)
 import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
-const { snapDepth, depthAxis, depthFromPixel, bedFor, depthArrow, DEPTH_MIN, DEPTH_MAX } = await import("../src/ui/v23/depthDrag.js");
-const { islandAt, sandbarBed } = await import("../src/physics/island.js");
+const { snapDepth, depthAxis, depthFromPixel, bedFor, depthArrow, DEPTH_MIN, DEPTH_MAX, ARROW_HEADS_MIN } = await import("../src/ui/v23/depthDrag.js");
+const { islandAt, sandbarBed, islandFloorVisual } = await import("../src/physics/island.js");
+const { bedY, bedRelief, visualBedY, VISUAL_CUT } = await import("../src/render/seabed.js");
 
 const fails = [];
 const fail = (m) => fails.push(m);
@@ -40,8 +46,8 @@ let checked = 0;
 for (const [name, eye] of Object.entries(CAMS)) for (const S of [100, 250, 1000]) for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
   const proj = camera(eye);
   const x = sx * S / 2, z = sz * S / 2;
-  const grab = 30, ref = 25;
-  const axis = depthAxis(proj, x, z, ref);
+  const grab = 30, ref = 25, drawn = -VISUAL_CUT * ref;
+  const axis = depthAxis(proj, x, z, ref, drawn);
   const g = proj(x, -grab * 0.5, z);
   if (!g) continue;
   checked += 1;
@@ -61,13 +67,12 @@ for (const [name, eye] of Object.entries(CAMS)) for (const S of [100, 250, 1000]
     if (!(v < prev)) { fail(`${tag}: not shallower toward the surface at ${d} m`); break; }
     prev = v;
   }
-  // 1:1: five metres of world column under the cursor is about five metres of depth,
-  // unless the column is so short on screen that the pixel floor takes over.
-  const p5 = proj(x, -grab * 0.5 - 5, z);
-  const pxPerM = Math.hypot(proj(x, -ref, z)[0] - proj(x, 0, z)[0], proj(x, -ref, z)[1] - proj(x, 0, z)[1]) / ref;
-  if (p5 && pxPerM >= 3) {
-    const dv = depthFromPixel(axis, grab, g[0], g[1], p5[0], p5[1]) - grab;
-    if (Math.abs(dv - 5) > 0.75) fail(`${tag}: 5 m of column moves the depth ${dv.toFixed(2)} m`);
+  // Surface to the drawn sand line is the real column, unless the column is so short on
+  // screen that the pixel floor takes over.
+  const s0 = proj(x, 0, z), s1 = proj(x, drawn, z);
+  if (s0 && s1 && Math.hypot(s1[0] - s0[0], s1[1] - s0[1]) / ref >= 3) {
+    const dv = depthFromPixel(axis, grab, s0[0], s0[1], s1[0], s1[1]) - grab;
+    if (Math.abs(dv - ref) > 1e-6) fail(`${tag}: surface to the drawn bed moves the depth ${dv.toFixed(3)} m, real column ${ref}`);
   }
   // A sideways wiggle across the column does not change the depth.
   const side = depthFromPixel(axis, grab, g[0], g[1], g[0] - 40 * axis.screen[1], g[1] + 40 * axis.screen[0]);
@@ -77,43 +82,67 @@ if (checked < 40) fail(`only ${checked} camera/corner cases on screen`);
 // Snap and clamp.
 for (const [v, want] of [[1.2, DEPTH_MIN], [2.4, 2], [39.5, 40], [40.49, 40], [95, DEPTH_MAX]]) if (snapDepth(v) !== want) fail(`snapDepth(${v}) = ${snapDepth(v)}, want ${want}`);
 // A degenerate camera (corner off screen) still gives a usable, downward axis.
-const dead = depthAxis(() => null, 0, 0, 30);
+const dead = depthAxis(() => null, 0, 0, 30, -11.4);
 if (!(dead.screen[1] === 1 && dead.mPerPx > 0)) fail("off-screen corner has no fallback axis");
 
-// ---- 2. arrow = reached column ------------------------------------------------------------
-// One screen pixel per world metre, so the arrow's length is the column it measures.
+// ---- 2. arrow = drawn sand line, metres = reached column -----------------------------------
+// One screen pixel per world metre, so the arrow's length is the drawn column it spans.
 const flat = (x, y) => [x, -y];
-const rows = [["type", "S", "set", "shown", "corner", "reached", "arrow", "slider"]];
-for (const type of ["reef", "beach"]) for (const [S, D, expect] of [[100, 20, "set"], [100, 80, "set"], [250, 40, "set"], [250, 80, "set"]]) {
+const rows = [["type", "S", "set", "shown", "corner", "reached", "drawn", "arrow", "slider"]];
+const check = (type, S, D, I, x, z, label) => {
+  const on = type !== "off";
+  const B = bedFor(S, D, on, on ? type : "reef")(x, z);
+  const T = VISUAL_CUT * (-D + bedRelief(x, z, S, D));
+  const real = on ? sandbarBed(x, z, D, I) : bedY(x, z, S, D);
+  const drawn = on ? islandFloorVisual(x, z, D, I, T) : visualBedY(x, z, S, D);
+  const tag = `${type} S=${S} D=${D} at ${x},${z}`;
+  if (!Object.is(B.real, real)) fail(`${tag}: overlay real bed is not the physics bed`);
+  if (!Object.is(B.drawn, drawn)) fail(`${tag}: overlay drawn bed ${B.drawn} is not the wall vertex ${drawn}`);
+  const A = depthArrow(flat, x, z, B.real, B.drawn);
+  if (!A) { fail(`${tag}: no arrow`); return null; }
+  const len = Math.hypot(A.b[0] - A.a[0], A.b[1] - A.a[1]);
+  if (Math.abs(A.b[1] - -drawn) > 1e-9 || Math.abs(len + drawn) > 1e-9) fail(`${tag}: arrow bottom ${-A.b[1]} is not the drawn bed ${drawn}`);
+  if (Math.abs(A.reached + real) > 1e-12) fail(`${tag}: arrow reads ${A.reached}, real column ${-real}`);
+  rows.push([type, S, label ?? D, D, `${Math.sign(x) > 0 ? "+" : "-"},${Math.sign(z) > 0 ? "+" : "-"}`, A.reached.toFixed(2), (-drawn).toFixed(2), len.toFixed(2), label ? "unchanged" : D]);
+  return A;
+};
+for (const type of ["reef", "beach"]) for (const [S, D] of [[100, 20], [100, 80], [250, 20], [250, 40], [250, 80]]) {
   const I = islandAt(S, D, type);
-  const bed = bedFor(S, D, true, type);
   const h = S / 2;
   for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
-    const x = sx * h, z = sz * h;
-    const b = bed(x, z);
-    if (Math.abs(b - sandbarBed(x, z, D, I)) > 1e-12) fail(`${type} S=${S} D=${D}: overlay bed is not sandbarBed`);
-    const A = depthArrow(flat, x, z, b);
-    if (!A) { fail(`${type} S=${S} D=${D}: no arrow at ${sx},${sz}`); continue; }
-    const len = Math.hypot(A.b[0] - A.a[0], A.b[1] - A.a[1]);
-    if (Math.abs(len - -b) > 1e-9) fail(`${type} S=${S} D=${D}: arrow ${len} m, column ${-b} m`);
-    if (expect === "set" && Math.abs(len - D) > 0.01) fail(`${type} S=${S} D=${D}: arrow ${len.toFixed(3)} m, set ${D}`);
-    if (sx === 1 && sz === 1) rows.push([type, S, D, D, "+,+", (-b).toFixed(2), len.toFixed(2), D]);
+    const before = rows.length;
+    const A = check(type, S, D, I, sx * h, sz * h);
+    if (A && Math.abs(A.reached - D) > 0.01) fail(`${type} S=${S} D=${D}: corner reads ${A.reached.toFixed(3)} m, set ${D}`);
+    if (!(sx === 1 && sz === 1)) rows.length = before;
   }
 }
 // Live: mid-drag the overlay rebuilds at the eased shown depth, and the arrow follows it.
 for (const shown of [24.3, 51.7, 78.2]) {
-  const b = bedFor(100, shown, true, "reef")(50, 50);
-  const A = depthArrow(flat, 50, 50, b);
-  if (!A || Math.abs(A.reached - shown) > 0.03) fail(`small sea arrow does not track shown ${shown}: ${A && A.reached}`);
-  rows.push(["reef", 100, "drag", shown, "+,+", (-b).toFixed(2), A ? A.reached.toFixed(2) : "--", "unchanged"]);
+  const A = check("reef", 100, shown, islandAt(100, shown, "reef"), 50, 50, "drag");
+  if (!A || Math.abs(A.reached - shown) > 0.01) fail(`small sea arrow does not track shown ${shown}: ${A && A.reached}`);
 }
-// Island off: the arrow is the open-ocean relief bed at the corner.
-{
-  const b = bedFor(250, 40, false, "reef")(125, 125);
-  const A = depthArrow(flat, 125, 125, b);
-  if (!A || Math.abs(A.reached + b) > 1e-12) fail("island off: arrow is not the relief bed");
-  rows.push(["off", 250, 40, 40, "+,+", (-b).toFixed(2), A ? A.reached.toFixed(2) : "--", 40]);
+// Island off: the relief bed, drawn at the 38% cut.
+check("off", 250, 40, null, 125, 125);
+
+// ---- 3. both heads at 20 / 40 / 80 m on every on-screen near camera ---------------------------
+let heads = 0, headMin = Infinity;
+for (const [name, eye] of Object.entries(CAMS)) {
+  if (name === "far" || name === "high") continue;
+  const proj = camera(eye);
+  for (const type of ["reef", "beach"]) for (const S of [100, 250]) for (const D of [20, 40, 80]) {
+    const bed = bedFor(S, D, true, type);
+    for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+      const x = sx * S / 2, z = sz * S / 2;
+      const B = bed(x, z);
+      const A = depthArrow(proj, x, z, B.real, B.drawn);
+      if (!A || !A.a || !A.b) continue;
+      const l = Math.hypot(A.b[0] - A.a[0], A.b[1] - A.a[1]);
+      heads += 1; headMin = Math.min(headMin, l);
+      if (l < ARROW_HEADS_MIN) fail(`${name} ${type} S=${S} D=${D} corner ${sx},${sz}: arrow ${l.toFixed(1)} px, too short for its heads`);
+    }
+  }
 }
+if (heads < 60) fail(`only ${heads} on-screen arrows for the head check`);
 
 const w = rows[0].map((_, i) => Math.max(...rows.map((r) => String(r[i]).length)));
 console.log(rows.map((r) => r.map((v, i) => String(v).padEnd(w[i])).join("  ")).join("\n"));
@@ -122,5 +151,5 @@ if (fails.length) {
   for (const m of fails.slice(0, 40)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log(`depth handle ok: monotone both ways on ${checked} camera/corner cases, ~1:1, arrow = reached column`);
+  console.log(`depth handle ok: monotone both ways on ${checked} camera/corner cases, surface-to-sand-line = real column, arrow bottom = drawn wall vertex, metres = physics bed, heads on ${heads} arrows (shortest ${headMin.toFixed(0)} px)`);
 }

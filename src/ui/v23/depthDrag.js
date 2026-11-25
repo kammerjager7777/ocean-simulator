@@ -2,8 +2,8 @@
 // Same contract as the size handle: frozen screen axis at grab, 1:1 metres per pixel
 // along it, target snaps instantly, the displayed depth eases (critically damped,
 // DEPTH_TAU), and the sim only rebuilds on pointerup or after DEPTH_SETTLE ms still.
-import { bedY } from "../../render/seabed.js";
-import { islandAt, sandbarBed } from "../../physics/island.js";
+import { bedY, bedRelief, visualBedY, VISUAL_CUT } from "../../render/seabed.js";
+import { islandAt, sandbarBed, islandFloorVisual } from "../../physics/island.js";
 
 export const DEPTH_MIN = 2;
 export const DEPTH_MAX = 80;
@@ -14,18 +14,25 @@ export const DEPTH_SETTLE = 180;
 // Below this the column is too short on screen to drag with any control; the axis
 // keeps its direction but the drag travels at least this many pixels per metre.
 const MIN_PX_PER_M = 3;
+// paintDoubleArrow draws both heads on any shaft at least this long (the 6 px head inset);
+// under 14 px they are scaled down to fit.
+export const ARROW_HEADS_MIN = 6;
 
 export function snapDepth(v, step = DEPTH_STEP) {
   return Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, Math.round(v / step) * step));
 }
 
 // Frozen at pointerdown: the screen direction from the still-water surface (y = 0)
-// at this corner toward the bed, and metres per pixel from that column's own
-// projected length. ref is the column measured once (the reached depth there);
-// a dry or very shallow corner uses a 10 m reference instead.
-export function depthAxis(proj, x, z, ref) {
-  const R = ref >= 2 ? ref : 10;
-  const a = proj(x, 0, z), b = proj(x, -R, z);
+// at this corner toward the bed as drawn there (drawnBed, the wall's sand line), and
+// metres per pixel that map that visible column onto the real column ref (metres of
+// water there). Dragging from the surface to the sand line changes the depth by the
+// real column, not by its 38% drawing. A dry or very shallow corner uses a 10 m real
+// column drawn at VISUAL_CUT instead.
+export function depthAxis(proj, x, z, ref, drawnBed) {
+  const shallow = !(ref >= 2) || !(drawnBed < -0.5);
+  const R = shallow ? 10 : ref;
+  const yv = shallow ? -VISUAL_CUT * 10 : drawnBed;
+  const a = proj(x, 0, z), b = proj(x, yv, z);
   let ux = 0, uy = 1, pxPerM = MIN_PX_PER_M;
   if (a && b) {
     const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
@@ -40,19 +47,30 @@ export function depthFromPixel(axis, grabDepth, grabX, grabY, x, y) {
   return grabDepth + along * axis.mPerPx;
 }
 
-// The bed the overlay draws at a set depth D. During a drag D is the eased shown
-// depth, so this builds its own island instead of moving the live one the sim reads.
+// The bed at a corner, at set depth D: real is the physics bed (sandbarBed, or the
+// relief bed with the island off), drawn is the wall-bottom / floor-rim vertex the
+// block renders there (islandFloorVisual, or visualBedY with the island off). During a
+// drag D is the eased shown depth, so this builds its own island instead of moving the
+// live one the sim reads.
 let cache = null;
 export function bedFor(S, D, islandOn, type) {
-  if (!islandOn) return (x, z) => bedY(x, z, S, D);
+  if (!islandOn) return cornerBed(S, D, null);
   if (!cache || cache.S !== S || cache.D !== D || cache.type !== type) cache = { S, D, type, I: islandAt(S, D, type) };
-  const I = cache.I;
-  return (x, z) => sandbarBed(x, z, D, I);
+  return cornerBed(S, D, cache.I);
+}
+// The same pair for a given island I (null: island off).
+export function cornerBed(S, D, I) {
+  if (!I) return (x, z) => ({ real: bedY(x, z, S, D), drawn: visualBedY(x, z, S, D) });
+  return (x, z) => ({
+    real: sandbarBed(x, z, D, I),
+    drawn: islandFloorVisual(x, z, D, I, VISUAL_CUT * (-D + bedRelief(x, z, S, D))),
+  });
 }
 
-// The arrow is the real water column at the corner: still-water surface to the bed
-// actually reached there, not the slider. Null on a dry corner.
-export function depthArrow(proj, x, z, bed) {
-  if (!(bed < -0.05)) return null;
-  return { reached: -bed, a: proj(x, 0, z), b: proj(x, bed, z) };
+// The arrow at a corner: from the still-water surface down to the sand line drawn on
+// that wall face (drawnBed), labelled with the real water column there (realBed), not
+// the slider. Null on a dry corner.
+export function depthArrow(proj, x, z, realBed, drawnBed) {
+  if (!(realBed < -0.05) || !(drawnBed < -0.05)) return null;
+  return { reached: Math.max(0, -realBed), a: proj(x, 0, z), b: proj(x, drawnBed, z) };
 }
