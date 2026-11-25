@@ -1868,7 +1868,9 @@ ${hazeOff("wet") ? "    damp = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide 
     // The edge is wide and feathered (plus fwidth), never a binary cut of the lace, so the surf
     // erodes into pits and holes. Residual surf is part-transparent; only the fresh lip (the
     // landward front of the run-up while the swash advances) is close to opaque white.
-    float surfOn = uBeach > 1.5 ? 0.0 : 1.0;
+    // Cosmetic analytic surf (blobs, aeration skirt, fake swash phase). At 0 m/s
+    // the water is calm: no foam. Fade in by a gentle breeze so 8–12 m/s is unchanged.
+    float surfOn = (uBeach > 1.5 ? 0.0 : 1.0) * smoothstep(0.4, 6.0, uWindU);
     float surfM = band * mix(0.35, 1.0, blobs) * (1.0 - inland) * surfOn;
     float sT = 1.0 - surfM;
     float sE = 0.2 + 0.15 * (1.0 - surfM) + 1.5 * fwidth(foamDetailG);
@@ -1909,6 +1911,7 @@ in float vWet;
 uniform float uSteep;
 // 0 normal, 1 beach=nodamp, 2 beach=nosurf.
 uniform float uBeach;
+uniform float uWindU; // state.fx.speed (m/s); the analytic shore surf is off at calm wind
 ` : ""}
 void main() {
   if (vKind > 0.5) {
@@ -3075,6 +3078,7 @@ export function createView(canvas) {
         gl.uniform1f(gl.getUniformLocation(program, "uAtlasW"), C.atlasW || C.mapN || 512);
         gl.uniform1f(gl.getUniformLocation(program, "uR2"), C.r2 > 0 ? C.r2 : 0.6);
         gl.uniform1f(gl.getUniformLocation(program, "uBeach"), BEACH_MODE);
+        gl.uniform1f(gl.getUniformLocation(program, "uWindU"), state.fx && Number.isFinite(state.fx.speed) ? state.fx.speed : 0);
         gl.uniform1f(gl.getUniformLocation(program, "uDLo"), C.dLo || 2);
         gl.uniform1f(gl.getUniformLocation(program, "uDHi"), C.dHi || 6);
         gl.uniform1f(gl.getUniformLocation(program, "uSweN"), C.sweN || 256);
