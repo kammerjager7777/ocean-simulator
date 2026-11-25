@@ -6,7 +6,10 @@
 //          down to the floor at a gentle mean slope (foreslope).
 //   beach: a steeper sand face, a concave Dean shoreface h = A x^(2/3), then
 //          the same shouldered toe down to the floor, never steeper than the
-//          shoreface where they meet.
+//          shoreface where they meet unless the box needs it (slope-fit).
+// Slope-fit: when that profile would not reach the floor inside the wall, the toe
+// steepens to land a flat margin inside it (and a beach shoreface that ends past
+// the wall is first compressed), at every sea size.
 // The outer radius Rbank grows with the drop, so the island follows the sea
 // depth as well as its size: useIsland(size, depth, type).
 // 512x512 over 400 m (at 250 m) is 0.78 m cells, finer than the shoreline mesh.
@@ -22,7 +25,7 @@ const BASE_SIZE = 250;
 // A 1000 m sea must not grow an 9 m dune. Below the cap, heights scale with
 // the radii, so the beach slope stays 0.08. Above it the slope only gets gentler.
 const PEAK_CAP = 4;
-// Small seas only: open floor left between the foot of the ramp and the wall, and the
+// Slope-fit: open floor left between the foot of the ramp and the wall, and the
 // shortest ramp allowed when the island almost fills the box, both as a share of L.
 const FIT_MARGIN = 0.04;
 const FIT_MIN_RUN = 0.04;
@@ -36,6 +39,35 @@ const LUMP_MAX = (() => {
   }
   return v + 1e-4;
 })();
+
+// A compressed Dean shoreface never fills more of the straight-line depth f X than
+// this: q = X / x0 = 1, where its end slope is still 0.79 of the face slope.
+const DEAN_FILL = 1.5 * (Math.pow(2, 2 / 3) - 1);
+// The Dean depth over X, as a share of f X, is g(q) = 3 ((1 + q)^(2/3) - 1) / (2 q), q = X / x0,
+// falling from 1 (q -> 0) as q grows. Solve g(q) = ratio for q >= 1.
+function deanFillQ(ratio) {
+  const g = (q) => (1.5 * (Math.pow(1 + q, 2 / 3) - 1)) / q;
+  let lo = 0, hi = 30; // log q
+  for (let i = 0; i < 80; i += 1) {
+    const mid = 0.5 * (lo + hi);
+    if (g(Math.exp(mid)) > ratio) lo = mid;
+    else hi = mid;
+  }
+  return Math.exp(0.5 * (lo + hi));
+}
+
+// Shallowest physics depth on the square a flat margin inside the wall, over 720 angles
+// (every lobe of the outline). This is what the box shows as its floor at the wall.
+export function wallReach(I, size = I.size, depth = I.depth) {
+  const inset = size / 2 - FIT_MARGIN * size;
+  let lo = Infinity;
+  for (let a = 0; a < 720; a += 1) {
+    const th = (a * Math.PI) / 360, c = Math.cos(th), sn = Math.sin(th);
+    const t = inset / Math.max(Math.abs(c), Math.abs(sn));
+    lo = Math.min(lo, -sandbarBed(I.cx + c * t, I.cz + sn * t, depth, I));
+  }
+  return lo;
+}
 
 export const ISLAND_TYPES = Object.freeze(["reef", "beach"]);
 export function islandTypeOf(v) {
@@ -99,7 +131,7 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
   const shelfSlope = 0.03 * slopeK;
   const ease = 8 * s;
   const reefWidth = Math.max(0, Number.isFinite(P.reefWidth) ? P.reefWidth : 7.25 * s);
-  const deanA = Math.max(0.02, Number(P.deanA) || 0.13);
+  let deanA = Math.max(0.02, Number(P.deanA) || 0.13);
   let faceSlope, Rberm, Rt0, yT0, a0, m, deanX0 = 0, Rshelf, yShelf;
   if (kind === "beach") {
     faceSlope = Math.max(0.02, Number(P.beachFace) || 0.08) * slopeK;
@@ -125,21 +157,56 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     a0 = shelfSlope;
     m = foreslope;
   }
-  const drop = Math.max(yT0 + D, 0.01);
-  // A sea smaller than the default crops the island mid-ramp, so the depth slider
-  // did nothing inside the box. There the ramp steepens just enough to land on the
-  // floor a flat margin before the wall, on every lobe of the outline; the toe keeps
-  // its shoulders, so the join stays C1. At 250 m and above m is untouched (0.20),
-  // and Rbank may sit past the wall.
+  let drop = Math.max(yT0 + D, 0.01);
+  const shoulder = Math.max(1, Number(P.toeShoulder) || 24) * s;
+  // Slope-fit, at every sea size. The floor must land a flat margin inside the wall on
+  // every lobe of the outline (Ravail, lump-normalised), or the box crops the island
+  // mid-ramp and the depth slider does nothing at the wall. When the unfitted profile
+  // already lands inside Ravail, or already reaches the floor at the wall, nothing here
+  // runs, so that island is bit-identical to the unfitted one (foreslope 0.20). Otherwise the toe steepens to land at Ravail; it
+  // keeps its shoulders, so it stays C1 at Rt0 and meets the floor with slope 0.
+  const Ravail = (L / 2 - FIT_MARGIN * L) / (1 + LUMP_MAX);
   let needed = 0;
-  if (L < BASE_SIZE) {
-    const margin = FIT_MARGIN * L;
-    const run = Math.max((L / 2 - margin) / (1 + LUMP_MAX) - Rt0, FIT_MIN_RUN * L);
+  let fit = "none";
+  // opts.fit === false is the unfitted profile (tools/island-profile.mjs compares against it).
+  if (P.fit !== false && Rt0 + drop / m > Ravail) {
+    // Ravail is a circle inside the square wall, so an unfitted toe a little past it can
+    // still reach the floor at the wall itself. Then it is left exactly as it is.
+    const U = islandAt(size, depth, type, { ...opts, fit: false });
+    if (wallReach(U, L, D) >= D - 0.005) return U;
+    fit = "toe";
+    const toeRoom = Math.max(FIT_MIN_RUN * L, 0.5 * shoulder);
+    if (kind === "beach" && Rt0 > Ravail - toeRoom) {
+      // The Dean shoreface ends past the room the toe needs, so a steeper toe never gets
+      // a run. Compress the shoreface to end at Ravail - toeRoom. The dry beach and the
+      // waterline face slope stay, so the shoreline does not move; the Dean curve still
+      // leaves Rbeach at faceSlope (x0 tied to A), and A is raised so it reaches the
+      // handoff depth sooner. A Dean curve over X with face slope f reaches at most f X
+      // (the straight-line limit); past DEAN_FILL of that it would be all but straight,
+      // so the handoff depth shortens there instead and the toe takes the rest.
+      fit = "shoreface";
+      const X = Math.max(Ravail - toeRoom - Rbeach, 0.5);
+      const f = faceSlope;
+      let hsf = -yT0;
+      let q = 1;
+      if (hsf >= DEAN_FILL * f * X) hsf = DEAN_FILL * f * X;
+      else q = deanFillQ(hsf / (f * X));
+      const x0 = X / q;
+      deanA = 1.5 * f * Math.cbrt(x0);
+      deanX0 = x0;
+      Rt0 = Rbeach + X;
+      yT0 = -deanA * (Math.pow(X + x0, 2 / 3) - Math.pow(x0, 2 / 3));
+      a0 = (2 / 3) * deanA * Math.pow(X + x0, -1 / 3);
+      m = Math.min(foreslope, 0.85 * a0);
+      Rshelf = Rt0;
+      yShelf = yT0;
+      drop = Math.max(yT0 + D, 0.01);
+    }
+    const run = Math.max(Ravail - Rt0, FIT_MIN_RUN * L);
     needed = drop / run;
     m = Math.max(m, needed);
   }
   const Rbank = Rt0 + drop / m;
-  const shoulder = Math.max(1, Number(P.toeShoulder) || 24) * s;
   const B = Math.min(0.25, Math.max(0.02, shoulder / Math.max(Rbank - Rt0, 1)));
   // Toe slopes in units of drop / span: starts at the shelf or shoreface slope, holds
   // toeM through the middle, and lands on the floor with slope 0.
@@ -170,6 +237,10 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     // Parameters (the builder knobs, resolved for this sea).
     foreslope: Math.max(foreslope, needed),
     slopeNeeded: needed,
+    // "none" (unfitted, lands inside the box), "toe" (toe steepened) or "shoreface"
+    // (beach shoreface compressed, then the toe steepened).
+    fit,
+    Ravail,
     toeShoulder: B,
     toeShoulderM: shoulder,
     reefWidth,

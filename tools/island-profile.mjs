@@ -5,7 +5,9 @@
 // 2. Shape: C0 and C1 at every join, the floor reached at Rbank with ~0 slope, no NaN,
 //    the reef flat nearly flat, the beach shoreface on its Dean curve and concave.
 // 3. Visual sister: monotone, C1 at the keep depth, never under the drawn floor, -depth on it.
-// --report prints the PROFILE.txt numbers for a 250 m sea.
+// 4. Reach: every sea reaches the set depth at the wall; one that already did at 0.20 is
+//    bit-identical to the unfitted profile. --reach prints the table.
+// --report prints the reach table and the PROFILE.txt numbers for a 250 m sea.
 import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
@@ -134,7 +136,7 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
     // Concave from the waterline to the floor: the downslope never steepens. When a small sea
     // has to steepen the toe past the shoreface slope to reach the floor in the box, only the
     // shoreface must be concave; the toe then rises once to its shoulder slope and falls to 0.
-    const fitted = I.toeSlope > Math.min(0.2, 0.85 * I.toeA0 * I.toeSlope) + 1e-9;
+    const fitted = I.fit !== "none";
     if (fitted) {
       let up = true, last = -Infinity;
       const span = I.Rbank - I.Rt0, h = Math.min(0.05, span / 400);
@@ -187,11 +189,11 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
 
 // ---- reached vs set depth --------------------------------------------------------------
 // Physics bed on the square inset a flat margin (0.04 L) inside the wall, over 720 angles:
-// the shallowest point is what the box shows as its floor.
+// the shallowest point is what the box shows as its floor at the wall. Every sea must reach
+// the set depth within a centimetre. A sea whose unfitted profile (foreslope 0.20) already
+// reaches must be left bit-identical to it: every field and sandbarBed on a grid.
 {
-  const rows = [["type", "L", "set", "foreslope", "needed", "toe m", "Rt0", "Rbank", "reached (min..max)", "ok"]];
-  for (const type of TYPES) for (const size of [60, 100, 180, 250, 1000]) for (const D of [5, 20, 40, 80]) {
-    const I = islandAt(size, D, type);
+  const wallMin = (I, size, D) => {
     const inset = size / 2 - 0.04 * size;
     let lo = Infinity, hi = -Infinity;
     for (let a = 0; a < 720; a += 1) {
@@ -200,18 +202,37 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       const y = sandbarBed(c * t, sn * t, D, I);
       lo = Math.min(lo, -y); hi = Math.max(hi, -y);
     }
-    const reaches = lo >= D - 0.03;
-    const room = (size / 2 - 0.04 * size) / 1.1021 - I.Rt0 > 0.04 * size;
+    return [lo, hi];
+  };
+  const sameIsland = (A, B, size, D) => {
+    for (const k of Object.keys(B)) if (!Object.is(A[k], B[k])) return `field ${k} ${A[k]} != ${B[k]}`;
+    const h = size / 2;
+    for (let j = 0; j <= 120; j += 1) for (let i = 0; i <= 120; i += 1) {
+      const x = -h + (2 * h * i) / 120 + 0.011, z = -h + (2 * h * j) / 120 - 0.003;
+      if (!Object.is(sandbarBed(x, z, D, A), sandbarBed(x, z, D, B))) return `sandbarBed differs at ${x.toFixed(2)},${z.toFixed(2)}`;
+    }
+    return "";
+  };
+  const rows = [["type", "L", "set", "fit", "toe m", "shoreface A / to", "Rt0", "Rbank", "Ravail", "reached (min..max)", "ok"]];
+  for (const type of TYPES) for (const size of [60, 100, 180, 250, 1000]) for (const D of [5, 20, 40, 80]) {
+    const I = islandAt(size, D, type);
+    const U = islandAt(size, D, type, { fit: false });
+    const [lo, hi] = wallMin(I, size, D);
+    const [ulo] = wallMin(U, size, D);
+    const tag = `${type} L=${size} D=${D}`;
     let ok;
-    if (size >= 250) {
-      ok = Math.abs(I.foreslope - 0.2) < 1e-12 ? "0.20 kept" : "foreslope changed";
-      if (!ok.startsWith("0.20")) fail(`${type} L=${size} D=${D}: foreslope ${I.foreslope} on a big sea`);
-    } else if (room) {
-      ok = reaches ? "reached" : "SHORT";
-      if (!reaches) fail(`${type} L=${size} D=${D}: small sea reaches only ${lo.toFixed(3)} of ${D} m`);
-    } else ok = "no run (shoreface past wall), min run";
-    rows.push([type, size, D, I.foreslope.toFixed(3), I.slopeNeeded ? I.slopeNeeded.toFixed(3) : "-", I.toeSlope.toFixed(3),
-      I.Rt0.toFixed(1), I.Rbank.toFixed(1), `${lo.toFixed(2)}..${hi.toFixed(2)}`, ok]);
+    if (ulo >= D - 0.01) {
+      // The 0.20 profile already reached: nothing may change.
+      const diff = I.fit === "none" ? sameIsland(I, U, size, D) : `fit "${I.fit}" applied`;
+      ok = diff ? `CHANGED (${diff})` : "0.20 kept";
+      if (diff) fail(`${tag}: already reached at 0.20 but not bit-identical: ${diff}`);
+    } else {
+      ok = lo >= D - 0.01 ? "reached" : "SHORT";
+      if (ok === "SHORT") fail(`${tag}: reaches only ${lo.toFixed(3)} of ${D} m at the wall`);
+    }
+    const sf = type === "beach" ? `${I.deanA.toFixed(3)} / ${(-I.yT0).toFixed(2)} m` : "-";
+    rows.push([type, size, D, I.fit, I.toeSlope.toFixed(3), sf, I.Rt0.toFixed(1), I.Rbank.toFixed(1), I.Ravail.toFixed(1),
+      `${lo.toFixed(2)}..${hi.toFixed(2)}`, ok]);
   }
   if (process.argv.includes("--report") || process.argv.includes("--reach")) {
     const w = rows[0].map((_, i) => Math.max(...rows.map((r) => String(r[i]).length)));

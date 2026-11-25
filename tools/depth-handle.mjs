@@ -2,7 +2,7 @@
 // 1. The drag is monotone from the frozen grab axis, deeper toward the bed and shallower
 //    toward the surface, for several cameras and all four corners, and roughly 1:1 in metres.
 // 2. The arrow at a corner is the reached water column (surface to sandbarBed there), not
-//    the slider: equal to the set depth on a small sea, shallower on a 250 m sea at 40 / 80 m.
+//    the slider. After slope-fit every sea reaches the set depth at the wall, so it equals it.
 import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
@@ -84,8 +84,7 @@ if (!(dead.screen[1] === 1 && dead.mPerPx > 0)) fail("off-screen corner has no f
 // One screen pixel per world metre, so the arrow's length is the column it measures.
 const flat = (x, y) => [x, -y];
 const rows = [["type", "S", "set", "shown", "corner", "reached", "arrow", "slider"]];
-for (const type of ["reef", "beach"]) for (const [S, D, expect] of [[100, 20, "set"], [100, 80, "set"], [250, 40, "less"], [250, 80, "less"]]) {
-  if (type === "beach" && S === 100) continue; // the beach shoreface reaches past a 100 m wall (slope-fit report)
+for (const type of ["reef", "beach"]) for (const [S, D, expect] of [[100, 20, "set"], [100, 80, "set"], [250, 40, "set"], [250, 80, "set"]]) {
   const I = islandAt(S, D, type);
   const bed = bedFor(S, D, true, type);
   const h = S / 2;
@@ -97,8 +96,7 @@ for (const type of ["reef", "beach"]) for (const [S, D, expect] of [[100, 20, "s
     if (!A) { fail(`${type} S=${S} D=${D}: no arrow at ${sx},${sz}`); continue; }
     const len = Math.hypot(A.b[0] - A.a[0], A.b[1] - A.a[1]);
     if (Math.abs(len - -b) > 1e-9) fail(`${type} S=${S} D=${D}: arrow ${len} m, column ${-b} m`);
-    if (expect === "set" && Math.abs(len - D) > 0.03) fail(`${type} S=${S} D=${D}: small sea arrow ${len.toFixed(3)} m, set ${D}`);
-    if (expect === "less" && !(len < D - 1)) fail(`${type} S=${S} D=${D}: 250 m arrow ${len.toFixed(2)} m should be the shallower reached column`);
+    if (expect === "set" && Math.abs(len - D) > 0.01) fail(`${type} S=${S} D=${D}: arrow ${len.toFixed(3)} m, set ${D}`);
     if (sx === 1 && sz === 1) rows.push([type, S, D, D, "+,+", (-b).toFixed(2), len.toFixed(2), D]);
   }
 }
