@@ -4,6 +4,7 @@ import { createWind } from "./physics/wind.js";
 import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
+import { createShoreWaves, SHORE_ON } from "./physics/shoreWaves.js";
 import { useIsland, stockdonR2 } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -190,6 +191,8 @@ if (islandOn && view.gl && !islandGlProblem(view.gl)) {
   try { islandGpu = createIslandGpu(view.gl, scenario.depth, scenario.size); }
   catch (err) { console.error(err); }
 }
+// The shore-wave layer: baked crest phase and amplitude over the island's bed (off with ?shore=0).
+const shoreWaves = islandGpu && SHORE_ON ? createShoreWaves() : null;
 function frame(now) {
   // Next frame first: an exception in this one must not stop the loop (v27.1; a stopped
   // loop is why a ?perf=1 run could end without its __perf line).
@@ -244,6 +247,14 @@ function frame(now) {
   }
   if (islandGpu && state) {
     if (islandGpu.sync) islandGpu.sync(depth, scenario.size);
+    // This frame's shore-wave components, before the solver steps: it is handed the same sea.
+    const shoreU = shoreWaves ? shoreWaves.update({
+      size: islandGpu.profile.size, depth: islandGpu.depth, type: islandGpu.profile.type, dir: state.fx ? state.fx.dir : Math.PI / 2,
+      windSpeed: wind.speed, age: scenario.seaAge, bands: state.bands,
+      ampScale: state.gpu && state.gpu.fft && state.gpu.fft.ampScale > 0 ? state.gpu.fft.ampScale : 1,
+      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n),
+    }) : null;
+    islandGpu.setShoreWaves(shoreU);
     const todMin = globalThis.__oceanTodMin;
     // Geometric sun by day. At night that vector is below the horizon and the
     // bake would flatten the island, so the moon (opposite the sun) casts it.
@@ -281,6 +292,7 @@ function frame(now) {
     const r2 = stockdonR2(H0, Tp, shore.faceSlope);
     globalThis.__swashCap = { r2, hs: H0, tp: Tp, dx: islandGpu.dx, n: islandGpu.nx, slope: shore.faceSlope };
     state.island = {
+      shore: shoreU, shoreRow: islandGpu.shoreRow,
       on: 1, tex: islandGpu.texture(),
       cx: shore.cx, cz: shore.cz,
       ox: shore.mapOriginX, oz: shore.mapOriginZ,
@@ -292,7 +304,7 @@ function frame(now) {
       Rbeach: shore.Rbeach, Rbank: shore.Rbank, peak: shore.peak,
     };
     globalThis.__islandGpu = islandGpu;
-    if (params.get("shore") === "1" && (!islandGpu._mt || performance.now() > islandGpu._mt)) {
+    if (params.get("shorestat") === "1" && (!islandGpu._mt || performance.now() > islandGpu._mt)) {
       islandGpu._mt = performance.now() + 2500;
       const g = state.gpu;
       if (g && g.A && g.fft) {

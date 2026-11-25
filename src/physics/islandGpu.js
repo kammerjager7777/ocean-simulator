@@ -7,6 +7,7 @@
 import { GRAVITY } from "./gravity.js";
 import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2 } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
+import { SHORE_SWE, SHORE_ROWS, SHORE_COMPS } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -14,6 +15,50 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
+// The sea the solver is handed (its open edge, and the shelf it follows above 1 m of water) is the
+// drawn sea: with the shore-wave layer on, that is the depth-faded FFT height plus the layer's
+// waves, the same sum as shoreMod in fftView.js, read from the bake rows of this same atlas. So
+// the crests that reach the reef flat are already turned. specFlux is not changed by this: it is
+// given that height instead of the raw FFT one. Empty with ?shore=0 or ?shoreswe=0.
+const SHORE_SWE_GLSL = SHORE_SWE ? `
+uniform float uShoreMix;
+uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
+uniform vec4 sw0[${SHORE_COMPS}];
+uniform vec4 sw1[${SHORE_COMPS}];
+vec4 shoreTile(int b, vec2 p) {
+  float nT = uShoreAtlas.y;
+  vec2 g = clamp((p - uMapOrigin) / uMapSpan * nT - 0.5, vec2(0.0), vec2(nT - 1.0));
+  ivec2 i0 = ivec2(floor(g));
+  vec2 f = g - vec2(i0);
+  int n = int(nT);
+  ivec2 i1 = min(i0 + ivec2(1), ivec2(n - 1));
+  ivec2 o = ivec2((b & 1) * n, int(uShoreAtlas.x) + (b >> 1) * n);
+  vec4 a = texelFetch(st, o + i0, 0);
+  vec4 bb = texelFetch(st, o + ivec2(i1.x, i0.y), 0);
+  vec4 c = texelFetch(st, o + ivec2(i0.x, i1.y), 0);
+  vec4 d = texelFetch(st, o + i1, 0);
+  return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
+}
+float shoreEta(vec2 p, float eta, float D) {
+  vec2 uv = (p - uMapOrigin) / uMapSpan;
+  float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  if (e <= 0.0 || uShoreMix <= 0.0) return eta;
+  float wF = mix(1.0, mix(uShoreAtlas.w, 1.0, clamp(D / uShoreAtlas.z, 0.0, 1.0)), uShoreMix * smoothstep(0.0, 0.08, e));
+  if (wF >= 0.9999) return eta;
+  float wS = sqrt(max(0.0, 1.0 - wF * wF));
+  float hS = 0.0, var = 0.0;
+  for (int b = 0; b < 3; b += 1) {
+    vec4 B = shoreTile(b, p);
+    for (int j = 0; j < 4; j += 1) {
+      vec4 a = sw0[4 * b + j];
+      float amp = a.x * B.y * wS;
+      hS += amp * sin(a.y * dot(sw1[4 * b + j].xy, p) + a.w * B.x + a.z);
+      var += 0.5 * amp * amp;
+    }
+  }
+  return wF * eta + min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4)) * hS;
+}
+` : "";
 const FRAG = `#version 300 es
 precision highp float;
 precision highp int;
@@ -134,13 +179,14 @@ vec2 specFlux(vec2 world, float etaS, float D) {
   return inland * (etaS * uOmega / k) * faceW;
 }
 
+${SHORE_SWE_GLSL}
 Cell specAt(vec2 world) {
   Cell c;
   c.b = bedAt(world);
   vec2 uv = fract(world / uL + 0.5);
   vec4 oc = texture(ocean, uv);
   float etaS = oc.r;
-  float hS = max(0.0, etaS - c.b);
+${SHORE_SWE ? "  etaS = shoreEta(world, etaS, max(0.0, -c.b));\n" : ""}  float hS = max(0.0, etaS - c.b);
   vec2 q = specFlux(world, etaS, max(0.0, -c.b));
   // Same desingularized velocity as loadAt.
   float denom = hS * hS + max(hS, 0.04) * max(hS, 0.04);
@@ -159,7 +205,7 @@ void main() {
   vec2 uv = fract(world / uL + 0.5);
   vec4 oc = texture(ocean, uv);
   float etaS = oc.r;
-  float hS = max(0.0, etaS - b);
+${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : ""}  float hS = max(0.0, etaS - b);
   vec2 flux = specFlux(world, etaS, D);
   vec4 spec = vec4(hS, flux.x, flux.y, 0.0);
   if (w < 0.02) { o = spec; return; }
@@ -289,7 +335,10 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   let nx = profile.nx;
   let ny = profile.ny;
   let atlasW = Math.max(HM, nx);
-  let atlasH = HM + ny;
+  // Under the heightmap and the solver rows: the shore-wave bake (shoreBake.js), three tiles in a
+  // 2 x 2 block. No rows when the layer is off (?shore=0).
+  let atlasH = HM + ny + SHORE_ROWS;
+  let shoreBlock = null; // the last bake as one block of rows, kept so a rebuilt atlas gets it back
   let dx = profile.span / nx;
   let dy = profile.span / ny;
   let originX = profile.cx - profile.span / 2;
@@ -332,6 +381,10 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     stillShallow *= dx * dy;
     stillRegion *= dx * dy;
     stillEnergy *= dx * dy;
+    if (shoreBlock) {
+      const w = shoreBlock.w * 4;
+      for (let j = 0; j < shoreBlock.h; j += 1) init.set(shoreBlock.data.subarray(j * w, (j + 1) * w), (HM + ny + j) * atlasW * 4);
+    }
   }
   fillInit();
   const tex = (data) => {
@@ -364,10 +417,11 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "island link");
   const loc = {};
-  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK"]) {
+  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK", "uShoreMix", "uShoreAtlas", "sw0", "sw1"]) {
     loc[name] = gl.getUniformLocation(prog, name);
   }
   let cur = 0;
+  let shoreNow = null; // this frame's shore-wave components (shoreWaves.js), or null before the first bake
   const scratch = gl.createFramebuffer();
 
   function guard(fn) {
@@ -420,6 +474,11 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.uniform1f(loc.uR2, lastR2);
       gl.uniform1i(loc.uN, nx);
       gl.uniform1f(loc.uK, 0.012);
+      if (loc.uShoreMix) {
+        gl.uniform1f(loc.uShoreMix, shoreNow ? shoreNow.mix : 0);
+        gl.uniform4f(loc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
+        if (shoreNow) { gl.uniform4fv(loc.sw0, shoreNow.sw0); gl.uniform4fv(loc.sw1, shoreNow.sw1); }
+      }
       for (const [stage, from, to] of [[0, cur, mid], [1, mid, nxt]]) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[to]);
         gl.activeTexture(gl.TEXTURE0);
@@ -596,7 +655,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       originZ = profile.cz - profile.span / 2;
       if (grew) {
         atlasW = Math.max(HM, nx);
-        atlasH = HM + ny;
+        atlasH = HM + ny + SHORE_ROWS;
         guard(() => {
           for (const t of state) gl.deleteTexture(t);
           for (const fb of fbo) gl.deleteFramebuffer(fb);
@@ -629,12 +688,37 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     }
   }
 
+  // A finished shore-wave bake: n x n RGBA tiles one after another. Tile b goes to column b % 2,
+  // row b / 2 of the block under the solver rows, in all three atlases (the solver only ever
+  // draws its own rows, so these stay put as the atlases rotate).
+  function setShore(tiles, n) {
+    if (!SHORE_ROWS) return;
+    const w = 2 * n, h = SHORE_ROWS;
+    const data = new Float32Array(w * h * 4);
+    const count = Math.floor(tiles.length / (n * n * 4));
+    for (let b = 0; b < count; b += 1) {
+      const ox = (b % 2) * n, oy = Math.floor(b / 2) * n;
+      for (let j = 0; j < n; j += 1) data.set(tiles.subarray((b * n * n + j * n) * 4, (b * n * n + (j + 1) * n) * 4), ((oy + j) * w + ox) * 4);
+    }
+    shoreBlock = { data, w, h };
+    for (let j = 0; j < h; j += 1) init.set(data.subarray(j * w * 4, (j + 1) * w * 4), (HM + ny + j) * atlasW * 4);
+    guard(() => {
+      for (const t of state) {
+        if (!gl.isTexture(t)) continue;
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, HM + ny, w, h, gl.RGBA, gl.FLOAT, data);
+      }
+    });
+  }
+
   function setDepth(next) {
     sync(next, profile.size);
   }
 
   return {
-    step, read, measures, updateShadow, setDepth, sync,
+    step, read, measures, updateShadow, setDepth, sync, setShore,
+    setShoreWaves(u) { shoreNow = u || null; },
+    get shoreRow() { return HM + ny; },
     get depth() { return bedDepth; },
     get dx() { return dx; },
     // Fastest signal the hyperbolic step sees: it runs only where still depth < dHi (sweW is 0

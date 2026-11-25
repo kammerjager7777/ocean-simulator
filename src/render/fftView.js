@@ -154,6 +154,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
@@ -361,7 +362,87 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
   } else {
     vCoast = vec4(-depth, wI, 1.0, 0.0);
   }
+${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = vec2(uShoreDbg.x * dot(uShoreDbg.yz, p) + Bd.x, Bd.y); }
+` : ""}` : "";
+// The shore-wave layer (shoreBake.js, shoreWaves.js): ?island=1 only, off with ?shore=0. With it
+// off every string below is empty and VERT_FFT is the text it was.
+//  - The FFT sea is faded with depth where it starts to feel the bed, Crest's saturate(2 h / lambda)
+//    on the peak wavelength, measured against the open floor (weight exactly 1 at the floor's own
+//    depth and outside the island map), down to uShoreAtlas.w of its height in the shallowest water.
+//  - What it loses comes back, energy for energy (wShore = sqrt(1 - wF^2)), as a dozen analytic
+//    waves whose phase is the open-sea plane wave plus the baked psi: their crests turn with the
+//    depth contours, bunch on the lumps and wrap into the lee, and their height follows the baked
+//    amplitude (shoaling x refraction), capped at a significant height of 0.78 h.
+// The bake is read from extra rows of the coastState atlas (the unit the vertex stage already
+// samples): no new sampler in either stage.
+const SHORE_VERT_GLSL = SHORE_ON ? `
+uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
+uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
+uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
+uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin
+// One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
+// psi, amplitude, d psi / dx, d psi / dz.
+vec4 shoreTile(int b, vec2 p) {
+  float nT = uShoreAtlas.y;
+  vec2 g = clamp((p - uMapOrigin) / uMapSpan * nT - 0.5, vec2(0.0), vec2(nT - 1.0));
+  ivec2 i0 = ivec2(floor(g));
+  vec2 f = g - vec2(i0);
+  int n = int(nT);
+  ivec2 i1 = min(i0 + ivec2(1), ivec2(n - 1));
+  ivec2 o = ivec2((b & 1) * n, int(uShoreAtlas.x) + (b >> 1) * n);
+  vec4 a = texelFetch(coastState, o + i0, 0);
+  vec4 bb = texelFetch(coastState, o + ivec2(i1.x, i0.y), 0);
+  vec4 c = texelFetch(coastState, o + ivec2(i0.x, i1.y), 0);
+  vec4 d = texelFetch(coastState, o + i1, 0);
+  return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
+}
+// The FFT sea's weight at p (1 in the open sea), and the still depth there.
+float shoreFade(vec2 p, out float hh) {
+  hh = 0.0;
+  vec2 uv = (p - uMapOrigin) / uMapSpan;
+  float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  if (e <= 0.0 || uShoreMix <= 0.0) return 1.0;
+  hh = max(-islandBed(p), 0.0);
+  float wD = mix(uShoreAtlas.w, 1.0, clamp(hh / uShoreAtlas.z, 0.0, 1.0));
+  return mix(1.0, wD, uShoreMix * smoothstep(0.0, 0.08, e));
+}
+void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
+  float hh;
+  float wF = shoreFade(p, hh);
+  if (wF >= 0.9999) return;
+  float wS = sqrt(max(0.0, 1.0 - wF * wF));
+  float hS = 0.0, var = 0.0;
+  vec2 shS = vec2(0.0), slS = vec2(0.0);
+  for (int b = 0; b < 3; b += 1) {
+    vec4 B = shoreTile(b, p);
+    for (int j = 0; j < 4; j += 1) {
+      vec4 a = sw0[4 * b + j];
+      vec2 d = sw1[4 * b + j].xy;
+      float amp = a.x * B.y * wS;
+      float ph = a.y * dot(d, p) + a.w * B.x + a.z;
+      vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
+      float s = sin(ph), c = cos(ph);
+      hS += amp * s;
+      shS += amp * c * kv / max(length(kv), 1e-5);
+      slS += amp * c * kv;
+      var += 0.5 * amp * amp;
+    }
+  }
+  // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
+  // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
+  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
+  h = wF * h + cap * hS;
+  sh = wF * sh + cap * shS;
+  vec2 sl = wF * (-n.xz / max(n.y, 1e-3)) + cap * slS;
+  n = normalize(vec3(-sl.x, 1.0, -sl.y));
+  sx += cap * slS;
+}
+${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, heading cos, sin, band
+out vec2 vShoreDbg;` : ""}
 ` : "";
+const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
+const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
+const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh; }\n" : "";
 export const VERT_FFT = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
@@ -400,7 +481,7 @@ uniform float block;     // v29: 1 = the cut-away block (tile only, physics fiel
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 ${ISLAND_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}
-${FFT_ISLAND ? ISLAND_VIS_GLSL : ""}
+${FFT_ISLAND ? ISLAND_VIS_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
 uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band
@@ -579,7 +660,7 @@ void tileVert(vec2 p, out float h, out vec2 sh, out vec3 n, out vec4 L, out vec4
   L = texelFetch(physL, cell, 0);
   F = texelFetch(physF, cell, 0);
   G = texelFetch(physG, cell, 0);
-}
+${SHORE_TILEVERT}}
 void main() {
   float spacing = fftL / float(physN);
   float half_ = 0.5 * fftL;
@@ -666,7 +747,7 @@ void main() {
       sh = mix(sh, sh2, edgeW);
       if (!PIXN) n = normalize(mix(n, normalFrom(sl2, sq2), edgeW));
     }
-  } else if (mYZ.x != 0.0 || mYZ.y != 0.0) {
+${SHORE_TILE}  } else if (mYZ.x != 0.0 || mYZ.y != 0.0) {
     // odd vertex on a finer region's outer edge: the average of its two neighbours
     vec2 m = mYZ;
     float h1, h2; vec2 a1, a2, s1, s2; vec3 q1, q2;
@@ -727,7 +808,7 @@ void main() {
     if (PIXN && !pixDone) explicitAt(p, lodPix, hx, shx, slx, sqx);
     vXs = vec4(slx, sqx.xy); vXq = sqx.z; }
   vSea = vec4(p, PIXN ? lodPix : lod, tile && mYZ.x == 0.0 && mYZ.y == 0.0 ? edgeW : 1.0);
-  // v29.1 fix2: edge vertices move with the full chop shift again, so the outline stretches with
+${SHORE_PIXW}  // v29.1 fix2: edge vertices move with the full chop shift again, so the outline stretches with
   // the waves. (fix1 zeroed the shift across the wall and clamped xz to the block: every vertex
   // whose shift reached past a wall was pinned onto the wall plane, stacking vertices of different
   // heights at one x, z -> the tall thin fins and the "stuck" edge at high choppiness.) The wall-top

@@ -1,4 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
+import { SHORE_DBG } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -1921,6 +1922,14 @@ ${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope directio
       float wC = 0.62 * (1.0 - smoothstep(0.2, 0.85, cover));
       color = mix(color, wheel, wC);
     }
+` : ""}${SHORE_DBG >= 0 ? `    // ?shoredbg=1: the bake itself on the water. Crest lines of cos(S) (white crest, blue trough,
+    // as in the reference figures), dimmed where the baked amplitude is low, red where it is above 1.
+    {
+      vec3 oS = mix(vec3(0.03, 0.19, 0.42), vec3(0.97), 0.5 + 0.5 * cos(vShoreDbg.x));
+      oS *= mix(0.3, 1.0, clamp(vShoreDbg.y, 0.0, 1.0));
+      oS = mix(oS, vec3(0.95, 0.22, 0.08), 0.6 * clamp(vShoreDbg.y - 1.0, 0.0, 1.0));
+      color = mix(color, oS, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
+    }
 ` : ""}  }` : ""}
   color *= dayTint;
   gl_FragColor = vec4(color, 1.0);`)
@@ -1932,7 +1941,7 @@ in vec2 vBedG;
 in float vFloorGrid;
 in float vEta;
 in float vWet;
-uniform float uSteep;
+${SHORE_DBG >= 0 ? "in vec2 vShoreDbg;\n" : ""}uniform float uSteep;
 // 0 normal, 1 beach=nodamp, 2 beach=nosurf.
 uniform float uBeach;
 uniform float uWindU; // state.fx.speed (m/s); the analytic shore surf is off at calm wind
@@ -3109,6 +3118,21 @@ export function createView(canvas) {
         gl.uniform2f(gl.getUniformLocation(program, "uSweOrigin"), C.sweOx || -90, C.sweOz || -90);
         gl.uniform1f(gl.getUniformLocation(program, "uSweSpan"), C.sweSpan || 180);
         gl.uniform1f(gl.getUniformLocation(program, "uHs"), C.hs > 0 ? C.hs : 0.2);
+        {
+          // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
+          const lm = gl.getUniformLocation(program, "uShoreMix");
+          if (lm) {
+            const S = on ? C.shore : null;
+            gl.uniform1f(lm, S ? S.mix : 0);
+            gl.uniform4f(gl.getUniformLocation(program, "uShoreAtlas"), C.shoreRow || 0, S ? S.n : 256, S ? S.fadeDepth : 1, S ? S.floor : 1);
+            if (S) {
+              gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
+              gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
+              const ld = gl.getUniformLocation(program, "uShoreDbg");
+              if (ld && S.dbg) gl.uniform4f(ld, S.dbg[0], S.dbg[1], S.dbg[2], S.dbg[3]);
+            }
+          }
+        }
         const steep = window.__steep;
         gl.uniform1f(gl.getUniformLocation(program, "uSteep"), steep && Number.isFinite(steep.S) ? steep.S : 0.56);
         const cs = gl.getUniformLocation(program, "coastState");

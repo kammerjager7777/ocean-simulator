@@ -1,0 +1,155 @@
+// The shore-wave layer's page side: when to bake (shoreBake.js, in a worker), and the dozen
+// analytic wave components the sea's vertex shader adds in the shallows from that bake.
+//
+// The bake is redone, debounced, when the sea size, the depth, the island type, the wind
+// direction or the peak period (wind speed, sea age) changes. The last bake stays in the atlas
+// and on screen until the new one arrives. Everything a frame draws is a function of the sim
+// time and the bake, so a fixed-step capture is repeatable.
+import { GRAVITY } from "./gravity.js";
+import { wavenumber, peakAngularFrequency } from "./spectrum.js";
+import { peakScale } from "./steepness.js";
+import { SHORE_N, SHORE_BANDS, shoreBandPeriods, bakeShore } from "./shoreBake.js";
+
+const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+// ?island=1 only, and on unless ?shore=0. Off, every shader and the atlas are as they were.
+export const SHORE_ON = Q.get("island") === "1" && Q.get("shore") !== "0";
+// ?shoreswe=0: the layer is drawn, but the swash solver is still handed the plain FFT sea (the
+// reef flat it draws then keeps its straight crests). For comparison only.
+export const SHORE_SWE = SHORE_ON && Q.get("shoreswe") !== "0";
+// ?shoredbg=1 (or b1): the baked crest lines and amplitude of the peak band, drawn on the water.
+// b0 / b2 pick the chop or the swell band.
+const DBG = Q.get("shoredbg");
+export const SHORE_DBG = SHORE_ON && DBG !== null && DBG !== "0" ? (DBG === "b0" ? 0 : DBG === "b2" ? 2 : 1) : -1;
+// ?shoreT=<s>: bake the peak band at this period (to compare the overlay with a reference figure).
+const FORCE_T = Number(Q.get("shoreT")) > 0 ? Number(Q.get("shoreT")) : 0;
+export const SHORE_COMPS = 4 * SHORE_BANDS;
+// Two tiles wide, two rows of tiles: three 256-cell tiles in a 512 x 512 block of atlas rows.
+export const SHORE_ROWS = SHORE_ON ? 2 * SHORE_N : 0;
+// The FFT sea keeps this share of its height in the shallowest water (some texture stays).
+export const FFT_FLOOR = 0.25;
+// Share of the wind-sea band's energy that is above 1.25 of the peak frequency (PM), drawn by b0.
+const WIND_SEA_HIGH = 0.4;
+// Shortest peak period baked: under it the chop band is shorter than the mesh can draw.
+const MIN_PEAK = 3.0;
+
+// Fixed, seeded scatter of the four components of a band: frequency (as a share of the +-15%),
+// heading off the wind (radians), share of the band's energy, phase (turns).
+const SCATTER = [
+  [-0.86, 0.11, 0.22, 0.137], [-0.31, -0.06, 0.30, 0.618], [0.27, 0.04, 0.28, 0.381], [0.83, -0.13, 0.20, 0.854],
+];
+
+export function peakPeriodFor(windSpeed, age) {
+  const w = peakAngularFrequency(Math.max(0, Number(windSpeed) || 0), GRAVITY) * peakScale(age);
+  return Math.max(MIN_PEAK, (2 * Math.PI) / w);
+}
+
+// The components for a bake: [omega, k (open sea), k / the band's k, heading, energy share, phase].
+function componentsFor(periods, depth, dir) {
+  const out = [];
+  for (let b = 0; b < SHORE_BANDS; b += 1) {
+    const wb = (2 * Math.PI) / periods[b];
+    const kb = wavenumber(wb, depth, GRAVITY);
+    for (let j = 0; j < 4; j += 1) {
+      const s = SCATTER[j];
+      const w = wb * (1 + 0.15 * s[0]);
+      const k = wavenumber(w, depth, GRAVITY);
+      const flip = b === 1 ? -1 : 1;
+      out.push({ band: b, omega: w, k, ratio: k / kb, heading: dir + flip * s[1], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * b) % 1) });
+    }
+  }
+  return out;
+}
+
+export function createShoreWaves() {
+  let worker = null;
+  let workerBroken = false;
+  let wantKey = "";       // what the sea is now
+  let askedKey = "";      // what the worker was last asked for
+  let dueAt = 0;          // when the debounce lets the next ask go
+  let pending = null;     // its parameters
+  let busy = false;
+  let bake = null;        // the bake in the atlas: { key, periods, depth, dir, comps, ... }
+  let mix = 0;            // eased 0 -> 1 after the first bake lands
+  let mixAt = 0;
+  const sw0 = new Float32Array(SHORE_COMPS * 4);
+  const sw1 = new Float32Array(SHORE_COMPS * 4);
+  const stats = { bakes: 0, ms: 0, workerMs: 0, key: "", worker: true };
+  if (typeof globalThis !== "undefined") globalThis.__shoreBake = stats;
+
+  function land(r, upload) {
+    busy = false;
+    if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
+    upload(r.tiles, r.n);
+    bake = { key: r.key, periods: r.periods, depth: r.depth, dir: r.dir, comps: componentsFor(r.periods, r.depth, r.dir), bands: r.bands };
+    stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
+    stats.roundTripMs = performance.now() - stats.askedAt;
+    if (mixAt === 0) mixAt = performance.now();
+  }
+
+  function ask(params, upload) {
+    busy = true; askedKey = params.key; stats.askedAt = performance.now();
+    if (!worker && !workerBroken) {
+      try {
+        worker = new Worker(new URL("./shoreBakeWorker.js", import.meta.url), { type: "module" });
+        worker.onerror = (e) => { console.error("shore bake worker:", e.message || e); workerBroken = true; stats.worker = false; worker = null; busy = false; askedKey = ""; };
+      } catch (err) { console.error(err); workerBroken = true; stats.worker = false; }
+    }
+    if (worker) {
+      worker.onmessage = (e) => land(e.data, upload);
+      worker.postMessage(params);
+    } else {
+      // No worker (an old browser, a file: page): the same bake on this thread, off the frame.
+      setTimeout(() => land(bakeShore(params), upload), 0);
+    }
+  }
+
+  // Once a frame. upload(tiles, n) puts a finished bake in the atlas. Returns what the sea
+  // shader needs this frame, or null while there is nothing to draw.
+  function update({ size, depth, type, dir, windSpeed, age, bands, ampScale, simTime, upload }) {
+    if (!SHORE_ON) return null;
+    const tp = peakPeriodFor(windSpeed, age);
+    const periods = shoreBandPeriods(tp);
+    if (FORCE_T) periods[1] = FORCE_T;
+    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}`;
+    const now = performance.now();
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods }; dueAt = bake ? now + 150 : now; }
+    if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
+    else if (pending && pending.key === askedKey) pending = null;
+    if (!bake) return null;
+    mix = Math.min(1, (now - mixAt) / 300);
+    // Each band carries the drawn sea's own energy in its part of the spectrum (variance of the
+    // FFT sea's lattice, m^2): the swell band for b2; the wind sea below 1.25 of the peak frequency
+    // for b1; the rest of the wind sea and the chop band for b0. On a Pierson-Moskowitz spectrum
+    // the wind-sea band (0.95 to 1.7 of the peak) holds 40% of its energy above 1.25.
+    const variance = [0, 0, 0];
+    for (const band of bands || []) {
+      const v = (band.latticeVariance || 0) * ampScale * ampScale;
+      if (band.id === "swell") variance[2] += v;
+      else if (band.id === "wind-sea") { variance[1] += (1 - WIND_SEA_HIGH) * v; variance[0] += WIND_SEA_HIGH * v; }
+      else variance[0] += v;
+    }
+    const TAU = 2 * Math.PI;
+    for (let i = 0; i < SHORE_COMPS; i += 1) {
+      const c = bake.comps[i];
+      const ph = c.phase - ((c.omega * simTime) % TAU);
+      sw0[i * 4] = Math.sqrt(2 * variance[c.band] * c.share);
+      sw0[i * 4 + 1] = c.k;
+      sw0[i * 4 + 2] = ((ph % TAU) + TAU) % TAU;
+      sw0[i * 4 + 3] = c.ratio;
+      sw1[i * 4] = Math.cos(c.heading);
+      sw1[i * 4 + 1] = Math.sin(c.heading);
+      sw1[i * 4 + 2] = c.band;
+      sw1[i * 4 + 3] = c.omega;
+    }
+    // The FFT fades over the depth where its peak wave starts to feel the bed (half its open-sea
+    // wavelength), measured against the open floor: at the floor's own depth the weight is exactly
+    // 1, so the open sea is untouched whatever the depth slider says.
+    const kp = wavenumber(TAU / bake.periods[1], bake.depth, GRAVITY);
+    const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kp) * 0.9999);
+    const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / bake.periods[SHORE_DBG], bake.depth, GRAVITY), Math.cos(bake.dir), Math.sin(bake.dir), SHORE_DBG] : null;
+    stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth;
+    return { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, t: simTime };
+  }
+
+  return { update, get bake() { return bake; }, stats };
+}
