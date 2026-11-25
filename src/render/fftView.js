@@ -166,6 +166,10 @@ export const CREST_DIR = typeof location !== "undefined" && new URLSearchParams(
 // turned off; unknown names are ignored. With no hazedbg every hazeOff() is false and no shader text changes.
 const HAZE_OFF = new Set(typeof location !== "undefined" ? (new URLSearchParams(location.search).get("hazedbg") ?? "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean) : []);
 export const hazeOff = (name) => HAZE_OFF.has("all") || HAZE_OFF.has(name);
+// The painted shore ring around the sand (the dark damp band, the blobby surf foam and its milky
+// aeration skirt) is off for now: it read as a smudge around the island. ?smudge=1 draws it again.
+// The sand, the water and the solver's moving swash sheet are not part of it.
+export const SHORE_SMUDGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("smudge") === "1";
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
 uniform vec2 uMapOrigin;

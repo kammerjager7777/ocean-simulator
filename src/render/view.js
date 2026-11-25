@@ -1,4 +1,4 @@
-import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR } from "./fftView.js";
+import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -1898,7 +1898,7 @@ ${hazeOff("surf") ? "    surf = 0.0; surfA = 0.0; // ?hazedbg=surf (aerS kept)\n
     // milky turquoise), broken by the drifting noise, dying out into the clear shallows.
     float aerS = smoothstep(c0 - 0.7, c0 - 0.3, rel) * (1.0 - smoothstep(c0 - 0.1, c0 + 0.05, rel))
                * mix(0.3, 1.0, smoothstep(0.3, 0.7, foamN)) * (1.0 - inland) * surfOn;
-${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
+${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}${SHORE_SMUDGE ? "" : "    damp = 0.0; surf = 0.0; surfA = 0.0; aerS = 0.0; // the painted shore ring is off (?smudge=1 draws it)\n"}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
       // Dry and wet sand blended on the smooth contour, not the vertex height.
       vec3 sand = sfSandShore(rest, bedN, bedN);
       vec3 nBed = normalize(vec3(-(bPP + bPM - bMP - bMM) * 0.5, 2.0 * eB, -(bPP + bMP - bPM - bMM) * 0.5));
