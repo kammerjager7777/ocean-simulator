@@ -1843,23 +1843,27 @@ export function seaFragmentSources(derivatives, island) {
     float grit = sfNoise(rest * 11.0);
     float grit2 = sfNoise(rest * 3.4 + 4.0);
     float bedN = bedS + (grit - 0.5) * 0.06 + (grit2 - 0.5) * 0.1;
+    // Live free surface (SWE η on the reef after A0). The painted waterline
+    // is relative to this, so run-up walks up and down the beach with the
+    // incoming waves and stays still at 0 m/s when η is still.
+    float rel = bedN - vEta;
     // Dry sand covers from just under the waterline up the face, with no
     // edge. The sea under it is the clear shallows. v32: the ramp used to run
     // to 0.7 m above still water, so up to there the sand was still part sea
     // pixel (its aeration, residual foam and sky sheen): a grey haze on dry
     // sand above the surf. It now completes ~0.3 m up, above the swash band.
-    float cover = max(smoothstep(-0.1, 0.32, bedN), inland);
+    float cover = max(smoothstep(-0.1, 0.32, rel), inland);
     // Damp only darkens sand that is already covering: a band a couple of
     // metres wide just above the waterline, between the dry sand and the
     // clear shallows. It never replaces the sea colour.
-    float damp = smoothstep(0.0, 0.2, bedN) * (1.0 - smoothstep(0.34, 0.6, bedN));
+    float damp = smoothstep(0.0, 0.2, rel) * (1.0 - smoothstep(0.34, 0.6, rel));
     damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
-${hazeOff("wet") ? "    damp = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide analytic band around the waterline that runs up and back
-    // with a slow swash, broken into rounded blobs that drift. No film texel.
+${hazeOff("wet") ? "    damp = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide band around the *live* waterline, broken into rounded
+    // blobs that drift. No film texel. Position follows incoming (refracted)
+    // waves via rel; the fake time-varying still-water phase is gone.
     float swPh = foamT * 0.75 + dot(rest, vec2(0.09, 0.06)) + grit2 * 2.5;
-    float swash = sin(swPh);
-    float c0 = 0.02 + 0.09 * swash;
-    float band = smoothstep(c0 - 0.42, c0 - 0.12, bedN) * (1.0 - smoothstep(c0 - 0.02, c0 + 0.12, bedN));
+    float c0 = 0.02;
+    float band = smoothstep(c0 - 0.42, c0 - 0.12, rel) * (1.0 - smoothstep(c0 - 0.02, c0 + 0.12, rel));
     float foamN = sfNoise(rest * 1.35 + vec2(foamT * 0.16, foamT * 0.05));
     float foamN2 = sfNoise(rest * 3.2 - vec2(foamT * 0.09, foamT * 0.12) + 7.0);
     float blobs = smoothstep(0.4, 0.75, foamN * 0.6 + foamN2 * 0.4);
@@ -1875,12 +1879,12 @@ ${hazeOff("wet") ? "    damp = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide 
     float sT = 1.0 - surfM;
     float sE = 0.2 + 0.15 * (1.0 - surfM) + 1.5 * fwidth(foamDetailG);
     float surf = smoothstep(sT - sE, sT + sE, foamDetailG) * smoothstep(0.0, 0.3, surfM);
-    float lip = smoothstep(c0 - 0.14, c0 - 0.04, bedN) * (1.0 - smoothstep(c0 - 0.02, c0 + 0.1, bedN))
-              * smoothstep(0.0, 0.7, cos(swPh)) * blobs * (1.0 - inland) * surfOn;
+    float lip = smoothstep(c0 - 0.14, c0 - 0.04, rel) * (1.0 - smoothstep(c0 - 0.02, c0 + 0.1, rel))
+              * smoothstep(0.15, 0.55, vWet) * blobs * (1.0 - inland) * surfOn;
     float surfA = surf * mix(0.4, 0.78, lip);
 ${hazeOff("surf") ? "    surf = 0.0; surfA = 0.0; // ?hazedbg=surf (aerS kept)\n" : ""}    // White -> turquoise aeration skirt on the water side of the surf (the open-ocean halo's
     // milky turquoise), broken by the drifting noise, dying out into the clear shallows.
-    float aerS = smoothstep(c0 - 0.7, c0 - 0.3, bedN) * (1.0 - smoothstep(c0 - 0.1, c0 + 0.05, bedN))
+    float aerS = smoothstep(c0 - 0.7, c0 - 0.3, rel) * (1.0 - smoothstep(c0 - 0.1, c0 + 0.05, rel))
                * mix(0.3, 1.0, smoothstep(0.3, 0.7, foamN)) * (1.0 - inland) * surfOn;
 ${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
       // Dry and wet sand blended on the smooth contour, not the vertex height.
