@@ -789,6 +789,11 @@ const PHYS_SEA = String.raw`
     vec3 bb = (vec3(0.0005, 0.0011, 0.0024) + (0.0035 + 0.012 * WATER_TURB) * vec3(0.75, 1.75, 0.9)) * WATER_SB; // backscatter 1/m
     vec3 Kd = 1.15 * aW + bb;                         // diffuse attenuation (mean cosine ~0.87)
     float H = block > 0.5 || depth < 200.0 ? max(depth + vWorld.y, 0.0) : 1e4;
+    // v32 shore: 1 in the first ~2 m of water on the island bank, 0 by 3 m and off the bank (open sea,
+    // walls and deep water never see it). The grey band between the beach and the turquoise was a
+    // grazing see-through ray (tb up to H / 0.08) landing off the beach or off-screen on the cool
+    // SAND_ALBEDO, broken into dashes and milky blotches by full Fresnel sky on ankle-deep facets.
+    float shoreK = 0.0;
 #ifdef ISLAND_ON
     {
       // Shallow water over the bank only. Outside the bank, H is the open
@@ -798,12 +803,15 @@ const PHYS_SEA = String.raw`
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIRbank - 6.0, uIRbank + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
+      shoreK = toe * (1.0 - smoothstep(2.0, 3.0, H)) * step(0.5, uIsland);
     }
 #endif
     vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
     // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
-    float veil = smoothstep(0.2, 1.7, H);
+    // Shore (B): the first metre stays clear so the warm sand reads through; the in-scatter takes
+    // over toward the turquoise by ~2.4 m, where shoreK has already handed back to the open ramp.
+    float veil = mix(smoothstep(0.2, 1.7, H), smoothstep(0.6, 2.4, H), shoreK);
 ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear see-through under ~3 m\n" : ""}    float plunge = smoothstep(6.0, 22.0, H);
     vec3 Rcol = mix(Rinf, Rinf * vec3(0.38, 0.55, 0.95), plunge);
     vec3 Rw;
@@ -817,6 +825,14 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
     vec3 causC = floorMul(vWorld + dr * tb); // the live caustic at the refracted floor hit, once
     float shB = shadowVis(vWorld + dr * tb);  // and its sun shadow, once (each call was inlined three times)
     vec2 suv = cp.xy / cp.w * 0.5 + 0.5;
+    // Shore (A): the beach sand a short step down the refracted ray (at most ~2 H of travel, not H / 0.08),
+    // from the same procedural sand the scene pass and the beach overlay draw (sfSandDetail, linear, so
+    // clamp * SAND_K is what a scene hit decodes to). It replaces the far sand hit and the cool
+    // SAND_ALBEDO miss in the shallows; rock and coral hits keep their own colour.
+    vec3 albShore = SAND_ALBEDO;
+#ifdef ISLAND_ON
+    if (shoreK > 0.001) albShore = clamp(sfSandDetail(vSea.xy + dr.xz * min(tb, 2.0 * H)), 0.0, 1.0) * SAND_K;
+#endif
     if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
       vec4 sc = texture(sceneTex, suv);
       // The scene is cleared black. A ray that misses the floor used to read
@@ -827,8 +843,11 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
       bool hit = sc.a > 0.001 || dot(sc.rgb, vec3(1.0)) > 0.04;
       if (hit) {
         vec3 alb = pow(sc.rgb, vec3(2.2)) * SAND_K;
+        float sandK = sc.a > 0.001 ? 0.0 : shoreK;
+        alb = mix(alb, albShore, sandK);
         float hr = sc.a * 4.0;
         float down = max(H - hr, 0.0), path = tb * (down / max(H, 1e-3));
+        path = mix(path, min(path, 2.0 * down), sandK); // shore: a short optical path, on the order of the column
         vec3 T = exp(-Kd * (down + path));
         T = mix(vec3(1.0), T, veil);
         // Rock and coral (scene alpha > 0) are already shaded with their own
@@ -840,13 +859,13 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         vec3 T = exp(-2.0 * Kd * H);
         T = mix(vec3(1.0), T, veil);
         float shF = shB;
-        Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(causC, H, shF);
+        Rw = Rcol * (1.0 - T) + mix(SAND_ALBEDO, albShore, shoreK) * T * floorLight(causC, H, shF);
       }
     } else {
       vec3 T = exp(-2.0 * Kd * H);
       T = mix(vec3(1.0), T, veil);
       float shF = shB;
-      Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(causC, H, shF);
+      Rw = Rcol * (1.0 - T) + mix(SAND_ALBEDO, albShore, shoreK) * T * floorLight(causC, H, shF);
     }
     // v30.6 aeration: bubbles are bright, non-absorbing scatterers; in a shallow layer (za ~ 2 m) they
     // raise the backscatter, so light comes back up after a short path: red still absorbed, green-blue
@@ -921,7 +940,10 @@ ${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bu
       body += WATER_E * vec3(0.004, 0.046, 0.038) * through;
     }
     // reflections aimed below the horizon see the next wave's face (the water body), not black
-    vec3 lin = (1.0 - Fr) * body + Fr * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
+    // Shore (C): ankle-deep water is the body seen through, not a grey sky mirror on every grazing
+    // facet (that was the dashes and the milky film). A hint of sheen is kept; full Fresnel by ~3 m.
+    float FrS = Fr * mix(1.0, 0.15, shoreK);
+    vec3 lin = (1.0 - FrS) * body + FrS * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
 ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?hazedbg=sheen: no Fresnel sky under ~3 m\n" : ""}    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
     // sky reaches the water as a broad sheen (a rough sea reflects the low sky over a wide band of facets), strongest on
     // facets turned toward the sun and on glancing views; weight uWarm.w is 0 above ~24 deg of sun, so noon is unchanged.
@@ -929,7 +951,7 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
       // the low sky: orange at the horizon, pink a little above it (the colour the reflected rays see)
       vec3 warmC = mix(uWarm.rgb * vec3(0.58, 0.72, 0.83), vec3(0.80, 0.34, 0.42), 0.45 * smoothstep(0.02, 0.4, Rr.y));
       float toSun = max(dot(normalize(vec3(Rr.x, 0.0, Rr.z) + 1e-4), normalize(vec3(L.x, 0.0, L.z) + 1e-4)), 0.0);
-      float wk = uWarm.w * ((0.025 + 1.6 * Fr) * (0.5 + 0.9 * toSun * toSun) + 0.3 * pow(toSun, 8.0) * (0.25 + 3.0 * Fr)) * (0.5 + 0.5 * seen);
+      float wk = uWarm.w * ((0.025 + 1.6 * FrS) * (0.5 + 0.9 * toSun * toSun) + 0.3 * pow(toSun, 8.0) * (0.25 + 3.0 * FrS)) * (0.5 + 0.5 * seen);
       lin += warmC * wk;
     }
     // v30.24: the glitter takes the sun's colour (warm path at sunset). v32 (A4, Atlas): foam is
