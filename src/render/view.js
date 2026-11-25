@@ -1863,9 +1863,11 @@ export function seaFragmentSources(derivatives, island) {
     float grit = sfNoise(rest * 11.0);
     float grit2 = sfNoise(rest * 3.4 + 4.0);
     float bedN = bedS + (grit - 0.5) * 0.06 + (grit2 - 0.5) * 0.1;
-    // Live free surface (SWE η on the reef after A0). The painted waterline
-    // is relative to this, so run-up walks up and down the beach with the
-    // incoming waves and stays still at 0 m/s when η is still.
+    // Bed height above the live waterline. vEta is the free surface measured
+    // from still water with the dry bed taken out (see the vertex shader): the
+    // SWE η in the water, the film thickness on the beach face, 0 on dry sand
+    // and on a still sea. So at 0 m/s rel is bedN, the still-water shore, and
+    // with waves the painted waterline rises and falls with them.
     float rel = bedN - vEta;
     // Dry sand covers from just under the waterline up the face, with no
     // edge. The sea under it is the clear shallows. v32: the ramp used to run

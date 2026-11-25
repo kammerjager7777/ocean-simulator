@@ -288,7 +288,14 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     float y = mix(ySheet, ${REFRACT_A0 ? "yReef" : "ySea"}, smoothstep(-0.06, 0.4, D));
     // (x, height, z). vec3(xz, y) is (x, z, height) and stood the sheet on end.
     vWorld = vec3(xz.x, y, xz.y);
-    vEta = y;
+    // Waterline level for the painted shore (sand cover, damp, surf band): the live free
+    // surface measured from still water, with the dry bed taken out. In the water it is η.
+    // On the beach face the sheet lies on the bed (y = yBed + film), which is not a water
+    // level, so there it is the film thickness alone: 0 on dry sand, a bore's depth under a
+    // bore. Still sea: 0 on both sides of the waterline, so the shore is the still-water
+    // contour. Done per vertex: across a triangle that straddles the waterline both ends
+    // are 0, where an interpolated y minus an interpolated bed would not be.
+    vEta = y - max(yBed, 0.0);
     vCoast = vec4(yBed, wI, shad, film);
     // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
     if (sweWgt * smoothstep(-0.06, 0.4, D) > 0.05) {
