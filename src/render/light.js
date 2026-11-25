@@ -157,6 +157,21 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   float c3 = mix(1.0, 0.45, clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d));
   return max(vec3(0.9) + net * 0.8 * c3, vec3(0.45));
 }
+// v32 side water: light shafts. The same focusing, for a point pR of the real water column (y below still
+// water): the sun's refracted ray through pR enters the surface up-sun, so a shaft leans with the sun, and
+// the live FFT's Hessian there (6 taps, one mip down: shafts are the long waves' broad beams, not the fine
+// net) decides whether that beam is gathered or spread. Soft 1 / |det|, no fold ridge.
+#define SHAFT_FOCAL 1.5
+float causShaft(vec3 pR, vec3 sunDir) {
+  float d = max(-pR.y, 0.0);
+  vec3 Rf = refract(-normalize(sunDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 xzS = pR.xz + d * Rf.xz / Rf.y;
+  vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, 2.0 * fftL / float(physN));
+  float a = 0.2521 * SHAFT_FOCAL * d;
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+  return min(1.0 / max(abs(det), 0.3), 3.0);
+}
 `;
 }
 

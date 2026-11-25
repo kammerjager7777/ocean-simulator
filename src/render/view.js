@@ -432,6 +432,7 @@ float shadowVis(vec3 w) {
 // further down, where the FFT samplers are declared). fp is the bed's pixel footprint.
 uniform float uCausPix;
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
+float causShaft(vec3 pR, vec3 sunDir);
 vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
   float col = max(0.0, -bedP.y);
@@ -452,11 +453,18 @@ vec3 floorLight(vec3 bedP, float H, float shF) {
   return cm * mix(mix(0.06, 0.55, smoothstep(0.3, 8.0, H)), 1.0, shF);
 }
 vec3 underLight(vec3 rgb, vec3 w) {
-  // The side wall is a vertical cut. A caustic map in x/z is constant down
-  // the face, so it draws bright columns, and those columns flicker as the
-  // live map is redrawn. The cut stays the water colour. Light hits the floor.
+  // Walls get their light in seafloorShade (shafts through the volume, not an x/z map painted down
+  // the cut, which drew bright flickering columns). This is the floor drawn on screen: the floor seen
+  // through the wall from the side. From above the opaque surface draws the floor itself (PHYS_SEA).
   if (vKind < 1.5) return rgb;
   float sh = shadowVis(w);
+  // The same live caustic as the floor seen through the top, at the real bed this visual floor stands
+  // for (the cut draws it at 38% of the column), so it fades with depth and clarity as it does there.
+  float bedR = -depth + bedRelief(w.xz, depth);
+#ifdef ISLAND_ON
+  if (uHasIsland > 0.5) bedR = max(bedR, islandBed(w.xz));
+#endif
+  rgb *= mix(vec3(1.0), floorMul(vec3(w.x, min(bedR, -0.02), w.z)), sh);
   // The first metre stays sand. Darkening ramps with depth, and the sun shadow
   // is a soft shape on top of that, not a black ring at the waterline.
   float below = smoothstep(0.4, -1.4, w.y);
@@ -511,6 +519,32 @@ vec4 seafloorShade() {
   vec3 topC = body3 * WALL_SIDE;
   vec3 deepC = body3 * vec3(0.38, 0.55, 0.95) * 0.45;
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
+  // Light shafts in the volume behind the cut. March the refracted view ray into the water (10 steps,
+  // dithered, early out), and at each point ask how strongly the live waves focus the sun there
+  // (causShaft). Shafts lean with the sun and move with the waves; the face itself is never painted with
+  // an x/z map, so there are no vertical bars. Each step's light is what reaches that depth,
+  // exp(-Kd zReal), times what survives the way back out, exp(-Kd s); more backscatter (turbid water)
+  // shows them more, and they fade with depth, clarity and the day.
+  if (cosV > 0.0 && uCausDay > 0.01 && !(uBisect > 0.5 && uBisect < 1.5)) {
+    vec3 dS = refract(-v, nW, 1.0 / 1.333);
+    float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
+    float sMax = dS.y < -1e-3 ? min((yFloorV - vWorld.y) / dS.y, 36.0) : 36.0;
+    const int SHAFT_N = 10;
+    float ds = max(sMax, 0.0) / float(SHAFT_N);
+    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < SHAFT_N; i++) {
+      float s = (float(i) + jit) * ds;
+      vec3 p = vWorld + dS * s;
+      float zP = max(-p.y, 0.0) / 0.38;           // real depth of this point of the shortened column
+      vec3 att = exp(-Kd3 * (zP + s));
+      if (att.b < 0.02) break;
+      acc += att * (causShaft(vec3(p.x, -zP, p.z), lightDir) - 0.8) * ds;
+    }
+    float turbid = clamp(bb3.g / 0.0072, 0.6, 2.5);
+    linW += topC * acc * Kd3 * 0.9 * turbid * clamp(uCausDay, 0.0, 1.0);   // acc x Kd: the mean of the shaft gain along the lit path
+    linW = max(linW, deepC * 0.6);
+  }
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
   // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
   linW = mix(linW, SF_SKY * vec3(0.45, 0.75, 1.0), min(F, 0.04));
