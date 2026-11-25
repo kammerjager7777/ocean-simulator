@@ -59,8 +59,8 @@ uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
 // cross-section scaled by det(I + a H), a = d (1 - 1/n) (Evan Wallace's area ratio, near-vertical sun),
 // so the bed sees 1 / |det|: bright where a crest focuses, dark under a diverging trough, and the
 // sharp lines are the folds (det -> 0). H is the live surface at the point the refracted sun ray leaves
-// from: the FFT (long waves, 6 taps on fftR1 / fftR2) plus the chop and fine patches (the short waves the
-// surface draws, 4 taps each), central differences one texel wide at a mip that follows the pixel
+// from: the FFT (long waves, 6 taps on fftR1 / fftR2, central differences) plus the chop patch (the short
+// waves the surface draws, 3 taps, forward differences), one texel wide at a mip that follows the pixel
 // footprint, so far caustics blur out instead of shimmering. The entry point is found by refracting the
 // sun through the FFT normal there, not a flat sea.
 // Real sand caustics in 0.3-5 m are made by centimetre ripples the model does not carry; the 0.25-2.4 m
@@ -70,26 +70,29 @@ uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
 // focal length (n 1.331 / 1.343, split x CAUS_DISP_GAIN, held at least CAUS_FRINGE in the shallows), so
 // their folds sit either side of the green one.
 // The host declares fftR1, fftR2, fftL, physN, uCausPix (radians per pixel), uCausRough, and for
-// ?causchop=1 also chopTex, chopSize, chopScale, chopN, chopOn and valueNoise().
-// Chrome / ANGLE Metal: the sea shader with the chop and fine patch Hessians (and three inlined copies of
-// the caustic) could not finish its Metal pipeline compile. The live caustic is now the FFT Hessian alone
-// (lifted by CAUS_FFT_GAIN so it still folds in the shallows); ?causchop=1 adds the chop patch back for
-// a test. The fine patch is gone.
-const CAUS_CHOP = typeof location !== "undefined" && /[?&]causchop=1\b/.test(location.search);
+// (unless ?causchop=0) also chopTex, chopSize, chopScale, chopN, chopOn and valueNoise().
+// Chrome / ANGLE Metal: the sea shader with the chop and fine patch Hessians (4 taps each, and three
+// inlined copies of the caustic) could not finish its Metal pipeline compile. The FFT alone folds only
+// into blobs in the shallows, so the short waves are back as one cheap band: the chop patch's Hessian
+// by forward differences, 3 taps on the already-bound chopTex (centre, +x, +z) with one phase turn,
+// faded out below ~6 m where those folds blur anyway. One copy of causLive per program, as before.
+// ?causchop=0 drops the chop band for an A/B. The fine patch stays out.
+const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(location.search));
 export function causLiveGlsl() {
   return `
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
-#define CAUS_DISP_GAIN 5.0
-#define CAUS_FRINGE 0.075
-#define CAUS_FRINGE_MAX 0.09
-#define CAUS_CHROMA 0.8
-#define CAUS_CHROMA_SH 1.4
+#define CAUS_DISP_GAIN 2.5
+#define CAUS_FRINGE 0.03
+#define CAUS_FRINGE_MAX 0.04
+#define CAUS_CHROMA 0.55
+#define CAUS_CHROMA_SH 0.7
 #define CAUS_FOCAL0 2.5
 #define CAUS_FOCAL_K 4.4
 #define CAUS_FOCAL_MAX 12.0
-#define CAUS_FFT_GAIN ${CAUS_CHOP ? "3.0" : "6.0"}
+#define CAUS_FFT_GAIN ${CAUS_CHOP ? "4.0" : "6.0"}
+#define CAUS_CHOP_GAIN 1.0
 #define SHAFT_FFT_GAIN 4.0
-#define CAUS_LINE 3.0
+#define CAUS_LINE 4.5
 #if CAUS_CHOP
 // One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
 vec2 causPatch(sampler2D tex, float size, float scale, vec2 q, float lod, float psi) {
@@ -97,16 +100,18 @@ vec2 causPatch(sampler2D tex, float size, float scale, vec2 q, float lod, float 
   float cs = cos(psi), sn = sin(psi);
   return vec2(c.x * cs + c.y * sn, c.z * cs + c.w * sn);
 }
-// Hessian (hxx, hzz, hxz) of one patch at p, by central differences one texel (at that mip) wide.
-vec3 causPatchHess(sampler2D tex, float size, float scale, float n, vec2 p, float fp, float s, float o) {
-  float texel = size / max(n, 1.0);
+// Hessian (hxx, hzz, hxz) of the chop patch at p: forward differences one texel (at the footprint's
+// mip) wide, 3 taps, every wave's phase turned by one slowly wandering psi (the surface's anti-tile
+// turn, so the net does not repeat with the patch).
+vec3 causChopHess(vec2 p, float fp) {
+  float texel = chopSize / max(chopN, 1.0);
   float lod = clamp(log2(max(fp / texel, 1.0)), 0.0, 7.0);
   float e = texel * exp2(lod);
-  float psi = 6.2832 * (valueNoise(p / (41.0 * s) + (11.0 + o)) + 0.6 * valueNoise(p / (17.0 * s) + (23.0 + o)));
-  vec2 px = causPatch(tex, size, scale, p + vec2(e, 0.0), lod, psi), mx = causPatch(tex, size, scale, p - vec2(e, 0.0), lod, psi);
-  vec2 pz = causPatch(tex, size, scale, p + vec2(0.0, e), lod, psi), mz = causPatch(tex, size, scale, p - vec2(0.0, e), lod, psi);
-  float hxz = 0.25 * ((px.y - mx.y) + (pz.x - mz.x));
-  return vec3(px.x - mx.x, pz.y - mz.y, 2.0 * hxz) / (2.0 * e);
+  float psi = 6.2832 * (valueNoise(p / 41.0 + 11.0) + 0.6 * valueNoise(p / 17.0 + 23.0));
+  vec2 s0 = causPatch(chopTex, chopSize, chopScale, p, lod, psi);
+  vec2 sx = causPatch(chopTex, chopSize, chopScale, p + vec2(e, 0.0), lod, psi);
+  vec2 sz = causPatch(chopTex, chopSize, chopScale, p + vec2(0.0, e), lod, psi);
+  return vec3(sx.x - s0.x, sz.y - s0.y, 0.5 * ((sx.y - s0.y) + (sz.x - s0.x))) / e;
 }
 #endif
 // Live FFT slope (dh/dx, dh/dz) at xz: fftR1.z and fftR2.x, the plain shading copy.
@@ -140,7 +145,7 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fp, out vec2 xzS) {
   xzS = bedP.xz + d * Rn.xz / Rn.y;
   vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, fp);
 #if CAUS_CHOP
-  H += chopOn * causPatchHess(chopTex, chopSize, chopScale, chopN, xzS, fp, 1.0, 0.0);
+  H += chopOn * CAUS_CHOP_GAIN * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fp);
 #endif
   return H;
 }
@@ -149,7 +154,9 @@ float causFold(vec3 H, float a) {
   float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
   float g = min(1.0 / max(abs(det), 0.1), 5.0);
   float ridge = pow(max(1.0 - abs(det) * CAUS_LINE, 0.0), 6.0);
-  return 0.45 * (g - 1.0) + 1.2 * ridge;
+  // A net of thin bright filaments around darker cells, not lit blobs with an outline: the broad
+  // 1 / |det| fill is kept low and the narrow fold ridge carries the light.
+  return 0.22 * (g - 1.0) + 1.5 * ridge;
 }
 // Light on the bed relative to a flat sea, per colour. fp: the pixel footprint on the bed (m).
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
