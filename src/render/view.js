@@ -1746,9 +1746,12 @@ export function seaFragmentSources(derivatives, island) {
     float grit = sfNoise(rest * 11.0);
     float grit2 = sfNoise(rest * 3.4 + 4.0);
     float bedN = bedS + (grit - 0.5) * 0.06 + (grit2 - 0.5) * 0.1;
-    // Dry sand covers from just under the waterline to well up the face, a
-    // wide smoothstep with no edge. The sea under it is the clear shallows.
-    float cover = max(smoothstep(-0.12, 0.7, bedN), inland);
+    // Dry sand covers from just under the waterline up the face, with no
+    // edge. The sea under it is the clear shallows. v32: the ramp used to run
+    // to 0.7 m above still water, so up to there the sand was still part sea
+    // pixel (its aeration, residual foam and sky sheen): a grey haze on dry
+    // sand above the surf. It now completes ~0.3 m up, above the swash band.
+    float cover = max(smoothstep(-0.1, 0.32, bedN), inland);
     // Damp only darkens sand that is already covering: a band a couple of
     // metres wide just above the waterline, between the dry sand and the
     // clear shallows. It never replaces the sea colour.
@@ -1787,9 +1790,11 @@ export function seaFragmentSources(derivatives, island) {
       float ndl = clamp(dot(nBed, normalize(lightDir)), 0.0, 1.0);
       sand *= 0.94 + 0.1 * ndl;
       color = mix(color, sand, clamp(cover, 0.0, 1.0));
-      color = mix(color, color * vec3(0.8, 0.82, 0.82), damp * smoothstep(0.1, 0.6, cover) * 0.85);
+      // Damp sand is darker and a little warmer (water in the pores), not a cool grey film.
+      color = mix(color, color * vec3(0.76, 0.72, 0.66), damp * smoothstep(0.1, 0.6, cover) * 0.7);
+      // The milky aeration skirt belongs to the water: only on the part of the pixel that is still sea.
       vec3 milkyS = mix(color, vec3(0.60, 0.86, 0.85), 0.55);
-      color = mix(color, milkyS, 0.4 * aerS * (1.0 - surfA));
+      color = mix(color, milkyS, 0.4 * aerS * (1.0 - surfA) * (1.0 - clamp(cover, 0.0, 1.0)));
       vec3 surfC = mix(mix(color, vec3(0.60, 0.86, 0.85), 0.5), foamWhiteG * (0.9 + 0.1 * ndl), smoothstep(0.15, 0.7, surf) * mix(0.75, 1.0, lip));
       color = mix(color, surfC, clamp(surfA, 0.0, 0.78));
     }
