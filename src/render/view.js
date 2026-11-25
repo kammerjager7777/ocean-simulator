@@ -7,7 +7,7 @@ import { BED_GLSL, bedRelief, setBedRippleDir } from "./seabed.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
-import { createLightMaps, lightSampleGlsl, shadowGlsl } from "./light.js";
+import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // Beach bisect toggles: ?beach=nodamp drops the damp darkening, ?beach=nosurf the shore foam.
 const BEACH_MODE = (() => {
@@ -428,14 +428,15 @@ float shadowVis(vec3 w) {
   if (uBisect > 2.5) return 1.0;
   return shadowFactor(w);
 }
-vec3 floorMul(vec3 bedP, vec2 slope, float focus) {
+// v32 side water: the caustic is the live surface's own focusing (causLive in light.js, defined
+// further down, where the FFT samplers are declared). fp is the bed's pixel footprint.
+uniform float uCausPix;
+vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
+vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
-  vec3 Rf = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
-  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
-  vec2 xz = bedP.xz - bedP.y * Rf.xz / Rf.y;
   float col = max(0.0, -bedP.y);
-  // v32: per colour, split along the refracted sun ray (causDisp), wider with depth
-  vec3 ratio = (uBisect > 1.5 && uBisect < 2.5) ? vec3(1.0) : causNetRGB(xz, col, slope, causDisp(lightDir, col), focus);
+  float fp = max(uCausPix * length(eye - bedP), 0.002);
+  vec3 ratio = (uBisect > 1.5 && uBisect < 2.5) ? vec3(1.0) : causLive(bedP, lightDir, fp);
   // Off the dry beach and the swash. Strongest from about 0.3 m to 3 m, then it fades.
   float ashore = smoothstep(0.08, 0.45, col);
   float fine = exp(-max(col - 0.5, 0.0) * 0.28);
@@ -446,8 +447,8 @@ vec3 floorMul(vec3 bedP, vec2 slope, float focus) {
 // Sun on the floor under the sea. The caustic sparkle needs the sun, so it
 // fades out inside a shadow instead of rippling over it; then the shadow
 // leaves the shallow sand only its sky light.
-vec3 floorLight(vec3 bedP, vec2 slope, float H, float shF, float focus) {
-  vec3 cm = mix(vec3(1.0), floorMul(bedP, slope, focus), shF);
+vec3 floorLight(vec3 bedP, float H, float shF) {
+  vec3 cm = mix(vec3(1.0), floorMul(bedP), shF);
   return cm * mix(mix(0.06, 0.55, smoothstep(0.3, 8.0, H)), 1.0, shF);
 }
 vec3 underLight(vec3 rgb, vec3 w) {
@@ -661,8 +662,6 @@ const PHYS_SEA = String.raw`
     // Beer-Lambert per channel; the water column in between adds its in-scatter Rinf (1 - T).
     vec3 dr = refract(-V, n, 1.0 / 1.33);
     float tb = H / max(-dr.y, 0.08);
-    // v32 (C2): how strongly the live waves above the floor hit focus the sun there
-    float focusC = causFocus(vWorld + dr * tb);
     vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
     vec2 suv = cp.xy / cp.w * 0.5 + 0.5;
     if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
@@ -683,18 +682,18 @@ const PHYS_SEA = String.raw`
         // shadow in the cluster pass. The bed point under them would put the
         // rock in its own shadow a second time.
         float shF = sc.a > 0.001 ? 1.0 : shadowVis(vWorld + dr * tb);
-        Rw = Rcol * (1.0 - T) + alb * T * floorLight(vWorld + dr * tb, n.xz, H, shF, focusC);
+        Rw = Rcol * (1.0 - T) + alb * T * floorLight(vWorld + dr * tb, H, shF);
       } else {
         vec3 T = exp(-2.0 * Kd * H);
         T = mix(vec3(1.0), T, veil);
         float shF = shadowVis(vWorld + dr * tb);
-        Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(vWorld + dr * tb, n.xz, H, shF, focusC);
+        Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(vWorld + dr * tb, H, shF);
       }
     } else {
       vec3 T = exp(-2.0 * Kd * H);
       T = mix(vec3(1.0), T, veil);
       float shF = shadowVis(vWorld + dr * tb);
-      Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(vWorld + dr * tb, n.xz, H, shF, focusC);
+      Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(vWorld + dr * tb, H, shF);
     }
     // v30.6 aeration: bubbles are bright, non-absorbing scatterers; in a shallow layer (za ~ 2 m) they
     // raise the backscatter, so light comes back up after a short path: red still absorbed, green-blue
@@ -1731,29 +1730,7 @@ export function seaFragmentSources(derivatives, island) {
   gl_FragColor = vec4(color, 1.0);`)
     .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
-// v32 (C2): caustic focusing from the live surface. Sunlight refracted through a surface with height
-// Hessian Hh has its cross-section scaled by det(I + d (1 - 1/n) Hh) after a depth d (Evan Wallace's
-// area ratio for a near-vertical sun, before the rays cross), so its brightness goes as the inverse.
-// Hessian by central differences of the FFT shading slope (fftR1.z = dh/dx, fftR2.x = dh/dz, the
-// plain copy) one mip down (~2 m), the cross term left out: 4 taps on samplers the sea already
-// binds. Clamped 0.3..3. Read at the surface point the refracted sun ray through the bed point
-// leaves from (the same projection as floorMul).
-float causFocus(vec3 bedP) {
-  float d = max(0.0, -bedP.y);
-  if (d < 0.05) return 1.0;
-  vec3 Rf = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
-  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
-  vec2 xz = bedP.xz - bedP.y * Rf.xz / Rf.y;
-  const float lodC = 1.0;
-  float eM = 2.0 * fftL / float(physN);
-  vec2 uv = (xz + 0.5 * fftL) / fftL + 0.5 / float(physN);
-  vec2 du = vec2(eM / fftL, 0.0);
-  float hxx = (textureLod(fftR1, uv + du, lodC).z - textureLod(fftR1, uv - du, lodC).z) / (2.0 * eM);
-  float hzz = (textureLod(fftR2, uv + du.yx, lodC).x - textureLod(fftR2, uv - du.yx, lodC).x) / (2.0 * eM);
-  float k = d * (1.0 - 1.0 / 1.333);
-  float det = (1.0 + k * hxx) * (1.0 + k * hzz);
-  return clamp(1.0 / max(abs(det), 1e-3), 0.3, 3.0);
-}
+${causLiveGlsl()}
 ${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `in vec4 vCoast;
 in vec2 vBedG;
 in float vFloorGrid;
@@ -1803,6 +1780,109 @@ void main() {
   }`), "fragment");
   return { fragBody, cpu, gpu, fft };
 }
+
+// v29 coral / rock clusters: instanced heads seated on the drawn floor (see buildClusters).
+export const CLUSTER_VS = `#version 300 es
+layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
+uniform mat4 viewProj; uniform float depth;
+out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
+void main() {
+  float r = inst0.z, h = min(1.8 * inst0.w, 0.8 * depth), a = r * inst1.z;
+  float c = cos(inst1.w), s = sin(inst1.w);
+  vec2 l = vec2(pos.x * a, pos.z * r); l = vec2(c * l.x - s * l.y, s * l.x + c * l.y);
+  vec3 nl = vec3(pos.x / a, pos.y / h, pos.z / r); nl.xz = vec2(c * nl.x - s * nl.z, s * nl.x + c * nl.z);
+  // inst2.x is the seat. Spawn sets it so this mesh's lowest vertex
+  // (pos.y * h + 0.02) meets the rendered sand and sinks a few centimetres.
+  float fy = inst2.x;
+  // (x, height, z). A vertex above still water is pulled back under it: a tip
+  // at y > 0 is drawn at full colour on top of the sea (the floating reef).
+  float y = min(fy + pos.y * h + 0.02, -0.04);
+  // Same visual compression as the drawn floor, so a deep head is not left
+  // hanging under the shortened cut. Shallow heads stay on the real bank.
+  if (y < -4.0) y = mix(0.0, y, 0.38);
+  vW = vec3(inst0.x + l.x, y, inst0.y + l.y);
+  vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
+  gl_Position = viewProj * vec4(vW, 1.0);
+}`;
+export const CLUSTER_FS = `#version 300 es
+precision highp float;
+in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;
+out vec4 fragColor;
+uniform sampler2D seabedLut;
+${lightSampleGlsl()}
+uniform mat4 uShVP;
+uniform vec3 uSun;
+uniform float uCausDay;
+uniform float uCausDeep;
+uniform float uSeaL;
+uniform vec2 uCaustO;
+uniform float uCaustTile;
+${shadowGlsl()}
+uniform float raw; uniform float depth; uniform float uClarK;
+// The live surface the caustics come from: the sea's own FFT and patch textures, already bound for the
+// sea draw (units 10, 11, 0, 1), and their sizes.
+uniform highp sampler2D fftR1;
+uniform highp sampler2D fftR2;
+uniform highp float fftL;
+uniform highp int physN;
+uniform sampler2D chopTex; uniform float chopSize, chopScale, chopN, chopOn;
+uniform sampler2D fineTex; uniform float fineSize, fineScale, fineN, fineOn;
+uniform float uCausPix; uniform vec3 uEye;
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float valueNoise(vec2 p) {
+  p = mat2(0.8, 0.6, -0.6, 0.8) * p;
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+${causLiveGlsl()}
+const vec3 SF_KD = ${v3(SEAFLOOR.kd)};
+const float SF_GAIN = ${Number(SEAFLOOR.gain).toFixed(6)};
+const vec3 SF_RINF = ${v3(SEAFLOOR.rInf)};
+vec3 sfEncode(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+void main() {
+  if (vW.y > -0.02) discard; // above still water: not a surface decal
+  vec3 rho = vCol;
+  // Face normal of this triangle, so a rock reads as a solid instead of a flat card.
+  vec3 nFace = normalize(cross(dFdx(vW), dFdy(vW)));
+  vec3 Ls = uSun.y > 0.02 ? normalize(uSun) : vec3(0.2, 0.9, 0.15);
+  float nd = clamp(dot(nFace, Ls), 0.0, 1.0);
+  // Rocks read as stone: dark, a little algae low down, and the base sits in a contact shadow.
+  float rock = step(0.5, vKind) * (1.0 - step(1.5, vKind));
+  rho = mix(rho, rho * vec3(0.42, 0.52, 0.38), rock * smoothstep(0.65, 0.12, vY));
+  float lit = mix(0.16, 1.35, nd);
+  lit *= mix(0.45, 1.0, mix(smoothstep(0.0, 0.18, vY), 1.0, 1.0 - rock));
+  // Grass keeps its colour. Coral fades only at the contact; rock only at the very foot.
+  float edge = vKind > 1.5 && vKind < 2.5 ? 0.95 : mix(smoothstep(0.0, 0.2, vY), smoothstep(0.0, 0.07, vY), rock);
+  rho = mix(${v3(SEAFLOOR.sand)} * 0.7, rho * lit, edge);
+  float z = max(-vW.y, 0.0) * uClarK; // v30.24: the clarity's equivalent depth
+  vec2 uA = vec2((clamp(z / ${SEABED_LUT.dz}, 0.0, ${SEABED_LUT.n - 1}.0) + 0.5) / ${SEABED_LUT.n}.0, 0.5 / 3.0);
+  {
+    // Normal offset toward the sun side, so a rock face is not shadowed by
+    // its own shadow texel. Neighbouring rocks and the boat still block it.
+    vec3 nSun = dot(nFace, Ls) < 0.0 ? -nFace : nFace;
+    float sh = shadowFactorFast(vW + nSun * 0.3);
+    float col = max(0.05, -vW.y);
+    // v32 side water: the same live-surface caustic as the sand (refracted through the real FFT normal,
+    // focused by the live Hessian), on the coral's own depth.
+    vec3 ratio = causLive(vW, uSun, max(uCausPix * length(uEye - vW), 0.002));
+    float clar = max(uClarK, 0.35);
+    float near = exp(-col * clar / 2.6);
+    float deep = uCausDeep * 0.08 * exp(-col * clar / 16.0);
+    float strength = clamp(near + deep, 0.0, 1.0) * uCausDay;
+    rho *= mix(0.5, 1.0, sh);
+    rho *= mix(vec3(1.0), ratio, strength);
+  }
+  if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), clamp((vW.y + depth) / 4.0, 0.0, 1.0)); return; } // v30.5 scene pass
+  float gain = SF_GAIN * mix(1.65, 1.35, rock);
+  fragColor = vec4(sfEncode(${UPWELL.toFixed(4)} * (texture(seabedLut, uA).rgb + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
+}`;
 
 export function createView(canvas) {
   // WebGL2 when available (GPU physics needs it); WebGL1 still draws the CPU physics.
@@ -1965,7 +2045,7 @@ export function createView(canvas) {
   const gpuLocs = gpuProgram ? locate(gpuProgram) : null;
   const fftLocs = fftProgram ? locate(fftProgram) : null;
   if (fftLocs) {
-    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
+    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
       fftLocs[name] = gl.getUniformLocation(fftProgram, name);
     }
     fftLocs.subMss = gl.getUniformLocation(fftProgram, "subMssU");
@@ -2039,85 +2119,7 @@ export function createView(canvas) {
   const CLUSTER_CELL = 9.9; // AO table cell: holds at most one reef patch centre
   const clusters = { key: "", count: 0, grid: [0, CLUSTER_CELL, 0], tex: gl.createTexture(), program: null, vao: null, inst: null, indexCount: 0 };
   if (webgl2 && blockOn) {
-    const vs = `#version 300 es
-layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
-uniform mat4 viewProj; uniform float depth;
-out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
-void main() {
-  float r = inst0.z, h = min(1.8 * inst0.w, 0.8 * depth), a = r * inst1.z;
-  float c = cos(inst1.w), s = sin(inst1.w);
-  vec2 l = vec2(pos.x * a, pos.z * r); l = vec2(c * l.x - s * l.y, s * l.x + c * l.y);
-  vec3 nl = vec3(pos.x / a, pos.y / h, pos.z / r); nl.xz = vec2(c * nl.x - s * nl.z, s * nl.x + c * nl.z);
-  // inst2.x is the seat. Spawn sets it so this mesh's lowest vertex
-  // (pos.y * h + 0.02) meets the rendered sand and sinks a few centimetres.
-  float fy = inst2.x;
-  // (x, height, z). A vertex above still water is pulled back under it: a tip
-  // at y > 0 is drawn at full colour on top of the sea (the floating reef).
-  float y = min(fy + pos.y * h + 0.02, -0.04);
-  // Same visual compression as the drawn floor, so a deep head is not left
-  // hanging under the shortened cut. Shallow heads stay on the real bank.
-  if (y < -4.0) y = mix(0.0, y, 0.38);
-  vW = vec3(inst0.x + l.x, y, inst0.y + l.y);
-  vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
-  gl_Position = viewProj * vec4(vW, 1.0);
-}`;
-    const fs = `#version 300 es
-precision highp float;
-in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;
-out vec4 fragColor;
-uniform sampler2D seabedLut;
-${lightSampleGlsl()}
-uniform mat4 uShVP;
-uniform vec3 uSun;
-uniform float uCausDay;
-uniform float uCausDeep;
-uniform float uSeaL;
-uniform vec2 uCaustO;
-uniform float uCaustTile;
-${shadowGlsl()}
-uniform float raw; uniform float depth; uniform float uClarK;
-const vec3 SF_KD = ${v3(SEAFLOOR.kd)};
-const float SF_GAIN = ${Number(SEAFLOOR.gain).toFixed(6)};
-const vec3 SF_RINF = ${v3(SEAFLOOR.rInf)};
-vec3 sfEncode(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
-void main() {
-  if (vW.y > -0.02) discard; // above still water: not a surface decal
-  vec3 rho = vCol;
-  // Face normal of this triangle, so a rock reads as a solid instead of a flat card.
-  vec3 nFace = normalize(cross(dFdx(vW), dFdy(vW)));
-  vec3 Ls = uSun.y > 0.02 ? normalize(uSun) : vec3(0.2, 0.9, 0.15);
-  float nd = clamp(dot(nFace, Ls), 0.0, 1.0);
-  // Rocks read as stone: dark, a little algae low down, and the base sits in a contact shadow.
-  float rock = step(0.5, vKind) * (1.0 - step(1.5, vKind));
-  rho = mix(rho, rho * vec3(0.42, 0.52, 0.38), rock * smoothstep(0.65, 0.12, vY));
-  float lit = mix(0.16, 1.35, nd);
-  lit *= mix(0.45, 1.0, mix(smoothstep(0.0, 0.18, vY), 1.0, 1.0 - rock));
-  // Grass keeps its colour. Coral fades only at the contact; rock only at the very foot.
-  float edge = vKind > 1.5 && vKind < 2.5 ? 0.95 : mix(smoothstep(0.0, 0.2, vY), smoothstep(0.0, 0.07, vY), rock);
-  rho = mix(${v3(SEAFLOOR.sand)} * 0.7, rho * lit, edge);
-  float z = max(-vW.y, 0.0) * uClarK; // v30.24: the clarity's equivalent depth
-  vec2 uA = vec2((clamp(z / ${SEABED_LUT.dz}, 0.0, ${SEABED_LUT.n - 1}.0) + 0.5) / ${SEABED_LUT.n}.0, 0.5 / 3.0);
-  {
-    // Normal offset toward the sun side, so a rock face is not shadowed by
-    // its own shadow texel. Neighbouring rocks and the boat still block it.
-    vec3 nSun = dot(nFace, Ls) < 0.0 ? -nFace : nFace;
-    float sh = shadowFactorFast(vW + nSun * 0.3);
-    float col = max(0.05, -vW.y);
-    vec3 Rf = refract(-normalize(uSun), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
-    if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
-    vec2 xz = vW.xz - vW.y * Rf.xz / Rf.y;
-    vec3 ratio = causNetRGB(xz, col, vec2(0.0), causDisp(uSun, col), 1.0); // v32: the same fringe as the sand
-    float clar = max(uClarK, 0.35);
-    float near = exp(-col * clar / 2.6);
-    float deep = uCausDeep * 0.08 * exp(-col * clar / 16.0);
-    float strength = clamp(near + deep, 0.0, 1.0) * uCausDay;
-    rho *= mix(0.5, 1.0, sh);
-    rho *= mix(vec3(1.0), ratio, strength);
-  }
-  if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), clamp((vW.y + depth) / 4.0, 0.0, 1.0)); return; } // v30.5 scene pass
-  float gain = SF_GAIN * mix(1.65, 1.35, rock);
-  fragColor = vec4(sfEncode(${UPWELL.toFixed(4)} * (texture(seabedLut, uA).rgb + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
-}`;
+    const vs = CLUSTER_VS, fs = CLUSTER_FS;
     const prog = gl.createProgram();
     gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, vs)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, fs));
     gl.linkProgram(prog);
@@ -2135,6 +2137,7 @@ void main() {
     clusters.caustTile = gl.getUniformLocation(prog, "uCaustTile");
     clusters.causT = gl.getUniformLocation(prog, "uCausT");
     clusters.causRough = gl.getUniformLocation(prog, "uCausRough");
+    clusters.wave = Object.fromEntries(["fftR1", "fftR2", "fftL", "physN", "chopTex", "chopSize", "chopScale", "chopN", "chopOn", "fineTex", "fineSize", "fineScale", "fineN", "fineOn", "uCausPix", "uEye"].map((n) => [n, gl.getUniformLocation(prog, n)]));
     // unit dome: 10 segments x 3 rings + apex, base ring slightly flared, flattened top
     const SEG = 10, RINGS = 3, P = [], I = [];
     for (let k = 0; k < RINGS; k += 1) {
@@ -3134,6 +3137,7 @@ void main() {
       gl.uniform1f(locs.fftL, fft.L);
       gl.uniform1f(locs.choppiness, fft.choppiness);
       gl.uniform1f(locs.pixAngle, (Math.PI / 4) / canvas.height);
+      if (locs.uCausPix) gl.uniform1f(locs.uCausPix, (Math.PI / 4) / canvas.height);
       gl.uniform1f(locs.lodBias, lodBias);
       gl.uniform1f(locs.minLod, minLod);
       gl.uniform1f(locs.farHalve, farHalve);
@@ -3163,6 +3167,20 @@ void main() {
         gl.vertexAttribPointer(locs.meta, 4, gl.FLOAT, false, 0, 0);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blockMesh.index);
         const reefKey = `${fft.L}/${fft.N}/${state.depth}/${state.island && state.island.on ? 1 : 0}`;
+        // The reef's caustics read the same live surface as the sand: the FFT slopes (units 10, 11) and
+        // the chop and fine patches (units 0, 1), all already bound for the sea draw.
+        const bindClusterWaves = () => {
+          const W = clusters.wave; if (!W) return;
+          if (W.fftR1) gl.uniform1i(W.fftR1, 10); if (W.fftR2) gl.uniform1i(W.fftR2, 11);
+          if (W.chopTex) gl.uniform1i(W.chopTex, 0); if (W.fineTex) gl.uniform1i(W.fineTex, 1);
+          gl.uniform1f(W.fftL, fft.L); gl.uniform1i(W.physN, fft.N);
+          gl.uniform1f(W.chopSize, state.chopPatch ? state.chopPatch.size : 1); gl.uniform1f(W.chopScale, CHOP_SCALE);
+          gl.uniform1f(W.chopN, gpuChop ? state.chopPatch.n : chopTex.n); gl.uniform1f(W.chopOn, state.chopPatch && !chopOff ? 1 : 0);
+          gl.uniform1f(W.fineSize, state.finePatch ? state.finePatch.size : 1); gl.uniform1f(W.fineScale, FINE_SCALE);
+          gl.uniform1f(W.fineN, gpuFine ? state.finePatch.n : fineTex.n);
+          gl.uniform1f(W.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
+          gl.uniform1f(W.uCausPix, (Math.PI / 4) / canvas.height); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
+        };
         if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
         gl.uniform1i(locs.clusterTex, 14);
@@ -3249,7 +3267,7 @@ void main() {
           gl.disable(gl.POLYGON_OFFSET_FILL);
           if (clusters.program && clusters.count > 0) {
             gl.useProgram(clusters.program);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, state.depth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, state.depth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniform1i(clusters.lutLoc, 15); gl.uniform1f(clusters.raw, 1);
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.uniform1f(clusters.raw, 0);
@@ -3276,7 +3294,7 @@ void main() {
           timed("render:clusters", () => {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, state.depth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); gl.uniform1i(clusters.lutLoc, 15);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, state.depth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }

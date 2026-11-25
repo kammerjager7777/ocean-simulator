@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 register("./query-loader.mjs", { parentURL: import.meta.url });
 
-const { seaFragmentSources } = await import("../src/render/view.js");
+const { seaFragmentSources, CLUSTER_FS } = await import("../src/render/view.js");
 const { fragmentSamplerNames } = await import("../src/render/samplerBudget.js");
 const { BOAT_FS } = await import("../src/render/boatView.js");
 const { CAUST_FS, SH_FS } = await import("../src/render/light.js");
@@ -29,6 +29,7 @@ for (const island of [false, true]) {
   check(`gpu${tag}`, src.gpu);
   check(`fft${tag}`, src.fft);
 }
+check("reef", CLUSTER_FS);
 check("boat", BOAT_FS);
 check("caust", CAUST_FS);
 check("shadow", SH_FS);

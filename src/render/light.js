@@ -48,91 +48,114 @@ float lightSh(vec2 uv) {
   ivec2 p = ivec2(f * ${sh}.0);
   return texelFetch(uLight, ivec2(p.x, ${cau} + p.y), 0).r;
 }
-uniform float uCausT;
+uniform float uCausT;      // kept for the bindings; the caustics no longer scroll with time
 uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
-float causLine(vec2 p) {
-  float s = abs(sin(p.x) * sin(p.y));
-  return pow(1.0 - s, 7.0);
+`;
 }
-// Three abs-sine layers. Cells grow with depth. The live surface slope
-// warps the domain, so the lines bend as the waves move. No texture.
-float causNet(vec2 xz, float depthM, vec2 slope) {
-  // Finest in ankle-to-waist-deep water, then the cells grow with depth.
-  float d = max(depthM, 0.0);
-  float cell = 0.22 + smoothstep(0.3, 3.0, d) * 0.38 + max(d - 1.2, 0.0) * 0.40;
-  vec2 p = xz / cell;
-  vec2 warp = slope * 6.0;
-  float t = uCausT;
-  vec2 a = p + warp;
-  a += vec2(sin(a.y * 0.9 + t * 0.55), cos(a.x * 0.8 - t * 0.42)) * 0.5;
-  float l0 = causLine(a + vec2(t * 0.22, -t * 0.16));
-  vec2 b = p * 2.15 + warp * 1.8;
-  b += vec2(sin(b.y * 0.65 - t * 0.48), cos(b.x * 0.6 + t * 0.36)) * 0.34;
-  float l1 = causLine(b + vec2(-t * 0.14, t * 0.19));
-  vec2 c = p * 0.48 + warp * 0.55;
-  c += vec2(sin(c.y * 0.42 + t * 0.27), cos(c.x * 0.4 - t * 0.2)) * 0.6;
-  float l2 = causLine(c + vec2(t * 0.1, t * 0.08));
-  float net = l0 * 0.72 + l1 * 0.36 + l2 * 0.3;
-  // Light on sand. The lines stay brighter than the cells, not white wires.
-  return 0.84 + net * 0.8;
-}
-// v32 (C1, C4): the rainbow fringe. Water disperses sunlight (n ~1.331 red, 1.337 green, 1.343
-// blue), so each colour's refracted ray meets the floor a little apart along the sun's refracted
-// azimuth, by depth x (tan theta_red - tan theta_blue): ~8 mm per metre at a 45 deg sun. That real
-// split is exaggerated (CAUS_DISP_GAIN) so it reads at 0.5-5 m, with a small floor so a high sun
-// still shows a faint edge. It widens with depth and turns with the clock sun, as the shadows do.
+
+// v32 side water: caustics from the live surface. No lattice, no tile, no time scroll.
+// Sunlight refracted through a surface with height Hessian H crosses the bed at depth d with its
+// cross-section scaled by det(I + a H), a = d (1 - 1/n) (Evan Wallace's area ratio, near-vertical sun),
+// so the bed sees 1 / |det|: bright where a crest focuses, dark under a diverging trough, and the
+// sharp lines are the folds (det -> 0). H is the live surface at the point the refracted sun ray leaves
+// from: the FFT (long waves, 6 taps on fftR1 / fftR2) plus the chop and fine patches (the short waves the
+// surface draws, 4 taps each), central differences one texel wide at a mip that follows the pixel
+// footprint, so far caustics blur out instead of shimmering. The entry point is found by refracting the
+// sun through the FFT normal there, not a flat sea.
+// Real sand caustics in 0.3-5 m are made by centimetre ripples the model does not carry; the 0.25-2.4 m
+// patches only fold below ~5 m. The focal length is lifted (CAUS_FOCAL*) so they fold in the shallows,
+// as CAUS_DISP_GAIN lifts the dispersion: every line is still a fold of the live waves, so it moves and
+// changes with them, crest to trough. The rainbow fringe is that dispersion: red and blue see their own
+// focal length (n 1.331 / 1.343, split x CAUS_DISP_GAIN, held at least CAUS_FRINGE in the shallows), so
+// their folds sit either side of the green one.
+// The host declares fftR1, fftR2, fftL, physN, chopTex, chopSize, chopScale, chopN, chopOn, fineTex,
+// fineSize, fineScale, fineN, fineOn, uCausPix (radians per pixel), uCausRough and valueNoise().
+export function causLiveGlsl() {
+  return `
 #define CAUS_DISP_GAIN 5.0
-#define CAUS_DISP_MIN 0.006
-#define CAUS_CHROMA 0.8
-// Even x5 the physical split is ~1-2 cm at 0.5-1 m, a fraction of a fine line's width, and the
-// fringe washed out to grey. In 0.3-3 m of water the fine-line split is held at least at
-// CAUS_FRINGE (in line-phase units; a fine line's half-width is ~0.09), so red leads on one side
-// of a bright line and blue on the other, and the colour difference is lifted (CAUS_CHROMA_SH).
-// Past a few metres both fall back to the physical split and the grey-leaning CAUS_CHROMA.
 #define CAUS_FRINGE 0.075
 #define CAUS_FRINGE_MAX 0.09
+#define CAUS_CHROMA 0.8
 #define CAUS_CHROMA_SH 1.4
-float causTanRefr(float s, float n) { float q = s / n; return q / sqrt(max(1.0 - q * q, 1e-4)); }
-// Half the red-blue split at the floor (m): red samples the surface at +d, blue at -d.
-vec2 causDisp(vec3 sunDir, float depthM) {
+#define CAUS_FOCAL0 2.5
+#define CAUS_FOCAL_K 4.4
+#define CAUS_FOCAL_MAX 12.0
+#define CAUS_FFT_GAIN 3.0
+#define CAUS_LINE 3.0
+// One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
+vec2 causPatch(sampler2D tex, float size, float scale, vec2 q, float lod, float psi) {
+  vec4 c = (textureLod(tex, q / size, lod) * 255.0 - 128.0) * (scale / 127.0);
+  float cs = cos(psi), sn = sin(psi);
+  return vec2(c.x * cs + c.y * sn, c.z * cs + c.w * sn);
+}
+// Hessian (hxx, hzz, hxz) of one patch at p, by central differences one texel (at that mip) wide.
+vec3 causPatchHess(sampler2D tex, float size, float scale, float n, vec2 p, float fp, float s, float o) {
+  float texel = size / max(n, 1.0);
+  float lod = clamp(log2(max(fp / texel, 1.0)), 0.0, 7.0);
+  float e = texel * exp2(lod);
+  float psi = 6.2832 * (valueNoise(p / (41.0 * s) + (11.0 + o)) + 0.6 * valueNoise(p / (17.0 * s) + (23.0 + o)));
+  vec2 px = causPatch(tex, size, scale, p + vec2(e, 0.0), lod, psi), mx = causPatch(tex, size, scale, p - vec2(e, 0.0), lod, psi);
+  vec2 pz = causPatch(tex, size, scale, p + vec2(0.0, e), lod, psi), mz = causPatch(tex, size, scale, p - vec2(0.0, e), lod, psi);
+  float hxz = 0.25 * ((px.y - mx.y) + (pz.x - mz.x));
+  return vec3(px.x - mx.x, pz.y - mz.y, 2.0 * hxz) / (2.0 * e);
+}
+// Live FFT slope (dh/dx, dh/dz) at xz: fftR1.z and fftR2.x, the plain shading copy.
+vec2 causFftSlope(vec2 xz, float lod) {
+  vec2 uv = (xz + 0.5 * fftL) / fftL + 0.5 / float(physN);
+  return vec2(textureLod(fftR1, uv, lod).z, textureLod(fftR2, uv, lod).x);
+}
+vec3 causFftHess(vec2 xz, float fp) {
+  float texel = fftL / float(physN);
+  float lod = clamp(log2(max(fp / texel, 1.0)), 0.5, 5.0);
+  float e = texel * exp2(lod);
+  vec2 uv = (xz + 0.5 * fftL) / fftL + 0.5 / float(physN);
+  vec2 du = vec2(e / fftL, 0.0);
+  float hxx = textureLod(fftR1, uv + du, lod).z - textureLod(fftR1, uv - du, lod).z;
+  float hxz = textureLod(fftR2, uv + du, lod).x - textureLod(fftR2, uv - du, lod).x;
+  float hzz = textureLod(fftR2, uv + du.yx, lod).x - textureLod(fftR2, uv - du.yx, lod).x;
+  return vec3(hxx, hzz, hxz) / (2.0 * e);
+}
+// The live surface Hessian over the bed point bedP (y = -depth), lit by sunDir. Also returns the
+// surface point the refracted sun ray leaves from.
+vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fp, out vec2 xzS) {
+  float d = max(-bedP.y, 0.0);
   vec3 Ls = normalize(sunDir);
-  float s = clamp(length(Ls.xz), 0.0, 1.0);          // sine of the sun's zenith angle (in air)
-  vec2 az = s > 1e-3 ? Ls.xz / s : vec2(0.6, 0.8);  // toward the sun
-  float half_ = max(0.5 * CAUS_DISP_GAIN * (causTanRefr(s, 1.331) - causTanRefr(s, 1.343)), CAUS_DISP_MIN);
-  return az * half_ * max(depthM, 0.0);
+  vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 xz0 = bedP.xz + d * Rf.xz / Rf.y;
+  // Refract through the live FFT normal at that point, and step to where that ray leaves the surface.
+  vec2 s0 = causFftSlope(xz0, 1.0);
+  vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
+  if (Rn.y > -0.02) Rn = Rf;
+  xzS = bedP.xz + d * Rn.xz / Rn.y;
+  vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, fp);
+  H += chopOn * causPatchHess(chopTex, chopSize, chopScale, chopN, xzS, fp, 1.0, 0.0);
+  H += fineOn * causPatchHess(fineTex, fineSize, fineScale, fineN, xzS, fp, fineSize / 56.0, 200.0);
+  return H;
 }
-// causNet per colour. Only the finest layer (l0, where the sharp lines and so the fringe live) is
-// sampled three times; the two coarser layers are shared. Kept close to grey (CAUS_CHROMA):
-// a Subnautica-like edge, not a prism.
-float causL0(vec2 a, float t) {
-  a += vec2(sin(a.y * 0.9 + t * 0.55), cos(a.x * 0.8 - t * 0.42)) * 0.5;
-  return causLine(a + vec2(t * 0.22, -t * 0.16));
+// Focus and fold ridge for one colour at focal factor a.
+float causFold(vec3 H, float a) {
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+  float g = min(1.0 / max(abs(det), 0.1), 5.0);
+  float ridge = pow(max(1.0 - abs(det) * CAUS_LINE, 0.0), 6.0);
+  return 0.45 * (g - 1.0) + 1.2 * ridge;
 }
-// focus (C2): the live surface's focusing gain (1 where it is not known). C3 (Dera, via Tessendorf):
-// a rougher sea smears the focused lines, so the net's contrast falls with the wind, but not in
-// the first few tens of centimetres, where the lines are still sharp.
-vec3 causNetRGB(vec2 xz, float depthM, vec2 slope, vec2 disp, float focus) {
-  float d = max(depthM, 0.0);
-  float cell = 0.22 + smoothstep(0.3, 3.0, d) * 0.38 + max(d - 1.2, 0.0) * 0.40;
-  vec2 p = xz / cell;
-  vec2 dp = disp / cell;
-  float shK = smoothstep(0.15, 0.4, d) * (1.0 - smoothstep(3.0, 5.0, d)); // the ankle-to-waist shallows
-  float dpL = length(dp);
-  vec2 dpDir = dpL > 1e-6 ? dp / dpL : vec2(0.6, 0.8);
-  dp = dpDir * mix(dpL, clamp(max(dpL, CAUS_FRINGE), 0.0, CAUS_FRINGE_MAX), shK);
-  vec2 warp = slope * 6.0;
-  float t = uCausT;
-  vec3 l0 = vec3(causL0(p + warp + dp, t), causL0(p + warp, t), causL0(p + warp - dp, t)); // red +disp, blue -disp
-  vec2 b = p * 2.15 + warp * 1.8;
-  b += vec2(sin(b.y * 0.65 - t * 0.48), cos(b.x * 0.6 + t * 0.36)) * 0.34;
-  float l1 = causLine(b + vec2(-t * 0.14, t * 0.19));
-  vec2 c2 = p * 0.48 + warp * 0.55;
-  c2 += vec2(sin(c2.y * 0.42 + t * 0.27), cos(c2.x * 0.4 - t * 0.2)) * 0.6;
-  float l2 = causLine(c2 + vec2(t * 0.1, t * 0.08));
-  vec3 net = l0 * 0.72 + vec3(l1 * 0.36 + l2 * 0.3);
+// Light on the bed relative to a flat sea, per colour. fp: the pixel footprint on the bed (m).
+vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
+  float d = max(-bedP.y, 0.0);
+  if (d < 0.02) return vec3(1.0);
+  vec2 xzS;
+  vec3 H = causLiveHess(bedP, sunDir, fp, xzS);
+  float a = 0.2521 * min(CAUS_FOCAL0 + CAUS_FOCAL_K * d, CAUS_FOCAL_MAX);   // (1 - 1/1.337) x focal length
+  // Dispersion: half the red-blue spread of (1 - 1/n) is 1.33% of green's; x CAUS_DISP_GAIN, and held
+  // at least CAUS_FRINGE in the ankle-to-waist shallows, where the fringe has to read.
+  float shK = smoothstep(0.15, 0.4, d) * (1.0 - smoothstep(3.0, 5.0, d));
+  float sp = mix(0.0133 * CAUS_DISP_GAIN, clamp(max(0.0133 * CAUS_DISP_GAIN, CAUS_FRINGE), 0.0, CAUS_FRINGE_MAX), shK);
+  vec3 net = vec3(causFold(H, a * (1.0 - sp)), causFold(H, a), causFold(H, a * (1.0 + sp)));
   net = mix(vec3(dot(net, vec3(1.0 / 3.0))), net, mix(CAUS_CHROMA, CAUS_CHROMA_SH, shK));
+  // C3 (Dera, via Tessendorf): a rougher sea smears the focused lines past the first few tens of cm.
   float c3 = mix(1.0, 0.45, clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d));
-  return 0.84 + net * 0.8 * c3 * focus;
+  return max(vec3(0.9) + net * 0.8 * c3, vec3(0.45));
 }
 `;
 }
