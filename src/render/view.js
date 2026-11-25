@@ -465,7 +465,6 @@ vec3 underLight(vec3 rgb, vec3 w) {
   return rgb;
 }
 vec4 seafloorShade() {
-  vec3 fog = SB_FOG;
   if (vKind > 1.5 && sfRaw > 0.5) { // v30.5 scene pass: bare albedo, height 0
     // v30.6 sand texture: wave-formed ripples (~0.8 m crests, wavy, bifurcating via a warped phase)
     // lit on their sun side, plus fine grain; both fade with pixel footprint (no shimmer).
@@ -484,97 +483,40 @@ vec4 seafloorShade() {
     return vec4(sfEncode(clamp(al, 0.0, 1.0)), 0.0);
   }
   if (vKind > 1.5) return vec4(sfCap(sfEncode(SF_UPWELL * sfFloor(depth, sfSandTex(vWorld.xz, vWorld.y)))), 1.0);
-  // wall: one-way column tint from v28's lit face to the fog, the same Kd
+  // Wall. The cut-away side is the same water as the top: the surface's own Beer-Lambert absorption
+  // aW, backscatter bb (with the clarity slider), Rinf = 0.33 bb / (1.15 aW + bb), the 0.54 body scale,
+  // the sun colour, then the same exposure, shoulder and gamma as PHYS_SEA. Seen sideways at depth z the
+  // column is the top's body colour lit by the light left at z, exp(-Kd z): turquoise under the surface,
+  // deep blue lower down, never the pale cyan glass box the old hardcoded mix drew.
   float z = max(vSurfY - vWorld.y, 0.0);
-  vec3 c = fog + (SF_FACE - fog) * sbRow(z, 2.0);   // one-way, the same spectral model
-  if (z < 0.10) c = mix(c, SF_MENISCUS, 0.5);
-  if (vWorld.y < -depth + bedRelief(vWorld.xz, depth) + 3.0) c = fog;
+  // The drawn cut is 38% of the real column, so a point z below the surface on the cut stands for z / 0.38
+  // of real water. The floor behind it is shaded at the real depth; the wall darkens to match.
+  float zR = z / 0.38;
   vec3 v = normalize(eye - vWorld);
   // QM corner fix: the wall's face and corner line come from the undisplaced perimeter position
   // (vSea.xy, linear along each wall, exactly |x| = |z| on the shared corner edge), not from the
   // chop-shifted vWorld, whose diagonal wandered onto a face under a steep crest (the bright line).
   vec2 pW = vSea.xy;
   vec3 nW = abs(pW.x) > abs(pW.y) ? vec3(sign(pW.x), 0.0, 0.0) : vec3(0.0, 0.0, sign(pW.y));
-  float fr = 0.08 * pow(1.0 - clamp(abs(dot(v, nW)), 0.0, 1.0), 5.0);
-  // v29.1 see-through walls: an outer face seen from outside shows the inside of the block the way
-  // the top surface shows the floor. Fresnel (Schlick, water 0.02) reflects the sky; the rest is
-  // the view ray refracted into the water (n 1.333) and traced to the floor, the far wall or the
-  // underside of the surface. Floor = the same seabedLut: its bottom radiance (floor model minus the
-  // vertical upward path, G rho T(depth) / Td(depth)) carried over the in-water path s with the
-  // one-way Td(s) toward the Jerlov IA fog, exactly as the wall column did. Reef patches come in
-  // through sfAlbedo (the AO darkening); the inner faces (seen through the top) keep the v29 shading.
   float cosV = dot(v, nW);
-  // v29.1 fix2 (Michael: walls a bit more see-through at depth): the in-wall view path counts
-  // 0.65x, walls only (TUNED look value; the top surface and the floor seen from above are unchanged).
-  const float WALL_PATH = 0.65;
-  float wallA = 1.0;
-  // v30.14 (Michael: wall colour must match the top): the wall uses the SAME water model as the top
-  // surface (Beer-Lambert absorption aW, backscatter bb with the clarity slider, Rinf = 0.33 bb/(1.15 aW + bb),
-  // the same 0.54 body scale, exposure and shoulder). The column seen sideways at depth z is the top's
-  // deep-water body colour times the light left at z, exp(-Kd z).
+  float F = 0.02 + 0.98 * pow(1.0 - clamp(abs(cosV), 0.0, 1.0), 5.0);
   vec3 aW3 = (vec3(0.35, 0.06, 0.02) + WATER_TURB * vec3(0.03, 0.05, 0.12)) * WATER_SA;
   vec3 bb3 = (vec3(0.0005, 0.0011, 0.0024) + (0.0035 + 0.012 * WATER_TURB) * vec3(0.75, 1.75, 0.9)) * WATER_SB;
   vec3 Kd3 = 1.15 * aW3 + bb3;
-  vec3 body3 = 0.54 * WATER_E * 0.33 * bb3 / (1.15 * aW3 + bb3);
-  float sPathW = 0.0;
-  if (cosV > 0.0 && !(vWorld.y < -depth + bedRelief(vWorld.xz, depth) + SF_SLICE)) {
-    vec3 d = refract(-v, nW, 1.0 / 1.333);
-    float H = max(abs(pW.x), abs(pW.y));
-    vec3 q = vec3(clamp(vWorld.x, -H, H), vWorld.y, clamp(vWorld.z, -H, H));
-    float tF = 1e9;
-#ifdef ISLAND_ON
-    if (uIsland > 0.5 && d.y < -1e-4) {
-      float t = 0.05;
-      for (int i = 0; i < 12; i++) {
-        vec3 p = q + d * t;
-        float bed = islandBed(p.xz);
-        if (p.y <= bed + 0.08) { tF = t; break; }
-        t += clamp((p.y - bed) / max(-d.y, 0.05), 0.35, 14.0);
-        if (t > 500.0) break;
-      }
-      float tFlat = (-depth - q.y) / d.y;
-      tF = min(tF, tFlat);
-    } else
-#endif
-    if (d.y < -1e-4) tF = (-depth - q.y) / d.y;
-    float tT = d.y > 1e-4 ? (vSurfY - q.y) / d.y : 1e9;
-    float tX = abs(d.x) > 1e-4 ? (sign(d.x) * H - q.x) / d.x : 1e9;
-    float tZ = abs(d.z) > 1e-4 ? (sign(d.z) * H - q.z) / d.z : 1e9;
-    tX = tX < 1e-3 ? 1e9 : tX; tZ = tZ < 1e-3 ? 1e9 : tZ;
-    float sW = min(tX, tZ), sPath = min(min(tF, tT), sW); sPathW = sPath;
-    vec3 inside;
-    if (tF <= min(tT, sW)) {
-      vec3 hit = q + d * tF;
-      // v29.1 fix (pink walls): the LUT rows are linear sRGB of a spectral model and go slightly
-      // negative out of gamut (red Td(14 m) = -0.065), so the old T / Td ratio blew up (-64 in red).
-      // No division now: the floor model itself at the equivalent vertical depth, half the down path
-      // plus half the in-water view path (exactly the top view's floor when s = depth), clamped >= 0.
-      inside = max(sfFloor(0.5 * (depth + WALL_PATH * sPath), sfAlbedo(hit.xz)), vec3(0.0));
-      // v29.1 fix4: the real floor and coral are already drawn behind (opaque pass), so the wall is
-      // blended over them: it lets through the in-wall path's luma transmittance (x (1 - Fresnel)).
-      // Over sand the result stays the wall colour above; coral shows as itself, attenuated.
-      vec3 trW = exp(-Kd3 * WALL_PATH * sPath);
-      wallA = 1.0 - (1.0 - (0.02 + 0.98 * pow(1.0 - clamp(cosV, 0.0, 1.0), 5.0))) * clamp(dot(trW, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    } else if (tT <= sW) {
-      inside = max(fog + (SF_FACE - fog) * sbRow(WALL_PATH * sPath, 2.0), vec3(0.0));   // the lit surface seen from below
-    } else inside = max(fog, vec3(0.0));                     // the far wall: open water behind
-    float F = 0.02 + 0.98 * pow(1.0 - clamp(cosV, 0.0, 1.0), 5.0);
-    c = z < 0.10 ? mix(inside, SF_MENISCUS, 0.5) : inside;
-    fr = F;
-  }
-  vec3 outc = sfEncode(mix(SF_UPWELL * c, SF_SKY, fr));
-  // The bottom 0.4 m used to swap in the seabed lookup at the full depth. On a
-  // 40 m seabed that sample is already deep-blue fog for every Secchi depth the
-  // slider can set, so the strip stayed blue while the water above it changed.
-  // It now uses the same absorption as the wall, and shows the sand only as far
-  // as that light still gets through.
-  vec3 trKZ = exp(-Kd3 * z);
-  // The lower wall used to open onto the floor. The path sideways is only the
-  // last fraction of a metre, so the wall went transparent and the seabed
-  // lookup showed through. That lookup is already blue fog for every Secchi
-  // depth once the bed is deep, which is the bright strip. Where the column
-  // above has absorbed the light, keep this face opaque. Clearer shallow water
-  // still sees through. The floor drawn from above is a different pass.
+  vec3 body3 = 0.54 * WATER_E * 0.33 * bb3 / (1.15 * aW3 + bb3) * mix(vec3(1.0), uSunC, 0.2);
+  // Horizontal radiance just under the surface is a few times the upwelling the top shows (WALL_SIDE).
+  // Deep down only the scattered blue of the open column is left: the top's plunge tint, dimmer.
+  const float WALL_SIDE = 2.2;
+  vec3 topC = body3 * WALL_SIDE;
+  vec3 deepC = body3 * vec3(0.38, 0.55, 0.95) * 0.45;
+  vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
+  if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
+  // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
+  linW = mix(linW, SF_SKY * vec3(0.45, 0.75, 1.0), min(F, 0.04));
+  vec3 linE = linW * PHYS_EXPO;
+  linE = linE / (1.0 + 0.35 * linE);
+  vec3 outc = pow(max(linE, 0.0), vec3(1.0 / 2.2));
+  // Floor line under this face: the open relief (and the bank, island on), drawn at 38% of the real column.
   float bedLine = -depth + bedRelief(vWorld.xz, depth);
 #ifdef ISLAND_ON
   if (uHasIsland > 0.5) bedLine = max(bedLine, islandBed(vWorld.xz));
@@ -583,18 +525,20 @@ vec4 seafloorShade() {
   // side is not a 40 m slab. The opaque sand on that cut is only a thin strip,
   // SF_SLICE (0.4 m) at its bottom, as before the cut: the bottom 22% of the
   // face was ~3.3 m of tan on a 40 m sea and read as a sand plinth under the
-  // water. The strip sits at the visual cut, not at the full depth, so 0.4 m
-  // of sand still reads here (the old full-depth lookup was already fog).
-  // No ripple, no caustic.
+  // water. The strip sits at the visual cut, not at the full depth.
   float yVis = mix(0.0, bedLine, 0.38);
-  // Column colour from the surface down, and the floor shows through it.
-  // The alpha follows the depth under the surface, not the long sideways
-  // path, which had turned the whole cut opaque.
   float zCol = clamp(vSurfY - vWorld.y, 0.0, 16.0);
-  vec3 lin3 = mix(vec3(0.28, 0.66, 0.70), vec3(0.012, 0.045, 0.13), smoothstep(0.4, 12.0, zCol));
-  lin3 = mix(lin3, vec3(0.55, 0.72, 0.74), fr * 0.35);
-  outc = pow(max(lin3, 0.0), vec3(1.0 / 2.2));
-  wallA = clamp(1.0 - exp(-zCol * 0.085) * 0.84, 0.16, 0.92);
+  // Opacity. The outer face is blended over the floor and the reef drawn behind it. What gets through is
+  // what the water along the refracted view ray to that floor lets through (luma of exp(-Kd s)), times
+  // (1 - Fresnel). Mid-column the path is tens of metres and the face holds as a solid body of water;
+  // just above the sand strip the floor is close behind and its ripples still show.
+  float wallA = 1.0;
+  if (cosV > 0.0) {
+    vec3 d = refract(-v, nW, 1.0 / 1.333);
+    float sP = d.y < -1e-3 ? (yVis - vWorld.y) / d.y : 1e3;
+    float Tp = clamp(dot(exp(-Kd3 * max(sP, 0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    wallA = clamp(1.0 - (1.0 - F) * Tp, 0.35, 0.97);
+  }
   // Strip top, softened over a few centimetres (and at least a pixel) so it
   // is not a hard line and does not shimmer when the strip gets thin on screen.
   float stripTop = yVis + min(SF_SLICE, max(vSurfY - yVis - 0.05, 0.0));
@@ -621,12 +565,11 @@ vec4 seafloorShade() {
     outc = mix(outc, sandC, sandW);
     wallA = mix(wallA, 1.0, sandW);
   }
-  // See-through above the sand. The floor behind this face is drawn without
-  // caustics, so a transparent wall does not turn them into vertical bars.
   float ce = max(abs(pW.x), abs(pW.y)) - min(abs(pW.x), abs(pW.y));
   float edgeW = max(length(vec2(dFdx(ce), dFdy(ce))), 1e-4);
   float corner = 1.0 - smoothstep(0.15 * edgeW, 0.7 * edgeW, ce);
-  outc = mix(outc, vec3(0.86, 0.89, 0.92), clamp(corner * 0.62, 0.0, 0.62));
+  // A barely-visible edge cue on the corner line, still ocean-coloured (not the old pale wash).
+  outc = mix(outc, min(outc * 1.3 + vec3(0.0, 0.025, 0.035), vec3(1.0)), clamp(corner * 0.5, 0.0, 0.5));
   if (corner > 0.65) wallA = 1.0;
   return vec4(max(outc, vec3(0.0)), wallA);
 }
