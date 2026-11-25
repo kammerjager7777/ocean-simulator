@@ -452,8 +452,13 @@ vec3 floorMul(vec3 bedP) {
 // v32-light-subtle: faint light shafts in the water volume, one term for the sea seen from above
 // (PHYS_SEA) and the cut-away wall (a slice of the same volume). Single scatter along the refracted
 // view ray from p0 (real water: y = -depth below still water), direction dr, over the first len
-// metres (at most 9): two samples of the live FFT's sun-projected focusing (causShaft, 6 taps each at
-// the beam footprint fp, so the beams are the long waves' broad gathers, not the fine net), plus the
+// metres (at most SHAFT_LEN): four evenly spaced samples of the live FFT's sun-projected focusing
+// (causShaft, 6 taps each at a beam footprint of at least 2 m, so the beams are the long waves' broad
+// gathers, not the fine net or a rain of streaks). causShaft is constant along a refracted sun ray, so
+// what the view ray crosses is the beams themselves: a gather at the surface is smeared, in the image,
+// along the difference between the view ray and the refracted sun, which is how a slanted beam looks
+// through the surface, and it turns with the time of day. (A0 sampled along the sun ray instead, where
+// the term does not change, so nothing slanted and nothing showed in deep water.) Plus the
 // bottom of the column from the floor caustic the caller already computed (bedF = its luma minus the
 // flat-sea level; no new taps). Each sample is weighted by the light left after the sun's path down to
 // it and the view path back, exp(-Kd (z + t)), so the upper column counts most, and red drops out of
@@ -466,53 +471,36 @@ vec3 floorMul(vec3 bedP) {
 // exposure, of a fully gathered beam in clear water (~6% over the shallow body). Returns rgb (not yet
 // lit by the sun colour) and S raw, for ?shaftdbg=1.
 #define SHAFT_K 0.024
+#define SHAFT_LEN 12.0
 float shaftSoft(float f) {
   f = clamp(f, -0.6, 3.0);
   float g = 2.5 * f / (1.0 + 2.5 * abs(f));
   return g > 0.0 ? g : 0.5 * g;
 }
-// Refracted sun in the water (Snell at the still surface, n = 1.333). Shafts follow this
-// and therefore the time-of-day sun, the same Rf causShaft already uses for the entry point.
-vec3 shaftSunRf(vec3 sunDir) {
-  vec3 Rf = refract(-normalize(sunDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
-  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
-  return normalize(Rf);
-}
 vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
-  float L = clamp(len, 0.05, 9.0);
-  // Broaden the caustic footprint so the wall cannot show a fine rain of streaks;
-  // the beams are the long-wave gathers, visible as faint shafts from above too.
+  float L = clamp(len, 0.05, SHAFT_LEN);
+  // A beam is at least 2 m wide: the long waves' gathers, not a fine rain of streaks on the wall.
   float fpS = max(fp, 2.0);
-  vec3 Rf = shaftSunRf(lightDir);
   vec3 acc = vec3(0.0);
   vec3 wsum = vec3(0.0);
-  // Three samples along the refracted sun beam through p0: that is the shaft axis.
-  for (int i = 0; i < 3; i++) {
-    float t = float(i - 1) * 3.0;
-    vec3 p = p0 + Rf * t;
-    if (p.y > 0.0) p -= Rf * (p.y / max(Rf.y, 1e-3));
-    vec3 w = exp(-Kd * (max(-p.y, 0.0) + abs(t)));
-    acc += w * shaftSoft(causShaft(p, lightDir, fpS));
-    wsum += w;
-  }
-  // A lighter view-path sample keeps the sea-from-above and the wall slice in the
-  // same volume term, without letting a long wall march become streaks.
-  {
-    float t = L * 0.35;
+  for (int i = 0; i < 4; i++) {
+    float t = L * (0.125 + 0.25 * float(i));
     vec3 p = p0 + dr * t;
-    vec3 w = 0.35 * exp(-Kd * (max(-p.y, 0.0) + t));
+    vec3 w = exp(-Kd * (max(-p.y, 0.0) + t));
     acc += w * shaftSoft(causShaft(p, lightDir, fpS));
     wsum += w;
   }
-  if (len < 9.0) {
-    vec3 pB = p0 + dr * min(len, 4.0);
-    vec3 w = 0.35 * exp(-Kd * (max(-pB.y, 0.0) + min(len, 4.0)));
+  // The column just above the bed, when the bed is inside the integrated range (the shallows); half
+  // weight, so the fine floor net only nudges the column.
+  if (len < SHAFT_LEN) {
+    vec3 pB = p0 + dr * len;
+    vec3 w = 0.5 * exp(-Kd * (max(-pB.y, 0.0) + len));
     acc += w * shaftSoft(bedF);
     wsum += w;
   }
-  vec3 S = acc / max(wsum.g, 1e-4);
-  float clarK = exp(-6.0 * Kd.g);
+  vec3 S = acc / max(wsum.g, 1e-4);   // red's own weight is lower: the deeper samples go cyan
+  float clarK = exp(-6.0 * Kd.g);     // ~0.63 at the default water, ~0.77 at clarity 40, ~0.13 by Zsd 5 m
   float k = SHAFT_K * clarK * (1.0 - exp(-L / 2.5)) * clamp(uCausDay, 0.0, 1.0);
   return vec4(S * k, S.g);
 }
@@ -926,13 +914,15 @@ ${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bu
     float FrS = Fr * mix(1.0, 0.15, shoreK);
     vec3 lin = (1.0 - FrS) * body + FrS * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
     // v32-light-subtle: faint in-water shafts (shaftScatter), seen through the surface like the body.
-    // Full in the shallows and over the bank, about a fifth over the open deep column; off in the
-    // surf's first half metre (the sand and the swash own that), in a sun shadow, and under foam.
+    // Full in the shallows and over the bank. Over the open deep column (A0b) 1.7x, where the old
+    // fifth could not be seen at all: the four samples there average a long path and the mean is
+    // small. Off in the surf's first half metre (the sand and the swash own that), in a sun shadow,
+    // and under foam.
     vec4 shaftW = vec4(0.0);
     // Past ~200 m the beams are sub-pixel and the 12 extra FFT taps are skipped (most of an oblique view).
     {
       float eyeS = length(eye - vWorld);
-      float deepF = mix(0.2, 1.0, 1.0 - smoothstep(6.0, 25.0, H)) * smoothstep(0.3, 0.9, H)
+      float deepF = mix(1.7, 1.0, 1.0 - smoothstep(6.0, 25.0, H)) * smoothstep(0.3, 0.9, H)
                   * (1.0 - smoothstep(80.0, 200.0, eyeS)) * (1.0 - FrS);
       if (deepF * exp(-6.0 * Kd.g) > 0.01 || SHAFT_DBG) {
         float fpS = max(uCausPix * eyeS, 0.002) * 2.0;
