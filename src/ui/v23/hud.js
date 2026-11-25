@@ -20,6 +20,7 @@ hud.innerHTML = `
     ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
     ${row("hr-stats", "Stats", '<span class="tg"></span>')}
     ${row("hr-island", "Island", '<span class="tg"></span>')}
+    <div class="hrow" id="hr-itype" role="radiogroup" aria-label="Island type"><span class="nm l1"><span class="plate">Island type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="reef">Reef</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="beach">Beach</span></div>
     <div class="hrow" id="hr-waves" role="radiogroup" aria-label="Waves"><span class="nm l1">Waves</span><span class="n4" id="waves-read">Spectral</span></div>
     <div class="hrow waves-soon" id="hr-waves-hybrid" aria-disabled="true" title="Hybrid breakers are coming soon"><span class="nm l1">Hybrid</span><span class="n4">coming soon</span></div>
     <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
@@ -115,6 +116,21 @@ act(q("#hr-island"), () => {
   else u.searchParams.set("island", "1");
   location.assign(u.toString());
 });
+// Reef / Beach. The profile is baked at load (shaders, heightmap, swash), so this
+// reloads like the Island row. Reef is the default and leaves the query clean.
+const islandTypeNow = () => (new URLSearchParams(location.search).get("islandtype") === "beach" ? "beach" : "reef");
+for (const el of hud.querySelectorAll("#hr-itype .ity")) {
+  const pick = () => {
+    const t = el.dataset.t === "beach" ? "beach" : "reef";
+    if (t === islandTypeNow()) return;
+    const u = new URL(location.href);
+    if (t === "beach") u.searchParams.set("islandtype", "beach");
+    else u.searchParams.delete("islandtype");
+    location.assign(u.toString());
+  };
+  el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
+}
 act(q("#hr-fit"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.fit(); });
 act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.reset(); });
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));
@@ -124,6 +140,7 @@ const setOn = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria
 function syncHud() {
   setOn(q("#hr-boat"), ui.inputs.boat.checked); setOn(q("#hr-flags"), ui.inputs.flags.checked); setOn(q("#hr-clean"), ui.clean);
   setOn(q("#hr-island"), new URLSearchParams(location.search).get("island") === "1");
+  { const t = islandTypeNow(); for (const el of hud.querySelectorAll("#hr-itype .ity")) { const on = el.dataset.t === t; el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); } }
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
   const n = LAYERS.filter(([k]) => ui.layers[k]).length, cnt = q("#hr-cnt"); cnt.textContent = ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`; // the count is always --hud-text (§9.3; accent "CLEAN" measured 4.09:1 at dusk)
   for (const [k] of LAYERS) setOn(q("#hl-" + k), ui.layers[k]);

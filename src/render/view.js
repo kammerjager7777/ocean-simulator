@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff } from "./fftView.js";
-import { currentIsland, useIslandSize, sandbarBed, sandbarBedVisual, ISLAND_VIS_GLSL } from "../physics/island.js";
+import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
@@ -389,50 +389,9 @@ uniform float sfRaw;
 #define SHAFT_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftdbg") === "1" ? "true" : "false"}
 #ifdef ISLAND_ON
 uniform float uIsland;
-uniform vec2 uIslandC;
-uniform float uIRb, uIRf, uIRs, uIRbank, uIEase;
-uniform float uIPeak, uIYb, uIYf, uIYs, uIFace, uIShelf;
 uniform float uR2;
-float iHermite(float s, float y0, float y1, float m0, float m1) {
-  float s2 = s * s, s3 = s2 * s;
-  return (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * m0
-       + (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * m1;
-}
-// Same curve as sandbarBed. Uniforms follow the sea size; a wall ray has to
-// hit this, not the flat floor.
-float islandBed(vec2 xz) {
-  vec2 rel = xz - uIslandC;
-  float th = atan(rel.y, rel.x);
-  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
-  float r = length(rel) / max(1.0 + lump, 0.75);
-  float yFloor = -max(depth, 0.5);
-  if (r >= uIRbank) return yFloor;
-  float Rb = uIRb;
-  float Rf = uIRf;
-  float Rs = uIRs;
-  float ease = uIEase > 0.0 ? uIEase : 8.0;
-  float join0 = Rf - ease;
-  float join1 = Rf + ease;
-  float y;
-  if (r <= Rb) y = iHermite(r / max(Rb, 1.0), uIPeak, uIYb, 0.0, -uIFace * Rb);
-  else if (r <= join0) y = uIYb - uIFace * (r - Rb);
-  else if (r < join1) {
-    float y0 = uIYb - uIFace * (join0 - Rb);
-    float y1 = uIYf - uIShelf * (join1 - Rf);
-    float span = max(join1 - join0, 1.0);
-    y = iHermite((r - join0) / span, y0, y1, -uIFace * span, -uIShelf * span);
-  } else if (r <= Rs) y = uIYf - uIShelf * (r - Rf);
-  else {
-    float span = max(uIRbank - Rs, 1.0);
-    y = iHermite((r - Rs) / span, uIYs, yFloor, -uIShelf * span, 0.0);
-  }
-  y += 0.16 * uIPeak * exp(-((r - Rb) / 4.0) * ((r - Rb) / 4.0));
-  if (r < Rb) y += 0.10 * uIPeak * sin(0.42 * r + 2.0 * th) * sin(0.28 * r - 3.0 * th);
-  float spanB = max(uIRbank - Rs, 1.0);
-  float uB = clamp((r - Rs) / spanB, 0.0, 1.0);
-  y += 0.55 * uIPeak * sin(7.0 * th + 0.8) * sin(3.14159265 * uB);
-  return y < yFloor ? yFloor : y;
-}
+// islandBed (the physics bed), islandBedVis and islandFloorV (the drawn bank):
+// one source in island.js, shared with the sea vertex shader.
 ${ISLAND_VIS_GLSL}
 // The real bed under a drawn floor point. The floor is drawn at 38% of the column (and the bank eased
 // into it), but the sand's waves, Shields and wet/dry answer to the real water depth.
@@ -660,7 +619,8 @@ vec4 seafloorShade() {
   // Floor line under this face: the open relief drawn at 38% of the real column, and the drawn bank.
   float yVis = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
 #ifdef ISLAND_ON
-  if (uHasIsland > 0.5) yVis = max(yVis, islandBedVis(vWorld.xz));
+  // The wall-bottom vertex height (fftView): the drawn bank, the open floor away from it.
+  if (uHasIsland > 0.5) yVis = islandFloorV(vWorld.xz);
 #endif
   float zCol = clamp(vSurfY - vWorld.y, 0.0, 16.0);
   // Opacity. The outer face is blended over the floor and the reef drawn behind it. What gets through is
@@ -801,7 +761,7 @@ const PHYS_SEA = String.raw`
       float openH = max(depth + vWorld.y, 0.0);
       float bedA = islandBed(vSea.xy);
       float localH = max(vWorld.y - bedA, 0.15);
-      float toe = 1.0 - smoothstep(uIRbank - 6.0, uIRbank + 3.0, length(vSea.xy - uIslandC));
+      float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
       shoreK = toe * (1.0 - smoothstep(0.7, 1.3, H)) * step(0.5, uIsland);
     }
@@ -2481,7 +2441,7 @@ export function createView(canvas) {
     // The same depth and island state the draw uses (and the rebuild key holds).
     const depth = Number(depthIn) > 0 ? Number(depthIn) : 40;
     const islandOn = !!islandIn && fftParams.get("island") === "1";
-    const shore = islandOn ? useIslandSize(L) : null;
+    const shore = islandOn ? useIsland(L, depth) : null;
     const sc = shore ? Math.min(1.7, Math.max(0.6, shore.scale)) : 1;
     // Lowest local y of each mesh. The shader puts that vertex at
     // seat + baseY * h + 0.02, so the seat has to cancel baseY and the 0.02.
@@ -2498,16 +2458,13 @@ export function createView(canvas) {
     const SINK = 0.04; // metres the lowest vertex is set into the sand
     const SLOPE_MAX = 0.5; // rise/run; steeper than this and a head cannot rest
     // One floor vertex, the same y the block mesh writes: the visual cut
-    // (VISUAL_CUT of the real column), then, island on, the bank lift in
-    // fftView (yBed - 0.08, held at -0.14 where the bed is still under 0.2 m).
+    // (VISUAL_CUT of the real column), then, island on, the drawn bank
+    // (islandFloorV in fftView: the physics bed through the visual map).
     // Island off: that vertex is only the centre and the rim; the span is the fan.
     const vertBed = (x, z) => {
       const yOpen = visualBedY(x, z, L, depth);
       if (!shore) return yOpen;
-      const yIsV = sandbarBedVisual(x, z, depth, shore, yOpen);
-      let yF = Math.max(yOpen, yIsV - 0.08);
-      if (yIsV < 0.2) yF = Math.min(yF, -0.14);
-      return yF;
+      return islandFloorVisual(x, z, depth, shore, yOpen);
     };
     const rimXZ = (k) => {
       const hh = L / 2, s = L / N, P = 4 * N;
@@ -3086,12 +3043,8 @@ export function createView(canvas) {
         const on = state.island && state.island.on ? 1 : 0;
         gl.uniform1f(iu, on);
         const C = state.island || {};
-        const shore = useIslandSize(state.size || 250);
-        gl.uniform2f(gl.getUniformLocation(program, "uIslandC"), Number.isFinite(C.cx) ? C.cx : shore.cx, Number.isFinite(C.cz) ? C.cz : shore.cz);
-        const uf = (name, v) => { const loc = gl.getUniformLocation(program, name); if (loc) gl.uniform1f(loc, v); };
-        uf("uIRb", shore.Rberm); uf("uIRf", shore.Rface); uf("uIRs", shore.Rshelf); uf("uIRbank", shore.Rbank);
-        uf("uIEase", shore.ease); uf("uIPeak", shore.peak); uf("uIYb", shore.yBerm); uf("uIYf", shore.yFace);
-        uf("uIYs", shore.yShelf); uf("uIFace", shore.faceSlope); uf("uIShelf", shore.shelfSlope);
+        const shore = useIsland(state.size || 250, state.depth);
+        setIslandUniforms(gl, program, shore, C.cx, C.cz);
         gl.uniform2f(gl.getUniformLocation(program, "uMapOrigin"), Number.isFinite(C.ox) ? C.ox : -200, Number.isFinite(C.oz) ? C.oz : -200);
         gl.uniform1f(gl.getUniformLocation(program, "uMapSpan"), C.mapSpan || 400);
         gl.uniform1f(gl.getUniformLocation(program, "uHm"), C.mapN || 512);
@@ -3238,11 +3191,12 @@ export function createView(canvas) {
       uf("uTp", Math.max(ripEase.tp, 1));
       uf("uHsRip", Math.max(ripEase.hs, 0.0) * calm0);
       uf("uRipDbg", ripDbg ? 1 : 0);
-      const shore = useIslandSize(state.size || 250);
+      const shore = useIsland(state.size || 250, state.depth);
       const islandOn = state.island && state.island.on ? 1 : 0;
       uf("uHasIsland", islandOn);
       u2("uRipC", shore.cx, shore.cz);
-      uf("uRipBank", shore.Rbank);
+      // The ripple turn and lee keep the old 122 m bank (not Rbank, which now grows with depth).
+      uf("uRipBank", shore.leeBank);
       uf("uRipFace", shore.Rface);
       const ang = Math.atan2(ripEase.dir[1], ripEase.dir[0]);
       const tang = Math.atan2(target[1], target[0]);
@@ -3391,7 +3345,7 @@ export function createView(canvas) {
             physA: state.gpu.A, physB: state.gpu.B, physN: fft.N, L: fft.L, depth: state.depth,
             sun: sunU, boatView, buoyView, boat: state.boat, buoy: globalThis.__oceanBuoy,
             clusters: clusters.program ? clusters : null,
-            island: state.island && state.island.on ? useIslandSize(state.size || fft.L) : null,
+            island: state.island && state.island.on ? useIsland(state.size || fft.L, state.depth) : null,
             bedS: state.size || fft.L,
             rip: ripEase.dir,
             bedRip: state.fx && state.fx.speed > 0.4 ? Math.min(1, (state.fx.speed - 0.4) / 2.6) : 0,

@@ -5,7 +5,7 @@ import { arrange } from "./controls.js";
 import { textRow, inside, seaHides, showM } from "./geometry.js";
 import { cancel } from "./coast.js";
 import { bedY } from "../../render/seabed.js";
-import { sandbarBed, useIslandSize } from "../../physics/island.js";
+import { sandbarBed, useIsland } from "../../physics/island.js";
 import { rippleHeight } from "../../physics/ripples.js";
 const num = (k) => Number(ui.inputs[k].value), clamp = (v) => Math.min(1, Math.max(0, v)), T = ui.theme;
 export const zsdBand = (z) => z < 6 ? "Murky" : z < 15 ? "Coastal" : z < 30 ? "Open ocean" : "Clear tropical";
@@ -159,7 +159,7 @@ function domainEdges() {
   if (edgeCache && edgeFrame === ui.now) return edgeCache;
   edgeFrame = ui.now;
   const S = ui.S(), D = ui.D(), h = S / 2;
-  const bedAt = (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIslandSize(S)) : bedY(x, z, S, D);
+  const bedAt = (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIsland(S, D)) : bedY(x, z, S, D);
   const st = globalThis.__oceanState;
   const pd = st && st.probe && st.probe.data;
   const have = pd && pd.length >= PROBE_EDGE * 4 + 4 * EDGE_N;

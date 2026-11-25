@@ -6,7 +6,7 @@
 // the HUD regions, then flips below). A drag leaves wake ripples;
 // a fast drag (> 2 m/s) also lays a foam trail into the drawn foam field (gpuSurface foam-trail pass).
 import { ui, $ } from "./core.js";
-import { clampToWater, stillDepth, useIslandSize } from "../../physics/island.js";
+import { clampToWater, stillDepth, useIsland } from "../../physics/island.js";
 import { bedRelief } from "../../render/seabed.js";
 import { rippleHeight, addRipple } from "../../physics/ripples.js";
 import { elevAt } from "./sky.js";
@@ -43,7 +43,7 @@ function clampPos(p) {
   // Draft about a metre: on land, or in water shallower than that, slide out
   // to the nearest contour that can float the hull.
   if (ui.P.get("island") === "1") {
-    useIslandSize(ui.S());
+    useIsland(ui.S(), ui.D());
     const w = clampToWater(x, z, ui.D(), 1.2);
     x = Math.max(-m, Math.min(m, w[0]));
     z = Math.max(-m, Math.min(m, w[1]));
@@ -59,7 +59,7 @@ function clampPos(p) {
 }
 let lastS = 0;
 function depthAt(x, z) {
-  if (ui.P.get("island") === "1") return stillDepth(x, z, ui.D(), useIslandSize(ui.S()));
+  if (ui.P.get("island") === "1") return stillDepth(x, z, ui.D(), useIsland(ui.S(), ui.D()));
   return ui.D() - bedRelief(x, z, ui.S(), ui.D());
 }
 function stats() {

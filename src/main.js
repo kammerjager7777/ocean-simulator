@@ -4,7 +4,7 @@ import { createWind } from "./physics/wind.js";
 import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
-import { useIslandSize, stockdonR2 } from "./physics/island.js";
+import { useIsland, stockdonR2 } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -231,7 +231,7 @@ function frame(now) {
     if (pdat && !rippled.has(pdat) && pts0) { rippled.add(pdat); for (let k = 0; k < 16; k++) pdat[k * 4] += rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime); }
     if (!pause.checked) pruneRipples(simTime);
     if (on && !held && !pause.checked) boat.step(dt, state.probe && state.probe.data, wind);
-    if (islandOn) useIslandSize(scenario.size);
+    if (islandOn) useIsland(scenario.size, depth);
     boat.place(scenario.size, depth, islandOn);
     pts0 = on ? boat.probePoints() : null;
     surface.setProbe(on ? boat.probePoints() : null);
@@ -273,7 +273,7 @@ function frame(now) {
       const dir = state.fx ? state.fx.dir : Math.PI / 2;
       for (let s = 0; s < nSub; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp);
     }
-    const shore = islandGpu.profile || useIslandSize(scenario.size);
+    const shore = islandGpu.profile || useIsland(scenario.size, depth);
     const r2 = stockdonR2(H0, Tp, shore.faceSlope);
     globalThis.__swashCap = { r2, hs: H0, tp: Tp, dx: islandGpu.dx, n: islandGpu.nx, slope: shore.faceSlope };
     state.island = {

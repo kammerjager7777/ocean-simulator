@@ -74,6 +74,7 @@ export function shareSettingsFromPage() {
     chop: Number(q("chop").value),
     clarity: Number(q("clarity").value),
     island: new URLSearchParams(location.search).get("island") === "1",
+    islandType: new URLSearchParams(location.search).get("islandtype") === "beach" ? "beach" : "reef",
     preset: PRESET,
     waves: globalThis.__waves === "hybrid" ? "hybrid" : "spectral",
   };
@@ -84,6 +85,9 @@ export function shareUrl(settings, href) {
   u.searchParams.set("s", encodeShare(settings));
   if (settings.island) u.searchParams.set("island", "1");
   else u.searchParams.delete("island");
+  // The island type rides beside s= as its own flag (reef, the default, is left out).
+  if (settings.islandType === "beach") u.searchParams.set("islandtype", "beach");
+  else if (settings.islandType === "reef") u.searchParams.delete("islandtype");
   return u.href;
 }
 

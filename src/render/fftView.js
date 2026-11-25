@@ -176,58 +176,16 @@ uniform float uSweN;
 uniform vec2 uSweOrigin;
 uniform float uSweSpan;
 uniform float uHs;
-uniform vec2 uIslandC;
-uniform float uIRb, uIRf, uIRs, uIRbank, uIEase;
-uniform float uIPeak, uIYb, uIYf, uIYs, uIFace, uIShelf;
 uniform sampler2D coastState;
 out vec4 vCoast;
 out vec2 vBedG;
 out float vFloorGrid;
 out float vEta;
 out float vWet;
-float iHermite(float s, float y0, float y1, float m0, float m1) {
-  float s2 = s * s, s3 = s2 * s;
-  return (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * m0
-       + (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * m1;
-}
-// Same curve as the fragment islandBed. The heightmap is only the shadow;
-// a texel step there was a stair in the waterline and a flat decal wherever
-// the sample missed the mound.
-float islandBed(vec2 xz) {
-  vec2 rel = xz - uIslandC;
-  float th = atan(rel.y, rel.x);
-  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
-  float r = length(rel) / max(1.0 + lump, 0.75);
-  float yFloor = -max(depth, 0.5);
-  if (r >= uIRbank) return yFloor;
-  float Rb = uIRb;
-  float Rf = uIRf;
-  float Rs = uIRs;
-  // Same fallback as sandbarBed. A zero ease makes the join span 0, and a
-  // vertex stage that still evaluates the divide produces Inf.
-  float ease = uIEase > 0.0 ? uIEase : 8.0;
-  float join0 = Rf - ease;
-  float join1 = Rf + ease;
-  float y;
-  if (r <= Rb) y = iHermite(r / max(Rb, 1.0), uIPeak, uIYb, 0.0, -uIFace * Rb);
-  else if (r <= join0) y = uIYb - uIFace * (r - Rb);
-  else if (r < join1) {
-    float y0 = uIYb - uIFace * (join0 - Rb);
-    float y1 = uIYf - uIShelf * (join1 - Rf);
-    float span = max(join1 - join0, 1.0);
-    y = iHermite((r - join0) / span, y0, y1, -uIFace * span, -uIShelf * span);
-  } else if (r <= Rs) y = uIYf - uIShelf * (r - Rf);
-  else {
-    float span = max(uIRbank - Rs, 1.0);
-    y = iHermite((r - Rs) / span, uIYs, yFloor, -uIShelf * span, 0.0);
-  }
-  y += 0.16 * uIPeak * exp(-((r - Rb) / 4.0) * ((r - Rb) / 4.0));
-  if (r < Rb) y += 0.10 * uIPeak * sin(0.42 * r + 2.0 * th) * sin(0.28 * r - 3.0 * th);
-  float spanB = max(uIRbank - Rs, 1.0);
-  float uB = clamp((r - Rs) / spanB, 0.0, 1.0);
-  y += 0.55 * uIPeak * sin(7.0 * th + 0.8) * sin(3.14159265 * uB);
-  return y < yFloor ? yFloor : y;
-}
+// islandBed (the physics bed) and islandFloorV (the drawn bank) come from
+// ISLAND_VIS_GLSL in island.js, included after BED_GLSL below. The heightmap is
+// only the shadow; a texel step there was a stair in the waterline and a flat
+// decal wherever the sample missed the mound.
 // Shallow-water state sits under the heightmap in the same atlas.
 // h, wetness, and 1 when this point is inside the solver grid.
 // textureLod: a vertex-shader texture() has no derivatives. On a Mac that
@@ -329,19 +287,17 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
       vSea.w *= 1.0 - clamp(nK, 0.0, 1.0);
     }
   } else if (meta.w > 5.5) {
-    // Floor grid only. Wall bottoms stay on the open-sea relief, so the
-    // cut face matches the island-off block: one flat bottom, one colour.
-    // The drawn bank (islandBedVis) is the physics bed out to the reef-shelf
-    // edge, then a gentle talus that ends exactly on the drawn 38% floor
-    // (yOpen) with zero slope, so the join has no step and no hole.
-    float yOpen = vWorld.y;
-    float yIsV = islandBedVis(p);
-    float yF = max(yOpen, yIsV - 0.08);
-    // Stay under the free surface at the waterline. A floor that met the
-    // wave there z-fought a bright ring around the shore.
-    if (yIsV < 0.2) yF = min(yF, -0.14);
-    vWorld.y = yF;
+    // Floor grid. The drawn bank is the physics bed through the visual map
+    // (islandFloorV): real height in the shallows, then squeezed so -depth
+    // lands on the drawn 38% floor. A slope that has not reached the floor
+    // inside the box stays a slope. Under the free surface at the waterline.
+    vWorld.y = islandFloorV(p);
     vCoast = vec4(yBed, wI, shad, 0.0);
+  } else if (meta.w > 2.5 && meta.w < 3.5) {
+    // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
+    // floor's edge also lies on, so the cut shows the profile with no step.
+    vWorld.y = islandFloorV(vWorld.xz);
+    vCoast = vec4(-depth, wI, 1.0, 0.0);
   } else {
     vCoast = vec4(-depth, wI, 1.0, 0.0);
   }

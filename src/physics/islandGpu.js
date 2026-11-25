@@ -5,7 +5,7 @@
 // shallow-water equations. The spectral elevation is not added on again.
 
 import { GRAVITY } from "./gravity.js";
-import { ISLAND, islandById, sampleIsland, bakeShadow, useIslandSize, stockdonR2 } from "./island.js";
+import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2 } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
 
 const VERT = `#version 300 es
@@ -285,7 +285,7 @@ function compile(gl, type, src) {
 const HM = ISLAND.mapN;
 
 export function createIslandGpu(gl, depthIn, sizeIn) {
-  let profile = useIslandSize(sizeIn || 250);
+  let profile = useIsland(sizeIn || 250, depthIn);
   let nx = profile.nx;
   let ny = profile.ny;
   let atlasW = Math.max(HM, nx);
@@ -318,7 +318,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       for (let i = 0; i < nx; i += 1) {
         const x = originX + (i + 0.5) * dx;
         const z = originZ + (j + 0.5) * dy;
-        const b = sampleIsland(doc, x, z, bedDepth);
+        const b = sampleIsland(doc, x, z, bedDepth, profile);
         const h = Math.max(0, -b);
         init[((HM + j) * atlasW + i) * 4] = h;
         const D = Math.max(0, -b);
@@ -489,7 +489,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       for (let i = 0; i < nx; i += 1) {
         const x = originX + (i + 0.5) * dx;
         const z = originZ + (j + 0.5) * dy;
-        const b = sampleIsland(doc, x, z, bedDepth);
+        const b = sampleIsland(doc, x, z, bedDepth, profile);
         const h = data[(j * nx + i) * 4];
         const hu = data[(j * nx + i) * 4 + 1];
         const hv = data[(j * nx + i) * 4 + 2];
@@ -569,17 +569,21 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     cur = 0;
   }
 
-  // Depth rebuilds the bed. Size also moves the solver domain, so the film
-  // is put back to still water; a 100 m state must not be read as a 1000 m one.
-  function sync(depth, size) {
+  // Depth and type rebuild the bed (the profile's Rbank follows the depth, and
+  // reef and beach are different beds). Size also moves the solver domain, so
+  // the film is put back to still water; a 100 m state must not be read as a
+  // 1000 m one, nor a reef state as a beach.
+  function sync(depth, size, type) {
     const d = Math.max(0.5, Number(depth) || bedDepth);
-    const next = useIslandSize(size || profile.size);
+    const next = useIsland(size || profile.size, d, type);
     const depthMoved = Math.abs(d - bedDepth) >= 0.05;
     const sizeMoved = next.size !== profile.size;
-    if (!depthMoved && !sizeMoved) return;
+    const typeMoved = next.type !== profile.type;
+    if (!depthMoved && !sizeMoved && !typeMoved) return;
     bedDepth = d;
+    const reset = sizeMoved || typeMoved;
+    profile = next;
     if (sizeMoved) {
-      profile = next;
       const grew = next.nx !== nx || next.ny !== ny;
       nx = next.nx;
       ny = next.ny;
@@ -598,7 +602,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       }
     }
     doc = islandById(profile.id, bedDepth, profile);
-    if (sizeMoved) {
+    if (reset) {
       shadow = bakeShadow(doc.heights, doc.nx, doc.ny, doc.meters, globalThis.__oceanShadeSun || [0.4, 0.8, 0.2], bedDepth);
       init = new Float32Array(atlasW * atlasH * 4);
       fillInit();

@@ -1,4 +1,5 @@
 import { MEGA_GLSL } from "./seabed.js";
+import { ISLAND_GLSL } from "../physics/island.js";
 // Caustics and sun shadows for the underwater scene.
 // Caustics: Evan Wallace. A coarse grid of the live surface is refracted along
 // the clock sun and drawn into a small map; triangles that shrink are brighter.
@@ -362,41 +363,16 @@ uniform vec2 uShift;
 uniform vec2 uWinC;
 uniform float uWin;
 uniform float uHasIsland;
-uniform vec2 uIslandC;
-uniform float uIRb, uIRf, uIRs, uIRbank, uIEase;
-uniform float uIPeak, uIYb, uIYf, uIYs, uIFace, uIShelf;
 uniform float uBedS;
 uniform vec2 uRipDir;
 uniform float uBedRip;
 out vec3 vOld;
 out vec3 vNew;
-float iHermite(float s, float y0, float y1, float m0, float m1) {
-  float s2 = s * s, s3 = s2 * s;
-  return (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * m0
-       + (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * m1;
-}
+// The island bed: one source in island.js (ISLAND_GLSL). Clamped under the
+// surface here, as the caustic projection wants.
+${ISLAND_GLSL}
 float islandBed(vec2 xz) {
-  vec2 rel = xz - uIslandC;
-  float th = atan(rel.y, rel.x);
-  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
-  float r = length(rel) / max(1.0 + lump, 0.75);
-  float yFloor = -max(uDepth, 0.5);
-  if (r >= uIRbank) return yFloor;
-  float ease = uIEase > 0.0 ? uIEase : 8.0;
-  float join0 = uIRf - ease, join1 = uIRf + ease, y;
-  if (r <= uIRb) y = iHermite(r / max(uIRb, 1.0), uIPeak, uIYb, 0.0, -uIFace * uIRb);
-  else if (r <= join0) y = uIYb - uIFace * (r - uIRb);
-  else if (r < join1) {
-    float y0 = uIYb - uIFace * (join0 - uIRb);
-    float y1 = uIYf - uIShelf * (join1 - uIRf);
-    float span = max(join1 - join0, 1.0);
-    y = iHermite((r - join0) / span, y0, y1, -uIFace * span, -uIShelf * span);
-  } else if (r <= uIRs) y = uIYf - uIShelf * (r - uIRf);
-  else {
-    float span = max(uIRbank - uIRs, 1.0);
-    y = iHermite((r - uIRs) / span, uIYs, yFloor, -uIShelf * span, 0.0);
-  }
-  return clamp(y, yFloor, -0.05);
+  return clamp(islandBedD(xz, uDepth), -max(uDepth, 0.5), -0.05);
 }
 ${MEGA_GLSL}
 float bedRelief(vec2 xz, float D) {

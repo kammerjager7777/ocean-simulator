@@ -5,7 +5,7 @@
 // spans (physics break flags only) are marked.
 import { ui } from "./core.js";
 import { bedY } from "../../render/seabed.js";
-import { sandbarBed, useIslandSize } from "../../physics/island.js";
+import { sandbarBed, useIsland } from "../../physics/island.js";
 const T = ui.theme;
 const sec = (() => { try { const j = JSON.parse(ui.store.get("ocean.ui.section", "")); if (Array.isArray(j) && j.length === 4 && j.every(Number.isFinite)) { if (j.some((v) => Math.abs(v) > 0.5001)) { const q = j.map((v) => v / 250); const a = toPerimeter(q[0], q[1]), b = toPerimeter(q[2], q[3]); return [...a, ...b]; } return j; } } catch { /* default */ } return [-0.4, 0.5, 0.5, -0.3]; })(); // fractions of S (resize-proof)
 const save = () => ui.store.set("ocean.ui.section", JSON.stringify(sec.map((v) => Math.round(v * 1000) / 1000)));
@@ -35,7 +35,7 @@ const wall = ui.register({
   up() { save(); },
   draw(a) {
     const ctx = ui.ctx, S = ui.S(), D = ui.D();
-    const bedAt = (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIslandSize(S)) : bedY(x, z, S, D);
+    const bedAt = (x, z) => ui.P.get("island") === "1" ? sandbarBed(x, z, D, useIsland(S, D)) : bedY(x, z, S, D);
     const x0 = sec[0] * S, z0 = sec[1] * S, x1 = sec[2] * S, z1 = sec[3] * S;
     const top = [], bed = [], still = [];
     for (let i = 0; i < 256; i += 2) { const t = i / 255, x = x0 + (x1 - x0) * t, z = z0 + (z1 - z0) * t;
