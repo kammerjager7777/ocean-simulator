@@ -68,10 +68,16 @@ uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
 // changes with them, crest to trough. The rainbow fringe is that dispersion: red and blue see their own
 // focal length (n 1.331 / 1.343, split x CAUS_DISP_GAIN, held at least CAUS_FRINGE in the shallows), so
 // their folds sit either side of the green one.
-// The host declares fftR1, fftR2, fftL, physN, chopTex, chopSize, chopScale, chopN, chopOn, fineTex,
-// fineSize, fineScale, fineN, fineOn, uCausPix (radians per pixel), uCausRough and valueNoise().
+// The host declares fftR1, fftR2, fftL, physN, uCausPix (radians per pixel), uCausRough, and for
+// ?causchop=1 also chopTex, chopSize, chopScale, chopN, chopOn and valueNoise().
+// Chrome / ANGLE Metal: the sea shader with the chop and fine patch Hessians (and three inlined copies of
+// the caustic) could not finish its Metal pipeline compile. The live caustic is now the FFT Hessian alone
+// (lifted by CAUS_FFT_GAIN so it still folds in the shallows); ?causchop=1 adds the chop patch back for
+// a test. The fine patch is gone.
+const CAUS_CHOP = typeof location !== "undefined" && /[?&]causchop=1\b/.test(location.search);
 export function causLiveGlsl() {
   return `
+#define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
 #define CAUS_DISP_GAIN 5.0
 #define CAUS_FRINGE 0.075
 #define CAUS_FRINGE_MAX 0.09
@@ -80,8 +86,10 @@ export function causLiveGlsl() {
 #define CAUS_FOCAL0 2.5
 #define CAUS_FOCAL_K 4.4
 #define CAUS_FOCAL_MAX 12.0
-#define CAUS_FFT_GAIN 3.0
+#define CAUS_FFT_GAIN ${CAUS_CHOP ? "3.0" : "6.0"}
+#define SHAFT_FFT_GAIN 3.0
 #define CAUS_LINE 3.0
+#if CAUS_CHOP
 // One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
 vec2 causPatch(sampler2D tex, float size, float scale, vec2 q, float lod, float psi) {
   vec4 c = (textureLod(tex, q / size, lod) * 255.0 - 128.0) * (scale / 127.0);
@@ -99,6 +107,7 @@ vec3 causPatchHess(sampler2D tex, float size, float scale, float n, vec2 p, floa
   float hxz = 0.25 * ((px.y - mx.y) + (pz.x - mz.x));
   return vec3(px.x - mx.x, pz.y - mz.y, 2.0 * hxz) / (2.0 * e);
 }
+#endif
 // Live FFT slope (dh/dx, dh/dz) at xz: fftR1.z and fftR2.x, the plain shading copy.
 vec2 causFftSlope(vec2 xz, float lod) {
   vec2 uv = (xz + 0.5 * fftL) / fftL + 0.5 / float(physN);
@@ -129,8 +138,9 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fp, out vec2 xzS) {
   if (Rn.y > -0.02) Rn = Rf;
   xzS = bedP.xz + d * Rn.xz / Rn.y;
   vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, fp);
+#if CAUS_CHOP
   H += chopOn * causPatchHess(chopTex, chopSize, chopScale, chopN, xzS, fp, 1.0, 0.0);
-  H += fineOn * causPatchHess(fineTex, fineSize, fineScale, fineN, xzS, fp, fineSize / 56.0, 200.0);
+#endif
   return H;
 }
 // Focus and fold ridge for one colour at focal factor a.
@@ -167,7 +177,7 @@ float causShaft(vec3 pR, vec3 sunDir) {
   vec3 Rf = refract(-normalize(sunDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
   vec2 xzS = pR.xz + d * Rf.xz / Rf.y;
-  vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, 2.0 * fftL / float(physN));
+  vec3 H = SHAFT_FFT_GAIN * causFftHess(xzS, 2.0 * fftL / float(physN));
   float a = 0.2521 * SHAFT_FOCAL * d;
   float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
   return min(1.0 / max(abs(det), 0.3), 3.0);

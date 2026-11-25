@@ -471,8 +471,9 @@ vec3 floorMul(vec3 bedP) {
 // Sun on the floor under the sea. The caustic sparkle needs the sun, so it
 // fades out inside a shadow instead of rippling over it; then the shadow
 // leaves the shallow sand only its sky light.
-vec3 floorLight(vec3 bedP, float H, float shF) {
-  vec3 cm = mix(vec3(1.0), floorMul(bedP), shF);
+// cm0 = floorMul(bed point), computed once per pixel by the caller (one inlined caustic, not three).
+vec3 floorLight(vec3 cm0, float H, float shF) {
+  vec3 cm = mix(vec3(1.0), cm0, shF);
   return cm * mix(mix(0.06, 0.55, smoothstep(0.3, 8.0, H)), 1.0, shF);
 }
 vec3 underLight(vec3 rgb, vec3 w) {
@@ -554,7 +555,7 @@ vec4 seafloorShade() {
   vec3 topC = body3 * WALL_SIDE;
   vec3 deepC = body3 * vec3(0.38, 0.55, 0.95) * 0.45;
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * zR);
-  // Light shafts in the volume behind the cut. March the refracted view ray into the water (10 steps,
+  // Light shafts in the volume behind the cut. March the refracted view ray into the water (6 steps,
   // dithered, early out), and at each point ask how strongly the live waves focus the sun there
   // (causShaft). Shafts lean with the sun and move with the waves; the face itself is never painted with
   // an x/z map, so there are no vertical bars. Each step's light is what reaches that depth,
@@ -564,7 +565,7 @@ vec4 seafloorShade() {
     vec3 dS = refract(-v, nW, 1.0 / 1.333);
     float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
     float sMax = dS.y < -1e-3 ? min((yFloorV - vWorld.y) / dS.y, 36.0) : 36.0;
-    const int SHAFT_N = 10;
+    const int SHAFT_N = 6;
     float ds = max(sMax, 0.0) / float(SHAFT_N);
     float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     vec3 acc = vec3(0.0);
@@ -731,6 +732,8 @@ const PHYS_SEA = String.raw`
     vec3 dr = refract(-V, n, 1.0 / 1.33);
     float tb = H / max(-dr.y, 0.08);
     vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
+    vec3 causC = floorMul(vWorld + dr * tb); // the live caustic at the refracted floor hit, once
+    float shB = shadowVis(vWorld + dr * tb);  // and its sun shadow, once (each call was inlined three times)
     vec2 suv = cp.xy / cp.w * 0.5 + 0.5;
     if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
       vec4 sc = texture(sceneTex, suv);
@@ -749,19 +752,19 @@ const PHYS_SEA = String.raw`
         // Rock and coral (scene alpha > 0) are already shaded with their own
         // shadow in the cluster pass. The bed point under them would put the
         // rock in its own shadow a second time.
-        float shF = sc.a > 0.001 ? 1.0 : shadowVis(vWorld + dr * tb);
-        Rw = Rcol * (1.0 - T) + alb * T * floorLight(vWorld + dr * tb, H, shF);
+        float shF = sc.a > 0.001 ? 1.0 : shB;
+        Rw = Rcol * (1.0 - T) + alb * T * floorLight(causC, H, shF);
       } else {
         vec3 T = exp(-2.0 * Kd * H);
         T = mix(vec3(1.0), T, veil);
-        float shF = shadowVis(vWorld + dr * tb);
-        Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(vWorld + dr * tb, H, shF);
+        float shF = shB;
+        Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(causC, H, shF);
       }
     } else {
       vec3 T = exp(-2.0 * Kd * H);
       T = mix(vec3(1.0), T, veil);
-      float shF = shadowVis(vWorld + dr * tb);
-      Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(vWorld + dr * tb, H, shF);
+      float shF = shB;
+      Rw = Rcol * (1.0 - T) + SAND_ALBEDO * T * floorLight(causC, H, shF);
     }
     // v30.6 aeration: bubbles are bright, non-absorbing scatterers; in a shallow layer (za ~ 2 m) they
     // raise the backscatter, so light comes back up after a short path: red still absorbed, green-blue
