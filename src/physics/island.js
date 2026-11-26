@@ -2,16 +2,16 @@
 // land). The island is centered on the slice origin. The whole shape is one
 // radial profile with named parameters (islandAt), so a later island builder
 // only has to change those numbers. Two types share the dry sand:
-//   reef:  beach face, a reef flat at about -1.7 m, then a shouldered ramp
-//          down to the floor at a gentle mean slope (foreslope).
-//   beach: a steeper sand face, a concave Dean shoreface h = A x^(2/3), then
-//          the same shouldered toe down to the floor, never steeper than the
-//          shoreface where they meet unless the box needs it (slope-fit).
-// Slope-fit: when that profile would not reach the floor inside the wall, the toe
-// steepens to land a flat margin inside it (and a beach shoreface that ends past
-// the wall is first compressed), at every sea size.
-// The outer radius Rbank grows with the drop, so the island follows the sea
-// depth as well as its size: useIsland(size, depth, type).
+//   reef:  beach face, a reef flat at about -1.7 m, a reef edge with a short
+//          rounded shoulder, then a fore-reef at a mean 35 degrees down to the
+//          shelf, and the flat shelf past its foot.
+//   beach: a steeper sand face through the waterline, then a gentle Dean
+//          shoreface h = A x^(2/3) (A 0.1 m^1/3, x from the shoreline) down to the
+//          closure depth, then a toe no steeper than the beach cap (0.02) to the shelf.
+// The depth setting is the open-shelf depth. The profile does not know the box:
+// where it has not reached the shelf by the wall, it runs off the edge still on
+// its slope (nothing flattens it to the floor at some distance, and the slice is
+// never grown to show it).
 // 512x512 over 400 m (at 250 m) is 0.78 m cells, finer than the shoreline mesh.
 // Ocean size does not scale this grid; a smaller sea crops it and a larger
 // one shows more open floor.
@@ -22,51 +22,24 @@ const MAP_SPAN = 400;
 const CX = 0;
 const CZ = 0;
 const BASE_SIZE = 250;
+// The open-shelf depth the page starts at with the island on (main.js). The island-off
+// page keeps its own 40 m (index.html), so its frames do not change.
+export const SHELF_DEFAULT = 60;
 // A 1000 m sea must not grow an 9 m dune. Below the cap, heights scale with
 // the radii, so the beach slope stays 0.08. Above it the slope only gets gentler.
 const PEAK_CAP = 4;
-// Slope-fit: open floor left between the foot of the ramp and the wall, and the
-// shortest ramp allowed when the island almost fills the box, both as a share of L.
-const FIT_MARGIN = 0.04;
-const FIT_MIN_RUN = 0.04;
-// Largest outward reach of the lumpy outline (sandbarBed), so the floor lands inside the
-// box on every lobe.
-const LUMP_MAX = (() => {
-  let v = 0;
-  for (let i = 0; i < 7200; i += 1) {
-    const th = (i / 7200) * 2 * Math.PI;
-    v = Math.max(v, 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4));
-  }
-  return v + 1e-4;
-})();
 
-// A compressed Dean shoreface never fills more of the straight-line depth f X than
-// this: q = X / x0 = 1, where its end slope is still 0.79 of the face slope.
-const DEAN_FILL = 1.5 * (Math.pow(2, 2 / 3) - 1);
-// The Dean depth over X, as a share of f X, is g(q) = 3 ((1 + q)^(2/3) - 1) / (2 q), q = X / x0,
-// falling from 1 (q -> 0) as q grows. Solve g(q) = ratio for q >= 1.
-function deanFillQ(ratio) {
-  const g = (q) => (1.5 * (Math.pow(1 + q, 2 / 3) - 1)) / q;
-  let lo = 0, hi = 30; // log q
-  for (let i = 0; i < 80; i += 1) {
-    const mid = 0.5 * (lo + hi);
-    if (g(Math.exp(mid)) > ratio) lo = mid;
-    else hi = mid;
-  }
-  return Math.exp(0.5 * (lo + hi));
-}
-
-// Shallowest physics depth on the square a flat margin inside the wall, over 720 angles
-// (every lobe of the outline). This is what the box shows as its floor at the wall.
-export function wallReach(I, size = I.size, depth = I.depth) {
-  const inset = size / 2 - FIT_MARGIN * size;
-  let lo = Infinity;
+// The real bed on the box wall itself (|x| or |z| = size / 2), over 720 angles: the
+// shallowest and deepest still-water depth there. This is what the side walls show.
+export function wallDepths(I, size = I.size, depth = I.depth) {
+  let lo = Infinity, hi = -Infinity;
   for (let a = 0; a < 720; a += 1) {
     const th = (a * Math.PI) / 360, c = Math.cos(th), sn = Math.sin(th);
-    const t = inset / Math.max(Math.abs(c), Math.abs(sn));
-    lo = Math.min(lo, -sandbarBed(I.cx + c * t, I.cz + sn * t, depth, I));
+    const t = (size / 2) / Math.max(Math.abs(c), Math.abs(sn));
+    const d = -sandbarBed(I.cx + c * t, I.cz + sn * t, depth, I);
+    lo = Math.min(lo, d); hi = Math.max(hi, d);
   }
-  return lo;
+  return [lo, hi];
 }
 
 export const ISLAND_TYPES = Object.freeze(["reef", "beach"]);
@@ -81,32 +54,36 @@ const URL_TYPE = typeof location !== "undefined" ? islandTypeFromSearch(location
 
 // The builder knobs. Slopes are rise over run.
 export const ISLAND_DEFAULTS = Object.freeze({
-  // Mean slope of the outer ramp from the reef edge (or the shoreface) to the
-  // floor. 0.2 is about 11 degrees; the shoulders peak at about 1.3x that.
-  foreslope: 0.2,
-  // Metres (at a 250 m sea, scaled with it) spent at each end of the ramp turning
-  // into and out of the slope; at most a quarter of the ramp on a shallow sea.
-  toeShoulder: 24,
-  // Beach type. Dean's A (m^1/3) of the shoreface and the slope of the sand
-  // face through the waterline. The Dean curve is shifted so its slope at the
-  // waterline is beachFace: h = A ((x + x0)^(2/3) - x0^(2/3)), x0 = (2A / 3 beachFace)^3.
-  // Textbook sand is A 0.10-0.15 on a 0.08 face; these values are raised so a
-  // 25 m/s sea breaks on the shoreface inside a 250 m box (PROFILE.txt).
-  deanA: 0.62,
+  // Reef type. Mean angle of the fore-reef from the reef edge down to the shelf, in
+  // degrees (30-45 on a real reef). It is also the reef's maximum mean slope: a box
+  // too narrow to finish the drop shows the face still going down at the wall.
+  foreReefDeg: 35,
+  // Metres at each end of the fore-reef spent turning into and out of it (the rounded
+  // reef edge and the foot), at most a quarter of the face. Not scaled with the sea.
+  reefShoulder: 6,
+  // Beach type. Dean's A (m^1/3) of the shoreface and the slope of the sand face
+  // through the waterline. The Dean curve is shifted so its slope at the waterline is
+  // beachFace: h = A ((x + x0)^(2/3) - x0^(2/3)), x0 = (2A / 3 beachFace)^3 (under
+  // 0.1 m, so this is A x^(2/3) from the shoreline: 4.5 m at 300 m, 10 m at 1 km).
+  deanA: 0.1,
   beachFace: 0.15,
-  // Depth where the shoreface hands over to the toe (capped at 0.8 of the sea depth).
+  // Closure depth: where the Dean shoreface hands over to the toe (at most 0.8 of the shelf).
   shorefaceDepth: 8,
-  // The drawn bank keeps the real height down to this depth, then is mapped
-  // onto the 38% visual floor (islandVisMap).
+  // The beach's maximum mean slope, from the closure depth to the shelf (1:50). The toe
+  // eases from the Dean slope into it and onto the shelf, peaking about 1.3x this.
+  beachMaxSlope: 0.02,
+  // The drawn bank keeps the real height down to this depth (islandVisMap).
   visKeep: 4,
 });
 
 // The 250 m island, scaled by L/250. Radii scale all the way. Heights scale
 // until PEAK_CAP, which is why a 100 m sea gets a low sandbar that a developed
 // wave can flood, and a 1000 m sea gets a wider island whose crown stops at 4 m.
-export function islandAt(size, depth = 40, type = "reef", opts = {}) {
+// The slopes below the reef flat or the Dean shoreface are not scaled: they are the
+// type's own (35 degrees, 0.02), so a small beach island stays shallow near its sand.
+export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) {
   const L = Math.max(40, Number(size) || BASE_SIZE);
-  const D = Math.max(0.5, Number(depth) || 40);
+  const D = Math.max(0.5, Number(depth) || SHELF_DEFAULT);
   const kind = islandTypeOf(type);
   const P = { ...ISLAND_DEFAULTS, ...opts };
   const s = L / BASE_SIZE;
@@ -122,7 +99,6 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
   let sweN = Math.ceil(sweSpan / DX);
   sweN = Math.max(160, Math.min(1600, sweN));
   const sweDx = sweSpan / sweN;
-  const foreslope = Math.max(0.02, Number(P.foreslope) || 0.2);
   const peak = 2.2 * hScale;
   const yBerm = 1.4 * hScale;
   const Rbeach = 48 * s;
@@ -131,10 +107,12 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
   const shelfSlope = 0.03 * slopeK;
   const ease = 8 * s;
   const reefWidth = Math.max(0, Number.isFinite(P.reefWidth) ? P.reefWidth : 7.25 * s);
-  let deanA = Math.max(0.02, Number(P.deanA) || 0.13);
-  let faceSlope, Rberm, Rt0, yT0, a0, m, deanX0 = 0, Rshelf, yShelf;
+  const foreDeg = Math.min(60, Math.max(5, Number(P.foreReefDeg) || 35));
+  const deanA = Math.max(0.02, Number(P.deanA) || 0.1);
+  let faceSlope, Rberm, Rt0, yT0, a0, m, B, deanX0 = 0, Rshelf, yShelf;
+  let drop;
   if (kind === "beach") {
-    faceSlope = Math.max(0.02, Number(P.beachFace) || 0.08) * slopeK;
+    faceSlope = Math.max(0.02, Number(P.beachFace) || 0.15) * slopeK;
     Rberm = Rbeach - yBerm / faceSlope;
     deanX0 = Math.pow((2 * deanA) / (3 * faceSlope), 3);
     const hsf = Math.max(0.2, Math.min(Number(P.shorefaceDepth) || 8, 0.8 * D));
@@ -142,10 +120,12 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     Rt0 = Rbeach + xsf;
     yT0 = -hsf;
     a0 = (2 / 3) * deanA * Math.pow(xsf + deanX0, -1 / 3);
-    // Never steeper than the shoreface where they meet, so the beach stays concave to the floor.
-    m = Math.min(foreslope, 0.85 * a0);
+    m = Math.max(0.002, Number(P.beachMaxSlope) || 0.02);
     Rshelf = Rt0;
     yShelf = yT0;
+    drop = Math.max(yT0 + D, 0.01);
+    // A long, even turn from the Dean slope into the toe and out onto the shelf.
+    B = 0.25;
   } else {
     faceSlope = 0.08 * slopeK;
     Rberm = 30.5 * s;
@@ -155,67 +135,22 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     yT0 = yFace - shelfSlope * (Rt0 - Rface);
     yShelf = yT0;
     a0 = shelfSlope;
-    m = foreslope;
+    m = Math.tan((foreDeg * Math.PI) / 180);
+    drop = Math.max(yT0 + D, 0.01);
+    const shoulder = Math.max(0.5, Number(P.reefShoulder) || 6);
+    B = Math.min(0.25, Math.max(0.02, shoulder / Math.max(drop / m, 1)));
   }
-  let drop = Math.max(yT0 + D, 0.01);
-  const shoulder = Math.max(1, Number(P.toeShoulder) || 24) * s;
-  // Slope-fit, at every sea size. The floor must land a flat margin inside the wall on
-  // every lobe of the outline (Ravail, lump-normalised), or the box crops the island
-  // mid-ramp and the depth slider does nothing at the wall. When the unfitted profile
-  // already lands inside Ravail, or already reaches the floor at the wall, nothing here
-  // runs, so that island is bit-identical to the unfitted one (foreslope 0.20). Otherwise the toe steepens to land at Ravail; it
-  // keeps its shoulders, so it stays C1 at Rt0 and meets the floor with slope 0.
-  const Ravail = (L / 2 - FIT_MARGIN * L) / (1 + LUMP_MAX);
-  let needed = 0;
-  let fit = "none";
-  // opts.fit === false is the unfitted profile (tools/island-profile.mjs compares against it).
-  if (P.fit !== false && Rt0 + drop / m > Ravail) {
-    // Ravail is a circle inside the square wall, so an unfitted toe a little past it can
-    // still reach the floor at the wall itself. Then it is left exactly as it is.
-    const U = islandAt(size, depth, type, { ...opts, fit: false });
-    if (wallReach(U, L, D) >= D - 0.005) return U;
-    fit = "toe";
-    const toeRoom = Math.max(FIT_MIN_RUN * L, 0.5 * shoulder);
-    if (kind === "beach" && Rt0 > Ravail - toeRoom) {
-      // The Dean shoreface ends past the room the toe needs, so a steeper toe never gets
-      // a run. Compress the shoreface to end at Ravail - toeRoom. The dry beach and the
-      // waterline face slope stay, so the shoreline does not move; the Dean curve still
-      // leaves Rbeach at faceSlope (x0 tied to A), and A is raised so it reaches the
-      // handoff depth sooner. A Dean curve over X with face slope f reaches at most f X
-      // (the straight-line limit); past DEAN_FILL of that it would be all but straight,
-      // so the handoff depth shortens there instead and the toe takes the rest.
-      fit = "shoreface";
-      const X = Math.max(Ravail - toeRoom - Rbeach, 0.5);
-      const f = faceSlope;
-      let hsf = -yT0;
-      let q = 1;
-      if (hsf >= DEAN_FILL * f * X) hsf = DEAN_FILL * f * X;
-      else q = deanFillQ(hsf / (f * X));
-      const x0 = X / q;
-      deanA = 1.5 * f * Math.cbrt(x0);
-      deanX0 = x0;
-      Rt0 = Rbeach + X;
-      yT0 = -deanA * (Math.pow(X + x0, 2 / 3) - Math.pow(x0, 2 / 3));
-      a0 = (2 / 3) * deanA * Math.pow(X + x0, -1 / 3);
-      m = Math.min(foreslope, 0.85 * a0);
-      Rshelf = Rt0;
-      yShelf = yT0;
-      drop = Math.max(yT0 + D, 0.01);
-    }
-    const run = Math.max(Ravail - Rt0, FIT_MIN_RUN * L);
-    needed = drop / run;
-    m = Math.max(m, needed);
-  }
-  const Rbank = Rt0 + drop / m;
-  const B = Math.min(0.25, Math.max(0.02, shoulder / Math.max(Rbank - Rt0, 1)));
-  // Toe slopes in units of drop / span: starts at the shelf or shoreface slope, holds
-  // toeM through the middle, and lands on the floor with slope 0.
+  // The toe runs at its mean slope m to the shelf wherever that is, inside the box or not
+  // (over at least the 1 m span sandbarBed reads it on, for a shelf just under the reef flat).
+  const Rbank = Rt0 + Math.max(drop / m, 1);
+  // Toe slopes in units of drop / span: starts at the reef-flat or Dean slope, holds
+  // toeM through the middle, and lands on the shelf with slope 0.
   const toeA0 = Math.min((a0 * (Rbank - Rt0)) / drop, 1.6 / B);
   const toeM = (1 - (B * toeA0) / 2) / (1 - B);
   // Spurs and grooves on the toe, zero slope at both ends of it. At most 0.08 of the
-  // drop, so they add under a quarter of the mean slope and never dig below the floor.
+  // drop, so they add under a quarter of the mean slope and never dig below the shelf.
   const spur = Math.min(0.55 * peak, 0.08 * drop) * (kind === "beach" ? 0.5 : 1);
-  return {
+  const I = {
     id: "sandbar",
     type: kind,
     size: L,
@@ -235,18 +170,13 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     mapOriginX: CX - mapSpan / 2,
     mapOriginZ: CZ - mapSpan / 2,
     // Parameters (the builder knobs, resolved for this sea).
-    foreslope: Math.max(foreslope, needed),
-    slopeNeeded: needed,
-    // "none" (unfitted, lands inside the box), "toe" (toe steepened) or "shoreface"
-    // (beach shoreface compressed, then the toe steepened).
-    fit,
-    Ravail,
+    foreReefDeg: kind === "reef" ? foreDeg : null,
+    maxSlope: m,
     toeShoulder: B,
-    toeShoulderM: shoulder,
     reefWidth,
-    deanA,
+    deanA: kind === "beach" ? deanA : Number(P.deanA) || 0.1,
     deanX0,
-    beachFace: kind === "beach" ? faceSlope : Number(P.beachFace) || 0.08,
+    beachFace: kind === "beach" ? faceSlope : Number(P.beachFace) || 0.15,
     shorefaceDepth: kind === "beach" ? -yT0 : Number(P.shorefaceDepth) || 8,
     visKeep: Math.max(0.2, Number(P.visKeep) || 4),
     // Radii and heights.
@@ -264,6 +194,7 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     toeSlope: m,
     toeA0,
     toeM,
+    // Where the toe lands on the shelf (lump-normalised radius). Often past the wall.
     Rbank,
     spur,
     peak,
@@ -276,6 +207,17 @@ export function islandAt(size, depth = 40, type = "reef", opts = {}) {
     ease,
     bedFloor: -200,
   };
+  // The bed at the wall, and how far the drawing may squeeze the column (islandVisMap).
+  // visSquash is 1 only when every point of the wall has reached the shelf: then the
+  // drawn floor is the 38% cut, as with the island off. Short of that it eases to 0 by
+  // 85% of the shelf, and the bank is drawn at its real height all the way down, so the
+  // walls, the buoy and the section show the same bed.
+  const [wMin, wMax] = wallDepths(I, L, D);
+  I.wallMin = wMin;
+  I.wallMax = wMax;
+  const k = Math.min(1, Math.max(0, (wMin / D - 0.85) / 0.15));
+  I.visSquash = k * k * (3 - 2 * k);
+  return I;
 }
 
 // Stockdon et al. 2006, the 2% run-up. Vertical metres above still water.
@@ -290,10 +232,10 @@ export function stockdonR2(hs, tp, slope) {
   return 1.1 * (setup + swash);
 }
 
-// Frozen 250 m, 40 m reef. Live drawing uses currentIsland(), which follows the
-// sea size, depth and type.
-export const ISLAND = Object.freeze(islandAt(BASE_SIZE, 40, "reef"));
-let live = URL_TYPE === ISLAND.type ? ISLAND : islandAt(BASE_SIZE, 40, URL_TYPE);
+// Frozen 250 m reef on the default shelf. Live drawing uses currentIsland(), which
+// follows the sea size, depth and type.
+export const ISLAND = Object.freeze(islandAt(BASE_SIZE, SHELF_DEFAULT, "reef"));
+let live = URL_TYPE === ISLAND.type ? ISLAND : islandAt(BASE_SIZE, SHELF_DEFAULT, URL_TYPE);
 
 // The one live island. Every reader (shaders, heightmap, swash solver, buoy,
 // boat, coral, ripples) goes through this, so a size, depth or type change
@@ -376,6 +318,8 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   const lump = 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4);
   const r = Math.hypot(dx, dz) / Math.max(1 + lump, 0.75);
   const yFloor = -Math.max(depth, 0.5);
+  // Past the foot of the toe the bed holds the shelf. Inside Rbank it is the profile,
+  // which may still be well above the shelf at the wall (the toe runs off the edge).
   if (r >= I.Rbank) return yFloor;
   const Rb = I.Rberm;
   let y;
@@ -384,7 +328,7 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
     // where the beach starts, so the join is not a kink.
     y = hermite(r / Math.max(Rb, 1), I.peak, I.yBerm, 0, -I.faceSlope * Rb);
   } else if (r >= I.Rt0) {
-    // Out to the floor: a ramp with soft shoulders, C1 at both ends.
+    // Out to the shelf: the fore-reef (or the beach toe) with soft shoulders, C1 at both ends.
     const span = Math.max(I.Rbank - I.Rt0, 1);
     y = I.yT0 - Math.max(I.yT0 - yFloor, 0) * islandToe((r - I.Rt0) / span, I.toeA0, I.toeM, I.toeShoulder);
   } else if (I.type === "beach") {
@@ -418,38 +362,47 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   return Math.max(y, yFloor);
 }
 
-// The visual sister. The block draws its open floor at VISUAL_CUT (38%) of the
-// real column. The drawn island is the physics bed passed through one map:
-// kept at real height down to K (the shallows, so the waterline does not move),
-// then squeezed so that -depth lands on the drawn floor T. The map is C1 at K
-// (slope 1) and monotone, so a point still on the slope draws above T. It does
-// not force the bank onto T by the wall: a slope that has not reached the floor
-// inside the box is still a slope there.
-export function islandVisMap(y, T, depth, keep) {
+// The visual sister. With the island off the block draws its open floor at
+// VISUAL_CUT (38%) of the real column. With it on, the drawn island is the physics
+// bed passed through one map: kept at real height down to K (the shallows, so the
+// waterline does not move), then, by the island's visSquash (0..1), squeezed so
+// that -depth lands on the drawn 38% floor T. visSquash is 1 only when the whole
+// wall has reached the shelf; a bed that has not is drawn at its real height, so
+// the side walls, the buoy, the section and the bake all show the same bed. The
+// map is C1 at K (slope 1) and monotone for any squash.
+// The drawn shelf under the open-floor height T (38% of -depth + relief): T itself
+// at full squash, the real -depth + relief at none.
+export function islandDrawnShelf(T, squash) {
+  const q = Math.min(1, Math.max(0, squash));
+  return T + (T / VISUAL_CUT - T) * (1 - q);
+}
+export function islandVisMap(y, T, depth, keep, squash = 1) {
   const K = Math.min(keep, 0.75 * -T);
   if (y >= -K) return y;
+  const q = Math.min(1, Math.max(0, squash));
   const D = Math.max(depth, 0.5);
   const span = Math.max(D - K, 1e-3);
   const u = Math.min(1, Math.max(0, (-K - y) / span));
   const c = Math.min(1, Math.max(0.02, (-K - T) / span));
   const a = 1 / c - 1;
-  return Math.max(-K - (span * u) / (1 + a * u), T);
+  const v = Math.max(-K - (span * u) / (1 + a * u), T);
+  return Math.max(y + (v - y) * q, islandDrawnShelf(T, q));
 }
 // The drawn floor and wall-bottom vertex height for a visual bed height yv over
-// the open drawn floor T: sunk 8 cm under the analytic sand on the bank (none
-// on the open floor), and under the free surface at the waterline.
-export function islandFloorSink(yv, T) {
-  const t = Math.min(1, Math.max(0, (yv - T) / 0.4));
+// the drawn shelf Tv: sunk 8 cm under the analytic sand on the bank (none
+// on the open shelf), and under the free surface at the waterline.
+export function islandFloorSink(yv, Tv) {
+  const t = Math.min(1, Math.max(0, (yv - Tv) / 0.4));
   let y = yv - 0.08 * t * t * (3 - 2 * t);
   if (yv < 0.2) y = Math.min(y, -0.14);
   return y;
 }
 export function sandbarBedVisual(x, z, depth, I, yOpenV) {
-  return islandVisMap(sandbarBed(x, z, depth, I), yOpenV, depth, I.visKeep);
+  return islandVisMap(sandbarBed(x, z, depth, I), yOpenV, depth, I.visKeep, I.visSquash);
 }
 // One floor-grid / wall-bottom vertex (fftView islandFloorV), island on.
 export function islandFloorVisual(x, z, depth, I, yOpenV) {
-  return islandFloorSink(sandbarBedVisual(x, z, depth, I, yOpenV), yOpenV);
+  return islandFloorSink(sandbarBedVisual(x, z, depth, I, yOpenV), islandDrawnShelf(yOpenV, I.visSquash));
 }
 
 // Uniform values for ISLAND_GLSL. Every program that draws the island sets these.
@@ -461,6 +414,7 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     uIsC: [I.type === "beach" ? 1 : 0, I.deanA, I.deanX0, I.Rbeach],
     uIsD: [I.Rt0, I.yT0, I.Rbank, I.toeA0],
     uIsE: [I.toeM, I.spur, I.visKeep, I.toeShoulder],
+    uIsF: [Number.isFinite(I.visSquash) ? I.visSquash : 1, 0, 0, 0],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -533,17 +487,22 @@ float islandBedRel(float rx, float rz, float D) {
   y += uIsE.y * sin(7.0 * th + 0.8) * sp * sp;
   return max(y, yFloor);
 }
+float islandDrawnShelf(float T) {
+  return T + (T / ${VISUAL_CUT.toFixed(4)} - T) * (1.0 - clamp(uIsF.x, 0.0, 1.0));
+}
 float islandVisMap(float y, float T, float D) {
   float K = min(uIsE.z, 0.75 * -T);
   if (y >= -K) return y;
+  float q = clamp(uIsF.x, 0.0, 1.0);
   float span = max(max(D, 0.5) - K, 0.001);
   float u = clamp((-K - y) / span, 0.0, 1.0);
   float c = clamp((-K - T) / span, 0.02, 1.0);
   float a = 1.0 / c - 1.0;
-  return max(-K - span * u / (1.0 + a * u), T);
+  float v = max(-K - span * u / (1.0 + a * u), T);
+  return max(y + (v - y) * q, islandDrawnShelf(T));
 }
-float islandFloorSink(float yv, float T) {
-  float y = yv - 0.08 * smoothstep(0.0, 0.4, yv - T);
+float islandFloorSink(float yv, float Tv) {
+  float y = yv - 0.08 * smoothstep(0.0, 0.4, yv - Tv);
   if (yv < 0.2) y = min(y, -0.14);
   return y;
 }
@@ -556,6 +515,7 @@ uniform vec4 uIsB; // yBerm, yFace, faceSlope, shelfSlope
 uniform vec4 uIsC; // type (0 reef, 1 beach), Dean A, Dean x0, Rbeach (waterline)
 uniform vec4 uIsD; // toe start radius, toe start height, Rbank, toe start slope (drop / span units)
 uniform vec4 uIsE; // toe mid slope (drop / span units), spur height, visual keep depth, toe shoulder
+uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), unused, unused, unused
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;
@@ -564,7 +524,7 @@ float islandBedD(vec2 xz, float D) {
 `;
 // The physics bed and its visual sister in a program with the depth uniform and
 // bedRelief (BED_GLSL): islandBed, islandBedVis (the drawn bank) and islandFloorV
-// (the floor grid and wall-bottom vertex height).
+// (the floor grid and wall-bottom vertex height, over the drawn shelf).
 export const ISLAND_VIS_GLSL = `
 ${ISLAND_GLSL}
 float islandBed(vec2 xz) { return islandBedD(xz, depth); }
@@ -572,7 +532,7 @@ float islandOpenV(vec2 xz) { return ${VISUAL_CUT.toFixed(4)} * (-depth + bedReli
 float islandBedVis(vec2 xz) { return islandVisMap(islandBed(xz), islandOpenV(xz), depth); }
 float islandFloorV(vec2 xz) {
   float T = islandOpenV(xz);
-  return islandFloorSink(islandVisMap(islandBed(xz), T, depth), T);
+  return islandFloorSink(islandVisMap(islandBed(xz), T, depth), islandDrawnShelf(T));
 }
 `;
 

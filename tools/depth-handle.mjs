@@ -4,10 +4,13 @@
 //    to the drawn sand line changes the depth by the real column there.
 // 2. The arrow at a corner runs from still water to the sand line the wall draws there
 //    (islandFloorVisual, or visualBedY with the island off), and reads the real column
-//    (sandbarBed / bedY). After slope-fit every sea reaches the set depth at the wall.
+//    (sandbarBed / bedY). The set depth is the open shelf: a corner the profile has not
+//    reached it at reads the real, shallower bed there (never deeper than the set depth),
+//    and a box whose whole wall is on the shelf reads the set depth.
 // 3. From the oblique, low and side cameras the arrow at 20 / 40 / 80 m is long enough
-//    for both heads. (The top-down camera sees a vertical column end-on, the far one sees
-//    the whole box as a few hundred pixels; those legitimately draw short shafts.)
+//    for both heads where the corner holds at least 8 m of water. (The top-down camera sees
+//    a vertical column end-on, the far one sees the whole box as a few hundred pixels, and a
+//    beach corner a metre or two deep is a short column; those legitimately draw short shafts.)
 import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
@@ -106,20 +109,22 @@ const check = (type, S, D, I, x, z, label) => {
   rows.push([type, S, label ?? D, D, `${Math.sign(x) > 0 ? "+" : "-"},${Math.sign(z) > 0 ? "+" : "-"}`, A.reached.toFixed(2), (-drawn).toFixed(2), len.toFixed(2), label ? "unchanged" : D]);
   return A;
 };
-for (const type of ["reef", "beach"]) for (const [S, D] of [[100, 20], [100, 80], [250, 20], [250, 40], [250, 80]]) {
+for (const type of ["reef", "beach"]) for (const [S, D] of [[100, 20], [100, 80], [250, 20], [250, 40], [250, 60], [250, 80], [1000, 60], [1000, 80]]) {
   const I = islandAt(S, D, type);
   const h = S / 2;
   for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
     const before = rows.length;
     const A = check(type, S, D, I, sx * h, sz * h);
-    if (A && Math.abs(A.reached - D) > 0.01) fail(`${type} S=${S} D=${D}: corner reads ${A.reached.toFixed(3)} m, set ${D}`);
+    if (A && A.reached > D + 0.01) fail(`${type} S=${S} D=${D}: corner reads ${A.reached.toFixed(3)} m, deeper than the set ${D}`);
+    if (A && I.wallMin >= D - 0.01 && Math.abs(A.reached - D) > 0.01) fail(`${type} S=${S} D=${D}: wall on the shelf but the corner reads ${A.reached.toFixed(3)} m`);
     if (!(sx === 1 && sz === 1)) rows.length = before;
   }
 }
 // Live: mid-drag the overlay rebuilds at the eased shown depth, and the arrow follows it.
 for (const shown of [24.3, 51.7, 78.2]) {
   const A = check("reef", 100, shown, islandAt(100, shown, "reef"), 50, 50, "drag");
-  if (!A || Math.abs(A.reached - shown) > 0.01) fail(`small sea arrow does not track shown ${shown}: ${A && A.reached}`);
+  // check() already holds it to the physics bed at the shown depth; it never reads deeper than that.
+  if (!A || A.reached > shown + 0.01) fail(`small sea arrow reads deeper than shown ${shown}: ${A && A.reached}`);
 }
 // Island off: the relief bed, drawn at the 38% cut.
 check("off", 250, 40, null, 125, 125);
@@ -135,7 +140,7 @@ for (const [name, eye] of Object.entries(CAMS)) {
       const x = sx * S / 2, z = sz * S / 2;
       const B = bed(x, z);
       const A = depthArrow(proj, x, z, B.real, B.drawn);
-      if (!A || !A.a || !A.b) continue;
+      if (!A || !A.a || !A.b || !(B.real <= -8)) continue;
       const l = Math.hypot(A.b[0] - A.a[0], A.b[1] - A.a[1]);
       heads += 1; headMin = Math.min(headMin, l);
       if (l < ARROW_HEADS_MIN) fail(`${name} ${type} S=${S} D=${D} corner ${sx},${sz}: arrow ${l.toFixed(1)} px, too short for its heads`);

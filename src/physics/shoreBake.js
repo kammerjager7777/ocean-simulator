@@ -54,7 +54,7 @@ function groupSpeed(omega, k, h) {
 // One field. bed(x, z) is the ground height (negative under water); cells sit at the centres
 // originX + (i + 0.5) span / n, the frame of the coast heightmap.
 // Returns Float32Array n*n*4 (psi, A, dpsi/dx, dpsi/dz) and, for tests, the raw phase S.
-export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0 }) {
+export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0, holdBorder = false }) {
   const N = n * n;
   const cell = span / n;
   const omega = (2 * Math.PI) / period;
@@ -84,6 +84,9 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
   }
   // The plane wave, held on the two border rows of every side the wave comes in through, where
   // the border is open sea. A border that is not open sea (a synthetic beach) is left to the solve.
+  // holdBorder (the island) holds it on every wet incoming border cell instead: the island's bed
+  // may still be well above the set depth at the edge of the map (it runs off the slice on its
+  // slope), and that border is still where the open sea's plane wave comes in.
   const BIG = 1e30;
   const S = new Float64Array(N).fill(BIG);
   const fixed = new Uint8Array(N);
@@ -93,7 +96,7 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
     const inZ = (j < 2 && dz > 1e-6) || (j >= n - 2 && dz < -1e-6);
     if (!(inX || inZ)) continue;
     const c = j * n + i;
-    if (land[c] || h[c] < 0.98 * depth) continue;
+    if (land[c] || (!holdBorder && h[c] < 0.98 * depth)) continue;
     S[c] = plane(i, j); fixed[c] = 1;
   }
   // Fast sweeping (Zhao 2005), upwind update (second order where it can be), four orderings a round. A plane wave over a
@@ -394,7 +397,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
       const sg = a === 0 ? 1 : -1;
       const heading = bDir + sg * bSpread;
       const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut) } : null;
-      const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH,
+      const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH, holdBorder: true,
         rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE });
       if (wall) {
         // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.

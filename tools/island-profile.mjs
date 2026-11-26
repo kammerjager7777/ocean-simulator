@@ -1,19 +1,24 @@
 // Island profile self-check. node tools/island-profile.mjs [--report]
 // 1. Runs the GLSL text the shaders use (ISLAND_CORE_GLSL, transpiled to JS) against the JS
-//    sandbarBed / islandVisMap on a grid, both types, 5 / 10 / 40 / 80 m, three sea sizes:
-//    they must agree to a millimetre.
-// 2. Shape: C0 and C1 at every join, the floor reached at Rbank with ~0 slope, no NaN,
-//    the reef flat nearly flat, the beach shoreface on its Dean curve and concave.
-// 3. Visual sister: monotone, C1 at the keep depth, never under the drawn floor, -depth on it.
-// 4. Reach: every sea reaches the set depth at the wall; one that already did at 0.20 is
-//    bit-identical to the unfitted profile. --reach prints the table.
-// --report prints the reach table and the PROFILE.txt numbers for a 250 m sea.
+//    sandbarBed / islandVisMap on a grid, both types, shelves 5 to 80 m, five sea sizes:
+//    they must agree to a millimetre. No NaN anywhere.
+// 2. Shape: C0 and C1 at every join, no cliff, the toe landing on the shelf at Rbank with ~0
+//    slope (wherever Rbank is, inside the box or far past it), the reef flat nearly flat, a
+//    fore-reef at a mean 30-45 degrees, the beach shoreface on its Dean curve (A 0.1 from the
+//    shoreline: about 4.5 m at 300 m, 10 m at 1 km), concave, and its toe no steeper than the
+//    beach cap.
+// 3. The box: nothing forces the shelf at the wall. A bed that has not reached the shelf there
+//    is still going down at the wall; a small beach stays a few metres deep out to it.
+// 4. Visual sister: monotone, C1 at the keep depth, the shallows at real height (the waterline
+//    does not move), never under the drawn shelf, the 38% cut only when the whole wall is on
+//    the shelf, the real bed otherwise; the waterline is the same for every shelf and both types.
+// --report prints the profile tables (depth at 50 / 100 / 200 / 400 m from the shoreline).
 import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
 const I_ = await import("../src/physics/island.js");
 const { bedRelief, VISUAL_CUT } = await import("../src/render/seabed.js");
-const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandUniformVecs, ISLAND_CORE_GLSL } = I_;
+const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, ISLAND_CORE_GLSL, ISLAND_DEFAULTS, SHELF_DEFAULT } = I_;
 
 const fails = [];
 const fail = (msg) => { fails.push(msg); };
@@ -37,14 +42,15 @@ const glslMath = {
   mix: (a, b, t) => a + (b - a) * t,
 };
 const coreJs = glslToJs(ISLAND_CORE_GLSL);
+const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF"];
 function glslFor(I) {
   const u = islandUniformVecs(I);
   // Uniforms go to the card as float32.
   const v4 = (a) => ({ x: f32(a[0]), y: f32(a[1]), z: f32(a[2]), w: f32(a[3]) });
   const names = Object.keys(glslMath);
-  const fn = new Function("uIsA", "uIsB", "uIsC", "uIsD", "uIsE", ...names,
-    `${coreJs}\nreturn { islandBedRel, islandVisMap, islandFloorSink };`);
-  return fn(v4(u.uIsA), v4(u.uIsB), v4(u.uIsC), v4(u.uIsD), v4(u.uIsE), ...names.map((k) => glslMath[k]));
+  const fn = new Function(...UNIS, ...names,
+    `${coreJs}\nreturn { islandBedRel, islandVisMap, islandFloorSink, islandDrawnShelf };`);
+  return fn(...UNIS.map((k) => v4(u[k])), ...names.map((k) => glslMath[k]));
 }
 
 // ---- helpers --------------------------------------------------------------------------
@@ -56,8 +62,13 @@ const prof = (I, D, th) => (r) => { const [x, z] = at(r, th); return sandbarBed(
 const TH0 = (Math.PI - 0.8) / 7;
 const ANGLES = [TH0, 0.3, 1.9, 3.4, 4.8];
 const slopeAt = (f, r, h = 1e-3) => (f(r + h) - f(r - h)) / (2 * h);
+const deg = (s) => (Math.atan(s) * 180) / Math.PI;
+// The lump-normalised radius where the ray at th meets the box wall.
+const wallR = (size, th) => (size / 2) / Math.max(Math.abs(Math.cos(th)), Math.abs(Math.sin(th))) / Math.max(1 + lumpAt(th), 0.75);
+// Waterline (lump-normalised radius) on the bare angle.
+const waterline = (I, D) => { const f = prof(I, D, TH0); let lo = 0, hi = I.Rt0; for (let i = 0; i < 60; i += 1) { const m = 0.5 * (lo + hi); if (f(m) >= 0) lo = m; else hi = m; } return 0.5 * (lo + hi); };
 
-const DEPTHS = [5, 10, 20, 40, 80];
+const DEPTHS = [2, 5, 10, 20, 40, 50, 60, 80];
 const SIZES = [60, 100, 180, 250, 1000];
 const TYPES = ["reef", "beach"];
 
@@ -65,9 +76,9 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
   const I = islandAt(size, D, type);
   const tag = `${type} L=${size} D=${D}`;
   const G = glslFor(I);
-  // 1. parity on a grid over the whole map, and the visual sister on the box.
+  // 1. parity on a grid over the whole map (and a ring past it), and the visual sister.
   let maxBed = 0, maxVis = 0, nan = 0;
-  const half = I.mapSpan / 2;
+  const half = 0.75 * I.mapSpan;
   const n = 181;
   for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
     const x = -half + (2 * half * i) / (n - 1) + 0.013, z = -half + (2 * half * j) / (n - 1) - 0.007;
@@ -76,14 +87,15 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
     if (!Number.isFinite(a) || !Number.isFinite(b)) { nan += 1; continue; }
     maxBed = Math.max(maxBed, Math.abs(a - b));
     const T = VISUAL_CUT * (-D + bedRelief(x, z, size, D));
-    const va = islandFloorSink(islandVisMap(a, T, D, I.visKeep), T);
-    const vb = G.islandFloorSink(G.islandVisMap(b, f32(T), f32(D)), f32(T));
+    const va = islandFloorSink(islandVisMap(a, T, D, I.visKeep, I.visSquash), islandDrawnShelf(T, I.visSquash));
+    const vb = G.islandFloorSink(G.islandVisMap(b, f32(T), f32(D)), G.islandDrawnShelf(f32(T)));
     if (!Number.isFinite(va) || !Number.isFinite(vb)) { nan += 1; continue; }
     maxVis = Math.max(maxVis, Math.abs(va - vb));
   }
   if (nan) fail(`${tag}: ${nan} NaN samples`);
   if (maxBed > 1e-3) fail(`${tag}: GLSL bed differs from sandbarBed by ${maxBed.toFixed(5)} m`);
   if (maxVis > 1e-3) fail(`${tag}: GLSL visual floor differs from JS by ${maxVis.toFixed(5)} m`);
+  for (const k of ["Rt0", "Rbank", "toeA0", "toeM", "visSquash", "wallMin", "wallMax"]) if (!Number.isFinite(I[k])) fail(`${tag}: ${k} is ${I[k]}`);
 
   // 2. joins, C0 and C1, on several angles.
   const joins = [["Rberm", I.Rberm], ["Rt0", I.Rt0], ["Rbank", I.Rbank]];
@@ -95,26 +107,26 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       const e = 1e-5;
       const step = Math.abs(f(R + e) - f(R - e));
       if (step > 1e-3) fail(`${tag} th=${th.toFixed(2)}: step ${step.toFixed(4)} m at ${name}`);
-      // One-sided slopes 0.1 mm off the join: a small sea's steep toe curves fast, and a wider
-      // window would read that curvature as a kink.
+      // One-sided slopes 0.1 mm off the join (a short fore-reef shoulder curves fast).
       const sl = slopeAt(f, R - 1e-4, 5e-5), sr = slopeAt(f, R + 1e-4, 5e-5);
       if (Math.abs(sl - sr) > 0.01) fail(`${tag} th=${th.toFixed(2)}: kink ${sl.toFixed(4)} -> ${sr.toFixed(4)} at ${name}`);
     }
-    // Floor at Rbank, slope ~0 there.
+    // The toe lands on the shelf at Rbank with slope ~0, wherever Rbank is.
     const yb = f(I.Rbank - 1e-6);
-    if (Math.abs(yb + Math.max(D, 0.5)) > 1e-3) fail(`${tag}: bed at Rbank is ${yb.toFixed(4)}, not the floor`);
+    if (Math.abs(yb + Math.max(D, 0.5)) > 1e-3) fail(`${tag}: bed at Rbank is ${yb.toFixed(4)}, not the shelf`);
     const sb = slopeAt(f, I.Rbank - 2e-5, 1e-5);
-    if (Math.abs(sb) > 0.005) fail(`${tag}: slope ${sb.toFixed(4)} where the toe lands on the floor`);
-    // No step anywhere: a dense radial walk, max change per 5 cm.
+    if (Math.abs(sb) > 0.005) fail(`${tag}: slope ${sb.toFixed(4)} where the toe lands on the shelf`);
+    // No step anywhere: a radial walk, max change per step.
+    const dr = Math.max(0.05, (I.Rbank + 5) / 40000);
     let maxJump = 0, peakSlope = 0;
-    for (let r = 0.5; r < I.Rbank + 5; r += 0.05) {
-      const d = Math.abs(f(r + 0.05) - f(r));
+    for (let r = 0.5; r < I.Rbank + 5; r += dr) {
+      const d = Math.abs(f(r + dr) - f(r));
       maxJump = Math.max(maxJump, d);
-      if (r > I.Rt0) peakSlope = Math.max(peakSlope, d / 0.05);
+      if (r > I.Rt0) peakSlope = Math.max(peakSlope, d / dr);
     }
-    // A small sea steepens its toe to reach the floor in the box, so the cliff line follows the toe's own peak.
-    if (maxJump > 0.05 * Math.max(0.6, 1.6 * I.toeSlope + 0.02)) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over 5 cm (a cliff)`);
-    if (peakSlope > 1.6 * I.toeSlope + 0.02) fail(`${tag}: toe peak slope ${peakSlope.toFixed(3)} > 1.6 x mean ${I.toeSlope.toFixed(3)}`);
+    if (maxJump > dr * Math.max(0.6, 1.6 * I.toeSlope + 0.25)) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over ${dr.toFixed(2)} m (a cliff)`);
+    // The toe's own peak, shoulders and spurs and all, stays near its mean.
+    if (peakSlope > 1.45 * I.toeSlope + 0.25 * (type === "reef" ? 1 : 0.02)) fail(`${tag} th=${th.toFixed(2)}: toe peak slope ${peakSlope.toFixed(3)} vs mean ${I.toeSlope.toFixed(3)}`);
   }
   // Shape of each type on the bare angle.
   const f = prof(I, D, TH0);
@@ -123,171 +135,152 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       const s = Math.abs(slopeAt(f, r));
       if (s > 0.05) fail(`${tag}: reef flat slope ${s.toFixed(3)} at r=${r.toFixed(1)}`);
     }
+    // About 1.7 m at 250 m; heights scale with the island up to PEAK_CAP (0.4 m at 60 m, 3.2 m at 1 km).
+    if (!(-I.yT0 > 0.3 && -I.yT0 < 3.5)) fail(`${tag}: reef flat at ${I.yT0.toFixed(2)} m`);
+    // Fore-reef: mean 30-45 degrees from the reef edge to the shelf; the steepest point under 45.
+    if (D >= 10) {
+      const mean = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
+      let pk = 0; for (let r = I.Rt0; r < I.Rbank; r += 0.02) pk = Math.max(pk, -(f(r + 0.02) - f(r)) / 0.02);
+      if (deg(mean) < 30 || deg(mean) > 45) fail(`${tag}: fore-reef mean ${deg(mean).toFixed(1)} deg`);
+      if (deg(pk) > 45) fail(`${tag}: fore-reef peaks at ${deg(pk).toFixed(1)} deg`);
+    }
   } else {
-    // Dean on the shoreface, within a millimetre.
+    // Dean on the shoreface, within a millimetre (less the berm crest, the only decoration this close in).
     let worst = 0;
-    for (let r = I.Rbeach + 0.5; r < I.Rt0; r += 0.5) {
+    for (let r = I.Rbeach + 0.5; r < I.Rt0; r += Math.max(0.5, (I.Rt0 - I.Rbeach) / 2000)) {
       const x = r - I.Rbeach;
-      // Less the berm crest (a 4 m Gaussian at Rberm), the only decoration this close in.
       const want = -I.deanA * (Math.pow(x + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3)) + 0.16 * I.peak * Math.exp(-(((r - I.Rberm) / 4) ** 2));
       worst = Math.max(worst, Math.abs(f(r) - want));
     }
     if (worst > 1e-3) fail(`${tag}: shoreface off its Dean curve by ${worst.toFixed(4)} m`);
-    // Concave from the waterline to the floor: the downslope never steepens. When a small sea
-    // has to steepen the toe past the shoreface slope to reach the floor in the box, only the
-    // shoreface must be concave; the toe then rises once to its shoulder slope and falls to 0.
-    const fitted = I.fit !== "none";
-    if (fitted) {
-      let up = true, last = -Infinity;
-      const span = I.Rbank - I.Rt0, h = Math.min(0.05, span / 400);
-      for (let r = I.Rt0 + h; r < I.Rbank - h; r += span / 200) {
-        const s = -slopeAt(f, r, h);
-        if (up && s < last - 2e-3) up = false;
-        else if (!up && s > last + 2e-3) { fail(`${tag}: fitted toe slope not single-peaked at r=${r.toFixed(1)}`); break; }
-        last = s;
-      }
-    }
+    if (Math.abs(I.deanA - ISLAND_DEFAULTS.deanA) > 1e-12) fail(`${tag}: Dean A is ${I.deanA}, not ${ISLAND_DEFAULTS.deanA}`);
+    // Concave from the waterline to the closure depth: the downslope never steepens.
     let prev = Infinity;
-    for (let r = I.Rbeach; r < (fitted ? I.Rt0 : I.Rbank); r += 0.5) {
+    for (let r = I.Rbeach; r < I.Rt0; r += Math.max(0.5, (I.Rt0 - I.Rbeach) / 2000)) {
       const s = -slopeAt(f, r, 0.05);
-      if (s > prev + 2e-3) { fail(`${tag}: beach steepens offshore at r=${r.toFixed(1)} (${prev.toFixed(4)} -> ${s.toFixed(4)})`); break; }
+      if (s > prev + 2e-3) { fail(`${tag}: shoreface steepens offshore at r=${r.toFixed(1)} (${prev.toFixed(4)} -> ${s.toFixed(4)})`); break; }
       prev = s;
     }
+    // The toe: rises once to its peak and falls to 0 on the shelf, never past 1.3x the beach cap.
+    {
+      let up = true, last = -Infinity, pk = 0;
+      const span = I.Rbank - I.Rt0, h = Math.min(0.05, span / 400);
+      for (let r = I.Rt0 + h; r < I.Rbank - h; r += span / 400) {
+        const s = -slopeAt(f, r, h);
+        pk = Math.max(pk, s);
+        if (up && s < last - 2e-4) up = false;
+        else if (!up && s > last + 2e-4) { fail(`${tag}: beach toe slope not single-peaked at r=${r.toFixed(1)}`); break; }
+        last = s;
+      }
+      if (pk > 1.3 * ISLAND_DEFAULTS.beachMaxSlope + 1e-4) fail(`${tag}: beach toe peaks at ${pk.toFixed(4)}, cap ${ISLAND_DEFAULTS.beachMaxSlope}`);
+    }
   }
-  // 3. Visual sister along the bare angle: monotone in r, never under the drawn floor,
-  // the real height in the shallows, and C1 (no slope jump bigger than the physics one).
+  // 3. The box: no shelf forced at the wall. Where the bed at the wall is short of the shelf
+  // it is still going down there (outward).
+  for (const th of ANGLES) {
+    const g = prof(I, D, th), rw = wallR(size, th);
+    if (g(rw) > -D + 0.05 && -slopeAt(g, rw, 0.01) < 1e-4) fail(`${tag} th=${th.toFixed(2)}: ${(-g(rw)).toFixed(2)} m at the wall, short of the shelf, but not sloping`);
+  }
+  // 4. Visual sister along the bare angle: never under the drawn shelf, the real height in the
+  // shallows, the real bed everywhere when the wall is not on the shelf.
   {
-    let prevV = Infinity, worstC1 = 0;
-    for (let r = 0.5; r < I.Rbank + 5; r += 0.1) {
+    for (let r = 0.5; r < Math.min(I.Rbank + 5, 1.5 * size); r += Math.max(0.1, size / 4000)) {
       const [x, z] = at(r, TH0);
       const T = VISUAL_CUT * (-D + bedRelief(x, z, size, D));
+      const Tv = islandDrawnShelf(T, I.visSquash);
       const y = sandbarBed(x, z, D, I);
-      const v = islandVisMap(y, T, D, I.visKeep);
-      if (v < T - 1e-6) { fail(`${tag}: visual bed under the drawn floor at r=${r.toFixed(1)}`); break; }
+      const v = islandVisMap(y, T, D, I.visKeep, I.visSquash);
+      if (v < Tv - 1e-6) { fail(`${tag}: visual bed under the drawn shelf at r=${r.toFixed(1)}`); break; }
       if (y > -Math.min(I.visKeep, 0.75 * -T) + 1e-9 && Math.abs(v - y) > 1e-9) { fail(`${tag}: shallows not at real height at r=${r.toFixed(1)}`); break; }
-      prevV = v;
+      if (I.visSquash === 0 && y > T / VISUAL_CUT + 1e-9 && Math.abs(v - y) > 1e-9) { fail(`${tag}: wall short of the shelf, but the bank is not drawn at its real height at r=${r.toFixed(1)}`); break; }
     }
-    // The map alone: monotone and C1 at the keep depth.
-    for (const T of [-0.38 * D, -0.38 * D + 0.6, -0.38 * D - 0.6]) {
+    if (I.wallMin < 0.85 * D - 1e-9 && I.visSquash !== 0) fail(`${tag}: wall ${I.wallMin.toFixed(2)} m short of the ${D} m shelf, but squashed ${I.visSquash}`);
+    if (I.wallMin >= D - 1e-6 && I.visSquash !== 1) fail(`${tag}: wall on the shelf, but squash ${I.visSquash}`);
+    // The map alone: monotone and C1 at the keep depth, for any squash; -depth on T at full squash.
+    let worstC1 = 0;
+    for (const q of [0, 0.3, 0.7, 1]) for (const T of [-0.38 * D, -0.38 * D + 0.6, -0.38 * D - 0.6]) {
       if (T >= -0.05) continue;
       const K = Math.min(I.visKeep, 0.75 * -T);
       let last = Infinity;
-      for (let y = 0; y >= -D; y -= 0.01) {
-        const v = islandVisMap(y, T, D, I.visKeep);
-        if (v > last + 1e-9) { fail(`${tag}: visual map not monotone at y=${y.toFixed(2)}`); break; }
+      for (let y = 0; y >= -D; y -= Math.max(0.01, D / 4000)) {
+        const v = islandVisMap(y, T, D, I.visKeep, q);
+        if (v > last + 1e-9) { fail(`${tag}: visual map not monotone at y=${y.toFixed(2)} (squash ${q})`); break; }
         last = v;
       }
-      const vd = islandVisMap(-D, T, D, I.visKeep);
-      if (Math.abs(vd - T) > 1e-6 && (-K - T) / (D - K) >= 0.02) fail(`${tag}: -depth maps to ${vd.toFixed(3)}, not the floor ${T.toFixed(3)}`);
-      const sA = (islandVisMap(-K + 0.002, T, D, I.visKeep) - islandVisMap(-K + 0.001, T, D, I.visKeep)) / 0.001;
-      const sB = (islandVisMap(-K - 0.001, T, D, I.visKeep) - islandVisMap(-K - 0.002, T, D, I.visKeep)) / 0.001;
+      if (q === 1) {
+        const vd = islandVisMap(-D, T, D, I.visKeep, 1);
+        if (Math.abs(vd - T) > 1e-6 && (-K - T) / (D - K) >= 0.02) fail(`${tag}: -depth maps to ${vd.toFixed(3)}, not the floor ${T.toFixed(3)}`);
+      }
+      // 10 um either side: a 2 m column's map curves hard just under K.
+      const e = 1e-5;
+      const sA = (islandVisMap(-K + 2 * e, T, D, I.visKeep, q) - islandVisMap(-K + e, T, D, I.visKeep, q)) / e;
+      const sB = (islandVisMap(-K - e, T, D, I.visKeep, q) - islandVisMap(-K - 2 * e, T, D, I.visKeep, q)) / e;
       worstC1 = Math.max(worstC1, Math.abs(sA - sB));
     }
     if (worstC1 > 0.01) fail(`${tag}: visual map kinks at the keep depth (${worstC1.toFixed(4)})`);
   }
 }
 
-// ---- reached vs set depth --------------------------------------------------------------
-// Physics bed on the square inset a flat margin (0.04 L) inside the wall, over 720 angles:
-// the shallowest point is what the box shows as its floor at the wall. Every sea must reach
-// the set depth within a centimetre. A sea whose unfitted profile (foreslope 0.20) already
-// reaches must be left bit-identical to it: every field and sandbarBed on a grid.
-{
-  const wallMin = (I, size, D) => {
-    const inset = size / 2 - 0.04 * size;
-    let lo = Infinity, hi = -Infinity;
-    for (let a = 0; a < 720; a += 1) {
-      const th = (a * Math.PI) / 360, c = Math.cos(th), sn = Math.sin(th);
-      const t = inset / Math.max(Math.abs(c), Math.abs(sn));
-      const y = sandbarBed(c * t, sn * t, D, I);
-      lo = Math.min(lo, -y); hi = Math.max(hi, -y);
+// ---- the waterline does not move with the shelf or the type --------------------------------
+// Every shelf depth puts the waterline in the same place (to a millimetre), and the two types
+// within half a metre of each other (their berm crests differ a little; that is not new).
+for (const size of SIZES) {
+  const ref = {};
+  for (const type of TYPES) {
+    ref[type] = waterline(islandAt(size, SHELF_DEFAULT, type), SHELF_DEFAULT);
+    for (const D of DEPTHS) {
+      const w = waterline(islandAt(size, D, type), D);
+      if (Math.abs(w - ref[type]) > 1e-3) fail(`L=${size} ${type} D=${D}: waterline at ${w.toFixed(4)} m, at ${SHELF_DEFAULT} m it is ${ref[type].toFixed(4)} m`);
     }
-    return [lo, hi];
-  };
-  const sameIsland = (A, B, size, D) => {
-    for (const k of Object.keys(B)) if (!Object.is(A[k], B[k])) return `field ${k} ${A[k]} != ${B[k]}`;
-    const h = size / 2;
-    for (let j = 0; j <= 120; j += 1) for (let i = 0; i <= 120; i += 1) {
-      const x = -h + (2 * h * i) / 120 + 0.011, z = -h + (2 * h * j) / 120 - 0.003;
-      if (!Object.is(sandbarBed(x, z, D, A), sandbarBed(x, z, D, B))) return `sandbarBed differs at ${x.toFixed(2)},${z.toFixed(2)}`;
-    }
-    return "";
-  };
-  const rows = [["type", "L", "set", "fit", "toe m", "shoreface A / to", "Rt0", "Rbank", "Ravail", "reached (min..max)", "ok"]];
-  for (const type of TYPES) for (const size of [60, 100, 180, 250, 1000]) for (const D of [5, 20, 40, 80]) {
-    const I = islandAt(size, D, type);
-    const U = islandAt(size, D, type, { fit: false });
-    const [lo, hi] = wallMin(I, size, D);
-    const [ulo] = wallMin(U, size, D);
-    const tag = `${type} L=${size} D=${D}`;
-    let ok;
-    if (ulo >= D - 0.01) {
-      // The 0.20 profile already reached: nothing may change.
-      const diff = I.fit === "none" ? sameIsland(I, U, size, D) : `fit "${I.fit}" applied`;
-      ok = diff ? `CHANGED (${diff})` : "0.20 kept";
-      if (diff) fail(`${tag}: already reached at 0.20 but not bit-identical: ${diff}`);
-    } else {
-      ok = lo >= D - 0.01 ? "reached" : "SHORT";
-      if (ok === "SHORT") fail(`${tag}: reaches only ${lo.toFixed(3)} of ${D} m at the wall`);
-    }
-    const sf = type === "beach" ? `${I.deanA.toFixed(3)} / ${(-I.yT0).toFixed(2)} m` : "-";
-    rows.push([type, size, D, I.fit, I.toeSlope.toFixed(3), sf, I.Rt0.toFixed(1), I.Rbank.toFixed(1), I.Ravail.toFixed(1),
-      `${lo.toFixed(2)}..${hi.toFixed(2)}`, ok]);
   }
-  if (process.argv.includes("--report") || process.argv.includes("--reach")) {
-    const w = rows[0].map((_, i) => Math.max(...rows.map((r) => String(r[i]).length)));
-    console.log(rows.map((r) => r.map((v, i) => String(v).padEnd(w[i])).join("  ")).join("\n") + "\n");
-  }
+  if (Math.abs(ref.reef - ref.beach) > 0.5) fail(`L=${size}: reef waterline ${ref.reef.toFixed(3)} m, beach ${ref.beach.toFixed(3)} m`);
 }
 
-// ---- the PROFILE.txt numbers -------------------------------------------------------------
+// ---- Dean numbers and the stations from the shoreline -----------------------------------------
+const A = ISLAND_DEFAULTS.deanA;
+const dean = (x) => A * Math.pow(x, 2 / 3);
+if (Math.abs(dean(300) - 4.5) > 0.6) fail(`Dean A ${A}: ${dean(300).toFixed(2)} m at 300 m`);
+if (Math.abs(dean(1000) - 10) > 0.5) fail(`Dean A ${A}: ${dean(1000).toFixed(2)} m at 1 km`);
+// Along the +x axis, in world metres: the shoreline, then the bed at the given distances out
+// from it. Past the wall (x = L / 2) a station is off the slice; the analytic bed is still given.
+function stations(size, D, type, dists = [50, 100, 200, 400]) {
+  const I = islandAt(size, D, type);
+  const b = (x) => sandbarBed(x, 0.0, D, I);
+  let lo = 0, hi = I.Rt0 * 1.2;
+  for (let i = 0; i < 60; i += 1) { const m = 0.5 * (lo + hi); if (b(m) >= 0) lo = m; else hi = m; }
+  const xs = 0.5 * (lo + hi), wall = size / 2;
+  return { I, shore: xs, toWall: wall - xs, wall: -b(wall), corner: -sandbarBed(wall, wall, D, I), at: dists.map((d) => ({ d, depth: -b(xs + d), off: xs + d > wall })) };
+}
+// A small beach island on an 80 m shelf stays shallow near its sand; a large reef reaches the shelf.
+{
+  const s = stations(100, 80, "beach");
+  for (const st of s.at) if (st.depth > 0.02 * st.d + dean(st.d) + 0.5) fail(`beach L=100 D=80: ${st.depth.toFixed(2)} m at ${st.d} m from the shore`);
+  if (s.wall > 5 || s.corner > 5) fail(`beach L=100 D=80: ${s.wall.toFixed(2)} m at the wall, ${s.corner.toFixed(2)} m at the corner`);
+  const r = stations(1000, 80, "reef");
+  if (r.wall < 80 - 0.01 || r.I.wallMin < 80 - 0.01) fail(`reef L=1000 D=80: does not reach the shelf at the wall (${r.I.wallMin.toFixed(2)} m)`);
+  const b = stations(250, SHELF_DEFAULT, "beach"), rf = stations(250, SHELF_DEFAULT, "reef");
+  if (!(b.wall < 0.25 * rf.wall)) fail(`L=250 D=${SHELF_DEFAULT}: beach ${b.wall.toFixed(2)} m at the wall is not much shallower than the reef ${rf.wall.toFixed(2)} m`);
+}
+
 if (process.argv.includes("--report")) {
-  // Live-spectrum Hs (all bands, deep water) and Stockdon H0 (swell + wind sea), scenario sea age 0.28.
-  const HS = { 12: 1.22, 25: 5.30 };
-  const size = 250, wall = size / 2;
-  const out = [];
   const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "--");
-  for (const type of TYPES) for (const D of [5, 10, 40, 80]) {
-    const I = islandAt(size, D, type);
-    const f = prof(I, D, TH0);
-    // Lump at TH0, so radii are reported along the bare angle in real metres too.
-    const k = 1 + lumpAt(TH0);
-    // Waterline.
-    let rw = 0; for (let r = 0; r < I.Rbank; r += 0.01) if (f(r) < 0) { rw = r; break; }
-    // Physics and visual slopes on the outer part (Rt0 to the wall or Rbank).
-    const rEnd = Math.min(I.Rbank, wall / k);
-    let pk = 0, pkV = 0;
-    const visAt = (r) => { const [x, z] = at(r, TH0); return islandVisMap(f(r), VISUAL_CUT * (-D + bedRelief(x, z, size, D)), D, I.visKeep); };
-    for (let r = I.Rt0; r < I.Rbank; r += 0.25) { pk = Math.max(pk, -(f(r + 0.25) - f(r)) / 0.25); }
-    for (let r = I.Rt0; r < rEnd; r += 0.25) { pkV = Math.max(pkV, -(visAt(r + 0.25) - visAt(r)) / 0.25); }
-    const meanP = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
-    const meanV = rEnd > I.Rt0 + 1 ? (visAt(I.Rt0) - visAt(rEnd)) / (rEnd - I.Rt0) : NaN;
-    // Depth at the wall: along each axis (lump varies), min and max over 360 angles at |x| or |z| = 125.
-    let wMin = Infinity, wMax = -Infinity, wvMin = Infinity, wvMax = -Infinity;
-    for (let a = 0; a < 360; a += 1) {
-      const th = (a * Math.PI) / 180;
-      const c = Math.cos(th), s = Math.sin(th);
-      const t = wall / Math.max(Math.abs(c), Math.abs(s));
-      const x = c * t, z = s * t;
-      const y = sandbarBed(x, z, D, I);
-      const yv = islandVisMap(y, VISUAL_CUT * (-D + bedRelief(x, z, size, D)), D, I.visKeep);
-      wMin = Math.min(wMin, y); wMax = Math.max(wMax, y); wvMin = Math.min(wvMin, yv); wvMax = Math.max(wvMax, yv);
-    }
-    const brk = (H) => { for (let r = rw; r < I.Rbank + 1; r += 0.05) if (-f(r) >= 1.3 * H) return r; return NaN; };
-    const where = (r) => (!Number.isFinite(r) ? "never (sea shallower than 1.3 H)" : type === "beach" ? (r <= I.Rt0 ? "on the Dean shoreface" : "on the toe") : (r <= I.Rt0 ? "on the reef flat" : r < I.Rt0 + I.toeShoulder * (I.Rbank - I.Rt0) ? "on the shelf-edge shoulder" : "on the outer ramp"));
-    const b12 = brk(HS[12]), b25 = brk(HS[25]);
-    out.push(`${type.toUpperCase()}  depth ${D} m  (250 m sea)
-  waterline r            ${fmt(rw)} m
-  ${type === "reef" ? `reef flat              ${fmt(I.Rface + I.ease)}-${fmt(I.Rt0)} m at ${fmt(I.yT0, 2)} m (shelf slope ${I.shelfSlope.toFixed(3)})` : `shoreface (Dean)       ${fmt(I.Rbeach)}-${fmt(I.Rt0)} m, to ${fmt(-I.yT0, 2)} m depth (end slope ${(I.toeA0 * I.toeSlope).toFixed(3)})`}
-  toe                    ${fmt(I.Rt0)} m -> Rbank ${fmt(I.Rbank)} m (lump-normalised radius; x0.90-1.10 on the outline)
-  outer slope, physics   mean ${meanP.toFixed(3)}, peak ${pk.toFixed(3)}
-  outer slope, drawn     ${Number.isFinite(meanV) ? `mean ${meanV.toFixed(3)}, peak ${pkV.toFixed(3)} (toe start to the wall)` : "toe starts outside the wall"}
-  depth at the wall      physics ${fmt(-wMax)} to ${fmt(-wMin)} m, drawn ${fmt(-wvMax)} to ${fmt(-wvMin)} m (open drawn floor ${fmt(VISUAL_CUT * D)} m)
-  1.3 H, 12 m/s (Hs ${HS[12]}) ${fmt(1.3 * HS[12], 2)} m depth at r = ${fmt(b12)} m, ${where(b12)}
-  1.3 H, 25 m/s (Hs ${HS[25]}) ${fmt(1.3 * HS[25], 2)} m depth at r = ${fmt(b25)} m, ${where(b25)}
-`);
+  const out = [];
+  out.push(`Depth (m) along +x from the shoreline. "off" = past the wall (the analytic bed there, not drawn).`);
+  out.push(`type   size  shelf | shore x  shore->wall | 50 m        100 m       200 m       400 m       | wall (x)  corner | Rt0    Rbank   wall min..max  squash`);
+  for (const type of TYPES) for (const [size, D] of [[100, 80], [100, SHELF_DEFAULT], [250, SHELF_DEFAULT], [250, 80], [1000, SHELF_DEFAULT], [1000, 80]]) {
+    const s = stations(size, D, type);
+    const cells = s.at.map((t) => `${fmt(t.depth, 2)}${t.off ? " off" : ""}`.padEnd(11)).join(" ");
+    out.push(`${type.padEnd(6)} ${String(size).padEnd(5)} ${String(D).padEnd(5)} | ${fmt(s.shore).padEnd(8)} ${fmt(s.toWall).padEnd(11)} | ${cells} | ${fmt(s.wall, 2).padEnd(9)} ${fmt(s.corner, 2).padEnd(6)} | ${fmt(s.I.Rt0).padEnd(6)} ${fmt(s.I.Rbank).padEnd(7)} ${fmt(s.I.wallMin, 2)}..${fmt(s.I.wallMax, 2)}`.padEnd(150).trimEnd() + `  ${s.I.visSquash.toFixed(2)}`);
   }
-  console.log(out.join("\n"));
+  out.push("");
+  for (const type of TYPES) {
+    const I = islandAt(250, SHELF_DEFAULT, type);
+    const f = prof(I, SHELF_DEFAULT, TH0);
+    let pk = 0; for (let r = I.Rt0; r < I.Rbank; r += 0.05) pk = Math.max(pk, -(f(r + 0.05) - f(r)) / 0.05);
+    const mean = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
+    out.push(`${type} 250 m, shelf ${SHELF_DEFAULT} m: ${type === "reef" ? `reef flat ${fmt(I.Rface + I.ease)}-${fmt(I.Rt0)} m at ${fmt(I.yT0, 2)} m; fore-reef` : `Dean shoreface ${fmt(I.Rbeach)}-${fmt(I.Rt0)} m to ${fmt(-I.yT0, 1)} m (A ${I.deanA}, face ${I.faceSlope.toFixed(3)}); toe`} ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`);
+  }
+  console.log(out.join("\n") + "\n");
 }
 
 if (fails.length) {
@@ -295,5 +288,5 @@ if (fails.length) {
   for (const m of fails.slice(0, 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log("island profile ok: GLSL = JS within 1 mm, joins C0/C1, floor at Rbank, reef flat, Dean shoreface, visual map monotone");
+  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, Dean A 0.1 shoreface, beach toe under its cap, no shelf forced at the wall, visual map monotone and real where the wall is short of the shelf, waterline fixed");
 }

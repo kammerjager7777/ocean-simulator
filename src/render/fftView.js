@@ -349,9 +349,10 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     }
   } else if (meta.w > 5.5) {
     // Floor grid. The drawn bank is the physics bed through the visual map
-    // (islandFloorV): real height in the shallows, then squeezed so -depth
-    // lands on the drawn 38% floor. A slope that has not reached the floor
-    // inside the box stays a slope. Under the free surface at the waterline.
+    // (islandFloorV): real height in the shallows; squeezed onto the drawn 38%
+    // floor only when the whole wall is on the shelf, the real bed otherwise.
+    // A slope that has not reached the shelf inside the box stays a slope.
+    // Under the free surface at the waterline.
     vWorld.y = islandFloorV(p);
     vCoast = vec4(yBed, wI, shad, 0.0);
   } else if (meta.w > 2.5 && meta.w < 3.5) {

@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSearch } from "./physics/shoreWaves.js";
-import { useIsland, stockdonR2, sandbarBed } from "./physics/island.js";
+import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -101,7 +101,10 @@ function swellNow() {
   return { on: swellIn.on.checked && height > 0, dir: (Number(swellIn.dir.value) * Math.PI) / 180, period: Number(swellIn.period.value), height };
 }
 
+// With the island on, the depth control is the open-shelf depth and starts at SHELF_DEFAULT
+// (60 m, island.js). The open ocean keeps its 40 m, so the island-off page does not change.
 let depth = scenario.depth;
+if (params.get("island") === "1") { depth = SHELF_DEFAULT; depthInput.value = String(SHELF_DEFAULT); }
 let last = performance.now();
 // Sim time is the sum of the steps taken, not the wall clock, so pausing holds one
 // moment: the same sea, redrawn, while flags or the camera change.
@@ -203,7 +206,7 @@ function islandGlProblem(gl) {
 const islandOn = params.get("island") === "1";
 let islandGpu = null;
 if (islandOn && view.gl && !islandGlProblem(view.gl)) {
-  try { islandGpu = createIslandGpu(view.gl, scenario.depth, scenario.size); }
+  try { islandGpu = createIslandGpu(view.gl, depth, scenario.size); }
   catch (err) { console.error(err); }
 }
 // The shore-wave layer: baked crest phase and amplitude over the island's bed (off with ?shore=0).
@@ -345,7 +348,7 @@ function frame(now) {
         const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
         for (let set = 0; set < 10; set += 1) {
           const pts = new Float32Array(40);
-          for (let k = 0; k < 20; k += 1) { const r = (0.9 * P.Rbeach + rnd() * (1.25 * P.Rbank - 0.9 * P.Rbeach)), a = rnd() * 2 * Math.PI; pts[k * 2] = P.cx + r * Math.cos(a); pts[k * 2 + 1] = P.cz + r * Math.sin(a); }
+          for (let k = 0; k < 20; k += 1) { const r = (0.9 * P.Rbeach + rnd() * (Math.min(1.25 * P.Rbank, 0.75 * P.size) - 0.9 * P.Rbeach)), a = rnd() * 2 * Math.PI; pts[k * 2] = P.cx + r * Math.cos(a); pts[k * 2 + 1] = P.cz + r * Math.sin(a); }
           const d = islandGpu.probeNow(pts, g.A, g.fft.L, g.fft.N, st.r2, st.hs);
           for (let k = 0; k < 20; k += 1) {
             const x = pts[k * 2], z = pts[k * 2 + 1], D = Math.max(0, -sandbarBed(x, z, islandGpu.depth, P));
