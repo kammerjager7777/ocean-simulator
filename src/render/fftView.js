@@ -154,7 +154,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
-import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_ROT_BIN } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_ROT_BIN, SHORE_FADE_GLSL } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
@@ -366,9 +366,10 @@ ${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = ve
 ` : ""}` : "";
 // The shore-wave layer (shoreBake.js, shoreWaves.js): ?island=1 only, off with ?shore=0. With it
 // off every string below is empty and VERT_FFT is the text it was.
-//  - The FFT sea is faded with depth where it starts to feel the bed, Crest's saturate(2 h / lambda)
-//    on the peak wavelength, measured against the open floor (weight exactly 1 at the floor's own
-//    depth and outside the island map), down to uShoreAtlas.w of its height in the shallowest water.
+//  - The FFT sea is faded with depth from where the wind sea's longest waves start to feel the
+//    bed (half their wavelength), with the square of the depth, measured against the open floor
+//    (weight exactly 1 at the floor's own depth and outside the island map), down to
+//    uShoreAtlas.w of its height in the shallowest water.
 //  - What it loses comes back, energy for energy (wShore = sqrt(1 - wF^2)), as a dozen analytic
 //    waves whose phase is the open-sea plane wave plus the baked psi: their crests turn with the
 //    depth contours, bunch on the lumps and wrap into the lee, and their height follows the baked
@@ -455,14 +456,14 @@ vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
   vec4 d = texelFetch(coastState, o + i1, 0);
   return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
 }
-// The FFT sea's weight at p (1 in the open sea), and the still depth there.
+${SHORE_FADE_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
 float shoreFade(vec2 p, out float hh) {
   hh = 0.0; gShoreEdge = 0.0;
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return 1.0;
   hh = max(-islandBed(p), 0.0);
-  float wD = mix(uShoreAtlas.w, 1.0, clamp(hh / uShoreAtlas.z, 0.0, 1.0));
+  float wD = shoreFadeW(hh);
   gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);
   return mix(1.0, wD, gShoreEdge);
 }

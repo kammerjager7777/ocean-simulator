@@ -7,7 +7,7 @@
 import { GRAVITY } from "./gravity.js";
 import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2, sandbarBed, ISLAND_GLSL, setIslandUniforms } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
-import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS } from "./shoreWaves.js";
+import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -40,12 +40,12 @@ vec4 shoreTile(int b, vec2 p) {
   vec4 d = texelFetch(st, o + i1, 0);
   return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
 }
-float shoreEta(vec2 p, float eta, float D) {
+${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return eta;
   float wE = uShoreMix * smoothstep(0.0, 0.08, e);
-  float wF = mix(1.0, mix(uShoreAtlas.w, 1.0, clamp(D / uShoreAtlas.z, 0.0, 1.0)), wE);
+  float wF = mix(1.0, shoreFadeW(D), wE);
   float wW = uShoreSw * wE;
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return eta;

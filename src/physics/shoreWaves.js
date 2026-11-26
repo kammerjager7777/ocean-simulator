@@ -68,6 +68,16 @@ const SWELL_FREQ = 0.06, SWELL_HEAD = 0.4;
 export const shoreArrivalPhase = (j) => 1.9 + 2.4 * j;
 // The FFT sea keeps this share of its height in the shallowest water (some texture stays).
 export const FFT_FLOOR = 0.25;
+// The FFT sea's weight at still depth D (before the map-edge ease): 1 at the fade depth and
+// deeper, falling with the square of the depth to the floor at the waterline. The shaders'
+// SHORE_FADE_GLSL is the same expression.
+export function shoreFadeWeight(D, fadeDepth, floor = FFT_FLOOR) {
+  const t = Math.min(1, Math.max(0, D / fadeDepth));
+  return floor + (1 - floor) * t * t;
+}
+// shoreFadeW(depth): uShoreAtlas.z is the fade depth, .w the floor.
+export const SHORE_FADE_GLSL = `float shoreFadeW(float D) { float t = clamp(D / uShoreAtlas.z, 0.0, 1.0); return mix(uShoreAtlas.w, 1.0, t * t); }
+`;
 // Share of the wind-sea band's energy that is above 1.25 of the peak frequency (PM), drawn by b0.
 const WIND_SEA_HIGH = 0.4;
 // Shortest peak period baked: under it the chop band is shorter than the mesh can draw.
@@ -220,11 +230,15 @@ export function createShoreWaves() {
       sw1[i * 4 + 3] = Math.sin(c.headings[1]);
     }
     phaseT = simTime;
-    // The FFT fades over the depth where its peak wave starts to feel the bed (half its open-sea
-    // wavelength), measured against the open floor: at the floor's own depth the weight is exactly
-    // 1, so the open sea is untouched whatever the depth slider says.
-    const kp = wavenumber(TAU / bake.periods[1], bake.depth, GRAVITY);
-    const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kp) * 0.9999);
+    // The FFT starts to fade at the depth where the wind sea's longest waves start to feel the bed
+    // (half the open-sea wavelength of b2, about 1.9 times the peak's, so about twice as deep as
+    // the peak's own half wavelength), and from there its weight falls with the square of the
+    // depth (shoreFadeWeight): by the depth where the peak wave is turning it is most of the way
+    // to its floor, and the turned shore waves carry the sea. The start is measured against the
+    // open floor: at the floor's own depth the weight is exactly 1, so the open sea is untouched
+    // whatever the depth slider says.
+    const kLong = wavenumber(TAU / bake.periods[SHORE_BANDS - 1], bake.depth, GRAVITY);
+    const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kLong) * 0.9999);
     const dbgT = SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.period : 13) : SHORE_DBG >= 0 ? bake.periods[SHORE_DBG] : 1;
     const dbgH = (SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.dir : 0) : bake.dir) + (SHORE_DBG_ARRIVAL ? -1 : 1) * (SHORE_DBG === SHORE_SWELL ? SWELL_SPREAD : bake.spread[Math.max(0, SHORE_DBG)]);
     const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / dbgT, bake.depth, GRAVITY), Math.cos(dbgH), Math.sin(dbgH), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
@@ -261,7 +275,7 @@ export function createShoreWaves() {
     const e = Math.min(ux, 1 - ux, uz, 1 - uz);
     if (e <= 0) return eta;
     const se = Math.min(1, e / 0.08), edge = se * se * (3 - 2 * se);
-    const wD = last.floor + (1 - last.floor) * Math.min(1, Math.max(0, D / last.fadeDepth));
+    const wD = shoreFadeWeight(D, last.fadeDepth, last.floor);
     const wF = 1 + (wD - 1) * last.mix * edge;
     const wW = last.swell * last.mix * edge; // the swell's weight: all of it, wherever the map is
     const wind = wF < 0.9999;
