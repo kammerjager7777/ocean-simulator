@@ -286,8 +286,8 @@ export function createShoreWaves() {
     const hsNow = swellW * swellH, tM = Math.min(1, Math.max(0, (hsNow - 0.1) / 0.5));
     const swMod = hsNow > 0.1 ? (0.5 * tM * tM * (3 - 2 * tM)) / (hsNow / 2) : 0;
     // swell: its weight (0 off). swellHs: its significant height as drawn in open water, m.
-    // windT: the wind sea's peak period, s.
-    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: hsNow, swellT: bake.swell ? bake.swell.period : 0, swMod, windT: bake.periods[1] };
+    // windT: the wind sea's peak period, s. chopT: its shortest band's.
+    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: hsNow, swellT: bake.swell ? bake.swell.period : 0, swMod, windT: bake.periods[1], chopT: bake.periods[0] };
     return last;
   }
 
