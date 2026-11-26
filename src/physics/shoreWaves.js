@@ -79,6 +79,9 @@ export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, 2.5] })
 // slope; ?swellshade=<n> sets it, for comparison only.
 const SHADE_Q = Number(Q.get("swellshade"));
 export const SWELL_SHADE = Q.get("swellshade") !== null && Number.isFinite(SHADE_Q) ? Math.min(8, Math.max(0, SHADE_Q)) : 3;
+// Depth-limited breaking (Miche): a swell wave higher than this share of the still depth under it
+// breaks. The sea shader draws its surf there (view.js, swell-break foam).
+export const SWELL_BREAK = 0.78;
 // ?swell=1 turns it on (0 off); ?swelldir=<deg>, ?swellT=<s>, ?swellH=<m> set it. A ?swellH above
 // 0 also turns it on unless ?swell=0 says otherwise; ?swellH=0 is off.
 export function swellFromSearch(search) {

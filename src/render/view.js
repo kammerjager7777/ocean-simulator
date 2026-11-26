@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
-import { SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -1132,6 +1132,53 @@ function shoreRotSea(src) {
     }`);
   return src;
 }
+// The swell's surf (fftView.js, vSwB). The open sea's foam knows nothing of the island and is faded
+// out over its shallows (foamSh); this is the foam the island makes itself. Where the swell wave
+// passing a point is higher than SWELL_BREAK (0.78, Miche) of the still depth there, its crest
+// breaks: a white roller on the front of the crest and a tail of older foam behind it, so each
+// line of surf lies along a crest and moves in with it. It comes in smoothly as the wave goes
+// from the limit to half as high again, and is drawn through the same lace, light and bubble
+// skirt as the sea's own foam. Nothing is drawn while the swell is off (vSwB is 0), and it is not
+// touched by the open-sea fade. Island on only; no sampler.
+const SWELL_FRAG_DECL = SHORE_ON ? "in vec2 vSwB;\nuniform float uSwellT; // the swell's period, s\n" : "";
+function swellFoamSea(src) {
+  if (!SHORE_ON) return src;
+  const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
+  swap("    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;",
+    `    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
+    float swFresh = 0.0, swOld = 0.0;
+    {
+      float dSw = -islandBed(vSea.xy);
+      float eSw = length(vSwB);
+      if (eSw > 1e-3 && dSw > 0.0 && uIsland > 0.5) {
+        // the passing wave's height (twice its envelope) over the height the depth can carry
+        float over = 2.0 * eSw / (${SWELL_BREAK.toFixed(3)} * max(dSw, 0.05));
+        // a real crest does not break all along at once: sections of it go a little early or late
+        // (9 m and 2.5 m of noise fixed to the sea floor), so the line is ragged, not ruled
+        float nA = valueNoise(vSea.xy / 9.0 + 19.0), nB = valueNoise(vSea.xy / 2.5 + 53.0);
+        float q = smoothstep(0.85, 1.25, over * (0.8 + 0.4 * nA)) * smoothstep(0.32, 0.55, dSw) // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH): the swash beyond is the solver's
+                * smoothstep(0.04, 0.14, eSw); // and a wave of a few centimetres makes no surf, however thin the water
+        // The surf needs the phase to run on smoothly, at about the rate of a wave of the swell's period
+        // in this depth (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands in
+        // blocks a few metres wide: no change across a block, a jump at its edge. Neither is a crest.
+        vec2 nSw = vSwB / eSw;
+        float kSw = sqrt((dot(dFdx(nSw), dFdx(nSw)) + dot(dFdy(nSw), dFdy(nSw))) / max(dot(dFdx(vSea.xy), dFdx(vSea.xy)) + dot(dFdy(vSea.xy), dFdy(vSea.xy)), 1e-8));
+        float kRel = kSw * uSwellT * sqrt(9.81 * max(dSw, 0.3)) / 6.2831853;
+        q *= smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel));
+        // cycles behind the crest (under 0: on the face ahead of it), counted in the wave's length in
+        // 2 m of water: the waves shorten as the square root of the depth, and a roller measured in
+        // their own length would thin to a thread at the waterline
+        float u = (fract(0.75 - atan(vSwB.x, vSwB.y) / 6.2831853) - 0.5) * clamp(sqrt(dSw / 2.0), 0.4, 1.0) + 0.02 * (nB - 0.5);
+        float front = smoothstep(-0.06, -0.025, u);
+        swFresh = q * front * (1.0 - smoothstep(0.015, 0.05 + 0.05 * nA, u)) * (0.75 + 0.25 * nB);
+        swOld = q * front * exp(-max(u, 0.0) / 0.17) * (0.45 + 0.4 * nB);
+      }
+    }
+    dense = max(dense, swFresh); resid = max(resid, swOld); freshK = max(freshK, swFresh); halo = max(halo, 0.8 * max(swFresh, swOld));`);
+  swap("    FmF *= foamSh;", "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
+  swap("clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);", "clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);\n    freshV = max(freshV, swFresh);");
+  return src;
+}
 function toEs3(source, stage) {
   let out = source.replace(/^#extension[^\n]*\n/gm, "");
   out = out.replace(/\btexture2D\b/g, "texture");
@@ -1916,7 +1963,7 @@ export function seaFragmentSources(derivatives, island) {
     .replace("varying float vAge;", "varying float vAge;\nfloat fAge; float rawAge() { return vAge; }\n#define vAge fAge\n")
     .replace("varying float vAhead;", "varying float vAhead;\nfloat fAhead; float rawAhead() { return vAhead; }\n#define vAhead fAhead\n")
     .replace("varying float vRun;", "varying float vRun;\nfloat fRun; float rawRun() { return vRun; }\n#define vRun fRun\n")
-    .replace("  // Break flags. Red: samples flagged now", shoreRotSea(PHYS_SEA) + "  // Break flags. Red: samples flagged now")
+    .replace("  // Break flags. Red: samples flagged now", swellFoamSea(shoreRotSea(PHYS_SEA)) + "  // Break flags. Red: samples flagged now")
     .replace("gl_FragColor = vec4(color, 1.0);", `${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `if (uIsland > 0.5) {
     // The beach is the bed, already in the mesh. This only paints that sand
     // and the sheet that is actually on it. It does not tint the sea, so
@@ -2017,7 +2064,7 @@ ${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope directio
 ` : ""}  }` : ""}
   color *= dayTint;
   gl_FragColor = vec4(color, 1.0);`)
-    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
+    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${causLiveGlsl()}
 ${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `in vec4 vCoast;
@@ -3210,6 +3257,7 @@ export function createView(canvas) {
             gl.uniform1f(lm, S ? S.mix : 0);
             gl.uniform4f(gl.getUniformLocation(program, "uShoreAtlas"), C.shoreRow || 0, S ? S.n : 256, S ? S.fadeDepth : 1, S ? S.floor : 1);
             gl.uniform1f(gl.getUniformLocation(program, "uShoreSw"), S ? S.swell : 0);
+            gl.uniform1f(gl.getUniformLocation(program, "uSwellT"), S && S.swellT > 0 ? S.swellT : 10);
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);

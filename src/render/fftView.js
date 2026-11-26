@@ -429,6 +429,12 @@ uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
 uniform float uShoreSw;   // the swell's weight: 0 off, 1 on (its four components are the last four)
 float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out
+// The swell alone at this vertex, in metres, before the depth cap: its height, and the same sum a
+// quarter of a cycle on. Their length is the swell's envelope here (half the height of the wave
+// passing now) and their angle its phase: what the fragment stage needs to draw the surf where a
+// swell crest is higher than the water under it can carry (view.js, swell-break foam).
+out vec2 vSwB;
+vec2 gSwB = vec2(0.0);    // as shoreMod last worked it out
 uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
 uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
 // One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
@@ -460,6 +466,7 @@ float shoreFade(vec2 p, out float hh) {
 }
 ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
+  gSwB = vec2(0.0);
   float wF = shoreFade(p, hh);
   // The swell is not in the FFT sea: all of it is drawn here, at full weight wherever the map is,
   // whatever the FFT's fade. The wind sea's three bands are only what the FFT has lost.
@@ -489,6 +496,7 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
         // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
         slS += (b < 3 ? amp : ${SWELL_SHADE.toFixed(3)} * amp) * c * kv;
         var += 0.5 * amp * amp;
+        if (b == 3) gSwB += amp * vec2(s, c);
       }
     }
   }
@@ -507,7 +515,7 @@ out vec2 vShoreDbg;` : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
-const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " }\n" : "";
+const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; }\n" : "";
 export const VERT_FFT = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
@@ -777,9 +785,9 @@ void main() {
     vec2 dv = (oddT.x > 0.5 && oddT.y > 0.5) ? vec2(spacing, -spacing) : oddT * spacing;
     float h0, h1, h2, e0, e1, e2; vec2 a0, a1, a2, x0, x1, x2; vec3 n0, n1, n2, q0, q1, q2;
     vec4 L0, L1, L2, F0, F1, F2, G0, G1, G2;
-    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);
-    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);
-    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);
+    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec2 sb0 = gSwB;" : ""}
+    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec2 sb1 = gSwB;" : ""}
+    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt);" : ""}
     h = mix(h0, 0.5 * (h1 + h2), mt); sh = mix(a0, 0.5 * (a1 + a2), mt);
     n = normalize(mix(n0, normalize(n1 + n2), mt));
     slx = mix(x0, 0.5 * (x1 + x2), mt); sqx = mix(q0, 0.5 * (q1 + q2), mt);
