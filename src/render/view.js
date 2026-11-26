@@ -229,8 +229,23 @@ float sfNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 
   return mix(mix(sfHash(i), sfHash(i + vec2(1, 0)), f.x), mix(sfHash(i + vec2(0, 1)), sfHash(i + vec2(1, 1)), f.x), f.y); }
 // Carbonate grain and the reef contact shadow. The ripple field is sfSandTex;
 // this is only the sand colour, so a 10 cm stripe is not painted on twice.
+#ifdef ISLAND_ON
+// v32 t591u: world-anchored sand grain. Fixed octaves in cells per metre, each faded to its mean
+// as its cells shrink under a pixel (fp, the pixel's footprint in metres), like a mip chain: the
+// grain stays planted on the sand and keeps its size in the world at every zoom, and a far view
+// gets the average instead of sub-pixel sparkle. (The island-off floor keeps its old grain.)
+float sfOct(vec2 p, float f, float fp, float o) { return (sfNoise(p * f + o) - 0.5) * (1.0 - smoothstep(0.35, 0.9, fp * f)); }
+float sfGrain(vec2 p, float fp) {
+  return 0.5 + 0.62 * sfOct(p, 40.0, fp, 0.0) + 0.42 * sfOct(p, 13.0, fp, 5.3) + 0.3 * sfOct(p, 4.1, fp, 11.7) + 0.2 * sfOct(p, 1.3, fp, 23.1);
+}
+#endif
 vec3 sfAlbedo(vec2 q) {
+#ifdef ISLAND_ON
+  float fpA = max(length(dFdx(q)), length(dFdy(q)));
+  float g = sfOct(q, 18.0, fpA, 0.0);
+#else
   float g = sfNoise(q * 18.0) - 0.5;
+#endif
   vec3 a = vec3(0.76, 0.72, 0.64) * (1.0 + 0.08 * g);
   // clusters are instanced geometry (buildClusters); the sand keeps their soft contact shadow
   // (AO up to -20%), read from the cluster cell table (x, z inside the cell, radius, present).
@@ -320,8 +335,12 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     float ph = dot(sp, wind) / spacing;
     eta = sin(6.2831853 * ph);
     amp = 0.12 * spacing * (1.0 - smoothstep(spacing * 0.35, spacing * 1.4, fp));
+#ifdef ISLAND_ON
+    grain = sfGrain(sp, fp);
+#else
     vec2 puv = sp + vd.xz * eta * amp * 3.0;
     grain = sfNoise(puv * gScale);
+#endif
     col = vec3(0.86, 0.82, 0.74) * (0.90 + 0.22 * (grain - 0.5));
     float slope = amp * 6.2831853 / spacing * cos(6.2831853 * ph);
     col *= 0.72 + 0.28 * clamp(dot(normalize(vec3(-wind * slope, 1.0)), normalize(lightDir)), 0.0, 1.0);
@@ -342,8 +361,12 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     amp *= 1.0 - smoothstep(lam * 0.3, lam * 1.25, fp);
     float asym = uCurSpd > 0.05 ? 0.35 * sign(dot(dir, uCurDir)) : 0.0;
     eta += asym * 0.35 * sin(12.5663706 * ph);
+#ifdef ISLAND_ON
+    grain = sfGrain(sp, fp);
+#else
     vec2 puv = sp + vd.xz * eta * amp * 4.0;
     grain = sfNoise(puv * gScale);
+#endif
     float wet = smoothstep(0.7, -0.9, bedY);
 ${hazeOff("wet") ? "    wet *= 1.0 - smoothstep(-3.0, -2.5, bedY); // ?hazedbg=wet: no wet tint in the first metres\n" : ""}    vec3 dryC = vec3(0.84, 0.80, 0.72);
     // Dry sand, then slightly darker warm wet sand (water in the pores darkens and saturates it), then
@@ -372,7 +395,11 @@ ${hazeOff("rip") ? "    shadeB = mix(1.0, shadeB, smoothstep(2.0, 2.6, h)); // ?
   float faceY = abs(normalize(cross(dFdx(vWorld), dFdy(vWorld))).y);
   float onWall = 1.0 - smoothstep(0.22, 0.62, faceY);
   float layer = sin(6.2831853 * (sp.y * 0.42 + sfNoise(sp * 0.16) * 1.6));
+#ifdef ISLAND_ON
+  col *= 1.0 + onWall * (0.11 * layer + 0.18 * (sfGrain(sp + 3.0, fp) - 0.5));
+#else
   col *= 1.0 + onWall * (0.11 * layer + 0.18 * (sfNoise(sp * gScale * 0.4 + 3.0) - 0.5));
+#endif
   return col * sfAlbedo(sp) / vec3(0.76, 0.72, 0.64);
 }
 // GAD 2.2 hard cap on sand (floor and the wall's floor slice): no channel above sRGB 194, luma <= 150
