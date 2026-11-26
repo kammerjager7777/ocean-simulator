@@ -8,10 +8,11 @@
 //   beach: a steeper sand face through the waterline, then a gentle Dean
 //          shoreface h = A x^(2/3) (A 0.1 m^1/3, x from the shoreline) down to the
 //          closure depth, then a toe no steeper than the beach cap (0.02) to the shelf.
-// The depth setting is the open-shelf depth. The profile does not know the box:
-// where it has not reached the shelf by the wall, it runs off the edge still on
-// its slope (nothing flattens it to the floor at some distance, and the slice is
-// never grown to show it).
+// The depth setting is the open-shelf depth, and the box shows it: the toe lands on the
+// shelf at or inside the shallowest lumped radius of the wall (Rland), steepening as much
+// as it must to get there, and the bed holds the shelf from there out to the corners. On
+// the beach the Dean shoreface is kept to half the room between the waterline and Rland
+// (or to the closure depth, if that is nearer), so the toe has the other half.
 // 512x512 over 400 m (at 250 m) is 0.78 m cells, finer than the shoreline mesh.
 // Ocean size does not scale this grid; a smaller sea crops it and a larger
 // one shows more open floor.
@@ -55,8 +56,8 @@ const URL_TYPE = typeof location !== "undefined" ? islandTypeFromSearch(location
 // The builder knobs. Slopes are rise over run.
 export const ISLAND_DEFAULTS = Object.freeze({
   // Reef type. Mean angle of the fore-reef from the reef edge down to the shelf, in
-  // degrees (30-45 on a real reef). It is also the reef's maximum mean slope: a box
-  // too narrow to finish the drop shows the face still going down at the wall.
+  // degrees (30-45 on a real reef). A box too narrow to finish the drop at this angle
+  // inside Rland gets a steeper scarp instead (toeForced), so the shelf is always reached.
   foreReefDeg: 35,
   // Metres at each end of the fore-reef spent turning into and out of it (the rounded
   // reef edge and the foot), at most a quarter of the face. Not scaled with the sea.
@@ -67,10 +68,12 @@ export const ISLAND_DEFAULTS = Object.freeze({
   // 0.1 m, so this is A x^(2/3) from the shoreline: 4.5 m at 300 m, 10 m at 1 km).
   deanA: 0.1,
   beachFace: 0.15,
-  // Closure depth: where the Dean shoreface hands over to the toe (at most 0.8 of the shelf).
+  // Closure depth: where the Dean shoreface hands over to the toe (at most 0.8 of the shelf,
+  // and no further out than half the room from the waterline to Rland).
   shorefaceDepth: 8,
-  // The beach's maximum mean slope, from the closure depth to the shelf (1:50). The toe
-  // eases from the Dean slope into it and onto the shelf, peaking about 1.3x this.
+  // The beach's mean slope from the closure depth to the shelf (1:50) when the box has the
+  // room; steeper (toeForced) when it does not. The toe eases from the Dean slope into it
+  // and onto the shelf, peaking about 1.3x this.
   beachMaxSlope: 0.02,
   // The drawn bank keeps the real height down to this depth (islandVisMap).
   visKeep: 4,
@@ -111,12 +114,24 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
   const deanA = Math.max(0.02, Number(P.deanA) || 0.1);
   let faceSlope, Rberm, Rt0, yT0, a0, m, B, deanX0 = 0, Rshelf, yShelf;
   let drop;
+  // The shallowest lump-normalised radius of the wall, and where the toe must have landed.
+  let Rwall = Infinity;
+  for (let a = 0; a < 1440; a += 1) {
+    const th = (a * Math.PI) / 720, c = Math.cos(th), sn = Math.sin(th);
+    const lump = 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4);
+    Rwall = Math.min(Rwall, (L / 2) / Math.max(Math.abs(c), Math.abs(sn)) / Math.max(1 + lump, 0.75));
+  }
+  const Rland = 0.96 * Rwall;
+  let forced = false;
   if (kind === "beach") {
     faceSlope = Math.max(0.02, Number(P.beachFace) || 0.15) * slopeK;
     Rberm = Rbeach - yBerm / faceSlope;
     deanX0 = Math.pow((2 * deanA) / (3 * faceSlope), 3);
-    const hsf = Math.max(0.2, Math.min(Number(P.shorefaceDepth) || 8, 0.8 * D));
-    const xsf = Math.pow(hsf / deanA + Math.pow(deanX0, 2 / 3), 1.5) - deanX0;
+    const hsf0 = Math.max(0.2, Math.min(Number(P.shorefaceDepth) || 8, 0.8 * D));
+    const xsf0 = Math.pow(hsf0 / deanA + Math.pow(deanX0, 2 / 3), 1.5) - deanX0;
+    // The shoreface, kept to half the room to Rland (and to the closure depth).
+    const xsf = Math.max(0.5, Math.min(xsf0, 0.5 * (Rland - Rbeach)));
+    const hsf = Math.min(deanA * (Math.pow(xsf + deanX0, 2 / 3) - Math.pow(deanX0, 2 / 3)), 0.8 * D);
     Rt0 = Rbeach + xsf;
     yT0 = -hsf;
     a0 = (2 / 3) * deanA * Math.pow(xsf + deanX0, -1 / 3);
@@ -124,6 +139,7 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     Rshelf = Rt0;
     yShelf = yT0;
     drop = Math.max(yT0 + D, 0.01);
+    if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = true; }
     // A long, even turn from the Dean slope into the toe and out onto the shelf.
     B = 0.25;
   } else {
@@ -137,11 +153,13 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     a0 = shelfSlope;
     m = Math.tan((foreDeg * Math.PI) / 180);
     drop = Math.max(yT0 + D, 0.01);
+    // A box too narrow to finish the drop at foreDeg gets a steeper scarp, landing at Rland.
+    if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = true; }
     const shoulder = Math.max(0.5, Number(P.reefShoulder) || 6);
     B = Math.min(0.25, Math.max(0.02, shoulder / Math.max(drop / m, 1)));
   }
-  // The toe runs at its mean slope m to the shelf wherever that is, inside the box or not
-  // (over at least the 1 m span sandbarBed reads it on, for a shelf just under the reef flat).
+  // The toe runs at its mean slope m to the shelf, at Rland at the latest (over at least the
+  // 1 m span sandbarBed reads it on, for a shelf just under the reef flat).
   const Rbank = Rt0 + Math.max(drop / m, 1);
   // Toe slopes in units of drop / span: starts at the reef-flat or Dean slope, holds
   // toeM through the middle, and lands on the shelf with slope 0.
@@ -194,8 +212,12 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     toeSlope: m,
     toeA0,
     toeM,
-    // Where the toe lands on the shelf (lump-normalised radius). Often past the wall.
+    // Where the toe lands on the shelf (lump-normalised radius), never past Rland.
     Rbank,
+    Rwall,
+    Rland,
+    // True when the box set the toe's slope (steeper than foreReefDeg / beachMaxSlope).
+    toeForced: forced,
     spur,
     peak,
     shelf: -2 * hScale,
@@ -207,16 +229,14 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     ease,
     bedFloor: -200,
   };
-  // The bed at the wall, and how far the drawing may squeeze the column (islandVisMap).
-  // visSquash is 1 only when every point of the wall has reached the shelf: then the
-  // drawn floor is the 38% cut, as with the island off. Short of that it eases to 0 by
-  // 85% of the shelf, and the bank is drawn at its real height all the way down, so the
-  // walls, the buoy and the section show the same bed.
+  // The bed at the wall (the shelf, all round, now that the toe lands inside it).
+  // visSquash stays 0: the island is drawn at its real height all the way down, so the
+  // floor is at the slider depth and the walls, the buoy and the section agree with it.
+  // (1 would draw the shelf at the island-off 38% cut; the shader path is kept for that.)
   const [wMin, wMax] = wallDepths(I, L, D);
   I.wallMin = wMin;
   I.wallMax = wMax;
-  const k = Math.min(1, Math.max(0, (wMin / D - 0.85) / 0.15));
-  I.visSquash = k * k * (3 - 2 * k);
+  I.visSquash = 0;
   return I;
 }
 
@@ -318,8 +338,7 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   const lump = 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4);
   const r = Math.hypot(dx, dz) / Math.max(1 + lump, 0.75);
   const yFloor = -Math.max(depth, 0.5);
-  // Past the foot of the toe the bed holds the shelf. Inside Rbank it is the profile,
-  // which may still be well above the shelf at the wall (the toe runs off the edge).
+  // Past the foot of the toe (Rbank, inside the wall) the bed holds the shelf out to the corners.
   if (r >= I.Rbank) return yFloor;
   const Rb = I.Rberm;
   let y;
