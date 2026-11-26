@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON } from "./physics/shoreWaves.js";
-import { useIsland, stockdonR2 } from "./physics/island.js";
+import { useIsland, stockdonR2, sandbarBed } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -93,6 +93,7 @@ let last = performance.now();
 // moment: the same sea, redrawn, while flags or the camera change.
 let simTime = 0;
 let state = null;
+let islandProbe = null; const islandProbePts = new Float32Array(40); // the drawn surface under the boat and buoy (islandGpu.probe)
 const rippled = new WeakSet(); let pts0 = null; // v30.23 ripple heights already added to these readbacks
 
 function label(id, text) {
@@ -235,6 +236,13 @@ function frame(now) {
     const on = !boatOn || boatOn.checked;
     // v30.23: the boat bobs on the ripple-touch / buoy-wake rings too (added once to each new readback)
     const pdat = state.probe && state.probe.data;
+    // Island on: the boat (texels 0-15) and the buoy (16-19) float on the surface that is drawn
+    // there (faded FFT + shore waves, the solver's surface on the reef), from the island's own
+    // probe, not on the raw FFT height. The ripple rings are added to the boat's, as below.
+    if (pdat && islandProbe && islandProbe.ready) {
+      for (let k = 0; k < 20; k += 1) pdat[k * 4] = islandProbe.data[k * 4] + (k < 16 && pts0 ? rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime) : 0);
+      rippled.add(pdat);
+    }
     if (pdat && !rippled.has(pdat) && pts0) { rippled.add(pdat); for (let k = 0; k < 16; k++) pdat[k * 4] += rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime); }
     if (!pause.checked) pruneRipples(simTime);
     if (on && !held && !pause.checked) boat.step(dt, state.probe && state.probe.data, wind);
@@ -304,6 +312,35 @@ function frame(now) {
       Rbeach: shore.Rbeach, Rbank: shore.Rbank, peak: shore.peak,
     };
     globalThis.__islandGpu = islandGpu;
+    if (state.gpu && state.gpu.A && state.gpu.fft) {
+      islandProbePts.fill(0);
+      if (pts0) islandProbePts.set(pts0.subarray(0, 32));
+      const up = surface.uiPts;
+      if (up) islandProbePts.set(up.subarray(0, 8), 32);
+      islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0);
+      // __shoreParity(): the drawn height at 200 points round the island, the GPU's (the probe
+      // shader) against the CPU's (shoreWaves.etaAt, islandGpu.drawnHeight). Worst differences, m.
+      if (!globalThis.__shoreParity) globalThis.__shoreParity = () => {
+        const g = globalThis.__oceanState.gpu, P = islandGpu.profile, st = globalThis.__oceanState.island;
+        let worstEta = 0, worstY = 0, n = 0, layer = 0, swe = 0, seed = 12345;
+        const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+        for (let set = 0; set < 10; set += 1) {
+          const pts = new Float32Array(40);
+          for (let k = 0; k < 20; k += 1) { const r = (0.9 * P.Rbeach + rnd() * (1.25 * P.Rbank - 0.9 * P.Rbeach)), a = rnd() * 2 * Math.PI; pts[k * 2] = P.cx + r * Math.cos(a); pts[k * 2 + 1] = P.cz + r * Math.sin(a); }
+          const d = islandGpu.probeNow(pts, g.A, g.fft.L, g.fft.N, st.r2, st.hs);
+          for (let k = 0; k < 20; k += 1) {
+            const x = pts[k * 2], z = pts[k * 2 + 1], D = Math.max(0, -sandbarBed(x, z, islandGpu.depth, P));
+            const eta = shoreWaves ? shoreWaves.etaAt(x, z, d[k * 4 + 2], D, P) : d[k * 4 + 2];
+            const y = islandGpu.drawnHeight(x, z, eta, d[k * 4 + 3], st.r2, st.hs);
+            worstEta = Math.max(worstEta, Math.abs(eta - d[k * 4 + 1])); worstY = Math.max(worstY, Math.abs(y - d[k * 4]));
+            if (Math.abs(d[k * 4 + 1] - d[k * 4 + 2]) > 1e-4) layer += 1;
+            if (d[k * 4 + 3] >= 0) swe += 1;
+            n += 1;
+          }
+        }
+        return { points: n, inShoreLayer: layer, onSolverGrid: swe, worstEta, worstY };
+      };
+    }
     if (params.get("shorestat") === "1" && (!islandGpu._mt || performance.now() > islandGpu._mt)) {
       islandGpu._mt = performance.now() + 2500;
       const g = state.gpu;

@@ -83,6 +83,7 @@ export function createShoreWaves() {
   let bake = null;        // the bake in the atlas: { key, periods, depth, dir, comps, ... }
   let mix = 0;            // eased 0 -> 1 after the first bake lands
   let mixAt = 0;
+  let last = null;        // what update() last returned
   const sw0 = new Float32Array(SHORE_COMPS * 4);
   const sw1 = new Float32Array(SHORE_COMPS * 4);
   const stats = { bakes: 0, ms: 0, workerMs: 0, key: "", worker: true };
@@ -92,7 +93,7 @@ export function createShoreWaves() {
     busy = false;
     if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
     upload(r.tiles, r.n);
-    bake = { key: r.key, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, comps: componentsFor(r.periods, r.depth, r.dir, r.spread), bands: r.bands };
+    bake = { key: r.key, tiles: r.tiles, n: r.n, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, comps: componentsFor(r.periods, r.depth, r.dir, r.spread), bands: r.bands };
     stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
     stats.roundTripMs = performance.now() - stats.askedAt;
     if (mixAt === 0) mixAt = performance.now();
@@ -166,8 +167,50 @@ export function createShoreWaves() {
     const hL = bake.dir + bake.spread[0], hR = bake.dir - bake.spread[0];
     const turn = { k: [k0 * Math.cos(hL), k0 * Math.sin(hL), k0 * Math.cos(hR), k0 * Math.sin(hR)], wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
     stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth;
-    return { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime };
+    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime };
+    return last;
   }
 
-  return { update, get bake() { return bake; }, stats };
+  // One baked tile at (x, z), bilinear: the shader's shoreTile.
+  const tap = [0, 0, 0, 0];
+  function tileAt(t, x, z, I) {
+    const n = bake.n, T = bake.tiles, o = t * n * n * 4;
+    const gx = Math.min(n - 1, Math.max(0, ((x - I.mapOriginX) / I.mapSpan) * n - 0.5)), gz = Math.min(n - 1, Math.max(0, ((z - I.mapOriginZ) / I.mapSpan) * n - 0.5));
+    const i0 = Math.floor(gx), j0 = Math.floor(gz), fx = gx - i0, fz = gz - j0, i1 = Math.min(i0 + 1, n - 1), j1 = Math.min(j0 + 1, n - 1);
+    for (let c = 0; c < 4; c += 1) {
+      const a = T[o + (j0 * n + i0) * 4 + c], b = T[o + (j0 * n + i1) * 4 + c], d = T[o + (j1 * n + i0) * 4 + c], e = T[o + (j1 * n + i1) * 4 + c];
+      tap[c] = (a + (b - a) * fx) * (1 - fz) + (d + (e - d) * fx) * fz;
+    }
+    return tap;
+  }
+  // The sea height the shaders draw at (x, z), before the island's own blending: the FFT height
+  // eta there, faded with the still depth D, plus the shore waves. The same sum, term for term,
+  // as shoreMod (fftView.js) and shoreEta (islandGpu.js), from the same bake and this frame's
+  // components. I is the island (its map frame).
+  function etaAt(x, z, eta, D, I) {
+    if (!bake || !last || !(last.mix > 0)) return eta;
+    const ux = (x - I.mapOriginX) / I.mapSpan, uz = (z - I.mapOriginZ) / I.mapSpan;
+    const e = Math.min(ux, 1 - ux, uz, 1 - uz);
+    if (e <= 0) return eta;
+    const se = Math.min(1, e / 0.08), edge = se * se * (3 - 2 * se);
+    const wD = last.floor + (1 - last.floor) * Math.min(1, Math.max(0, D / last.fadeDepth));
+    const wF = 1 + (wD - 1) * last.mix * edge;
+    if (wF >= 0.9999) return eta;
+    const wS = Math.sqrt(Math.max(0, 1 - wF * wF));
+    let hS = 0, vr = 0;
+    for (let b = 0; b < SHORE_BANDS; b += 1) for (let r = 0; r < SHORE_ARRIVALS; r += 1) {
+      const B = tileAt(b * SHORE_ARRIVALS + r, x, z, I);
+      if (B[1] < 0.004) continue;
+      for (let j = 0; j < 4; j += 1) {
+        const i = (4 * b + j) * 4;
+        const amp = sw0[i] * B[1] * wS;
+        const ph = sw0[i + 1] * (sw1[i + 2 * r] * x + sw1[i + 2 * r + 1] * z) + sw0[i + 3] * B[0] + sw0[i + 2] + r * shoreArrivalPhase(j);
+        hS += amp * Math.sin(ph);
+        vr += 0.5 * amp * amp;
+      }
+    }
+    return wF * eta + Math.min(1, (0.78 * D) / Math.max(4 * Math.sqrt(vr), 1e-4)) * hS;
+  }
+
+  return { update, etaAt, get bake() { return bake; }, stats };
 }

@@ -5,9 +5,9 @@
 // shallow-water equations. The spectral elevation is not added on again.
 
 import { GRAVITY } from "./gravity.js";
-import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2 } from "./island.js";
+import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2, sandbarBed, ISLAND_GLSL, setIslandUniforms } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
-import { SHORE_SWE, SHORE_ROWS, SHORE_COMPS } from "./shoreWaves.js";
+import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -20,7 +20,7 @@ void main() {
 // waves, the same sum as shoreMod in fftView.js, read from the bake rows of this same atlas. So
 // the crests that reach the reef flat are already turned. specFlux is not changed by this: it is
 // given that height instead of the raw FFT one. Empty with ?shore=0 or ?shoreswe=0.
-const SHORE_SWE_GLSL = SHORE_SWE ? `
+const SHORE_ETA_GLSL = SHORE_ON ? `
 uniform float uShoreMix;
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
 uniform vec4 sw0[${SHORE_COMPS}];
@@ -63,6 +63,81 @@ float shoreEta(vec2 p, float eta, float D) {
   return wF * eta + min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4)) * hS;
 }
 ` : "";
+const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
+
+// The drawn surface at a point: what the sea's vertex shader (fftView.js: shoreMod, then
+// ISLAND_VERT_MAIN) puts there, for the things that float on it. The FFT height read as the
+// boat probe reads it, faded and with the shore waves added (shoreEta above), then the island
+// vertex code's own steps, in its order: eased to nothing at the waterline, the solver's surface
+// (bed + its depth, bounded as the drawn one is) across the reef, the film on the beach face.
+// The horizontal shift of the chop is left out, as the boat probe leaves it out. Up to
+// PROBE_PTS points in a row of texels: (drawn height, faded FFT + shore waves, raw FFT height,
+// the solver's depth there or -1 off its grid). Keep in step with ISLAND_VERT_MAIN.
+export const PROBE_PTS = 20;
+const PROBE_FRAG = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D st;
+uniform sampler2D ocean;
+uniform vec2 uPts[${PROBE_PTS}];
+uniform float uL;
+uniform int uPhysN;
+uniform float uDepth;
+uniform vec2 uMapOrigin;
+uniform float uMapSpan;
+uniform float uHm, uAtlasH, uAtlasW;
+uniform float uSweN;
+uniform vec2 uSweOrigin;
+uniform float uSweSpan;
+uniform float uR2, uDLo, uDHi, uHs;
+${ISLAND_GLSL}
+${SHORE_ETA_GLSL}
+out vec4 o;
+vec3 sweCell(ivec2 c) {
+  if (c.x < 0 || c.y < 0 || float(c.x) > uSweN - 1.0 || float(c.y) > uSweN - 1.0) return vec3(0.0);
+  vec2 uv = vec2((float(c.x) + 1.0) / max(uAtlasW, 1.0), (uHm + float(c.y) + 1.0) / max(uAtlasH, 1.0));
+  vec4 s = textureLod(st, uv, 0.0);
+  float h = s.r > 0.0 ? (s.r < 1.0e3 ? s.r : 1.0e3) : 0.0;
+  return vec3(h, 0.0, 1.0);
+}
+vec3 sweBlur(vec2 world) {
+  vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN - 0.5;
+  vec2 f = fract(g);
+  f = f * f * (3.0 - 2.0 * f);
+  ivec2 i0 = ivec2(floor(g));
+  return mix(mix(sweCell(i0), sweCell(i0 + ivec2(1, 0)), f.x), mix(sweCell(i0 + ivec2(0, 1)), sweCell(i0 + ivec2(1, 1)), f.x), f.y);
+}
+float fftAt(ivec2 c) { return texelFetch(ocean, (c % uPhysN + uPhysN) % uPhysN, 0).x; }
+void main() {
+  vec2 p = uPts[int(gl_FragCoord.x)];
+  float sp = uL / float(uPhysN);
+  vec2 u = (p + 0.5 * uL) / sp;
+  vec2 i0 = floor(u);
+  vec2 f = u - i0;
+  ivec2 c = ivec2(i0);
+  float hF = mix(mix(fftAt(c), fftAt(c + ivec2(1, 0)), f.x), mix(fftAt(c + ivec2(0, 1)), fftAt(c + ivec2(1, 1)), f.x), f.y);
+  float yBed = islandBedD(p, uDepth);
+  float D = max(0.0, -yBed);
+  float eta = ${SHORE_ON ? "shoreEta(p, hF, D)" : "hF"};
+  float join = smoothstep(0.02, 0.7, D);
+  float yWave = eta * join;
+  float cap = max(uR2, 0.15);
+  vec3 sws = vec3(0.0);
+  if (D < uDHi + 0.5 || (yBed > -0.7 && yBed < cap + 0.08)) sws = sweBlur(p);
+  float sweTop = max(0.45 * uDHi, uR2) + uHs + 1.0;
+  float sweOk = sws.z > 0.5 ? 1.0 : 0.0;
+  float sweH = sweOk > 0.5 ? min(max(sws.x, 0.0), max(0.0, sweTop - yBed)) : 0.0;
+  float film = 0.0;
+  if (yBed > -0.7 && yBed < cap + 0.08) { film = sweOk * sweH; if (yBed > cap) film = 0.0; }
+  float ySea = max(yWave, yBed + 0.02);
+  float ySheet = yBed + min(film, max(0.0, cap - yBed));
+  float tS = clamp((D - uDLo) / max(uDHi - uDLo, 0.01), 0.0, 1.0);
+  float sweEdge = 1.0 - smoothstep(0.80, 0.96, length(p - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0));
+  float sweWgt = sweOk * sweEdge * (1.0 - tS * tS * (3.0 - 2.0 * tS));
+  float yReef = mix(ySea, yBed + sweH, sweWgt);
+  float y = mix(ySheet, yReef, smoothstep(-0.06, 0.4, D));
+  o = vec4(y, eta, hF, sweOk > 0.5 ? sweH : -1.0);
+}`;
 const FRAG = `#version 300 es
 precision highp float;
 precision highp int;
@@ -426,6 +501,29 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   }
   let cur = 0;
   let shoreNow = null; // this frame's shore-wave components (shoreWaves.js), or null before the first bake
+  // The surface probe (PROBE_FRAG): its own small program and a row of texels, read back without
+  // waiting (one read in flight, a fence, two buffers in turn as gpuSurface.js does).
+  const probeProg = gl.createProgram();
+  gl.attachShader(probeProg, compile(gl, gl.VERTEX_SHADER, VERT));
+  gl.attachShader(probeProg, compile(gl, gl.FRAGMENT_SHADER, PROBE_FRAG));
+  gl.linkProgram(probeProg);
+  if (!gl.getProgramParameter(probeProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(probeProg) || "island probe link");
+  const ploc = {};
+  for (const name of ["st", "ocean", "uPts", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "sw0", "sw1"]) {
+    ploc[name] = gl.getUniformLocation(probeProg, name);
+  }
+  const probeTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, probeTex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, PROBE_PTS, 1);
+  for (const q of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, q, gl.NEAREST);
+  const probeFb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, probeFb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const probePbo = [gl.createBuffer(), gl.createBuffer()];
+  let probePi = 0, probeCur = null, probeFence = null;
+  const probeAsk = new Float32Array(PROBE_PTS * 2); // the points of the read in flight
+  const probeOut = { data: new Float32Array(PROBE_PTS * 4), pts: new Float32Array(PROBE_PTS * 2), ready: false };
   const scratch = gl.createFramebuffer();
 
   function guard(fn) {
@@ -495,6 +593,99 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.bindTexture(gl.TEXTURE_2D, null);
       cur = nxt;
     });
+  }
+
+  function drawProbe(pts, oceanTex, L, physN, r2, hs) {
+    gl.viewport(0, 0, PROBE_PTS, 1);
+    gl.useProgram(probeProg);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, probeFb);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, oceanTex);
+    gl.uniform1i(ploc.ocean, 1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, state[cur]);
+    gl.uniform1i(ploc.st, 0);
+    gl.uniform2fv(ploc.uPts, pts);
+    gl.uniform1f(ploc.uL, L);
+    gl.uniform1i(ploc.uPhysN, physN);
+    gl.uniform1f(ploc.uDepth, bedDepth);
+    gl.uniform2f(ploc.uMapOrigin, profile.mapOriginX, profile.mapOriginZ);
+    gl.uniform1f(ploc.uMapSpan, profile.mapSpan);
+    gl.uniform1f(ploc.uHm, HM);
+    gl.uniform1f(ploc.uAtlasH, atlasH);
+    gl.uniform1f(ploc.uAtlasW, atlasW);
+    gl.uniform1f(ploc.uSweN, nx);
+    gl.uniform2f(ploc.uSweOrigin, originX, originZ);
+    gl.uniform1f(ploc.uSweSpan, profile.span);
+    gl.uniform1f(ploc.uR2, r2 > 0 ? r2 : 0.6);
+    gl.uniform1f(ploc.uDLo, profile.dLo);
+    gl.uniform1f(ploc.uDHi, profile.dHi);
+    gl.uniform1f(ploc.uHs, hs > 0 ? hs : 0.2);
+    setIslandUniforms(gl, probeProg, profile);
+    if (ploc.uShoreMix) {
+      gl.uniform1f(ploc.uShoreMix, shoreNow ? shoreNow.mix : 0);
+      gl.uniform4f(ploc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
+      if (shoreNow) { gl.uniform4fv(ploc.sw0, shoreNow.sw0); gl.uniform4fv(ploc.sw1, shoreNow.sw1); }
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // Once a frame, with the points to float things on (x, z pairs, up to PROBE_PTS), the sea's
+  // height texture and tile, and the run-up and wave height the sea shader is given. Returns
+  // { data, pts, ready }: the last finished read (a frame or two old) and the points it was for.
+  function probe(pts, oceanTex, L, physN, r2, hs) {
+    guard(() => {
+      if (probeFence && gl.clientWaitSync(probeFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probeCur);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, probeOut.data);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        gl.deleteSync(probeFence); probeFence = null;
+        probeOut.pts.set(probeAsk); probeOut.ready = true;
+      }
+      if (!probeFence && pts && oceanTex) {
+        probeAsk.fill(0); probeAsk.set(pts.subarray(0, Math.min(pts.length, PROBE_PTS * 2)));
+        drawProbe(probeAsk, oceanTex, L, physN, r2, hs);
+        probeCur = probePbo[probePi]; probePi ^= 1;
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probeCur);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, PROBE_PTS * 16, gl.STREAM_READ);
+        gl.readPixels(0, 0, PROBE_PTS, 1, gl.RGBA, gl.FLOAT, 0);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        probeFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      }
+    });
+    return probeOut;
+  }
+
+  // The same read, now, waiting for it (checks only: the page never calls this in a frame).
+  function probeNow(pts, oceanTex, L, physN, r2, hs) {
+    const ask = new Float32Array(PROBE_PTS * 2);
+    ask.set(pts.subarray(0, Math.min(pts.length, PROBE_PTS * 2)));
+    const data = new Float32Array(PROBE_PTS * 4);
+    guard(() => { drawProbe(ask, oceanTex, L, physN, r2, hs); gl.readPixels(0, 0, PROBE_PTS, 1, gl.RGBA, gl.FLOAT, data); });
+    return data;
+  }
+
+  // The island vertex code's steps on the CPU: the drawn height at (x, z) from the sea height
+  // there (faded FFT + shore waves) and the solver's depth (sweH, or under 0 off its grid).
+  function drawnHeight(x, z, eta, sweH, r2, hs) {
+    const sm = (a, b, v) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
+    const yBed = sandbarBed(x, z, bedDepth, profile);
+    const D = Math.max(0, -yBed);
+    const yWave = eta * sm(0.02, 0.7, D);
+    const cap = Math.max(r2 > 0 ? r2 : 0.6, 0.15);
+    const near = D < profile.dHi + 0.5 || (yBed > -0.7 && yBed < cap + 0.08);
+    const ok = near && sweH >= 0 ? 1 : 0;
+    const sweTop = Math.max(0.45 * profile.dHi, r2 > 0 ? r2 : 0.6) + (hs > 0 ? hs : 0.2) + 1;
+    const hS = ok ? Math.min(Math.max(sweH, 0), Math.max(0, sweTop - yBed)) : 0;
+    let film = 0;
+    if (yBed > -0.7 && yBed < cap + 0.08) { film = ok * hS; if (yBed > cap) film = 0; }
+    const ySea = Math.max(yWave, yBed + 0.02);
+    const ySheet = yBed + Math.min(film, Math.max(0, cap - yBed));
+    const tS = Math.min(1, Math.max(0, (D - profile.dLo) / Math.max(profile.dHi - profile.dLo, 0.01)));
+    const edge = 1 - sm(0.80, 0.96, Math.hypot(x - profile.cx, z - profile.cz) / Math.max(0.5 * profile.span, 1));
+    const w = ok * edge * (1 - tS * tS * (3 - 2 * tS));
+    const yReef = ySea + (yBed + hS - ySea) * w;
+    return ySheet + (yReef - ySheet) * sm(-0.06, 0.4, D);
   }
 
   function read() {
@@ -720,7 +911,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   }
 
   return {
-    step, read, measures, updateShadow, setDepth, sync, setShore,
+    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, drawnHeight,
     setShoreWaves(u) { shoreNow = u || null; },
     get shoreRow() { return HM + ny; },
     get depth() { return bedDepth; },
