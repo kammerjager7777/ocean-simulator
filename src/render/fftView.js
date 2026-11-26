@@ -242,7 +242,7 @@ const ISLAND_VERT_MAIN = FFT_ISLAND ? `
   vFloorGrid = meta.w > 5.5 ? 1.0 : 0.0;
   vEta = 0.0;
   vWet = 0.0;
-  // Wave height first, before any coast fetch. The fetch is what was
+${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coast fetch. The fetch is what was
   // corrupting this value on the Mac.
   float yWave0 = vWorld.y;
   vec2 xzWave = vWorld.xz;
@@ -335,7 +335,30 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
       float gz = (bzp + min(szp.x, max(0.0, sweTop - bzp))) - (bzm + min(szm.x, max(0.0, sweTop - bzm)));
       vec3 nSwe = normalize(vec3(-gx, 2.0 * eS, -gz));
       vNormal = normalize(mix(vNormal, nSwe, clamp(nS * okN, 0.0, 1.0)));
-    }
+${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x: how steeply its surface falls
+      // toward the shore here, the face of a bore running in. y: the same face found up to
+      // 11 m further in, counted for less the further it is: a bore that is there now passed here
+      // one to four seconds ago, and this is the foam it left. z: the weight of the solver's water.
+      { vec2 bg = vec2(bxp - bxm, bzp - bzm);
+        float bl = max(length(bg), 1e-4);
+        vec2 dS = bg / bl;
+        float bs = bl / (2.0 * eS);
+        float t0 = sweBlur(xz + dS).x + bs, t1 = sweBlur(xz + 3.0 * dS).x + 3.0 * bs, t2 = sweBlur(xz + 5.0 * dS).x + 5.0 * bs;
+        float t3 = sweBlur(xz + 7.0 * dS).x + 7.0 * bs, t4 = sweBlur(xz + 9.0 * dS).x + 9.0 * bs, t5 = sweBlur(xz + 11.0 * dS).x + 11.0 * bs;
+        // A face counts by its steepness against the depth: a 10 cm bore is surf in ankle-deep
+        // water, and the smooth face of an unbroken wave in a metre of it is not. Each is looked
+        // for over 4 m, and the stretches overlap, so the foam has no gaps.
+        float f0 = 0.08 * max(D, 0.25), f1 = 2.0 * f0;
+        float tr = max(max(0.9 * smoothstep(f0, f1, 0.25 * (t0 - t2)), 0.7 * smoothstep(f0, f1, 0.25 * (t1 - t3))),
+                       max(0.5 * smoothstep(f0, f1, 0.25 * (t2 - t4)), 0.32 * smoothstep(f0, f1, 0.25 * (t3 - t5))));
+        // Past TILE_THIN_D1 from the camera the mesh is drawn at half density (2 m), and a face
+        // read over 3 m comes out in saw-teeth on it: there it is read over 6 m, as the drop it
+        // would show over 3.
+        float fN = -dot(vec2(gx, gz), dS) / (2.0 * eS);
+        float fW = ((sweBlur(xz - 3.0 * dS).x - 3.0 * bs) - t1) / 3.0;
+        float fF = mix(fN, fW, tileThin * smoothstep(TILE_THIN_D0, TILE_THIN_D1, length(eye.xz - p)));
+        vSwS = clamp(nS * okN, 0.0, 1.0) * vec3(fF, tr, 1.0); }
+` : ""}    }
     // Smooth onto the bed normal through the waterline. A hard yBed test
     // switched the normal per vertex and drew the mesh along the join.
     float nK = smoothstep(-0.4, -0.02, yBed) * (1.0 - join);
@@ -432,8 +455,11 @@ float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as s
 // The swell alone at this vertex, in metres, before the depth cap: its height, and the same sum a
 // quarter of a cycle on. Their length is the swell's envelope here (half the height of the wave
 // passing now) and their angle its phase: what the fragment stage needs to draw the surf where a
-// swell crest is higher than the water under it can carry (view.js, swell-break foam).
+// swell crest is higher than the water under it can carry (view.js, the island's surf).
 out vec2 vSwB;
+// The solver's water, for the same surf: the face of a bore here, the foam left by one further
+// in, and the solver's weight in the drawn sea (set in the island block of main).
+out vec3 vSwS;
 vec2 gSwB = vec2(0.0);    // as shoreMod last worked it out
 uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
 uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
