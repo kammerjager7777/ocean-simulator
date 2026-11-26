@@ -356,3 +356,8 @@
 #v23-hud .chev path, #v23-hud .hrow:hover .chev path { stroke: var(--hud-face, #F6F8FF); }
 #v23-hud .hb .ic, #hb-pause .bars { stroke: var(--hud-face, #F6F8FF); }
 #v23-hud .hb .dot, #hb-pause .play { fill: var(--hud-face, #F6F8FF); }
+
+/* Swell rows (hud.js): a value at the right of the row, dragged left and right like the age and current boxes */
+#v23-hud .hrow.hsl { cursor: ew-resize; touch-action: none; user-select: none; -webkit-user-select: none; }
+#v23-hud .hrow .val { margin-right: 10px; text-transform: none; }
+#v23-hud .hrow.hsl.off { opacity: 0.42; }

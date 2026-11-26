@@ -373,6 +373,8 @@ ${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = ve
 //    waves whose phase is the open-sea plane wave plus the baked psi: their crests turn with the
 //    depth contours, bunch on the lumps and wrap into the lee, and their height follows the baked
 //    amplitude (shoaling x refraction), capped at a significant height of 0.78 h.
+//  - The swell (shoreWaves.js), when it is on, is a fourth band of the same kind with its own
+//    direction and period, added at full weight over the whole map: it is not in the FFT sea.
 //  - What is left of the FFT sea in the shallows (its fine chop, the sparkle, the foam) is turned
 //    to the shore waves' heading, Crest's way: the heading of the chop band's two arrivals against
 //    the wind, scaled by how far the FFT has faded (0 in deep water), is cut into 9 degree steps;
@@ -433,6 +435,8 @@ vec2 shoreTurnSlope(vec2 p, vec2 slope, float rot) {
 const SHORE_VERT_GLSL = SHORE_ON ? `
 uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
+uniform float uShoreSw;   // the swell's weight: 0 off, 1 on (its four components are the last four)
+float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out
 uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
 uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
 // One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
@@ -453,23 +457,30 @@ vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
 }
 // The FFT sea's weight at p (1 in the open sea), and the still depth there.
 float shoreFade(vec2 p, out float hh) {
-  hh = 0.0;
+  hh = 0.0; gShoreEdge = 0.0;
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return 1.0;
   hh = max(-islandBed(p), 0.0);
   float wD = mix(uShoreAtlas.w, 1.0, clamp(hh / uShoreAtlas.z, 0.0, 1.0));
-  return mix(1.0, wD, uShoreMix * smoothstep(0.0, 0.08, e));
+  gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);
+  return mix(1.0, wD, gShoreEdge);
 }
 ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
   float wF = shoreFade(p, hh);
-  if (wF >= 0.9999) return;
+  // The swell is not in the FFT sea: all of it is drawn here, at full weight wherever the map is,
+  // whatever the FFT's fade. The wind sea's three bands are only what the FFT has lost.
+  float wW = uShoreSw * gShoreEdge;
+  bool wind = wF < 0.9999;
+  if (!wind && wW <= 0.0) return;
   vec4 B0L = vec4(0.0), B0R = vec4(0.0);
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
   float hS = 0.0, var = 0.0;
   vec2 shS = vec2(0.0), slS = vec2(0.0);
-  for (int b = 0; b < 3; b += 1) {
+  for (int b = 0; b < 4; b += 1) {
+    if (b < 3 ? !wind : wW <= 0.0) continue;
+    float wB = b < 3 ? wS : wW;
     // the band's two arrivals (tiles 2 b and 2 b + 1): the two sides of the sea's spread of
     // directions, each bent by the bed on its own; behind the island they cross
     for (int r = 0; r < 2; r += 1) {
@@ -479,7 +490,7 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
       for (int j = 0; j < 4; j += 1) {
         vec4 a = sw0[4 * b + j];
         vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
-        float amp = a.x * B.y * wS;
+        float amp = a.x * B.y * wB;
         float ph = a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j));
         vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
         float s = sin(ph), c = cos(ph);

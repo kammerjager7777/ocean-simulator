@@ -3169,6 +3169,7 @@ export function createView(canvas) {
             const S = on ? C.shore : null;
             gl.uniform1f(lm, S ? S.mix : 0);
             gl.uniform4f(gl.getUniformLocation(program, "uShoreAtlas"), C.shoreRow || 0, S ? S.n : 256, S ? S.fadeDepth : 1, S ? S.floor : 1);
+            gl.uniform1f(gl.getUniformLocation(program, "uShoreSw"), S ? S.swell : 0);
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);

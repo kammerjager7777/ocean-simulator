@@ -4,7 +4,7 @@ import { createWind } from "./physics/wind.js";
 import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
-import { createShoreWaves, SHORE_ON } from "./physics/shoreWaves.js";
+import { createShoreWaves, SHORE_ON, swellFromSearch } from "./physics/shoreWaves.js";
 import { useIsland, stockdonR2, sandbarBed } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -86,6 +86,20 @@ const clarityLabel = () => { if (clarityVal) { const c = Number(clarityIn.value)
 if (clarityIn) { clarityIn.addEventListener("input", clarityLabel); clarityLabel(); }
 const boat = createBoat();
 document.querySelector("#gravity").textContent = GRAVITY_NOTE;
+// The swell (shoreWaves.js): a long-period sea of its own beside the wind sea, with its own
+// direction. Island only. These hidden inputs are its one source of truth (the Swell rows of the
+// settings column move them); ?swell=1, ?swelldir= (degrees, toward), ?swellT= (s), ?swellH= (m)
+// set them at load.
+const swellIn = { on: document.querySelector("#swell"), dir: document.querySelector("#swelldir"), period: document.querySelector("#swellT"), height: document.querySelector("#swellH") };
+if (swellIn.on && swellIn.dir && swellIn.period && swellIn.height) {
+  const s0 = swellFromSearch(typeof location !== "undefined" ? location.search : "");
+  swellIn.on.checked = s0.on; swellIn.dir.value = String(s0.dir); swellIn.period.value = String(s0.period); swellIn.height.value = String(s0.height);
+}
+function swellNow() {
+  if (!SHORE_ON || !swellIn.on || !swellIn.height) return null;
+  const height = Number(swellIn.height.value);
+  return { on: swellIn.on.checked && height > 0, dir: (Number(swellIn.dir.value) * Math.PI) / 180, period: Number(swellIn.period.value), height };
+}
 
 let depth = scenario.depth;
 let last = performance.now();
@@ -260,7 +274,7 @@ function frame(now) {
       size: islandGpu.profile.size, depth: islandGpu.depth, type: islandGpu.profile.type, dir: state.fx ? state.fx.dir : Math.PI / 2,
       windSpeed: wind.speed, age: scenario.seaAge, bands: state.bands,
       ampScale: state.gpu && state.gpu.fft && state.gpu.fft.ampScale > 0 ? state.gpu.fft.ampScale : 1,
-      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n),
+      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(),
     }) : null;
     islandGpu.setShoreWaves(shoreU);
     const todMin = globalThis.__oceanTodMin;
@@ -278,8 +292,13 @@ function frame(now) {
     }
     // Stockdon (2006) forcing, once: deep-water Hs of the swell and wind sea (no chop, shoaling or
     // cap) and the wind sea's peak period, both from the live retuned bands (gpuSurface.js).
-    const H0 = state.stockdonH0 > 0 ? state.stockdonH0 : 0.4;
-    const Tp = state.windSeaTp > 0 ? state.windSeaTp : 5;
+    // With the swell on, its height is added (energies add) and the period is the two seas' mean
+    // by energy: a long swell runs further up the sand than the wind sea alone.
+    const H0w = state.stockdonH0 > 0 ? state.stockdonH0 : 0.4;
+    const Tpw = state.windSeaTp > 0 ? state.windSeaTp : 5;
+    const swHs = shoreU && shoreU.swellHs > 0 ? shoreU.swellHs : 0;
+    const H0 = swHs > 0 ? Math.hypot(H0w, swHs) : H0w;
+    const Tp = swHs > 0 ? (H0w * H0w * Tpw + swHs * swHs * shoreU.swellT) / (H0 * H0) : Tpw;
     if (state.gpu && state.gpu.A && !held && !pause.checked) {
       // Advance the same simulation step as the sea, in CFL-stable SSP-RK2 pieces (CFL 0.25).
       // cMax is the swash solver's own: still depth below dHi (6 m) plus the 0.45 D crest cap

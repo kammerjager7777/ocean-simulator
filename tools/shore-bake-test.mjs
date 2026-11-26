@@ -73,5 +73,22 @@ for (const type of ["reef", "beach"]) {
   check(`${type} island bakes finite`, finite, `${r.ms.toFixed(0)} ms for ${r.bands.length} bands x 2 arrivals, rounds ${r.bands.map((b) => b.rounds).join("/")}`);
   check(`${type} island: lee weaker than front on the shallow ring`, b1.ringA.lee < b1.ringA.front, r.bands.map((b) => `T ${b.period.toFixed(1)} s front ${b.ringA.front} side ${b.ringA.side} lee ${b.ringA.lee} psiMax ${b.psiMax}`).join("; "));
 }
+// 5. the swell band: off, its two tiles are zero; on, it bakes finite with its own direction and
+//    period, turns further than the wind sea (a longer wave feels the bed sooner) and is weaker
+//    behind the island (behind as the swell sees it) than in front.
+{
+  const base = { size: 250, depth: 40, type: "reef", dir: Math.PI / 2, periods: shoreBandPeriods(5.83) };
+  const off = bakeShore(base), on = bakeShore({ ...base, swell: { dir: Math.PI / 4, period: 13 } });
+  const per = n * n * 4;
+  let zero = true, finite = true, same = true, turned = 0;
+  for (let c = 6 * per; c < 8 * per; c += 1) { if (off.tiles[c] !== 0) zero = false; if (!Number.isFinite(on.tiles[c])) finite = false; }
+  for (let c = 0; c < 6 * per; c += 1) if (off.tiles[c] !== on.tiles[c]) { same = false; break; }
+  for (let c = 6 * n * n; c < 7 * n * n; c += 1) turned = Math.max(turned, Math.hypot(on.tiles[c * 4 + 2], on.tiles[c * 4 + 3]));
+  const sw = on.bands[3];
+  check("swell off: its tiles are zero, and 8 tiles are returned", zero && off.tiles.length === 8 * per && off.bands.length === 3);
+  check("swell on: the wind sea's tiles are unchanged", same);
+  check("swell on: bakes finite, lee weaker than front", finite && sw && sw.ringA.lee < sw.ringA.front, sw ? `T ${sw.period} s front ${sw.ringA.front} side ${sw.ringA.side} lee ${sw.ringA.lee} psiMax ${sw.psiMax}, ${on.ms.toFixed(0)} ms for 4 bands (${off.ms.toFixed(0)} ms for 3)` : "");
+  check("swell on: the bed bends its wavevector", turned > 0.5 * sw.k0, `largest bend ${(turned / sw.k0).toFixed(2)} of its open-sea wavenumber`);
+}
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }
 console.log("shore bake ok");

@@ -22,7 +22,11 @@ import { wavenumber } from "./spectrum.js";
 import { islandAt, sandbarBed } from "./island.js";
 
 export const SHORE_N = 256;       // cells per side of one baked tile
-export const SHORE_BANDS = 3;     // b0 visible chop, b1 the spectral peak, b2 the longest swell
+export const SHORE_BANDS = 3;     // the wind sea's: b0 visible chop, b1 the spectral peak, b2 its longest waves
+// One more band after the wind sea's, baked the same way: the swell, a separate long-period sea
+// with its own period and direction (shoreWaves.js). Its tiles are zero while the swell is off.
+export const SHORE_SWELL = SHORE_BANDS;
+export const SHORE_TILE_BANDS = SHORE_BANDS + 1;
 export const LAND_DEPTH = 0.3;    // metres of still water below which a cell is land to the wave
 export const KR_MAX = 2;
 // Diffusion of the amplitude along the crest, as a share of the open wavelength (its standard
@@ -33,6 +37,8 @@ export const SHORE_ARRIVALS = 2;  // per band: the two sides of the sea's spread
 // Half the angle between a band's two arrivals, radians: chop, peak, swell. A wind sea spreads
 // about 25 degrees (rms) at its peak and 40 and more well above it; swell is narrow.
 export const SHORE_SPREAD = [0.45, 0.35, 0.25];
+// The same for the swell: it has travelled far and is nearly one direction (7 degrees each side).
+export const SWELL_SPREAD = 0.12;
 export const REEF_DEPTH = 2;      // metres: shallower than this a ray is on the reef flat
 export const REEF_LOSS = 30;      // depths of travel on the flat for the wave's energy to fall by e
 export const RAY_SMOOTH = 3;      // metres: blur of the counted ray energy (takes the count's grain off, no more)
@@ -340,14 +346,14 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
 }
 
 // The band periods for a sea: b1 the spectral peak, b0 the chop that shows in the shallows
-// (about 2.5 crest spacings of the drawn sea; 4.0 s at 12 m/s), b2 the longest swell the sea
-// carries (the swell band's low edge, 0.72 of the peak frequency).
+// (about 2.5 crest spacings of the drawn sea; 4.0 s at 12 m/s), b2 the longest waves the wind
+// sea carries (its low-frequency band's low edge, 0.72 of the peak frequency).
 export function shoreBandPeriods(peakPeriod) {
   const tp = Math.min(20, Math.max(1.2, Number(peakPeriod) || 5.8));
   return [tp / 1.45, tp, tp / 0.72];
 }
 
-// The tiles for the live island: SHORE_BANDS x SHORE_ARRIVALS of them, tile 2 b + a for band b,
+// The tiles for the live island: SHORE_TILE_BANDS x SHORE_ARRIVALS of them, tile 2 b + a for band b,
 // arrival a. dir is the direction the waves travel toward, radians (x = cos, z = sin, the sea's
 // own convention).
 //
@@ -362,7 +368,10 @@ export function shoreBandPeriods(peakPeriod) {
 // arrival's own downwind line (so on the far side of its shadow), blocks the wave that wraps
 // round the far side: the near-side wave runs on through the shadow instead of meeting it. The
 // amplitude is eased to nothing at the line itself, where the two sides of it do not match.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT }) {
+// swell = { dir, period } (the direction it travels toward, radians, and its period, s) bakes the
+// swell band too, with its own two arrivals SWELL_SPREAD either side of its own direction; null
+// leaves its two tiles zero.
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null }) {
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const I = islandAt(size, depth, type);
   const D = Math.max(0.5, Number(depth) || 40);
@@ -371,17 +380,21 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
   for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
     heights[j * n + i] = -sandbarBed(I.mapOriginX + (i + 0.5) * cell, I.mapOriginZ + (j + 0.5) * cell, D, I);
   }
-  const tiles = new Float32Array(SHORE_BANDS * SHORE_ARRIVALS * n * n * 4);
+  const tiles = new Float32Array(SHORE_TILE_BANDS * SHORE_ARRIVALS * n * n * 4);
+  const sw = swell && swell.period > 0 && Number.isFinite(swell.dir) ? { dir: swell.dir, period: swell.period } : null;
   const bands = [];
   const sm = (t) => { const u = Math.min(1, Math.max(0, t)); return u * u * (3 - 2 * u); };
-  for (let b = 0; b < SHORE_BANDS; b += 1) {
+  for (let b = 0; b < SHORE_TILE_BANDS; b += 1) {
+    if (b === SHORE_SWELL && !sw) break;
+    // the band's own direction, spread and period: the wind's for the wind sea, the swell's for the swell
+    const bDir = b === SHORE_SWELL ? sw.dir : dir, bSpread = b === SHORE_SWELL ? SWELL_SPREAD : spread[b], bPeriod = b === SHORE_SWELL ? sw.period : periods[b];
     const fields = [];
     const headings = [];
     for (let a = 0; a < SHORE_ARRIVALS; a += 1) {
       const sg = a === 0 ? 1 : -1;
-      const heading = dir + sg * spread[b];
-      const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: dir + sg * (spread[b] + cut) } : null;
-      const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: periods[b], dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH,
+      const heading = bDir + sg * bSpread;
+      const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut) } : null;
+      const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH,
         rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE });
       if (wall) {
         // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.
@@ -400,7 +413,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
     // What the two arrivals together do on the shallow ring (still depth 1 to 3 m), by side:
     // facing the waves, across them, and behind the island. Root mean energy, each arrival half.
     const ring = { front: [0, 0], side: [0, 0], lee: [0, 0] };
-    const dirX = Math.cos(dir), dirZ = Math.sin(dir);
+    const dirX = Math.cos(bDir), dirZ = Math.sin(bDir);
     let psiMax = 0;
     for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
       const c = j * n + i;
@@ -413,8 +426,8 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
       slot[0] += e; slot[1] += 1;
     }
     const mean = (s) => (s[1] ? Math.round(Math.sqrt(s[0] / s[1]) * 1000) / 1000 : null);
-    bands.push({ period: periods[b], k0: fields[0].k0, spread: spread[b], headings, rounds: Math.max(...fields.map((f) => f.rounds)), passes: fields[0].passes, psiMax: Math.round(psiMax * 100) / 100, ringA: { front: mean(ring.front), side: mean(ring.side), lee: mean(ring.lee) } });
+    bands.push({ period: bPeriod, k0: fields[0].k0, spread: bSpread, headings, rounds: Math.max(...fields.map((f) => f.rounds)), passes: fields[0].passes, psiMax: Math.round(psiMax * 100) / 100, ringA: { front: mean(ring.front), side: mean(ring.side), lee: mean(ring.lee) } });
   }
   const ms = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-  return { key, tiles, n, size: I.size, depth: D, type: I.type, dir, periods: periods.slice(), spread: spread.slice(), mapSpan: I.mapSpan, bands, ms };
+  return { key, tiles, n, size: I.size, depth: D, type: I.type, dir, periods: periods.slice(), spread: spread.slice(), swell: sw, mapSpan: I.mapSpan, bands, ms };
 }

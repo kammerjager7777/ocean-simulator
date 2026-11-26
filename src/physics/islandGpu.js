@@ -23,6 +23,7 @@ void main() {
 const SHORE_ETA_GLSL = SHORE_ON ? `
 uniform float uShoreMix;
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
+uniform float uShoreSw;   // the swell's weight (0 off)
 uniform vec4 sw0[${SHORE_COMPS}];
 uniform vec4 sw1[${SHORE_COMPS}];
 vec4 shoreTile(int b, vec2 p) {
@@ -43,18 +44,23 @@ float shoreEta(vec2 p, float eta, float D) {
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return eta;
-  float wF = mix(1.0, mix(uShoreAtlas.w, 1.0, clamp(D / uShoreAtlas.z, 0.0, 1.0)), uShoreMix * smoothstep(0.0, 0.08, e));
-  if (wF >= 0.9999) return eta;
+  float wE = uShoreMix * smoothstep(0.0, 0.08, e);
+  float wF = mix(1.0, mix(uShoreAtlas.w, 1.0, clamp(D / uShoreAtlas.z, 0.0, 1.0)), wE);
+  float wW = uShoreSw * wE;
+  bool wind = wF < 0.9999;
+  if (!wind && wW <= 0.0) return eta;
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
   float hS = 0.0, var = 0.0;
-  for (int b = 0; b < 3; b += 1) {
+  for (int b = 0; b < 4; b += 1) {
+    if (b < 3 ? !wind : wW <= 0.0) continue;
+    float wB = b < 3 ? wS : wW;
     for (int r = 0; r < 2; r += 1) {
       vec4 B = shoreTile(2 * b + r, p);
       if (B.y < 0.004) continue;
       for (int j = 0; j < 4; j += 1) {
         vec4 a = sw0[4 * b + j];
         vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
-        float amp = a.x * B.y * wS;
+        float amp = a.x * B.y * wB;
         hS += amp * sin(a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j)));
         var += 0.5 * amp * amp;
       }
@@ -414,8 +420,8 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   let nx = profile.nx;
   let ny = profile.ny;
   let atlasW = Math.max(HM, nx);
-  // Under the heightmap and the solver rows: the shore-wave bake (shoreBake.js), six tiles, two
-  // to a row. No rows when the layer is off (?shore=0).
+  // Under the heightmap and the solver rows: the shore-wave bake (shoreBake.js), eight tiles
+  // (the wind sea's six, then the swell's two), two to a row. No rows when the layer is off (?shore=0).
   let atlasH = HM + ny + SHORE_ROWS;
   let shoreBlock = null; // the last bake as one block of rows, kept so a rebuilt atlas gets it back
   let dx = profile.span / nx;
@@ -496,7 +502,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "island link");
   const loc = {};
-  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK", "uShoreMix", "uShoreAtlas", "sw0", "sw1"]) {
+  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "sw0", "sw1"]) {
     loc[name] = gl.getUniformLocation(prog, name);
   }
   let cur = 0;
@@ -509,7 +515,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(probeProg);
   if (!gl.getProgramParameter(probeProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(probeProg) || "island probe link");
   const ploc = {};
-  for (const name of ["st", "ocean", "uPts", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "sw0", "sw1"]) {
+  for (const name of ["st", "ocean", "uPts", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "sw0", "sw1"]) {
     ploc[name] = gl.getUniformLocation(probeProg, name);
   }
   const probeTex = gl.createTexture();
@@ -579,6 +585,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       if (loc.uShoreMix) {
         gl.uniform1f(loc.uShoreMix, shoreNow ? shoreNow.mix : 0);
         gl.uniform4f(loc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
+        gl.uniform1f(loc.uShoreSw, shoreNow ? shoreNow.swell : 0);
         if (shoreNow) { gl.uniform4fv(loc.sw0, shoreNow.sw0); gl.uniform4fv(loc.sw1, shoreNow.sw1); }
       }
       for (const [stage, from, to] of [[0, cur, mid], [1, mid, nxt]]) {
@@ -625,6 +632,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     if (ploc.uShoreMix) {
       gl.uniform1f(ploc.uShoreMix, shoreNow ? shoreNow.mix : 0);
       gl.uniform4f(ploc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
+      gl.uniform1f(ploc.uShoreSw, shoreNow ? shoreNow.swell : 0);
       if (shoreNow) { gl.uniform4fv(ploc.sw0, shoreNow.sw0); gl.uniform4fv(ploc.sw1, shoreNow.sw1); }
     }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

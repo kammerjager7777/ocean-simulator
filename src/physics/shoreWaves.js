@@ -1,14 +1,21 @@
 // The shore-wave layer's page side: when to bake (shoreBake.js, in a worker), and the dozen
 // analytic wave components the sea's vertex shader adds in the shallows from that bake.
 //
+// The swell is a second, separate sea beside the wind sea: long waves (8 to 18 s) from a direction
+// of their own, set by hand (the Swell rows of the settings column, or ?swell=1, ?swelldir=,
+// ?swellT=, ?swellH=). It is not in the FFT sea at all: it is drawn only by this layer, as one more
+// baked band (shoreBake.js, SHORE_SWELL) at full weight over the whole island map, so the bed
+// turns it wherever it feels the bed. Off (the default), nothing of it is baked, fetched or added.
+//
 // The bake is redone, debounced, when the sea size, the depth, the island type, the wind
-// direction or the peak period (wind speed, sea age) changes. The last bake stays in the atlas
+// direction, the peak period (wind speed, sea age) or the swell's direction or period changes
+// (its height is only an amplitude: no bake). The last bake stays in the atlas
 // and on screen until the new one arrives. With the periods left alone, everything a frame draws
 // is a function of the sim time and the bake, so a fixed-step capture is repeatable.
 import { GRAVITY } from "./gravity.js";
 import { wavenumber, peakAngularFrequency } from "./spectrum.js";
 import { peakScale } from "./steepness.js";
-import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
+import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, SHORE_SWELL, SHORE_TILE_BANDS, SWELL_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
 
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 // ?island=1 only, and on unless ?shore=0. Off, every shader and the atlas are as they were.
@@ -17,9 +24,10 @@ export const SHORE_ON = Q.get("island") === "1" && Q.get("shore") !== "0";
 // reef flat it draws then keeps its straight crests). For comparison only.
 export const SHORE_SWE = SHORE_ON && Q.get("shoreswe") !== "0";
 // ?shoredbg=1 (or b1): the baked crest lines and amplitude of the peak band, drawn on the water.
-// b0 / b2 pick the chop or the swell band; a trailing r (b1r) picks the band's second arrival.
+// b0 / b2 pick the chop band or the wind sea's longest; b3 the swell (when it is on); a trailing
+// r (b1r) picks the band's second arrival.
 const DBG = Q.get("shoredbg");
-export const SHORE_DBG = SHORE_ON && DBG !== null && DBG !== "0" ? (DBG.startsWith("b0") ? 0 : DBG.startsWith("b2") ? 2 : 1) : -1;
+export const SHORE_DBG = SHORE_ON && DBG !== null && DBG !== "0" ? (DBG.startsWith("b0") ? 0 : DBG.startsWith("b2") ? 2 : DBG.startsWith("b3") ? 3 : 1) : -1;
 export const SHORE_DBG_ARRIVAL = SHORE_DBG >= 0 && DBG.endsWith("r") ? 1 : 0;
 // ?shoreT=<s>: bake the peak band at this period (to compare the overlay with a reference figure).
 const FORCE_T = Number(Q.get("shoreT")) > 0 ? Number(Q.get("shoreT")) : 0;
@@ -29,10 +37,32 @@ export const SHORE_ROT = SHORE_ON && Q.get("shorerot") !== "0";
 // The turned chop and foam are read in frames turned by whole steps of this angle (9 degrees), the
 // two nearest steps cross-faded, so each read is a rigid turn and nothing is stretched.
 export const SHORE_ROT_BIN = 0.05 * Math.PI;
-export const SHORE_COMPS = 4 * SHORE_BANDS;
-// Two tiles wide, one row of tiles per band (its two arrivals side by side): six 256-cell tiles
-// in a 512 x 768 block of atlas rows. Tile 2 b + a is band b, arrival a.
-export const SHORE_ROWS = SHORE_ON ? SHORE_BANDS * SHORE_N : 0;
+export const SHORE_COMPS = 4 * SHORE_TILE_BANDS;
+// Two tiles wide, one row of tiles per band (its two arrivals side by side): eight 256-cell tiles
+// (the wind sea's three bands, then the swell) in a 512 x 1024 block of atlas rows. Tile 2 b + a
+// is band b, arrival a.
+export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
+
+// The swell's settings. dir: degrees, the direction it travels toward, counted like the wind
+// control's (a swell at the wind's own number runs with the wind sea). period: seconds. height:
+// metres, its significant height (4 sigma) in the open water of the box, before the bed shoals it.
+export const SWELL_DEFAULT = Object.freeze({ on: false, dir: 45, period: 13, height: 0.8 });
+export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, 2.5] });
+// ?swell=1 turns it on (0 off); ?swelldir=<deg>, ?swellT=<s>, ?swellH=<m> set it. A ?swellH above
+// 0 also turns it on unless ?swell=0 says otherwise; ?swellH=0 is off.
+export function swellFromSearch(search) {
+  const q = new URLSearchParams(search || "");
+  const num = (name, d, lo, hi) => { const v = q.get(name); const x = Number(v); return v !== null && v !== "" && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
+  const dir = ((num("swelldir", SWELL_DEFAULT.dir, -3600, 3600) % 360) + 360) % 360;
+  const period = num("swellT", SWELL_DEFAULT.period, SWELL_LIMITS.period[0], SWELL_LIMITS.period[1]);
+  const height = num("swellH", SWELL_DEFAULT.height, SWELL_LIMITS.height[0], SWELL_LIMITS.height[1]);
+  const flag = q.get("swell");
+  const on = height > 0 && (flag === "1" || (flag === null && (q.get("swellH") !== null || SWELL_DEFAULT.on)));
+  return { on, dir, period, height };
+}
+// The swell band's four components sit closer together than a wind-sea band's: in frequency
+// (+-6% against +-15%) and in heading (0.4 of the scatter).
+const SWELL_FREQ = 0.06, SWELL_HEAD = 0.4;
 // The second arrival's copy of component j runs this much ahead in phase (radians), so the two
 // trains are not the same wave seen twice.
 export const shoreArrivalPhase = (j) => 1.9 + 2.4 * j;
@@ -56,7 +86,7 @@ export function peakPeriodFor(windSpeed, age) {
 
 // The components for a bake: omega, k (open sea), k / the band's k, energy share, phase, and a
 // heading for each of the band's two arrivals (the arrival's own direction plus the scatter).
-function componentsFor(periods, depth, dir, spread = SHORE_SPREAD) {
+function componentsFor(periods, depth, dir, spread = SHORE_SPREAD, swell = null) {
   const out = [];
   for (let b = 0; b < SHORE_BANDS; b += 1) {
     const wb = (2 * Math.PI) / periods[b];
@@ -68,6 +98,16 @@ function componentsFor(periods, depth, dir, spread = SHORE_SPREAD) {
       const flip = b === 1 ? -1 : 1;
       out.push({ band: b, omega: w, k, ratio: k / kb, headings: [dir + spread[b] + flip * s[1], dir - spread[b] - flip * s[1]], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * b) % 1) });
     }
+  }
+  // the swell band (nothing while the bake has no swell: amplitude 0, never read)
+  const wb = swell ? (2 * Math.PI) / swell.period : 0;
+  const kb = swell ? wavenumber(wb, depth, GRAVITY) : 1;
+  for (let j = 0; j < 4; j += 1) {
+    const s = SCATTER[j];
+    if (!swell) { out.push({ band: SHORE_SWELL, absent: true, omega: 0, k: 0, ratio: 0, headings: [0, 0], share: 0, phase: 0 }); continue; }
+    const w = wb * (1 + SWELL_FREQ * s[0]);
+    const k = wavenumber(w, depth, GRAVITY);
+    out.push({ band: SHORE_SWELL, omega: w, k, ratio: k / kb, headings: [swell.dir + SWELL_SPREAD + SWELL_HEAD * s[1], swell.dir - SWELL_SPREAD - SWELL_HEAD * s[1]], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * SHORE_SWELL) % 1) });
   }
   return out;
 }
@@ -85,7 +125,10 @@ export function createShoreWaves() {
   let mixAt = 0;
   let last = null;        // what update() last returned
   const phaseAcc = new Float64Array(SHORE_COMPS); // each component's phase now (radians)
+  const phaseHas = new Uint8Array(SHORE_COMPS);   // 1 once that component has been running
   let phaseT = null;      // the sim time phaseAcc is at
+  let swellW = -1;        // the swell's weight, eased in sim time (under 0: not seen yet)
+  let swellH = -1;        // its significant height now, m, eased the same way
   const sw0 = new Float32Array(SHORE_COMPS * 4);
   const sw1 = new Float32Array(SHORE_COMPS * 4);
   const stats = { bakes: 0, ms: 0, workerMs: 0, key: "", worker: true };
@@ -95,7 +138,7 @@ export function createShoreWaves() {
     busy = false;
     if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
     upload(r.tiles, r.n);
-    bake = { key: r.key, tiles: r.tiles, n: r.n, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, comps: componentsFor(r.periods, r.depth, r.dir, r.spread), bands: r.bands };
+    bake = { key: r.key, tiles: r.tiles, n: r.n, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
     stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
     stats.roundTripMs = performance.now() - stats.askedAt;
     if (mixAt === 0) mixAt = performance.now();
@@ -120,23 +163,25 @@ export function createShoreWaves() {
 
   // Once a frame. upload(tiles, n) puts a finished bake in the atlas. Returns what the sea
   // shader needs this frame, or null while there is nothing to draw.
-  function update({ size, depth, type, dir, windSpeed, age, bands, ampScale, simTime, upload }) {
+  // swell: { on, dir (radians, toward), period (s), height (m, significant) } or null.
+  function update({ size, depth, type, dir, windSpeed, age, bands, ampScale, simTime, upload, swell = null }) {
     if (!SHORE_ON) return null;
     const tp = peakPeriodFor(windSpeed, age);
     const periods = shoreBandPeriods(tp);
     if (FORCE_T) periods[1] = FORCE_T;
-    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}`;
+    const swOn = !!(swell && swell.on && swell.height > 0 && swell.period > 0);
+    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, swell: swOn ? { dir: swell.dir, period: swell.period } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;
     mix = Math.min(1, (now - mixAt) / 300);
     // Each band carries the drawn sea's own energy in its part of the spectrum (variance of the
-    // FFT sea's lattice, m^2): the swell band for b2; the wind sea below 1.25 of the peak frequency
+    // FFT sea's lattice, m^2): its low-frequency band for b2; the wind sea below 1.25 of the peak frequency
     // for b1; the rest of the wind sea and the chop band for b0. On a Pierson-Moskowitz spectrum
     // the wind-sea band (0.95 to 1.7 of the peak) holds 40% of its energy above 1.25.
-    const variance = [0, 0, 0];
+    const variance = [0, 0, 0, 0];
     for (const band of bands || []) {
       const v = (band.latticeVariance || 0) * ampScale * ampScale;
       if (band.id === "swell") variance[2] += v;
@@ -149,9 +194,19 @@ export function createShoreWaves() {
     // periods (the wind speed or sea age moved) every wave runs on from where it is instead of
     // jumping to where its new frequency would have had it by now.
     const stepT = phaseT === null ? 0 : simTime - phaseT;
+    // The swell's weight and height, eased over half a second of sim time when they are changed
+    // (at once the first time, so a capture that starts with the swell on has it from the start).
+    // Its weight is 0 until a bake with the swell in it is in the atlas.
+    const swTarget = swOn && bake.swell ? 1 : 0, hTarget = swOn ? swell.height : 0;
+    const ease = 1 - Math.exp(-Math.max(0, stepT) / 0.5);
+    swellW = swellW < 0 ? swTarget : swellW + (swTarget - swellW) * ease;
+    swellH = swellH < 0 || swellW === 0 ? hTarget : swOn ? swellH + (hTarget - swellH) * ease : swellH;
+    if (!bake.swell || (swTarget === 0 && swellW < 1e-3)) swellW = 0;
+    variance[SHORE_SWELL] = (swellH / 4) * (swellH / 4); // significant height = 4 sigma
     for (let i = 0; i < SHORE_COMPS; i += 1) {
       const c = bake.comps[i];
-      if (phaseT === null) phaseAcc[i] = c.phase - ((c.omega * simTime) % TAU);
+      if (c.absent) { phaseHas[i] = 0; sw0[i * 4] = 0; sw0[i * 4 + 1] = 0; sw0[i * 4 + 2] = 0; sw0[i * 4 + 3] = 0; sw1[i * 4] = 1; sw1[i * 4 + 1] = 0; sw1[i * 4 + 2] = 1; sw1[i * 4 + 3] = 0; continue; }
+      if (!phaseHas[i]) { phaseAcc[i] = c.phase - ((c.omega * simTime) % TAU); phaseHas[i] = 1; }
       else phaseAcc[i] = (phaseAcc[i] - c.omega * stepT) % TAU;
       const ph = phaseAcc[i];
       // each of the band's two arrivals carries half its energy
@@ -170,14 +225,17 @@ export function createShoreWaves() {
     // 1, so the open sea is untouched whatever the depth slider says.
     const kp = wavenumber(TAU / bake.periods[1], bake.depth, GRAVITY);
     const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kp) * 0.9999);
-    const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / bake.periods[SHORE_DBG], bake.depth, GRAVITY), Math.cos(bake.dir + (SHORE_DBG_ARRIVAL ? -1 : 1) * bake.spread[SHORE_DBG]), Math.sin(bake.dir + (SHORE_DBG_ARRIVAL ? -1 : 1) * bake.spread[SHORE_DBG]), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
+    const dbgT = SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.period : 13) : SHORE_DBG >= 0 ? bake.periods[SHORE_DBG] : 1;
+    const dbgH = (SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.dir : 0) : bake.dir) + (SHORE_DBG_ARRIVAL ? -1 : 1) * (SHORE_DBG === SHORE_SWELL ? SWELL_SPREAD : bake.spread[Math.max(0, SHORE_DBG)]);
+    const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / dbgT, bake.depth, GRAVITY), Math.cos(dbgH), Math.sin(dbgH), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
     // The chop band's two arrivals in the open sea (wavevectors), and the wind: what the turn of
     // the fine chop and the foam is measured from.
     const k0 = wavenumber(TAU / bake.periods[0], bake.depth, GRAVITY);
     const hL = bake.dir + bake.spread[0], hR = bake.dir - bake.spread[0];
     const turn = { k: [k0 * Math.cos(hL), k0 * Math.sin(hL), k0 * Math.cos(hR), k0 * Math.sin(hR)], wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
-    stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth;
-    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime };
+    stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth; stats.swell = swellW > 0 ? { weight: swellW, height: swellH, dir: bake.swell.dir, period: bake.swell.period } : null;
+    // swell: its weight (0 off). swellHs: its significant height as drawn in open water, m.
+    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: swellW * swellH, swellT: bake.swell ? bake.swell.period : 0 };
     return last;
   }
 
@@ -205,15 +263,19 @@ export function createShoreWaves() {
     const se = Math.min(1, e / 0.08), edge = se * se * (3 - 2 * se);
     const wD = last.floor + (1 - last.floor) * Math.min(1, Math.max(0, D / last.fadeDepth));
     const wF = 1 + (wD - 1) * last.mix * edge;
-    if (wF >= 0.9999) return eta;
+    const wW = last.swell * last.mix * edge; // the swell's weight: all of it, wherever the map is
+    const wind = wF < 0.9999;
+    if (!wind && !(wW > 0)) return eta;
     const wS = Math.sqrt(Math.max(0, 1 - wF * wF));
     let hS = 0, vr = 0;
-    for (let b = 0; b < SHORE_BANDS; b += 1) for (let r = 0; r < SHORE_ARRIVALS; r += 1) {
+    for (let b = 0; b < SHORE_TILE_BANDS; b += 1) for (let r = 0; r < SHORE_ARRIVALS; r += 1) {
+      if (b < SHORE_BANDS ? !wind : !(wW > 0)) continue;
+      const wB = b < SHORE_BANDS ? wS : wW;
       const B = tileAt(b * SHORE_ARRIVALS + r, x, z, I);
       if (B[1] < 0.004) continue;
       for (let j = 0; j < 4; j += 1) {
         const i = (4 * b + j) * 4;
-        const amp = sw0[i] * B[1] * wS;
+        const amp = sw0[i] * B[1] * wB;
         const ph = sw0[i + 1] * (sw1[i + 2 * r] * x + sw1[i + 2 * r + 1] * z) + sw0[i + 3] * B[0] + sw0[i + 2] + r * shoreArrivalPhase(j);
         hS += amp * Math.sin(ph);
         vr += 0.5 * amp * amp;
