@@ -48,12 +48,16 @@ float shoreEta(vec2 p, float eta, float D) {
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
   float hS = 0.0, var = 0.0;
   for (int b = 0; b < 3; b += 1) {
-    vec4 B = shoreTile(b, p);
-    for (int j = 0; j < 4; j += 1) {
-      vec4 a = sw0[4 * b + j];
-      float amp = a.x * B.y * wS;
-      hS += amp * sin(a.y * dot(sw1[4 * b + j].xy, p) + a.w * B.x + a.z);
-      var += 0.5 * amp * amp;
+    for (int r = 0; r < 2; r += 1) {
+      vec4 B = shoreTile(2 * b + r, p);
+      if (B.y < 0.004) continue;
+      for (int j = 0; j < 4; j += 1) {
+        vec4 a = sw0[4 * b + j];
+        vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
+        float amp = a.x * B.y * wS;
+        hS += amp * sin(a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j)));
+        var += 0.5 * amp * amp;
+      }
     }
   }
   return wF * eta + min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4)) * hS;
@@ -335,8 +339,8 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   let nx = profile.nx;
   let ny = profile.ny;
   let atlasW = Math.max(HM, nx);
-  // Under the heightmap and the solver rows: the shore-wave bake (shoreBake.js), three tiles in a
-  // 2 x 2 block. No rows when the layer is off (?shore=0).
+  // Under the heightmap and the solver rows: the shore-wave bake (shoreBake.js), six tiles, two
+  // to a row. No rows when the layer is off (?shore=0).
   let atlasH = HM + ny + SHORE_ROWS;
   let shoreBlock = null; // the last bake as one block of rows, kept so a rebuilt atlas gets it back
   let dx = profile.span / nx;
@@ -688,8 +692,8 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     }
   }
 
-  // A finished shore-wave bake: n x n RGBA tiles one after another. Tile b goes to column b % 2,
-  // row b / 2 of the block under the solver rows, in all three atlases (the solver only ever
+  // A finished shore-wave bake: n x n RGBA tiles one after another. Tile t goes to column t % 2,
+  // row t / 2 of the block under the solver rows, in all three atlases (the solver only ever
   // draws its own rows, so these stay put as the atlases rotate).
   function setShore(tiles, n) {
     if (!SHORE_ROWS) return;

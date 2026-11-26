@@ -4,13 +4,16 @@
 //   S(x)   the phase (radians) of the first arrival, from the eikonal |grad S| = k(x), with k
 //          the finite-depth wavenumber at the local still depth (the same Newton solve as the
 //          sea's own dispersion). Solved by fast sweeping from the plane wave on the upwind
-//          border; land (still depth under LAND_DEPTH) is an obstacle.
-//   A(x)   the amplitude relative to the open sea, Ks Kr, from the conservation of energy flux
-//          div(A^2 cg n) = 0 along the same rays, a little diffusion along the crest (standing
-//          in for diffraction), Kr capped at 2.
+//          border; land (still depth under LAND_DEPTH) is an obstacle, and so is the cut line.
+//   A(x)   the amplitude relative to the open sea, Ks Kr. For the island, Kr comes from rays
+//          traced over the same bed and counted per cell (so a shadow is a shadow), less what
+//          the reef flat takes, plus a little diffraction into the shadows. Without rays (the
+//          straight-beach checks) it is the conservation of energy flux div(A^2 cg n) = 0 along
+//          the eikonal, with a little diffusion along the crest. Kr is capped at 2 either way.
 // Stored per cell as (psi, A, dpsi/dx, dpsi/dz) with psi = S - k0 d.x, the phase the bed adds to
 // the plane wave: 0 upwind, smooth, a few tens of radians at most. psi is tapered to 0 and A to
 // 1 over the outer fifth of the map (a phase taper: still one wave, continuous phase).
+// The island is baked for two arrivals per band (bakeShore below).
 //
 // Pure and deterministic: no DOM, no clock in the result. Runs in shoreBakeWorker.js for the
 // page and directly in tools/shore-bake-test.mjs.
@@ -23,10 +26,18 @@ export const SHORE_BANDS = 3;     // b0 visible chop, b1 the spectral peak, b2 t
 export const LAND_DEPTH = 0.3;    // metres of still water below which a cell is land to the wave
 export const KR_MAX = 2;
 // Diffusion of the amplitude along the crest, as a share of the open wavelength (its standard
-// deviation). It stands in for diffraction and for the sea's own spread of directions, both of
-// which put waves behind the island that a single ray bundle leaves empty.
+// deviation). It stands in for diffraction, which puts a little of the wave behind the island
+// where a single ray bundle leaves none.
 export const CREST_SPREAD = 0.1;
-export const DIR_SPREAD = 0.5;    // radians to each side for the two side arrivals of the amplitude
+export const SHORE_ARRIVALS = 2;  // per band: the two sides of the sea's spread of directions
+// Half the angle between a band's two arrivals, radians: chop, peak, swell. A wind sea spreads
+// about 25 degrees (rms) at its peak and 40 and more well above it; swell is narrow.
+export const SHORE_SPREAD = [0.45, 0.35, 0.25];
+export const REEF_DEPTH = 2;      // metres: shallower than this a ray is on the reef flat
+export const REEF_LOSS = 30;      // depths of travel on the flat for the wave's energy to fall by e
+export const RAY_SMOOTH = 3;      // metres: blur of the counted ray energy (takes the count's grain off, no more)
+export const DIFFRACT_RANGE = 40;  // metres: the range the diffraction into a shadow is worked out for (the island's own scale)
+export const SHORE_CUT = 0.3;     // the cut line, radians past an arrival's own downwind line
 export const TAPER = 0.2;         // share of the map span, on each side, over which psi -> 0, A -> 1
 
 function groupSpeed(omega, k, h) {
@@ -37,7 +48,7 @@ function groupSpeed(omega, k, h) {
 // One field. bed(x, z) is the ground height (negative under water); cells sit at the centres
 // originX + (i + 0.5) span / n, the frame of the coast heightmap.
 // Returns Float32Array n*n*4 (psi, A, dpsi/dx, dpsi/dz) and, for tests, the raw phase S.
-export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD }) {
+export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0 }) {
   const N = n * n;
   const cell = span / n;
   const omega = (2 * Math.PI) / period;
@@ -50,7 +61,17 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
   const land = new Uint8Array(N);
   const kk = new Float64Array(N);
   const cg = new Float64Array(N);
+  // The cut line: a ray from (wall.x, wall.z) along wall.angle that the wave cannot cross, a cell
+  // and a half thick so no diagonal step leaks through it.
+  if (wall) {
+    const wx = Math.cos(wall.angle), wz = Math.sin(wall.angle);
+    for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
+      const rx = originX + (i + 0.5) * cell - wall.x, rz = originZ + (j + 0.5) * cell - wall.z;
+      if (rx * wx + rz * wz > 0 && Math.abs(rx * wz - rz * wx) < 0.8 * cell) land[j * n + i] = 1;
+    }
+  }
   for (let c = 0; c < N; c += 1) {
+    if (land[c]) continue;
     if (!(h[c] >= LAND_DEPTH)) { land[c] = 1; continue; }
     kk[c] = wavenumber(omega, h[c], GRAVITY);
     cg[c] = groupSpeed(omega, kk[c], h[c]);
@@ -127,15 +148,74 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
     if (len > 1e-9) { ax *= kk[c] / len; az *= kk[c] / len; } else { ax = kk[c] * dx; az = kk[c] * dz; }
     gx[c] = ax; gz[c] = az;
   }
+  // Where the wave really goes. The eikonal fills every shadow with the earliest wave to creep
+  // round the obstacle, and the donor-cell transport below hands that creeping wave the energy of
+  // the rays it peels off: a fan of spokes behind the island that the sea does not have. With
+  // rays = { x, z, radius } (the bank's centre and reach) the energy is instead counted from the
+  // rays themselves, d theta / ds = (n_perp . grad k) / k with the same k, traced across the bank
+  // from upwind until they land or leave: the rays through a cell, against the open sea's, is
+  // Kr^2 (a ray tube's width), and no ray is no wave. Outside the radius the sea is open (1).
+  let rayE = null;
+  if (rays) {
+    rayE = new Float64Array(N);
+    const px = -dz, pz = dx; // across the wave
+    const R = rays.radius;
+    const kAt = (x, z) => { // k and its gradient at a point, bilinear over the cell centres; null on land
+      const u = (x - originX) / cell - 0.5, v = (z - originZ) / cell - 0.5;
+      const i = Math.floor(u), j = Math.floor(v);
+      if (i < 0 || j < 0 || i >= n - 1 || j >= n - 1) return null;
+      const c = j * n + i, tx = u - i, tz = v - j;
+      const near = (tz < 0.5 ? c : c + n) + (tx < 0.5 ? 0 : 1);
+      if (land[near]) return null;
+      if (land[c] || land[c + 1] || land[c + n] || land[c + n + 1]) return [kk[near], 0, 0, c, tx, tz, near];
+      const k00 = kk[c], k10 = kk[c + 1], k01 = kk[c + n], k11 = kk[c + n + 1];
+      return [(k00 * (1 - tx) + k10 * tx) * (1 - tz) + (k01 * (1 - tx) + k11 * tx) * tz,
+        ((k10 - k00) * (1 - tz) + (k11 - k01) * tz) / cell, ((k01 - k00) * (1 - tx) + (k11 - k10) * tx) / cell, c, tx, tz, near];
+    };
+    const ds = 0.6 * cell, db = 0.25 * cell, maxSteps = Math.ceil((4 * R) / ds);
+    const unit = (db * ds) / (cell * cell); // one step's share of a cell's open-sea count
+    const th0 = Math.atan2(dz, dx);
+    for (let b = -R + 0.5 * db; b < R; b += db) {
+      const half = Math.sqrt(Math.max(R * R - b * b, 0));
+      let x = rays.x - half * dx + b * px, z = rays.z - half * dz + b * pz, th = th0;
+      let left = unit; // what the ray still carries
+      for (let q = 0; q < maxSteps; q += 1) {
+        const a = kAt(x, z);
+        if (!a) break;
+        const c = a[3], tx = a[4], tz = a[5];
+        // On the reef flat (under REEF_DEPTH of water) a wave loses energy to the bed as it runs:
+        // an e-fold in REEF_LOSS depths. A wave that crosses the flat to the beach keeps most of
+        // it; one that skims round the island along the flat does not arrive.
+        const hr = h[a[6]];
+        if (hr < REEF_DEPTH) { left *= Math.exp(-ds / (REEF_LOSS * Math.max(hr, LAND_DEPTH))); if (left < 0.002 * unit) break; }
+        rayE[c] += left * (1 - tx) * (1 - tz); rayE[c + 1] += left * tx * (1 - tz);
+        rayE[c + n] += left * (1 - tx) * tz; rayE[c + n + 1] += left * tx * tz;
+        // midpoint step
+        const thm = th + (0.5 * ds * (-Math.sin(th) * a[1] + Math.cos(th) * a[2])) / a[0];
+        const m = kAt(x + 0.5 * ds * Math.cos(th), z + 0.5 * ds * Math.sin(th));
+        if (!m) break;
+        th += (ds * (-Math.sin(thm) * m[1] + Math.cos(thm) * m[2])) / m[0];
+        x += ds * Math.cos(thm); z += ds * Math.sin(thm);
+        const rx = x - rays.x, rz = z - rays.z;
+        if (rx * rx + rz * rz > R * R) break;
+      }
+    }
+    // open sea outside the traced disc (its last two cells are eased, the splat thins there)
+    for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
+      const c = j * n + i;
+      const r = Math.hypot(originX + (i + 0.5) * cell - rays.x, originZ + (j + 0.5) * cell - rays.z);
+      const w = Math.min(1, Math.max(0, (R - r) / (3 * cell) - 0.5));
+      rayE[c] = land[c] ? 0 : w * rayE[c] + (1 - w);
+    }
+  }
   // Energy: donor-cell transport of E cg n in order of arrival (increasing S). What a cell sends
   // through a face is what its neighbour receives, so energy is conserved; a cell behind the land
   // receives only what turns in from the sides.
   const order = [];
-  for (let c = 0; c < N; c += 1) if (ok(c)) order.push(c);
-  order.sort((p, q) => S[p] - S[q]);
+  if (!rayE) { for (let c = 0; c < N; c += 1) if (ok(c)) order.push(c); order.sort((p, q) => S[p] - S[q]); }
   const E = new Float64Array(N);
   for (let c = 0; c < N; c += 1) if (fixed[c]) E[c] = 1;
-  for (let pass = 0; pass < 2; pass += 1) {
+  for (let pass = 0; pass < (rayE ? 0 : 2); pass += 1) {
     for (let q = 0; q < order.length; q += 1) {
       const c = order[q];
       if (fixed[c]) continue;
@@ -157,7 +237,7 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
   for (let c = 0; c < N; c += 1) {
     if (!ok(c)) continue;
     const ks = Math.sqrt(cg0 / Math.max(cg[c], 1e-6));
-    A[c] = Math.min(Math.sqrt(Math.max(E[c], 0)), KR_MAX * ks);
+    A[c] = rayE ? ks * Math.min(Math.sqrt(rayE[c]), KR_MAX) : Math.min(Math.sqrt(Math.max(E[c], 0)), KR_MAX * ks);
   }
   const sigmaCells = Math.max(1, (crestSpread * 2 * Math.PI) / k0 / cell);
   const stride = Math.max(1, sigmaCells / 4);
@@ -180,6 +260,39 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
       B[c] = 0.5 * A[c] + 0.25 * (at(A, i + stride * tx, j + stride * tz, A[c]) + at(A, i - stride * tx, j - stride * tz, A[c]));
     }
     A = B;
+  }
+  // A blur of the energy over `metres` (water cells only, so nothing leaks through the land).
+  const blurE = (Ain, metres) => {
+    const sig = metres / cell, rad = Math.max(1, Math.ceil(2.5 * sig));
+    const wgt = new Float64Array(rad + 1);
+    for (let q = 0; q <= rad; q += 1) wgt[q] = Math.exp(-0.5 * (q / sig) * (q / sig));
+    let Ecur = new Float64Array(N);
+    for (let c = 0; c < N; c += 1) Ecur[c] = Ain[c] * Ain[c];
+    for (const step of [1, n]) {
+      const Enew = new Float64Array(N);
+      for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
+        const c = j * n + i;
+        if (!ok(c)) continue;
+        const t = step === 1 ? i : j;
+        let s = wgt[0] * Ecur[c], ws = wgt[0];
+        // out from the cell each way, stopping at land: the far side of a spit is not a neighbour
+        for (let q = 1; q <= rad && t + q < n && ok(c + q * step); q += 1) { s += wgt[q] * Ecur[c + q * step]; ws += wgt[q]; }
+        for (let q = 1; q <= rad && t - q >= 0 && ok(c - q * step); q += 1) { s += wgt[q] * Ecur[c - q * step]; ws += wgt[q]; }
+        Enew[c] = s / ws;
+      }
+      Ecur = Enew;
+    }
+    const out = new Float64Array(N);
+    for (let c = 0; c < N; c += 1) if (ok(c)) out[c] = Math.sqrt(Ecur[c]);
+    return out;
+  };
+  if (blur > 0) A = blurE(A, blur);
+  // Diffraction: behind a sharp shadow edge the wave is half its height at the edge and dies away
+  // over about half of sqrt(wavelength x range). The same blur, that wide, at a quarter of the
+  // energy, fills the shadows; it never lowers lit water.
+  if (diffract > 0) {
+    const F = blurE(A, 0.5 * Math.sqrt(((2 * Math.PI) / k0) * diffract));
+    for (let c = 0; c < N; c += 1) if (ok(c)) A[c] = Math.max(A[c], 0.5 * F[c]);
   }
   // psi and its gradient; land cells take the mean of their wet neighbours, a few cells deep,
   // so a bilinear tap across the waterline reads something finite and close.
@@ -234,10 +347,22 @@ export function shoreBandPeriods(peakPeriod) {
   return [tp / 1.45, tp, tp / 0.72];
 }
 
-// The three tiles for the live island. dir is the direction the waves travel toward, radians
-// (x = cos, z = sin, the sea's own convention). Returns the tiles one after another
-// (SHORE_BANDS * n * n * 4 floats) and what the page needs to draw and report them.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, dirSpread = DIR_SPREAD }) {
+// The tiles for the live island: SHORE_BANDS x SHORE_ARRIVALS of them, tile 2 b + a for band b,
+// arrival a. dir is the direction the waves travel toward, radians (x = cos, z = sin, the sea's
+// own convention).
+//
+// Two arrivals. A wind sea is not one direction: it arrives over a spread of some tens of
+// degrees, wider above the spectral peak than at it. Each band is baked for two directions,
+// SHORE_SPREAD[b] to either side of the wind, each carrying half the band's energy. Arrival 0
+// heads to the left of the wind (it passes the island on its right and runs on across the lee),
+// arrival 1 is its mirror. Behind the island the two cross, and the water neither reaches is the
+// calm patch against the lee shore.
+// The cut line. One arrival alone wraps round both sides of the island and meets itself in a
+// kinked seam inside its own shadow. A cut line from the island centre, swung SHORE_CUT past the
+// arrival's own downwind line (so on the far side of its shadow), blocks the wave that wraps
+// round the far side: the near-side wave runs on through the shadow instead of meeting it. The
+// amplitude is eased to nothing at the line itself, where the two sides of it do not match.
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT }) {
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const I = islandAt(size, depth, type);
   const D = Math.max(0.5, Number(depth) || 40);
@@ -246,56 +371,50 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
   for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
     heights[j * n + i] = -sandbarBed(I.mapOriginX + (i + 0.5) * cell, I.mapOriginZ + (j + 0.5) * cell, D, I);
   }
-  const dirX = Math.cos(dir), dirZ = Math.sin(dir);
-  const nh = n >> 1;
-  const half = new Float32Array(nh * nh);
-  for (let j = 0; j < nh; j += 1) for (let i = 0; i < nh; i += 1) {
-    const c = 2 * j * n + 2 * i;
-    // the shallowest of the four, so a half-grid cell is land wherever any of its quarter is
-    half[j * nh + i] = Math.min(heights[c], heights[c + 1], heights[c + n], heights[c + n + 1]);
-  }
-  const tiles = new Float32Array(SHORE_BANDS * n * n * 4);
+  const tiles = new Float32Array(SHORE_BANDS * SHORE_ARRIVALS * n * n * 4);
   const bands = [];
+  const sm = (t) => { const u = Math.min(1, Math.max(0, t)); return u * u * (3 - 2 * u); };
   for (let b = 0; b < SHORE_BANDS; b += 1) {
-    const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: periods[b], dirX, dirZ, heights, crestSpread });
-    // The sea is not one direction: its waves arrive over a spread of some tens of degrees, and the
-    // ones from either side reach water that the central direction's rays leave in shadow. The
-    // amplitude is the energy mean over three arrivals (the wind direction and DIR_SPREAD to each
-    // side, weights 1/2, 1/4, 1/4); the two side arrivals are baked at half resolution, for their
-    // amplitude only. The phase and its gradient stay the wind direction's.
-    if (dirSpread > 0) {
-      const sides = [-1, 1].map((sg) => bakeShoreField({ n: nh, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: periods[b],
-        dirX: Math.cos(dir + sg * dirSpread), dirZ: Math.sin(dir + sg * dirSpread), heights: half, crestSpread }).data);
-      const tap = (F, i, j) => F[(Math.min(nh - 1, Math.max(0, j)) * nh + Math.min(nh - 1, Math.max(0, i))) * 4 + 1];
-      for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
-        // cell centres of the half grid sit at 2 i + 0.5 of the full one
-        const fx = (i - 0.5) / 2, fz = (j - 0.5) / 2, i0 = Math.floor(fx), j0 = Math.floor(fz), tx = fx - i0, tz = fz - j0;
-        let e = 0;
-        for (const F of sides) {
-          const a = (tap(F, i0, j0) * (1 - tx) + tap(F, i0 + 1, j0) * tx) * (1 - tz) + (tap(F, i0, j0 + 1) * (1 - tx) + tap(F, i0 + 1, j0 + 1) * tx) * tz;
-          e += 0.25 * a * a;
+    const fields = [];
+    const headings = [];
+    for (let a = 0; a < SHORE_ARRIVALS; a += 1) {
+      const sg = a === 0 ? 1 : -1;
+      const heading = dir + sg * spread[b];
+      const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: dir + sg * (spread[b] + cut) } : null;
+      const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: periods[b], dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH,
+        rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE });
+      if (wall) {
+        // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.
+        const wx = Math.cos(wall.angle), wz = Math.sin(wall.angle);
+        for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
+          const rx = I.mapOriginX + (i + 0.5) * cell - wall.x, rz = I.mapOriginZ + (j + 0.5) * cell - wall.z;
+          const along = rx * wx + rz * wz;
+          if (along <= 0) continue;
+          const off = Math.abs(rx * wz - rz * wx);
+          f.data[(j * n + i) * 4 + 1] *= sm((off - 1.5 * cell) / Math.max(3 * cell, 0.07 * along));
         }
-        const c = (j * n + i) * 4 + 1;
-        f.data[c] = Math.sqrt(0.5 * f.data[c] * f.data[c] + e);
       }
+      tiles.set(f.data, (b * SHORE_ARRIVALS + a) * n * n * 4);
+      fields.push(f); headings.push(heading);
     }
-    tiles.set(f.data, b * n * n * 4);
-    // What the amplitude does on the shallow ring (still depth 1 to 3 m), by side: facing the
-    // waves, across them, and behind the island.
+    // What the two arrivals together do on the shallow ring (still depth 1 to 3 m), by side:
+    // facing the waves, across them, and behind the island. Root mean energy, each arrival half.
     const ring = { front: [0, 0], side: [0, 0], lee: [0, 0] };
+    const dirX = Math.cos(dir), dirZ = Math.sin(dir);
     let psiMax = 0;
     for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
       const c = j * n + i;
-      psiMax = Math.max(psiMax, Math.abs(f.data[c * 4]));
+      let e = 0;
+      for (const f of fields) { psiMax = Math.max(psiMax, Math.abs(f.data[c * 4])); e += f.data[c * 4 + 1] * f.data[c * 4 + 1] / fields.length; }
       if (!(heights[c] >= 1 && heights[c] <= 3)) continue;
       const x = I.mapOriginX + (i + 0.5) * cell - I.cx, z = I.mapOriginZ + (j + 0.5) * cell - I.cz;
       const along = (x * dirX + z * dirZ) / (Math.hypot(x, z) || 1);
       const slot = along < -0.5 ? ring.front : along > 0.5 ? ring.lee : ring.side;
-      slot[0] += f.data[c * 4 + 1]; slot[1] += 1;
+      slot[0] += e; slot[1] += 1;
     }
-    const mean = (s) => (s[1] ? Math.round((s[0] / s[1]) * 1000) / 1000 : null);
-    bands.push({ period: periods[b], k0: f.k0, rounds: f.rounds, passes: f.passes, psiMax: Math.round(psiMax * 100) / 100, ringA: { front: mean(ring.front), side: mean(ring.side), lee: mean(ring.lee) } });
+    const mean = (s) => (s[1] ? Math.round(Math.sqrt(s[0] / s[1]) * 1000) / 1000 : null);
+    bands.push({ period: periods[b], k0: fields[0].k0, spread: spread[b], headings, rounds: Math.max(...fields.map((f) => f.rounds)), passes: fields[0].passes, psiMax: Math.round(psiMax * 100) / 100, ringA: { front: mean(ring.front), side: mean(ring.side), lee: mean(ring.lee) } });
   }
   const ms = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-  return { key, tiles, n, size: I.size, depth: D, type: I.type, dir, periods: periods.slice(), mapSpan: I.mapSpan, bands, ms };
+  return { key, tiles, n, size: I.size, depth: D, type: I.type, dir, periods: periods.slice(), spread: spread.slice(), mapSpan: I.mapSpan, bands, ms };
 }

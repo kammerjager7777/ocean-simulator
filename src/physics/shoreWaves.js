@@ -8,7 +8,7 @@
 import { GRAVITY } from "./gravity.js";
 import { wavenumber, peakAngularFrequency } from "./spectrum.js";
 import { peakScale } from "./steepness.js";
-import { SHORE_N, SHORE_BANDS, shoreBandPeriods, bakeShore } from "./shoreBake.js";
+import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
 
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 // ?island=1 only, and on unless ?shore=0. Off, every shader and the atlas are as they were.
@@ -17,14 +17,19 @@ export const SHORE_ON = Q.get("island") === "1" && Q.get("shore") !== "0";
 // reef flat it draws then keeps its straight crests). For comparison only.
 export const SHORE_SWE = SHORE_ON && Q.get("shoreswe") !== "0";
 // ?shoredbg=1 (or b1): the baked crest lines and amplitude of the peak band, drawn on the water.
-// b0 / b2 pick the chop or the swell band.
+// b0 / b2 pick the chop or the swell band; a trailing r (b1r) picks the band's second arrival.
 const DBG = Q.get("shoredbg");
-export const SHORE_DBG = SHORE_ON && DBG !== null && DBG !== "0" ? (DBG === "b0" ? 0 : DBG === "b2" ? 2 : 1) : -1;
+export const SHORE_DBG = SHORE_ON && DBG !== null && DBG !== "0" ? (DBG.startsWith("b0") ? 0 : DBG.startsWith("b2") ? 2 : 1) : -1;
+export const SHORE_DBG_ARRIVAL = SHORE_DBG >= 0 && DBG.endsWith("r") ? 1 : 0;
 // ?shoreT=<s>: bake the peak band at this period (to compare the overlay with a reference figure).
 const FORCE_T = Number(Q.get("shoreT")) > 0 ? Number(Q.get("shoreT")) : 0;
 export const SHORE_COMPS = 4 * SHORE_BANDS;
-// Two tiles wide, two rows of tiles: three 256-cell tiles in a 512 x 512 block of atlas rows.
-export const SHORE_ROWS = SHORE_ON ? 2 * SHORE_N : 0;
+// Two tiles wide, one row of tiles per band (its two arrivals side by side): six 256-cell tiles
+// in a 512 x 768 block of atlas rows. Tile 2 b + a is band b, arrival a.
+export const SHORE_ROWS = SHORE_ON ? SHORE_BANDS * SHORE_N : 0;
+// The second arrival's copy of component j runs this much ahead in phase (radians), so the two
+// trains are not the same wave seen twice.
+export const shoreArrivalPhase = (j) => 1.9 + 2.4 * j;
 // The FFT sea keeps this share of its height in the shallowest water (some texture stays).
 export const FFT_FLOOR = 0.25;
 // Share of the wind-sea band's energy that is above 1.25 of the peak frequency (PM), drawn by b0.
@@ -43,8 +48,9 @@ export function peakPeriodFor(windSpeed, age) {
   return Math.max(MIN_PEAK, (2 * Math.PI) / w);
 }
 
-// The components for a bake: [omega, k (open sea), k / the band's k, heading, energy share, phase].
-function componentsFor(periods, depth, dir) {
+// The components for a bake: omega, k (open sea), k / the band's k, energy share, phase, and a
+// heading for each of the band's two arrivals (the arrival's own direction plus the scatter).
+function componentsFor(periods, depth, dir, spread = SHORE_SPREAD) {
   const out = [];
   for (let b = 0; b < SHORE_BANDS; b += 1) {
     const wb = (2 * Math.PI) / periods[b];
@@ -54,7 +60,7 @@ function componentsFor(periods, depth, dir) {
       const w = wb * (1 + 0.15 * s[0]);
       const k = wavenumber(w, depth, GRAVITY);
       const flip = b === 1 ? -1 : 1;
-      out.push({ band: b, omega: w, k, ratio: k / kb, heading: dir + flip * s[1], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * b) % 1) });
+      out.push({ band: b, omega: w, k, ratio: k / kb, headings: [dir + spread[b] + flip * s[1], dir - spread[b] - flip * s[1]], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * b) % 1) });
     }
   }
   return out;
@@ -80,7 +86,7 @@ export function createShoreWaves() {
     busy = false;
     if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
     upload(r.tiles, r.n);
-    bake = { key: r.key, periods: r.periods, depth: r.depth, dir: r.dir, comps: componentsFor(r.periods, r.depth, r.dir), bands: r.bands };
+    bake = { key: r.key, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, comps: componentsFor(r.periods, r.depth, r.dir, r.spread), bands: r.bands };
     stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
     stats.roundTripMs = performance.now() - stats.askedAt;
     if (mixAt === 0) mixAt = performance.now();
@@ -132,21 +138,22 @@ export function createShoreWaves() {
     for (let i = 0; i < SHORE_COMPS; i += 1) {
       const c = bake.comps[i];
       const ph = c.phase - ((c.omega * simTime) % TAU);
-      sw0[i * 4] = Math.sqrt(2 * variance[c.band] * c.share);
+      // each of the band's two arrivals carries half its energy
+      sw0[i * 4] = Math.sqrt((2 * variance[c.band] * c.share) / SHORE_ARRIVALS);
       sw0[i * 4 + 1] = c.k;
       sw0[i * 4 + 2] = ((ph % TAU) + TAU) % TAU;
       sw0[i * 4 + 3] = c.ratio;
-      sw1[i * 4] = Math.cos(c.heading);
-      sw1[i * 4 + 1] = Math.sin(c.heading);
-      sw1[i * 4 + 2] = c.band;
-      sw1[i * 4 + 3] = c.omega;
+      sw1[i * 4] = Math.cos(c.headings[0]);
+      sw1[i * 4 + 1] = Math.sin(c.headings[0]);
+      sw1[i * 4 + 2] = Math.cos(c.headings[1]);
+      sw1[i * 4 + 3] = Math.sin(c.headings[1]);
     }
     // The FFT fades over the depth where its peak wave starts to feel the bed (half its open-sea
     // wavelength), measured against the open floor: at the floor's own depth the weight is exactly
     // 1, so the open sea is untouched whatever the depth slider says.
     const kp = wavenumber(TAU / bake.periods[1], bake.depth, GRAVITY);
     const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kp) * 0.9999);
-    const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / bake.periods[SHORE_DBG], bake.depth, GRAVITY), Math.cos(bake.dir), Math.sin(bake.dir), SHORE_DBG] : null;
+    const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / bake.periods[SHORE_DBG], bake.depth, GRAVITY), Math.cos(bake.dir + (SHORE_DBG_ARRIVAL ? -1 : 1) * bake.spread[SHORE_DBG]), Math.sin(bake.dir + (SHORE_DBG_ARRIVAL ? -1 : 1) * bake.spread[SHORE_DBG]), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
     stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth;
     return { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, t: simTime };
   }

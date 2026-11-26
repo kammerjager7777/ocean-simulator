@@ -379,10 +379,10 @@ const SHORE_VERT_GLSL = SHORE_ON ? `
 uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
 uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
-uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin
+uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
 // One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
 // psi, amplitude, d psi / dx, d psi / dz.
-vec4 shoreTile(int b, vec2 p) {
+vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
   float nT = uShoreAtlas.y;
   vec2 g = clamp((p - uMapOrigin) / uMapSpan * nT - 0.5, vec2(0.0), vec2(nT - 1.0));
   ivec2 i0 = ivec2(floor(g));
@@ -414,18 +414,23 @@ void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx)
   float hS = 0.0, var = 0.0;
   vec2 shS = vec2(0.0), slS = vec2(0.0);
   for (int b = 0; b < 3; b += 1) {
-    vec4 B = shoreTile(b, p);
-    for (int j = 0; j < 4; j += 1) {
-      vec4 a = sw0[4 * b + j];
-      vec2 d = sw1[4 * b + j].xy;
-      float amp = a.x * B.y * wS;
-      float ph = a.y * dot(d, p) + a.w * B.x + a.z;
-      vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
-      float s = sin(ph), c = cos(ph);
-      hS += amp * s;
-      shS += amp * c * kv / max(length(kv), 1e-5);
-      slS += amp * c * kv;
-      var += 0.5 * amp * amp;
+    // the band's two arrivals (tiles 2 b and 2 b + 1): the two sides of the sea's spread of
+    // directions, each bent by the bed on its own; behind the island they cross
+    for (int r = 0; r < 2; r += 1) {
+      vec4 B = shoreTile(2 * b + r, p);
+      if (B.y < 0.004) continue; // this arrival's shadow
+      for (int j = 0; j < 4; j += 1) {
+        vec4 a = sw0[4 * b + j];
+        vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
+        float amp = a.x * B.y * wS;
+        float ph = a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j));
+        vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
+        float s = sin(ph), c = cos(ph);
+        hS += amp * s;
+        shS += amp * c * kv / max(length(kv), 1e-5);
+        slS += amp * c * kv;
+        var += 0.5 * amp * amp;
+      }
     }
   }
   // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
@@ -437,7 +442,7 @@ void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx)
   n = normalize(vec3(-sl.x, 1.0, -sl.y));
   sx += cap * slS;
 }
-${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, heading cos, sin, band
+${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, the arrival's heading cos, sin, its tile
 out vec2 vShoreDbg;` : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";

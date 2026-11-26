@@ -70,7 +70,7 @@ for (const type of ["reef", "beach"]) {
   let finite = true;
   for (let c = 0; c < r.tiles.length; c += 1) if (!Number.isFinite(r.tiles[c])) { finite = false; break; }
   const b1 = r.bands[1];
-  check(`${type} island bakes finite`, finite, `${r.ms.toFixed(0)} ms for ${r.bands.length} bands, rounds ${r.bands.map((b) => b.rounds).join("/")}`);
+  check(`${type} island bakes finite`, finite, `${r.ms.toFixed(0)} ms for ${r.bands.length} bands x 2 arrivals, rounds ${r.bands.map((b) => b.rounds).join("/")}`);
   check(`${type} island: lee weaker than front on the shallow ring`, b1.ringA.lee < b1.ringA.front, r.bands.map((b) => `T ${b.period.toFixed(1)} s front ${b.ringA.front} side ${b.ringA.side} lee ${b.ringA.lee} psiMax ${b.psiMax}`).join("; "));
 }
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }
