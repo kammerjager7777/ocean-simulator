@@ -1076,17 +1076,20 @@ function shoreRotSea(src) {
     if (rotOn) {
       uRA = ((shoreTurnP(pw, iRot * RBIN) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
       uRB = ((shoreTurnP(pw, (iRot + 1.0) * RBIN) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
-      vec4 KA = iRot == 0.0 ? K : textureLod(physK, uRA, 0.0), KB = iRot == -1.0 ? K : textureLod(physK, uRB, 0.0);
-      K = mix(KA, KB, fRot);
+      // past 180 m the foam is the far coverage alone (below): the near read is not looked at
+      if (length(eye - vWorld) < 180.0) {
+        vec4 KA = iRot == 0.0 ? K : textureLod(physK, uRA, 0.0), KB = iRot == -1.0 ? K : textureLod(physK, uRB, 0.0);
+        K = mix(KA, KB, fRot);
+      }
     }`);
   // the wind streaks old foam lines up along
   swap("               + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);",
     `               + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);
-    if (rotOn) strk = mix(shoreStrk(shoreTurnP(vSea.xy, iRot * RBIN) - foamOff, dd, oSm, oSf), shoreStrk(shoreTurnP(vSea.xy, (iRot + 1.0) * RBIN) - foamOff, dd, oSm, oSf), fRot);`);
+    if (rotOn && oSm + oSf > 0.0) strk = mix(shoreStrk(shoreTurnP(vSea.xy, iRot * RBIN) - foamOff, dd, oSm, oSf), shoreStrk(shoreTurnP(vSea.xy, (iRot + 1.0) * RBIN) - foamOff, dd, oSm, oSf), fRot);`);
   // the coverage, far (the mip the pixel's footprint asks for)
   swap("    vec4 Kf = textureLod(physK, uvK, lodK + 0.5);",
     `    vec4 Kf = textureLod(physK, uvK, lodK + 0.5);
-    if (rotOn) Kf = mix(iRot == 0.0 ? Kf : textureLod(physK, uRA, lodK + 0.5), iRot == -1.0 ? Kf : textureLod(physK, uRB, lodK + 0.5), fRot);`);
+    if (rotOn && (fpM > 0.35 || eyeD > 120.0)) Kf = mix(iRot == 0.0 ? Kf : textureLod(physK, uRA, lodK + 0.5), iRot == -1.0 ? Kf : textureLod(physK, uRB, lodK + 0.5), fRot);`);
   return src;
 }
 function toEs3(source, stage) {

@@ -387,12 +387,13 @@ const SHORE_ROT_GLSL = SHORE_ROT ? `
 uniform vec4 uShoreK;    // the chop band's two arrivals in the open sea: wavevector x, z of each
 uniform vec2 uShoreWind; // the wind's heading, cos and sin
 out float vRot;
+float gShoreRot = 0.0; // the turn shoreMod last worked out (this vertex's, or on a thinned vertex its neighbour's a cell away)
 const float RBIN = ${SHORE_ROT_BIN.toFixed(8)};
 // The angle the chop and foam are turned by at p, radians: the chop band's heading there (its
 // two arrivals, bent by the bed, weighted by their energy) measured from the wind, times how far
 // the FFT sea has faded. 0 in the open sea; eased off where the two arrivals oppose each other
 // (no heading to speak of) and where the waves run back against the wind.
-float shoreTurn(vec4 BL, vec4 BR, float wF) {
+float shoreTurn(vec2 p, vec4 BL, vec4 BR, float wF) {
   vec2 kL = uShoreK.xy + BL.zw, kR = uShoreK.zw + BR.zw;
   float eL = BL.y * BL.y, eR = BR.y * BR.y;
   vec2 kd = eL * kL / max(length(kL), 1e-6) + eR * kR / max(length(kR), 1e-6);
@@ -400,7 +401,11 @@ float shoreTurn(vec4 BL, vec4 BR, float wF) {
   if (en < 1e-6) return 0.0;
   float dth = atan(uShoreWind.x * kd.y - uShoreWind.y * kd.x, dot(uShoreWind, kd));
   float wR = clamp((1.0 - wF) / max(1.0 - uShoreAtlas.w, 1e-3), 0.0, 1.0);
-  return dth * wR * smoothstep(0.2, 0.6, length(kd) / en) * (1.0 - smoothstep(2.0, 2.9, abs(dth)));
+  // Seen at a grazing angle (the side view) the heading of the chop and the foam does not show,
+  // only their roughness: the turn is eased out there (gone under about 5 degrees above the
+  // water) and its reads, in both stages, are saved.
+  float graze = smoothstep(0.08, 0.2, eye.y / max(length(eye - vec3(p.x, 0.0, p.y)), 1e-3));
+  return dth * wR * graze * smoothstep(0.2, 0.6, length(kd) / en) * (1.0 - smoothstep(2.0, 2.9, abs(dth)));
 }
 // The FFT sea's shading slope at p read in the frame turned by th about the island centre, and
 // turned back.
@@ -414,7 +419,7 @@ vec2 shoreSlopeAt(vec2 p, float th, float lod) {
   return vec2(c * sl.x - s * sl.y, s * sl.x + c * sl.y);
 }
 vec2 shoreTurnSlope(vec2 p, vec2 slope, float rot) {
-  if (abs(rot) < 1e-3) return slope;
+  if (abs(rot) < 0.02) return slope;
   float dE = length(eye - vec3(p.x, 0.0, p.y));
   float gz = max(eye.y / max(dE, 1e-3), 0.05);
   float lod = clamp(max(log2(max(lodBias * dE * pixAngle / (fftL / float(physN) * sqrt(gz)), 1.0)), minLod), 0.0, fftLevels - 1.0);
@@ -491,7 +496,7 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
   h = wF * h + cap * hS;
   sh = wF * sh + cap * shS;
   vec2 slF = -n.xz / max(n.y, 1e-3);
-${SHORE_ROT ? "  slF = shoreTurnSlope(p, slF, shoreTurn(B0L, B0R, wF));\n" : ""}  vec2 sl = wF * slF + cap * slS;
+${SHORE_ROT ? "  gShoreRot = shoreTurn(p, B0L, B0R, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = wF * slF + cap * slS;
   n = normalize(vec3(-sl.x, 1.0, -sl.y));
   sx += cap * slS;
 }
@@ -500,7 +505,7 @@ out vec2 vShoreDbg;` : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
-const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = wSh < 0.9999 ? shoreTurn(shoreTile(0, p), shoreTile(1, p), wSh) : 0.0;" : "") + " }\n" : "";
+const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " }\n" : "";
 export const VERT_FFT = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
