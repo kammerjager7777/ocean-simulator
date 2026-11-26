@@ -3,8 +3,8 @@
 //
 // The bake is redone, debounced, when the sea size, the depth, the island type, the wind
 // direction or the peak period (wind speed, sea age) changes. The last bake stays in the atlas
-// and on screen until the new one arrives. Everything a frame draws is a function of the sim
-// time and the bake, so a fixed-step capture is repeatable.
+// and on screen until the new one arrives. With the periods left alone, everything a frame draws
+// is a function of the sim time and the bake, so a fixed-step capture is repeatable.
 import { GRAVITY } from "./gravity.js";
 import { wavenumber, peakAngularFrequency } from "./spectrum.js";
 import { peakScale } from "./steepness.js";
@@ -84,6 +84,8 @@ export function createShoreWaves() {
   let mix = 0;            // eased 0 -> 1 after the first bake lands
   let mixAt = 0;
   let last = null;        // what update() last returned
+  const phaseAcc = new Float64Array(SHORE_COMPS); // each component's phase now (radians)
+  let phaseT = null;      // the sim time phaseAcc is at
   const sw0 = new Float32Array(SHORE_COMPS * 4);
   const sw1 = new Float32Array(SHORE_COMPS * 4);
   const stats = { bakes: 0, ms: 0, workerMs: 0, key: "", worker: true };
@@ -142,9 +144,16 @@ export function createShoreWaves() {
       else variance[0] += v;
     }
     const TAU = 2 * Math.PI;
+    // Each component's phase is carried from frame to frame (less omega dt each step), not worked
+    // out as omega t. Until the periods change that is the same number; when a new bake brings new
+    // periods (the wind speed or sea age moved) every wave runs on from where it is instead of
+    // jumping to where its new frequency would have had it by now.
+    const stepT = phaseT === null ? 0 : simTime - phaseT;
     for (let i = 0; i < SHORE_COMPS; i += 1) {
       const c = bake.comps[i];
-      const ph = c.phase - ((c.omega * simTime) % TAU);
+      if (phaseT === null) phaseAcc[i] = c.phase - ((c.omega * simTime) % TAU);
+      else phaseAcc[i] = (phaseAcc[i] - c.omega * stepT) % TAU;
+      const ph = phaseAcc[i];
       // each of the band's two arrivals carries half its energy
       sw0[i * 4] = Math.sqrt((2 * variance[c.band] * c.share) / SHORE_ARRIVALS);
       sw0[i * 4 + 1] = c.k;
@@ -155,6 +164,7 @@ export function createShoreWaves() {
       sw1[i * 4 + 2] = Math.cos(c.headings[1]);
       sw1[i * 4 + 3] = Math.sin(c.headings[1]);
     }
+    phaseT = simTime;
     // The FFT fades over the depth where its peak wave starts to feel the bed (half its open-sea
     // wavelength), measured against the open floor: at the floor's own depth the weight is exactly
     // 1, so the open sea is untouched whatever the depth slider says.
