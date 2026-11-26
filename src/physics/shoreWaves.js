@@ -34,9 +34,29 @@ const FORCE_T = Number(Q.get("shoreT")) > 0 ? Number(Q.get("shoreT")) : 0;
 // ?shorerot=0: the faded FFT sea's chop, sparkle and foam keep the wind's direction in the
 // shallows (as they did before they were turned). For comparison only.
 export const SHORE_ROT = SHORE_ON && Q.get("shorerot") !== "0";
-// The turned chop and foam are read in frames turned by whole steps of this angle (9 degrees), the
-// two nearest steps cross-faded, so each read is a rigid turn and nothing is stretched.
-export const SHORE_ROT_BIN = 0.05 * Math.PI;
+// The turned chop and foam are read through one smooth map of the sea round the island, the
+// conformal one w = -L log(-z / L) - L (z: the point from the island centre, real axis down the
+// wind): it turns the read by exactly the point's bearing from the upwind side, so waves that run
+// with the wind in the sea's own textures run toward the shore on every side, with no steps and
+// nothing sheared (a conformal map only turns and scales; the scale is L / r, 1 at r = L). L is
+// this share of the sea's tile. Straight downwind the map has a cut (the bearing jumps from pi
+// to -pi); over SHORE_WRAP_SEAM radians each side of it the two sheets are cross-faded.
+export const SHORE_WRAP_L = 0.3;
+export const SHORE_WRAP_SEAM = 0.45;
+// shoreWrap(p, centre, wind cos/sin, L, sheet): where to read; rc = cos, sin of the angle to turn
+// a vector read there back by; scale = L / r; seam = the other sheet's weight (0 off the cut).
+export const SHORE_WRAP_GLSL = `vec2 shoreWrap(vec2 p, vec2 o, vec2 wd, float L, float sheet, out vec2 rc, out float scale, out float seam) {
+  vec2 d = p - o;
+  vec2 pd = vec2(-wd.y, wd.x);
+  float r = max(length(d), 0.2 * L);
+  float beta = atan(-dot(d, pd), -dot(d, wd)); // 0 on the upwind side, +-pi straight downwind
+  seam = 0.5 * clamp((abs(beta) - (3.14159265 - ${SHORE_WRAP_SEAM.toFixed(4)})) / ${SHORE_WRAP_SEAM.toFixed(4)}, 0.0, 1.0);
+  rc = vec2(cos(beta), sin(beta));
+  scale = L / r;
+  float bs = beta - sheet * (beta < 0.0 ? -6.28318531 : 6.28318531);
+  return o + wd * (-L * log(r / L) - L) - pd * (L * bs);
+}
+`;
 export const SHORE_COMPS = 4 * SHORE_TILE_BANDS;
 // Two tiles wide, one row of tiles per band (its two arrivals side by side): eight 256-cell tiles
 // (the wind sea's three bands, then the swell) in a 512 x 1024 block of atlas rows. Tile 2 b + a
@@ -242,11 +262,8 @@ export function createShoreWaves() {
     const dbgT = SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.period : 13) : SHORE_DBG >= 0 ? bake.periods[SHORE_DBG] : 1;
     const dbgH = (SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.dir : 0) : bake.dir) + (SHORE_DBG_ARRIVAL ? -1 : 1) * (SHORE_DBG === SHORE_SWELL ? SWELL_SPREAD : bake.spread[Math.max(0, SHORE_DBG)]);
     const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / dbgT, bake.depth, GRAVITY), Math.cos(dbgH), Math.sin(dbgH), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
-    // The chop band's two arrivals in the open sea (wavevectors), and the wind: what the turn of
-    // the fine chop and the foam is measured from.
-    const k0 = wavenumber(TAU / bake.periods[0], bake.depth, GRAVITY);
-    const hL = bake.dir + bake.spread[0], hR = bake.dir - bake.spread[0];
-    const turn = { k: [k0 * Math.cos(hL), k0 * Math.sin(hL), k0 * Math.cos(hR), k0 * Math.sin(hR)], wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
+    // The wind's heading: the axis the turn of the fine chop and the foam is laid out on.
+    const turn = { wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
     stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth; stats.swell = swellW > 0 ? { weight: swellW, height: swellH, dir: bake.swell.dir, period: bake.swell.period } : null;
     // swell: its weight (0 off). swellHs: its significant height as drawn in open water, m.
     last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: swellW * swellH, swellT: bake.swell ? bake.swell.period : 0 };

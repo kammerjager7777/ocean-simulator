@@ -154,7 +154,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
-import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_ROT_BIN, SHORE_FADE_GLSL } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
@@ -377,60 +377,50 @@ ${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = ve
 //  - The swell (shoreWaves.js), when it is on, is a fourth band of the same kind with its own
 //    direction and period, added at full weight over the whole map: it is not in the FFT sea.
 //  - What is left of the FFT sea in the shallows (its fine chop, the sparkle, the foam) is turned
-//    to the shore waves' heading, Crest's way: the heading of the chop band's two arrivals against
-//    the wind, scaled by how far the FFT has faded (0 in deep water), is cut into 9 degree steps;
-//    the FFT slope field is read in the frames turned by the two nearest steps (about the island
-//    centre), each read turned back, and the two cross-faded. Each read is a rigid turn, so
-//    nothing is stretched. The same angle goes to the fragment stage (vRot) for the foam. Only
-//    the shading slope and the foam turn; the faded FFT's own height and shift (a quarter to a
-//    third of the open sea's, under the shore waves) keep their heading. ?shorerot=0 turns it off.
+//    to face the shore, continuously: the FFT slope field is read through one smooth conformal
+//    map of the sea round the island (shoreWrap, shoreWaves.js), which turns the read by the
+//    point's own bearing from the upwind side, and the read is turned back by the same angle. One
+//    read, any angle, no steps; the map only turns and scales, so nothing is sheared. It is
+//    cross-faded with the unturned sea by how far the FFT has faded (all wind in deep water, all
+//    shore in the shallows), and with its own second sheet across the cut straight downwind. The
+//    same weight goes to the fragment stage (vRot) for the foam. Only the shading slope and the
+//    foam turn; the faded FFT's own height and shift (a quarter to a third of the open sea's,
+//    under the shore waves) keep their heading. ?shorerot=0 turns it off.
 // The bake is read from extra rows of the coastState atlas (the unit the vertex stage already
 // samples): no new sampler in either stage.
 const SHORE_ROT_GLSL = SHORE_ROT ? `
-uniform vec4 uShoreK;    // the chop band's two arrivals in the open sea: wavevector x, z of each
 uniform vec2 uShoreWind; // the wind's heading, cos and sin
 out float vRot;
-float gShoreRot = 0.0; // the turn shoreMod last worked out (this vertex's, or on a thinned vertex its neighbour's a cell away)
-const float RBIN = ${SHORE_ROT_BIN.toFixed(8)};
-// The angle the chop and foam are turned by at p, radians: the chop band's heading there (its
-// two arrivals, bent by the bed, weighted by their energy) measured from the wind, times how far
-// the FFT sea has faded. 0 in the open sea; eased off where the two arrivals oppose each other
-// (no heading to speak of) and where the waves run back against the wind.
-float shoreTurn(vec2 p, vec4 BL, vec4 BR, float wF) {
-  vec2 kL = uShoreK.xy + BL.zw, kR = uShoreK.zw + BR.zw;
-  float eL = BL.y * BL.y, eR = BR.y * BR.y;
-  vec2 kd = eL * kL / max(length(kL), 1e-6) + eR * kR / max(length(kR), 1e-6);
-  float en = eL + eR;
-  if (en < 1e-6) return 0.0;
-  float dth = atan(uShoreWind.x * kd.y - uShoreWind.y * kd.x, dot(uShoreWind, kd));
+float gShoreRot = 0.0; // the turned read's weight shoreMod last worked out (this vertex's, or on a thinned vertex its neighbour's a cell away)
+${SHORE_WRAP_GLSL}
+// The weight of the shore-facing read of the chop and foam at p: 0 in the open sea, 1 once the
+// FFT sea is most of the way to its floor.
+float shoreTurn(vec2 p, float wF) {
   float wR = clamp((1.0 - wF) / max(1.0 - uShoreAtlas.w, 1e-3), 0.0, 1.0);
   // Seen at a grazing angle (the side view) the heading of the chop and the foam does not show,
   // only their roughness: the turn is eased out there (gone under about 5 degrees above the
   // water) and its reads, in both stages, are saved.
   float graze = smoothstep(0.08, 0.2, eye.y / max(length(eye - vec3(p.x, 0.0, p.y)), 1e-3));
-  return dth * wR * graze * smoothstep(0.2, 0.6, length(kd) / en) * (1.0 - smoothstep(2.0, 2.9, abs(dth)));
+  return smoothstep(0.3, 0.85, wR) * graze;
 }
-// The FFT sea's shading slope at p read in the frame turned by th about the island centre, and
-// turned back.
-vec2 shoreSlopeAt(vec2 p, float th, float lod) {
-  float c = cos(th), s = sin(th);
-  vec2 o = uMapOrigin + 0.5 * uMapSpan;
-  vec2 d = p - o;
-  vec2 q = o + vec2(c * d.x + s * d.y, -s * d.x + c * d.y);
+// The FFT sea's shading slope at p read through the map (one of its two sheets), turned back.
+vec2 shoreSlopeAt(vec2 p, float sheet, float lod, out float seam) {
+  vec2 rc; float sc;
+  vec2 q = shoreWrap(p, uMapOrigin + 0.5 * uMapSpan, uShoreWind, ${SHORE_WRAP_L.toFixed(4)} * fftL, sheet, rc, sc, seam);
   vec2 uv = (q + 0.5 * fftL) / fftL + 0.5 / float(physN);
-  vec2 sl = vec2(textureLod(fftR1, uv, lod).z, textureLod(fftR2, uv, lod).x);
-  return vec2(c * sl.x - s * sl.y, s * sl.x + c * sl.y);
+  vec2 sl = clamp(sc, 0.75, 1.5) * vec2(textureLod(fftR1, uv, lod).z, textureLod(fftR2, uv, lod).x);
+  return vec2(rc.x * sl.x - rc.y * sl.y, rc.y * sl.x + rc.x * sl.y);
 }
-vec2 shoreTurnSlope(vec2 p, vec2 slope, float rot) {
-  if (abs(rot) < 0.02) return slope;
+vec2 shoreTurnSlope(vec2 p, vec2 slope, float w) {
+  if (w < 0.004) return slope;
   float dE = length(eye - vec3(p.x, 0.0, p.y));
   float gz = max(eye.y / max(dE, 1e-3), 0.05);
   float lod = clamp(max(log2(max(lodBias * dE * pixAngle / (fftL / float(physN) * sqrt(gz)), 1.0)), minLod), 0.0, fftLevels - 1.0);
-  float q = rot / RBIN, i0 = floor(q), f = q - i0;
-  vec2 sA = i0 == 0.0 ? slope : shoreSlopeAt(p, i0 * RBIN, lod);
-  vec2 sB = i0 == -1.0 ? slope : shoreSlopeAt(p, (i0 + 1.0) * RBIN, lod);
+  float seam, s2;
+  vec2 sT = shoreSlopeAt(p, 0.0, lod, seam);
   // two different fields cross-faded lose height half-way; give half of that back
-  return mix(sA, sB, f) / pow(f * f + (1.0 - f) * (1.0 - f), 0.25);
+  if (seam > 0.0) sT = mix(sT, shoreSlopeAt(p, 1.0, lod, s2), seam) / pow(seam * seam + (1.0 - seam) * (1.0 - seam), 0.25);
+  return mix(slope, sT, w) / pow(w * w + (1.0 - w) * (1.0 - w), 0.25);
 }
 ` : "";
 const SHORE_VERT_GLSL = SHORE_ON ? `
@@ -475,7 +465,6 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
   float wW = uShoreSw * gShoreEdge;
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return;
-  vec4 B0L = vec4(0.0), B0R = vec4(0.0);
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
   float hS = 0.0, var = 0.0;
   vec2 shS = vec2(0.0), slS = vec2(0.0);
@@ -486,7 +475,6 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
     // directions, each bent by the bed on its own; behind the island they cross
     for (int r = 0; r < 2; r += 1) {
       vec4 B = shoreTile(2 * b + r, p);
-      if (b == 0) { if (r == 0) B0L = B; else B0R = B; }
       if (B.y < 0.004) continue; // this arrival's shadow
       for (int j = 0; j < 4; j += 1) {
         vec4 a = sw0[4 * b + j];
@@ -508,7 +496,7 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
   h = wF * h + cap * hS;
   sh = wF * sh + cap * shS;
   vec2 slF = -n.xz / max(n.y, 1e-3);
-${SHORE_ROT ? "  gShoreRot = shoreTurn(p, B0L, B0R, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = wF * slF + cap * slS;
+${SHORE_ROT ? "  gShoreRot = shoreTurn(p, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = wF * slF + cap * slS;
   n = normalize(vec3(-sl.x, 1.0, -sl.y));
   sx += cap * slS;
 }

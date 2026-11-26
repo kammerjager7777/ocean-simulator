@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
-import { SHORE_DBG, SHORE_ROT, SHORE_ROT_BIN } from "../physics/shoreWaves.js";
+import { SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -1048,15 +1048,16 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     if (SAND_DBG2) color = texture(sceneTex, gl_FragCoord.xy / vec2(textureSize(sceneTex, 0))).rgb;
   }
 `;
-// The foam turned to the shore waves (fftView.js, SHORE_ROT_GLSL). vRot is the turn at this
-// pixel, cut into 9 degree steps; the foam coverage and the wind-streak field are read in the
-// frames turned by the two nearest steps about the island centre and cross-faded. A step of 0 is
-// the read the open sea already makes, so away from the island nothing changes and nothing more
-// is fetched. Same samplers (physK), other coordinates.
+// The foam turned to face the shore (fftView.js, SHORE_ROT_GLSL). vRot is the weight of the
+// shore-facing read at this pixel; the foam coverage and the wind-streak field are read through
+// the same smooth map of the sea round the island as the chop (shoreWrap, shoreWaves.js) and
+// cross-faded with the unturned read by it. At weight 0 (away from the island, or seen at a
+// grazing angle) nothing changes and nothing more is fetched. Same samplers (physK), other
+// coordinates.
 const SHORE_FRAG_DECL = SHORE_ROT ? `in float vRot;
 uniform vec2 uShoreC;
-const float RBIN = ${SHORE_ROT_BIN.toFixed(8)};
-vec2 shoreTurnP(vec2 p, float th) { float c = cos(th), s = sin(th); vec2 d = p - uShoreC; return uShoreC + vec2(c * d.x + s * d.y, -s * d.x + c * d.y); }
+uniform vec2 uShoreWind;
+${SHORE_WRAP_GLSL}
 float shoreStrk(vec2 qd, vec2 dd, float oSm, float oSf) {
   vec2 qw = vec2(dot(qd, dd), dot(qd, vec2(-dd.y, dd.x)));
   return 0.5 * valueNoise(vec2(qw.x / 16.0, qw.y / 2.2) + 71.0)
@@ -1067,29 +1068,42 @@ float shoreStrk(vec2 qd, vec2 dd, float oSm, float oSf) {
 function shoreRotSea(src) {
   if (!SHORE_ROT) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("shore foam turn: the sea shader changed under it"); src = src.replace(a, b); };
-  // the coverage, near (the cubic read stays the step-0 read; a turned step is one bilinear tap)
+  const L = `${SHORE_WRAP_L.toFixed(4)} * fftL`;
+  // the coverage, near (the cubic read stays the unturned read; the turned one is one bilinear tap,
+  // two across the cut straight downwind)
   swap("    float J = mix(mix(JAT(ivec2(0,0)), JAT(ivec2(1,0)), kf.x), mix(JAT(ivec2(0,1)), JAT(ivec2(1,1)), kf.x), kf.y);",
     `    float J = mix(mix(JAT(ivec2(0,0)), JAT(ivec2(1,0)), kf.x), mix(JAT(ivec2(0,1)), JAT(ivec2(1,1)), kf.x), kf.y);
-    bool rotOn = abs(vRot) > 1e-3;
-    float iRot = floor(vRot / RBIN), fRot = vRot / RBIN - iRot;
+    bool rotOn = vRot > 4e-3;
+    float seamR = 0.0;
     vec2 uRA = vec2(0.0), uRB = vec2(0.0);
     if (rotOn) {
-      uRA = ((shoreTurnP(pw, iRot * RBIN) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
-      uRB = ((shoreTurnP(pw, (iRot + 1.0) * RBIN) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
+      vec2 rcR; float scR, seamX;
+      uRA = ((shoreWrap(pw, uShoreC, uShoreWind, ${L}, 0.0, rcR, scR, seamR) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
+      if (seamR > 0.0) uRB = ((shoreWrap(pw, uShoreC, uShoreWind, ${L}, 1.0, rcR, scR, seamX) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
       // past 180 m the foam is the far coverage alone (below): the near read is not looked at
       if (length(eye - vWorld) < 180.0) {
-        vec4 KA = iRot == 0.0 ? K : textureLod(physK, uRA, 0.0), KB = iRot == -1.0 ? K : textureLod(physK, uRB, 0.0);
-        K = mix(KA, KB, fRot);
+        vec4 KT = textureLod(physK, uRA, 0.0);
+        if (seamR > 0.0) KT = mix(KT, textureLod(physK, uRB, 0.0), seamR);
+        K = mix(K, KT, vRot);
       }
     }`);
   // the wind streaks old foam lines up along
   swap("               + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);",
     `               + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);
-    if (rotOn && oSm + oSf > 0.0) strk = mix(shoreStrk(shoreTurnP(vSea.xy, iRot * RBIN) - foamOff, dd, oSm, oSf), shoreStrk(shoreTurnP(vSea.xy, (iRot + 1.0) * RBIN) - foamOff, dd, oSm, oSf), fRot);`);
+    if (rotOn && oSm + oSf > 0.0) {
+      vec2 rcS; float scS, seamS, seamX;
+      float sT = shoreStrk(shoreWrap(vSea.xy, uShoreC, uShoreWind, ${L}, 0.0, rcS, scS, seamS) - foamOff, dd, oSm, oSf);
+      if (seamS > 0.0) sT = mix(sT, shoreStrk(shoreWrap(vSea.xy, uShoreC, uShoreWind, ${L}, 1.0, rcS, scS, seamX) - foamOff, dd, oSm, oSf), seamS);
+      strk = mix(strk, sT, vRot);
+    }`);
   // the coverage, far (the mip the pixel's footprint asks for)
   swap("    vec4 Kf = textureLod(physK, uvK, lodK + 0.5);",
     `    vec4 Kf = textureLod(physK, uvK, lodK + 0.5);
-    if (rotOn && (fpM > 0.35 || eyeD > 120.0)) Kf = mix(iRot == 0.0 ? Kf : textureLod(physK, uRA, lodK + 0.5), iRot == -1.0 ? Kf : textureLod(physK, uRB, lodK + 0.5), fRot);`);
+    if (rotOn && (fpM > 0.35 || eyeD > 120.0)) {
+      vec4 KfT = textureLod(physK, uRA, lodK + 0.5);
+      if (seamR > 0.0) KfT = mix(KfT, textureLod(physK, uRB, lodK + 0.5), seamR);
+      Kf = mix(Kf, KfT, vRot);
+    }`);
   return src;
 }
 function toEs3(source, stage) {
@@ -3173,8 +3187,8 @@ export function createView(canvas) {
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
-              const lk = gl.getUniformLocation(program, "uShoreK");
-              if (lk) { gl.uniform4f(lk, S.turn.k[0], S.turn.k[1], S.turn.k[2], S.turn.k[3]); gl.uniform2f(gl.getUniformLocation(program, "uShoreWind"), S.turn.wind[0], S.turn.wind[1]); }
+              const lk = gl.getUniformLocation(program, "uShoreWind");
+              if (lk) gl.uniform2f(lk, S.turn.wind[0], S.turn.wind[1]);
               const lc = gl.getUniformLocation(program, "uShoreC");
               if (lc) gl.uniform2f(lc, C.cx || 0, C.cz || 0);
               const ld = gl.getUniformLocation(program, "uShoreDbg");
