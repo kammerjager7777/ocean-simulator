@@ -64,6 +64,7 @@ function caption(ctx, name, value, h = H, w = W) {
 function chopK() { return clamp(Number(ui.inputs.chop.value) / 2.5, 0, 1); }
 const SEA_C = "#E8943A";
 const SWELL_C = "#3EC6D4";
+const ISLAND_SWELL = new URLSearchParams(location.search).get("island") === "1" && new URLSearchParams(location.search).get("shore") !== "0";
 const MEAN_C = "#B0B4BC";
 function fitLine(ctx, text, maxW) {
   if (ctx.measureText(text).width <= maxW) return text;
@@ -102,6 +103,9 @@ function drawChop() {
   const st = window.__steep || {};
   const age = Number.isFinite(st.age) ? st.age : 0.28;
   const swell = Number.isFinite(st.swell) ? st.swell : age;
+  // With the island on the swell is a sea of its own (shoreWaves.js): its line is the swell that
+  // is drawn now, flat when there is none and full height at 1.5 m.
+  const drawn = ISLAND_SWELL && Number.isFinite(st.swellHs) ? Math.min(1, Math.max(0, st.swellHs / 1.5)) : -1;
   caption(ctx, "CHOP", v.toFixed(1), CHOP_H, CHOP_W);
   ctx.font = "500 13px Barlow, sans-serif";
   ctx.textAlign = "left";
@@ -148,7 +152,7 @@ function drawChop() {
   ctx.moveTo(x0, CHOP_MID);
   ctx.lineTo(x1, CHOP_MID);
   ctx.stroke();
-  const swellAmp = CHOP_AMP * (0.42 + 0.38 * swell);
+  const swellAmp = drawn >= 0 ? CHOP_AMP * 0.8 * drawn : CHOP_AMP * (0.42 + 0.38 * swell);
   const seaAmp = CHOP_AMP * (0.72 + 0.28 * k);
   const swellPts = place(swellRaw, swellAmp);
   stroke(swellPts, SWELL_C, 1.6);

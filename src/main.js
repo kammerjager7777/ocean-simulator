@@ -4,7 +4,7 @@ import { createWind } from "./physics/wind.js";
 import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
-import { createShoreWaves, SHORE_ON, swellFromSearch } from "./physics/shoreWaves.js";
+import { createShoreWaves, SHORE_ON, swellFromSea } from "./physics/shoreWaves.js";
 import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -86,19 +86,12 @@ const clarityLabel = () => { if (clarityVal) { const c = Number(clarityIn.value)
 if (clarityIn) { clarityIn.addEventListener("input", clarityLabel); clarityLabel(); }
 const boat = createBoat();
 document.querySelector("#gravity").textContent = GRAVITY_NOTE;
-// The swell (shoreWaves.js): a long-period sea of its own beside the wind sea, with its own
-// direction. Island only. These hidden inputs are its one source of truth (the Swell rows of the
-// settings column move them); ?swell=1, ?swelldir= (degrees, toward), ?swellT= (s), ?swellH= (m)
-// set them at load.
-const swellIn = { on: document.querySelector("#swell"), dir: document.querySelector("#swelldir"), period: document.querySelector("#swellT"), height: document.querySelector("#swellH") };
-if (swellIn.on && swellIn.dir && swellIn.period && swellIn.height) {
-  const s0 = swellFromSearch(typeof location !== "undefined" ? location.search : "");
-  swellIn.on.checked = s0.on; swellIn.dir.value = String(s0.dir); swellIn.period.value = String(s0.period); swellIn.height.value = String(s0.height);
-}
-function swellNow() {
-  if (!SHORE_ON || !swellIn.on || !swellIn.height) return null;
-  const height = Number(swellIn.height.value);
-  return { on: swellIn.on.checked && height > 0, dir: (Number(swellIn.dir.value) * Math.PI) / 180, period: Number(swellIn.period.value), height };
+// The swell (shoreWaves.js): a long-period sea beside the wind sea, island only. It has no controls
+// of its own: the sea age (the chop card) sets how much of it there is and how long it is, the
+// wind how high it can be, and it runs a little off the wind (swellFromSea).
+function swellNow(windDir) {
+  if (!SHORE_ON) return null;
+  return swellFromSea(scenario.seaAge, wind.speed, windDir);
 }
 
 // With the island on, the depth control is the open-shelf depth and starts at SHELF_DEFAULT
@@ -277,9 +270,11 @@ function frame(now) {
       size: islandGpu.profile.size, depth: islandGpu.depth, type: islandGpu.profile.type, dir: state.fx ? state.fx.dir : Math.PI / 2,
       windSpeed: wind.speed, age: scenario.seaAge, bands: state.bands,
       ampScale: state.gpu && state.gpu.fft && state.gpu.fft.ampScale > 0 ? state.gpu.fft.ampScale : 1,
-      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(),
+      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(state.fx ? state.fx.dir : Math.PI / 2),
     }) : null;
     islandGpu.setShoreWaves(shoreU);
+    // the chop card's swell line shows the swell that is drawn (metres, significant)
+    if (window.__steep) window.__steep.swellHs = shoreU ? shoreU.swellHs : 0;
     const todMin = globalThis.__oceanTodMin;
     // Geometric sun by day. At night that vector is below the horizon and the
     // bake would flatten the island, so the moon (opposite the sun) casts it.

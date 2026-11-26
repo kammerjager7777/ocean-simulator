@@ -2,8 +2,8 @@
 // analytic wave components the sea's vertex shader adds in the shallows from that bake.
 //
 // The swell is a second, separate sea beside the wind sea: long waves (8 to 18 s) from a direction
-// of their own, set by hand (the Swell rows of the settings column, or ?swell=1, ?swelldir=,
-// ?swellT=, ?swellH=). It is not in the FFT sea at all: it is drawn only by this layer, as one more
+// of their own, set by the sea age and the wind (swellFromSea, below; it has no controls and no
+// flags). It is not in the FFT sea at all: it is drawn only by this layer, as one more
 // baked band (shoreBake.js, SHORE_SWELL) at full weight over the whole island map, so the bed
 // turns it wherever it feels the bed. Off (the default), nothing of it is baked, fetched or added.
 //
@@ -63,37 +63,38 @@ export const SHORE_COMPS = 4 * SHORE_TILE_BANDS;
 // is band b, arrival a.
 export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 
-// The swell's settings. dir: degrees, the direction it travels toward, counted like the wind
-// control's (a swell at the wind's own number runs with the wind sea). period: seconds. height:
-// metres, its significant height (4 sigma) in the open water of the box, before the bed shoals it.
-// The defaults are a 9 s swell 1.4 m high. On the default 250 m island a longer one (13 s, 250 m
-// from crest to crest on the shelf) fits a single crest beside the island, and a lower one
-// (0.8 m) is lost under the chop of a 12 m/s wind. 9 s puts a crest every 125 m on the shelf and
-// every 35 m on the reef, and 1.4 m stands clear of the wind sea.
-export const SWELL_DEFAULT = Object.freeze({ on: false, dir: 45, period: 9, height: 1.4 });
-export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, 2.5] });
+// The swell has no settings of its own. It follows the sea age of the chop card and the wind:
+//  - amount: none in a young sea (age 0.35 and under; the page starts at 0.28), all of it by
+//    age 0.85, eased between;
+//  - period: 8 s as it first appears, 13 s in the oldest sea, in steps of a quarter second (each
+//    new period is a new bake);
+//  - height (significant, in the open water of the box): the amount times an eighth of the wind
+//    speed in m/s, held between 0.3 and 1.5 m, so 0.5 m at 4 m/s and 1.5 m at 12 m/s and over;
+//  - direction: SWELL_OFFSET_DEG (25 degrees) off the wind's heading. A swell is old wind sea
+//    from somewhere else and is seldom dead in line with the local wind; a quarter of a right
+//    angle is enough for its crests to cross the wind sea's and wrap the island from their own
+//    side.
+export const SWELL_OFFSET_DEG = 25;
+export const SWELL_PERIODS = Object.freeze([8, 13]);
+export const SWELL_HEIGHTS = Object.freeze([0.3, 1.5]);
+// age: 0 young .. 1 old. windSpeed: m/s. windDir: radians, the wind's heading (as the bake's dir).
+// Returns { on, dir (radians, toward), period (s), height (m, significant), amount (0..1) }.
+export function swellFromSea(age, windSpeed, windDir) {
+  const t = Math.min(1, Math.max(0, ((Number(age) || 0) - 0.35) / 0.5));
+  const amount = t * t * (3 - 2 * t);
+  const period = Math.round((SWELL_PERIODS[0] + (SWELL_PERIODS[1] - SWELL_PERIODS[0]) * amount) * 4) / 4;
+  const height = amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
+  return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount };
+}
 // How strongly the swell's own slope tilts the shading normal (fftView.js, shoreMod). A long low
 // swell (13 s, 0.8 m) has a slope of 0.02 to 0.05, a fifth of the wind chop's beside it, so drawn at its
 // true slope its crests are there but cannot be picked out from above. Its height, its shift, the
 // solver's feed and the boat and buoy probe are untouched: only the light on it. 1 is the true
-// slope; ?swellshade=<n> sets it, for comparison only.
-const SHADE_Q = Number(Q.get("swellshade"));
-export const SWELL_SHADE = Q.get("swellshade") !== null && Number.isFinite(SHADE_Q) ? Math.min(8, Math.max(0, SHADE_Q)) : 3;
+// slope.
+export const SWELL_SHADE = 3;
 // Depth-limited breaking (Miche): a swell wave higher than this share of the still depth under it
 // breaks. The sea shader draws its surf there (view.js, the island's surf).
 export const SWELL_BREAK = 0.78;
-// ?swell=1 turns it on (0 off); ?swelldir=<deg>, ?swellT=<s>, ?swellH=<m> set it. A ?swellH above
-// 0 also turns it on unless ?swell=0 says otherwise; ?swellH=0 is off.
-export function swellFromSearch(search) {
-  const q = new URLSearchParams(search || "");
-  const num = (name, d, lo, hi) => { const v = q.get(name); const x = Number(v); return v !== null && v !== "" && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
-  const dir = ((num("swelldir", SWELL_DEFAULT.dir, -3600, 3600) % 360) + 360) % 360;
-  const period = num("swellT", SWELL_DEFAULT.period, SWELL_LIMITS.period[0], SWELL_LIMITS.period[1]);
-  const height = num("swellH", SWELL_DEFAULT.height, SWELL_LIMITS.height[0], SWELL_LIMITS.height[1]);
-  const flag = q.get("swell");
-  const on = height > 0 && (flag === "1" || (flag === null && (q.get("swellH") !== null || SWELL_DEFAULT.on)));
-  return { on, dir, period, height };
-}
 // The swell band's four components sit closer together than a wind-sea band's: in frequency
 // (+-6% against +-15%) and in heading (0.4 of the scatter).
 const SWELL_FREQ = 0.06, SWELL_HEAD = 0.4;

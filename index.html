@@ -32,11 +32,6 @@
         <input id="size" class="vh kb" type="range" min="100" max="1000" step="10" value="250" aria-label="Size (m)">
         <input id="clarity" class="vh kb" type="range" min="3" max="40" step="any" value="22.3024" aria-label="Visibility, Secchi depth in metres">
         <input id="depth" class="vh kb" type="range" min="2" max="80" step="1" value="40" aria-label="Depth (m)">
-        <!-- the swell (island only): set from the Swell rows of the settings column, or ?swell=1&swelldir=&swellT=&swellH= -->
-        <input id="swell" class="vh" type="checkbox" tabindex="-1" aria-hidden="true">
-        <input id="swelldir" class="vh" type="range" tabindex="-1" aria-hidden="true" min="0" max="359" step="1" value="45" aria-label="Swell direction, the way it travels (degrees)">
-        <input id="swellT" class="vh" type="range" tabindex="-1" aria-hidden="true" min="8" max="18" step="any" value="9" aria-label="Swell period (s)">
-        <input id="swellH" class="vh" type="range" tabindex="-1" aria-hidden="true" min="0" max="2.5" step="any" value="1.4" aria-label="Swell height (m)">
         <select id="gust" class="vh" tabindex="-1" aria-hidden="true"><option value="continuous" selected>Continuous</option><option value="gusty">Gusty</option></select>
         <span id="dir-val" class="vh"></span><span id="spd-val" class="vh"></span><span id="chop-val" class="vh"></span><span id="size-val" class="vh"></span><span id="clarity-val" class="vh"></span><span id="depth-val" class="vh"></span>
       </div>
