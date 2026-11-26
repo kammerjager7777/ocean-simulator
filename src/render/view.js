@@ -2075,7 +2075,13 @@ export function seaFragmentSources(derivatives, island) {
     // to 0.7 m above still water, so up to there the sand was still part sea
     // pixel (its aeration, residual foam and sky sheen): a grey haze on dry
     // sand above the surf. It now completes ~0.3 m up, above the swash band.
-    float cover = max(smoothstep(-0.1, 0.32, rel), inland);
+    // v32 t591u: sand above the still waterline with no film on it is dry, so it is all sand.
+    // The ramp alone left that strip (0 to 0.32 m up, ~4 m of beach face) 5-100% sea pixel with
+    // no water there: the shallows' refraction (rocks, the floor) and sheen showed through dry
+    // sand as grey translucent shapes. The ramp is kept where the swash has a film (vEta over a
+    // few cm; a thinner film is damp sand, which the damp term below already darkens).
+    float dryK = smoothstep(0.0, 0.08, bedN) * (1.0 - smoothstep(0.02, 0.08, vEta));
+    float cover = max(max(smoothstep(-0.1, 0.32, rel), inland), dryK);
     // Damp only darkens sand that is already covering: a band a couple of
     // metres wide just above the waterline, between the dry sand and the
     // clear shallows. It never replaces the sea colour.
