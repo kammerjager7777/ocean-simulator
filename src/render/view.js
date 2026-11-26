@@ -1146,7 +1146,7 @@ function shoreRotSea(src) {
 // eaten into streaks and holes as it thins; the roller is lit as a lumpy ridge. All of it is drawn
 // through the same lace, light and bubble skirt as the sea's own foam and is not touched by the
 // open-sea fade. Nothing outside the breaking water pays for it. Island on only; no sampler.
-const SWELL_FRAG_DECL = SHORE_ON ? "in vec2 vSwB;\nin vec3 vSwS;\nuniform float uSwellT; // the swell's period, s\n" : "";
+const SWELL_FRAG_DECL = SHORE_ON ? "in vec3 vSwB;\nin vec3 vSwS;\nuniform float uSwellT; // the swell's period, s\n" : "";
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
@@ -1155,12 +1155,14 @@ function swellFoamSea(src) {
     float swFresh = 0.0, swOld = 0.0, swRel = 0.0;
     {
       float dSw = -islandBed(vSea.xy);
-      float eSw = length(vSwB);
+      float eSw = length(vSwB.xy);
       // where the solver's water is what is drawn and runs free of the baked sea (under a metre)
       float wSol = vSwS.z * (1.0 - smoothstep(1.2, 1.7, dSw));
       float wBk = 1.0 - vSwS.z * (1.0 - smoothstep(0.75, 1.05, dSw));
-      bool brk = eSw > 0.04 && 2.0 * eSw > 0.55 * dSw && dSw > 0.3;
-      if (uIsland > 0.5 && (brk || wSol > 0.01)) {
+      bool brk = eSw > 0.04 && 2.0 * eSw > 0.55 * dSw && dSw > 0.3 && wBk > 0.01;
+      // a bore's face here, or the foam of one further in (under these the solver has no surf)
+      bool sol = wSol > 0.01 && (vSwS.y > 0.01 || vSwS.x > 0.05 * max(dSw, 0.25));
+      if (uIsland > 0.5 && (brk || sol)) {
         // Fixed to the sea floor: 9 m sections of a crest that go early or late, 2.5 m clumps, and
         // streaks a metre wide and three or four long that lie across the shore (foam left behind
         // a bore is drawn out along the way it ran), with 0.8 m flecks in them.
@@ -1172,17 +1174,17 @@ function swellFoamSea(src) {
         // roll: the roller. near: the thick whitewater of the two seconds behind it. far: the thin
         // foam it leaves for most of a wave after that.
         float roll = 0.0, near = 0.0, far = 0.0;
-        if (brk && wBk > 0.01) {
+        if (brk) {
           // the passing wave's height (twice its envelope) over the height the depth can carry
           float over = 2.0 * eSw / (${SWELL_BREAK.toFixed(3)} * max(dSw, 0.05));
           float q = smoothstep(0.85, 1.25, over * (0.8 + 0.4 * nA)) * smoothstep(0.32, 0.55, dSw) // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
                   * smoothstep(0.04, 0.14, eSw); // and a wave of a few centimetres makes no surf, however thin the water
-          // The surf needs the phase to run on smoothly, at about the rate of a wave of the swell's period
-          // in this depth (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands in
-          // blocks a few metres wide: no change across a block, a jump at its edge. Neither is a crest.
-          vec2 nSw = vSwB / eSw;
-          float kSw = sqrt((dot(dFdx(nSw), dFdx(nSw)) + dot(dFdy(nSw), dFdy(nSw))) / max(dot(dFdx(vSea.xy), dFdx(vSea.xy)) + dot(dFdy(vSea.xy), dFdy(vSea.xy)), 1e-8));
-          float kRel = kSw * uSwellT * sqrt(9.81 * max(dSw, 0.3)) / 6.2831853;
+          // The surf needs the phase to run on at about the rate of a wave of the swell's period in
+          // this depth (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands
+          // in blocks a few metres wide with no slope of its own: no crest runs there. vSwB.z is
+          // the swell's own wavenumber here, from the vertex stage (a derivative of the phase taken
+          // per pixel cost every pixel of the sea, surf or not).
+          float kRel = vSwB.z * uSwellT * sqrt(9.81 * max(dSw, 0.3)) / 6.2831853;
           q *= smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * wBk;
           // cycles behind the crest (under 0: on the face ahead of it), counted in the wave's length in
           // 2 m of water: the waves shorten as the square root of the depth, and a roller measured in
@@ -1198,7 +1200,7 @@ function swellFoamSea(src) {
           near = front * exp(-tU / 1.2);
           far = front * 0.6 * exp(-tU / 5.5);
         }
-        if (wSol > 0.01) {
+        if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
           // is the roller, and the water it has just crossed carries the foam it left.
           float thS = max(dSw, 0.25) * (0.07 + 0.1 * tex);

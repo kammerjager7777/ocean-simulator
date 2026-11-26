@@ -222,7 +222,9 @@ vec3 sweBlur(vec2 world) {
   vec3 d = sweCell(i0 + ivec2(1, 1));
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
-// Shadow lives in the heightmap (.g), the top rows of the atlas. The rows
+${SHORE_ON ? `// The solver's depth in the cell nearest a point (the surf's taps, below).
+float sweNear(vec2 world) { return sweCell(ivec2(floor((world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN))).x; }
+` : ""}// Shadow lives in the heightmap (.g), the top rows of the atlas. The rows
 // under that are the shallow-water state. A tap one texel past the heightmap
 // reads a water column (tens of metres, or a NaN once a wet cell blew up)
 // and that value was written out as a varying. On the Mac a NaN varying
@@ -339,12 +341,14 @@ ${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x:
       // toward the shore here, the face of a bore running in. y: the same face found up to
       // 11 m further in, counted for less the further it is: a bore that is there now passed here
       // one to four seconds ago, and this is the foam it left. z: the weight of the solver's water.
-      { vec2 bg = vec2(bxp - bxm, bzp - bzm);
+      // The surf only reads it in under 1.7 m of water.
+      if (D < 1.8) { vec2 bg = vec2(bxp - bxm, bzp - bzm);
         float bl = max(length(bg), 1e-4);
         vec2 dS = bg / bl;
         float bs = bl / (2.0 * eS);
-        float t0 = sweBlur(xz + dS).x + bs, t1 = sweBlur(xz + 3.0 * dS).x + 3.0 * bs, t2 = sweBlur(xz + 5.0 * dS).x + 5.0 * bs;
-        float t3 = sweBlur(xz + 7.0 * dS).x + 7.0 * bs, t4 = sweBlur(xz + 9.0 * dS).x + 9.0 * bs, t5 = sweBlur(xz + 11.0 * dS).x + 11.0 * bs;
+        // (the solver's nearest cell, 0.35 m: one fetch a tap, and the 4 m stretches smooth it)
+        float t0 = sweNear(xz + dS) + bs, t1 = sweNear(xz + 3.0 * dS) + 3.0 * bs, t2 = sweNear(xz + 5.0 * dS) + 5.0 * bs;
+        float t3 = sweNear(xz + 7.0 * dS) + 7.0 * bs, t4 = sweNear(xz + 9.0 * dS) + 9.0 * bs, t5 = sweNear(xz + 11.0 * dS) + 11.0 * bs;
         // A face counts by its steepness against the depth: a 10 cm bore is surf in ankle-deep
         // water, and the smooth face of an unbroken wave in a metre of it is not. Each is looked
         // for over 4 m, and the stretches overlap, so the foam has no gaps.
@@ -355,7 +359,7 @@ ${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x:
         // read over 3 m comes out in saw-teeth on it: there it is read over 6 m, as the drop it
         // would show over 3.
         float fN = -dot(vec2(gx, gz), dS) / (2.0 * eS);
-        float fW = ((sweBlur(xz - 3.0 * dS).x - 3.0 * bs) - t1) / 3.0;
+        float fW = ((sweNear(xz - 3.0 * dS) - 3.0 * bs) - t1) / 3.0;
         float fF = mix(fN, fW, tileThin * smoothstep(TILE_THIN_D0, TILE_THIN_D1, length(eye.xz - p)));
         vSwS = clamp(nS * okN, 0.0, 1.0) * vec3(fF, tr, 1.0); }
 ` : ""}    }
@@ -454,13 +458,15 @@ uniform float uShoreSw;   // the swell's weight: 0 off, 1 on (its four component
 float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out
 // The swell alone at this vertex, in metres, before the depth cap: its height, and the same sum a
 // quarter of a cycle on. Their length is the swell's envelope here (half the height of the wave
-// passing now) and their angle its phase: what the fragment stage needs to draw the surf where a
+// passing now) and their angle its phase. z: its wavenumber here, rad/m (the mean of its
+// components', by amplitude). What the fragment stage needs to draw the surf where a
 // swell crest is higher than the water under it can carry (view.js, the island's surf).
-out vec2 vSwB;
+out vec3 vSwB;
 // The solver's water, for the same surf: the face of a bore here, the foam left by one further
 // in, and the solver's weight in the drawn sea (set in the island block of main).
 out vec3 vSwS;
-vec2 gSwB = vec2(0.0);    // as shoreMod last worked it out
+vec3 gSwB = vec3(0.0);    // as shoreMod last worked it out (z: the sum of amplitude x wavenumber, then their mean)
+float gSwA = 0.0;
 uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
 uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
 // One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
@@ -492,7 +498,7 @@ float shoreFade(vec2 p, out float hh) {
 }
 ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
-  gSwB = vec2(0.0);
+  gSwB = vec3(0.0); gSwA = 0.0;
   float wF = shoreFade(p, hh);
   // The swell is not in the FFT sea: all of it is drawn here, at full weight wherever the map is,
   // whatever the FFT's fade. The wind sea's three bands are only what the FFT has lost.
@@ -522,12 +528,13 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
         // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
         slS += (b < 3 ? amp : ${SWELL_SHADE.toFixed(3)} * amp) * c * kv;
         var += 0.5 * amp * amp;
-        if (b == 3) gSwB += amp * vec2(s, c);
+        if (b == 3) { gSwB += amp * vec3(s, c, length(kv)); gSwA += amp; }
       }
     }
   }
   // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
   // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
+  gSwB.z /= max(gSwA, 1e-5);
   float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
   h = wF * h + cap * hS;
   sh = wF * sh + cap * shS;
@@ -811,8 +818,8 @@ void main() {
     vec2 dv = (oddT.x > 0.5 && oddT.y > 0.5) ? vec2(spacing, -spacing) : oddT * spacing;
     float h0, h1, h2, e0, e1, e2; vec2 a0, a1, a2, x0, x1, x2; vec3 n0, n1, n2, q0, q1, q2;
     vec4 L0, L1, L2, F0, F1, F2, G0, G1, G2;
-    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec2 sb0 = gSwB;" : ""}
-    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec2 sb1 = gSwB;" : ""}
+    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec3 sb0 = gSwB;" : ""}
+    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec3 sb1 = gSwB;" : ""}
     tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt);" : ""}
     h = mix(h0, 0.5 * (h1 + h2), mt); sh = mix(a0, 0.5 * (a1 + a2), mt);
     n = normalize(mix(n0, normalize(n1 + n2), mt));
