@@ -66,10 +66,14 @@ export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 // The swell's settings. dir: degrees, the direction it travels toward, counted like the wind
 // control's (a swell at the wind's own number runs with the wind sea). period: seconds. height:
 // metres, its significant height (4 sigma) in the open water of the box, before the bed shoals it.
-export const SWELL_DEFAULT = Object.freeze({ on: false, dir: 45, period: 13, height: 0.8 });
+// The defaults are a 9 s swell 1.4 m high. On the default 250 m island a longer one (13 s, 250 m
+// from crest to crest on the shelf) fits a single crest beside the island, and a lower one
+// (0.8 m) is lost under the chop of a 12 m/s wind. 9 s puts a crest every 125 m on the shelf and
+// every 35 m on the reef, and 1.4 m stands clear of the wind sea.
+export const SWELL_DEFAULT = Object.freeze({ on: false, dir: 45, period: 9, height: 1.4 });
 export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, 2.5] });
-// How strongly the swell's own slope tilts the shading normal (fftView.js, shoreMod). A 13 s swell
-// 0.8 m high has a slope of 0.02 to 0.05, a fifth of the wind chop's beside it, so drawn at its
+// How strongly the swell's own slope tilts the shading normal (fftView.js, shoreMod). A long low
+// swell (13 s, 0.8 m) has a slope of 0.02 to 0.05, a fifth of the wind chop's beside it, so drawn at its
 // true slope its crests are there but cannot be picked out from above. Its height, its shift, the
 // solver's feed and the boat and buoy probe are untouched: only the light on it. 1 is the true
 // slope; ?swellshade=<n> sets it, for comparison only.
