@@ -1146,20 +1146,71 @@ function shoreRotSea(src) {
 // eaten into streaks and holes as it thins; the roller is lit as a lumpy ridge. All of it is drawn
 // through the same lace, light and bubble skirt as the sea's own foam and is not touched by the
 // open-sea fade. Nothing outside the breaking water pays for it. Island on only; no sampler.
-const SWELL_FRAG_DECL = SHORE_ON ? "in vec3 vSwB;\nin vec3 vSwS;\nuniform float uSwellT; // the swell's period, s\n" : "";
+const SWELL_FRAG_DECL = SHORE_ON ? `in vec3 vSwB;
+in vec3 vWsB;
+in vec3 vSwS;
+uniform float uSwellT; // the swell's period, s
+uniform float uWindT;  // the wind sea's peak period, s
+uniform highp float uSwMod; // the wind sea's lift per metre of swell (shoreWaves.js, swMod)
+// One train of waves (the swell, or the wind sea's longer bands) breaking on the baked sea. B: its
+// height here and the same a quarter cycle on, m, and its wavenumber, rad/m (fftView.js, vSwB).
+// T: its period, s. d: the still depth, m. w: the baked sea's share of the surf here.
+// A surf zone, not a line. A wave starts to break where it is higher than SWELL_BREAK (0.78) of
+// the depth, or steeper than a wave can stand (a k over 0.3). From there in, its height can only
+// be what the depth carries, so every wave is breaking and each is smaller than the last: "sat"
+// is how far into that the water is, 0 at the first break and 1 where the unbroken wave would
+// have been 2.4 times too high. At the first break only the highest stretches of a crest spill,
+// in short white caps with almost no trail. Further in the caps join up, the roller widens and
+// the whitewater behind it lasts, so the foam is densest by the shore. Out: the roller, its two
+// seconds of thick whitewater, and the thin foam after that, each the most of what it was.
+// lift: what the wave rides on, m (for the wind sea, the swell's crest under it: it is the whole
+// sea's height that the depth has to carry, so the wind sea breaks first on a swell crest).
+void surfTrain(vec3 B, float T, float d, float w, float lift, float nA, float nB, float tex, inout float roll, inout float near, inout float far) {
+  float e = length(B.xy);
+  if (e < 0.04 || d < 0.3 || (2.0 * e + lift < 0.5 * d && e * B.z < 0.2)) return;
+  float over = max((2.0 * e + lift) / (${SWELL_BREAK.toFixed(3)} * d), e * B.z / 0.3);
+  float q = smoothstep(0.9, 1.3, over * (0.75 + 0.5 * nA)) * smoothstep(0.32, 0.55, d) // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
+          * smoothstep(0.04, 0.14, e); // and a wave of a few centimetres makes no surf, however thin the water
+  // The surf needs the phase to run on at about the rate of a wave of this period in this depth
+  // (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands in blocks a few
+  // metres wide with no slope of its own: no crest runs there.
+  float kRel = B.z * T * sqrt(9.81 * d) / 6.2831853;
+  q *= smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * w;
+  float sat = smoothstep(1.0, 2.4, over);
+  // only the highest stretches of the crest at first, all of it once the zone is saturated
+  q *= smoothstep(0.62 - 0.7 * sat, 0.8 - 0.7 * sat, 0.5 * nB + 0.5 * tex);
+  // A wave starts to break at its crest, and the roller then runs down its face to the toe, a
+  // quarter of a wave ahead, where a bore carries it: it is there once the zone is saturated, and
+  // by a metre of water in any case, where the solver's bore takes the surf over.
+  float toe = 0.24 * max(sat, 1.0 - smoothstep(1.0, 1.6, d));
+  // cycles behind the crest (under 0: on the face ahead of it), counted in the wave's length in
+  // 2 m of water: the waves shorten as the square root of the depth, and a roller measured in
+  // their own length would thin to a thread at the waterline. The clumps and streaks push the
+  // front on or hold it back, so its edge is scalloped.
+  float u = (fract(0.75 + toe - atan(B.x, B.y) / 6.2831853) - 0.5) * clamp(sqrt(d / 2.0), 0.4, 1.0) + 0.05 * (nB - 0.5) + 0.05 * (tex - 0.5);
+  float front = q * smoothstep(-0.055, -0.04, u);
+  float tU = max(u, 0.0) * T; // seconds since the crest went by
+  roll = max(roll, front * (1.0 - smoothstep(0.0, 0.02 + (0.03 + 0.04 * nA) * (0.3 + 0.7 * sat), u)));
+  near = max(near, front * (0.35 + 0.65 * sat) * exp(-tU / 1.2));
+  far = max(far, front * sat * 0.6 * exp(-tU / 5.5));
+}
+` : "";
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
   swap("    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;",
     `    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
+    // The wind sea rides the swell (fftView.js, shoreMod): it stands higher and steeper on a swell
+    // crest and whitecaps more there, and lies lower in a trough and whitecaps less.
+    { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }
     float swFresh = 0.0, swOld = 0.0, swRel = 0.0;
     {
       float dSw = -islandBed(vSea.xy);
-      float eSw = length(vSwB.xy);
+      float eSw = max(length(vSwB.xy), length(vWsB.xy));
       // where the solver's water is what is drawn and runs free of the baked sea (under a metre)
       float wSol = vSwS.z * (1.0 - smoothstep(1.2, 1.7, dSw));
       float wBk = 1.0 - vSwS.z * (1.0 - smoothstep(0.75, 1.05, dSw));
-      bool brk = eSw > 0.04 && 2.0 * eSw > 0.55 * dSw && dSw > 0.3 && wBk > 0.01;
+      bool brk = eSw > 0.04 && dSw > 0.3 && wBk > 0.01 && (2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw || eSw * max(vSwB.z, vWsB.z) > 0.2);
       // a bore's face here, or the foam of one further in (under these the solver has no surf)
       bool sol = wSol > 0.01 && (vSwS.y > 0.01 || vSwS.x > 0.05 * max(dSw, 0.25));
       if (uIsland > 0.5 && (brk || sol)) {
@@ -1175,30 +1226,10 @@ function swellFoamSea(src) {
         // foam it leaves for most of a wave after that.
         float roll = 0.0, near = 0.0, far = 0.0;
         if (brk) {
-          // the passing wave's height (twice its envelope) over the height the depth can carry
-          float over = 2.0 * eSw / (${SWELL_BREAK.toFixed(3)} * max(dSw, 0.05));
-          float q = smoothstep(0.85, 1.25, over * (0.8 + 0.4 * nA)) * smoothstep(0.32, 0.55, dSw) // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
-                  * smoothstep(0.04, 0.14, eSw); // and a wave of a few centimetres makes no surf, however thin the water
-          // The surf needs the phase to run on at about the rate of a wave of the swell's period in
-          // this depth (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands
-          // in blocks a few metres wide with no slope of its own: no crest runs there. vSwB.z is
-          // the swell's own wavenumber here, from the vertex stage (a derivative of the phase taken
-          // per pixel cost every pixel of the sea, surf or not).
-          float kRel = vSwB.z * uSwellT * sqrt(9.81 * max(dSw, 0.3)) / 6.2831853;
-          q *= smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * wBk;
-          // cycles behind the crest (under 0: on the face ahead of it), counted in the wave's length in
-          // 2 m of water: the waves shorten as the square root of the depth, and a roller measured in
-          // their own length would thin to a thread at the waterline. The clumps and streaks push
-          // the front on or hold it back, so its edge is scalloped.
-          // A wave starts to break at its crest, and the roller then runs down its face to the
-          // toe, a quarter of a wave ahead, where a bore carries it: by a metre of water, where the
-          // solver's bore takes the surf over, it is there.
-          float u = (fract(0.75 + 0.24 * (1.0 - smoothstep(1.0, 2.2, dSw)) - atan(vSwB.x, vSwB.y) / 6.2831853) - 0.5) * clamp(sqrt(dSw / 2.0), 0.4, 1.0) + 0.05 * (nB - 0.5) + 0.05 * (tex - 0.5);
-          float front = q * smoothstep(-0.055, -0.04, u);
-          float tU = max(u, 0.0) * uSwellT; // seconds since the crest went by
-          roll = front * (1.0 - smoothstep(0.0, 0.05 + 0.04 * nA, u));
-          near = front * exp(-tU / 1.2);
-          far = front * 0.6 * exp(-tU / 5.5);
+          // the swell, and the wind sea's own waves (its sections break at other places: 1 - nA)
+          surfTrain(vSwB, uSwellT, dSw, wBk, 0.0, nA, nB, tex, roll, near, far);
+          // (short, steep and irregular, the wind sea goes at 0.6 of the depth, not 0.78: 1.3 times over)
+          surfTrain(vec3(1.3 * vWsB.xy, vWsB.z), uWindT, dSw, wBk, clamp(vSwB.x, 0.0, 0.39 * dSw), 1.0 - nA, nB, tex, roll, near, far);
         }
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
@@ -3306,6 +3337,8 @@ export function createView(canvas) {
             gl.uniform4f(gl.getUniformLocation(program, "uShoreAtlas"), C.shoreRow || 0, S ? S.n : 256, S ? S.fadeDepth : 1, S ? S.floor : 1);
             gl.uniform1f(gl.getUniformLocation(program, "uShoreSw"), S ? S.swell : 0);
             gl.uniform1f(gl.getUniformLocation(program, "uSwellT"), S && S.swellT > 0 ? S.swellT : 10);
+            gl.uniform1f(gl.getUniformLocation(program, "uWindT"), S && S.windT > 0 ? S.windT : 6);
+            gl.uniform1f(gl.getUniformLocation(program, "uSwMod"), S ? S.swMod : 0);
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);

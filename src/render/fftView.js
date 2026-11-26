@@ -462,11 +462,19 @@ float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as s
 // components', by amplitude). What the fragment stage needs to draw the surf where a
 // swell crest is higher than the water under it can carry (view.js, the island's surf).
 out vec3 vSwB;
+// The same three numbers for the wind sea's own two longer bands (its peak and the band below
+// it), whose waves break in the shallows too.
+out vec3 vWsB;
 // The solver's water, for the same surf: the face of a bore here, the foam left by one further
 // in, and the solver's weight in the drawn sea (set in the island block of main).
 out vec3 vSwS;
 vec3 gSwB = vec3(0.0);    // as shoreMod last worked it out (z: the sum of amplitude x wavenumber, then their mean)
 float gSwA = 0.0;
+vec3 gWsB = vec3(0.0);
+float gWsA = 0.0;
+// How much the swell's height here lifts or lowers the wind sea riding on it, per metre of swell
+// (shoreWaves.js, swMod; 0 with no swell).
+uniform highp float uSwMod;
 uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
 uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
 // One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
@@ -498,7 +506,7 @@ float shoreFade(vec2 p, out float hh) {
 }
 ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
-  gSwB = vec3(0.0); gSwA = 0.0;
+  gSwB = vec3(0.0); gSwA = 0.0; gWsB = vec3(0.0); gWsA = 0.0;
   float wF = shoreFade(p, hh);
   // The swell is not in the FFT sea: all of it is drawn here, at full weight wherever the map is,
   // whatever the FFT's fade. The wind sea's three bands are only what the FFT has lost.
@@ -506,8 +514,9 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return;
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
-  float hS = 0.0, var = 0.0;
-  vec2 shS = vec2(0.0), slS = vec2(0.0);
+  // (S: the wind sea's three bands. Q: the swell.)
+  float hS = 0.0, hQ = 0.0, var = 0.0;
+  vec2 shS = vec2(0.0), slS = vec2(0.0), shQ = vec2(0.0), slQ = vec2(0.0);
   for (int b = 0; b < 4; b += 1) {
     if (b < 3 ? !wind : wW <= 0.0) continue;
     float wB = b < 3 ? wS : wW;
@@ -523,32 +532,42 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
         float ph = a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j));
         vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
         float s = sin(ph), c = cos(ph);
-        hS += amp * s;
-        shS += amp * c * kv / max(length(kv), 1e-5);
-        // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
-        slS += (b < 3 ? amp : ${SWELL_SHADE.toFixed(3)} * amp) * c * kv;
+        float kl = max(length(kv), 1e-5);
         var += 0.5 * amp * amp;
-        if (b == 3) { gSwB += amp * vec3(s, c, length(kv)); gSwA += amp; }
+        if (b < 3) {
+          hS += amp * s; shS += amp * c * kv / kl; slS += amp * c * kv;
+          if (b > 0) { gWsB += amp * vec3(s, c, kl); gWsA += amp; }
+        } else {
+          // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
+          hQ += amp * s; shQ += amp * c * kv / kl; slQ += ${SWELL_SHADE.toFixed(3)} * amp * c * kv;
+          gSwB += amp * vec3(s, c, kl); gSwA += amp;
+        }
       }
     }
   }
   // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
   // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
-  gSwB.z /= max(gSwA, 1e-5);
+  gSwB.z /= max(gSwA, 1e-5); gWsB.z /= max(gWsA, 1e-5);
   float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
-  h = wF * h + cap * hS;
-  sh = wF * sh + cap * shS;
+  // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
+  // the back of a long one are squeezed and stand higher on its crest, and are drawn out and
+  // lie lower in its trough (Longuet-Higgins and Stewart), so the wind sea's height, shift and
+  // slope, the FFT's and the layer's alike, are scaled by the swell's own height here: up to
+  // half as much again on a crest, half in a trough. The swell's shift moves them with it.
+  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
+  h = mQ * wF * h + cap * (mQ * hS + hQ);
+  sh = mQ * wF * sh + cap * (mQ * shS + shQ);
   vec2 slF = -n.xz / max(n.y, 1e-3);
-${SHORE_ROT ? "  gShoreRot = shoreTurn(p, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = wF * slF + cap * slS;
+${SHORE_ROT ? "  gShoreRot = shoreTurn(p, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = mQ * wF * slF + cap * (mQ * slS + slQ);
   n = normalize(vec3(-sl.x, 1.0, -sl.y));
-  sx += cap * slS;
+  sx += cap * (mQ * slS + slQ);
 }
 ${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, the arrival's heading cos, sin, its tile
 out vec2 vShoreDbg;` : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
-const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; }\n" : "";
+const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; vWsB = gWsB; }\n" : "";
 export const VERT_FFT = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
@@ -818,9 +837,9 @@ void main() {
     vec2 dv = (oddT.x > 0.5 && oddT.y > 0.5) ? vec2(spacing, -spacing) : oddT * spacing;
     float h0, h1, h2, e0, e1, e2; vec2 a0, a1, a2, x0, x1, x2; vec3 n0, n1, n2, q0, q1, q2;
     vec4 L0, L1, L2, F0, F1, F2, G0, G1, G2;
-    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec3 sb0 = gSwB;" : ""}
-    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec3 sb1 = gSwB;" : ""}
-    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt);" : ""}
+    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec3 sb0 = gSwB, wb0 = gWsB;" : ""}
+    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec3 sb1 = gSwB, wb1 = gWsB;" : ""}
+    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt); gWsB = mix(wb0, 0.5 * (wb1 + gWsB), mt);" : ""}
     h = mix(h0, 0.5 * (h1 + h2), mt); sh = mix(a0, 0.5 * (a1 + a2), mt);
     n = normalize(mix(n0, normalize(n1 + n2), mt));
     slx = mix(x0, 0.5 * (x1 + x2), mt); sqx = mix(q0, 0.5 * (q1 + q2), mt);

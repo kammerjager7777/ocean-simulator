@@ -280,8 +280,14 @@ export function createShoreWaves() {
     // The wind's heading: the axis the turn of the fine chop and the foam is laid out on.
     const turn = { wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
     stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth; stats.swell = swellW > 0 ? { weight: swellW, height: swellH, dir: bake.swell.dir, period: bake.swell.period } : null;
+    // How much the wind sea is lifted on a swell crest and lowered in its trough, per metre of
+    // the swell's height there (shoreMod, mQ): half as much again at the swell's significant
+    // amplitude once the swell is 0.6 m high, less for a lower one, nothing under 0.1 m.
+    const hsNow = swellW * swellH, tM = Math.min(1, Math.max(0, (hsNow - 0.1) / 0.5));
+    const swMod = hsNow > 0.1 ? (0.5 * tM * tM * (3 - 2 * tM)) / (hsNow / 2) : 0;
     // swell: its weight (0 off). swellHs: its significant height as drawn in open water, m.
-    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: swellW * swellH, swellT: bake.swell ? bake.swell.period : 0 };
+    // windT: the wind sea's peak period, s.
+    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: hsNow, swellT: bake.swell ? bake.swell.period : 0, swMod, windT: bake.periods[1] };
     return last;
   }
 
@@ -313,7 +319,7 @@ export function createShoreWaves() {
     const wind = wF < 0.9999;
     if (!wind && !(wW > 0)) return eta;
     const wS = Math.sqrt(Math.max(0, 1 - wF * wF));
-    let hS = 0, vr = 0;
+    let hS = 0, hQ = 0, vr = 0;
     for (let b = 0; b < SHORE_TILE_BANDS; b += 1) for (let r = 0; r < SHORE_ARRIVALS; r += 1) {
       if (b < SHORE_BANDS ? !wind : !(wW > 0)) continue;
       const wB = b < SHORE_BANDS ? wS : wW;
@@ -323,11 +329,13 @@ export function createShoreWaves() {
         const i = (4 * b + j) * 4;
         const amp = sw0[i] * B[1] * wB;
         const ph = sw0[i + 1] * (sw1[i + 2 * r] * x + sw1[i + 2 * r + 1] * z) + sw0[i + 3] * B[0] + sw0[i + 2] + r * shoreArrivalPhase(j);
-        hS += amp * Math.sin(ph);
+        if (b < SHORE_BANDS) hS += amp * Math.sin(ph); else hQ += amp * Math.sin(ph);
         vr += 0.5 * amp * amp;
       }
     }
-    return wF * eta + Math.min(1, (0.78 * D) / Math.max(4 * Math.sqrt(vr), 1e-4)) * hS;
+    // the wind sea rides the swell (shoreMod, mQ)
+    const mQ = 1 + Math.min(0.6, Math.max(-0.6, last.swMod * hQ));
+    return mQ * wF * eta + Math.min(1, (0.78 * D) / Math.max(4 * Math.sqrt(vr), 1e-4)) * (mQ * hS + hQ);
   }
 
   return { update, etaAt, get bake() { return bake; }, stats };

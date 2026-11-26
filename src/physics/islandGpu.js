@@ -24,6 +24,7 @@ const SHORE_ETA_GLSL = SHORE_ON ? `
 uniform float uShoreMix;
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
 uniform float uShoreSw;   // the swell's weight (0 off)
+uniform highp float uSwMod; // the wind sea's lift per metre of swell (shoreWaves.js, swMod)
 uniform vec4 sw0[${SHORE_COMPS}];
 uniform vec4 sw1[${SHORE_COMPS}];
 vec4 shoreTile(int b, vec2 p) {
@@ -50,7 +51,7 @@ ${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return eta;
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
-  float hS = 0.0, var = 0.0;
+  float hS = 0.0, hQ = 0.0, var = 0.0;
   for (int b = 0; b < 4; b += 1) {
     if (b < 3 ? !wind : wW <= 0.0) continue;
     float wB = b < 3 ? wS : wW;
@@ -61,12 +62,15 @@ ${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
         vec4 a = sw0[4 * b + j];
         vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
         float amp = a.x * B.y * wB;
-        hS += amp * sin(a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j)));
+        float hh = amp * sin(a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j)));
+        if (b < 3) hS += hh; else hQ += hh;
         var += 0.5 * amp * amp;
       }
     }
   }
-  return wF * eta + min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4)) * hS;
+  // the wind sea rides the swell (shoreMod, mQ)
+  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
+  return mQ * wF * eta + min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4)) * (mQ * hS + hQ);
 }
 ` : "";
 const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
@@ -502,7 +506,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "island link");
   const loc = {};
-  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "sw0", "sw1"]) {
+  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
     loc[name] = gl.getUniformLocation(prog, name);
   }
   let cur = 0;
@@ -515,7 +519,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(probeProg);
   if (!gl.getProgramParameter(probeProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(probeProg) || "island probe link");
   const ploc = {};
-  for (const name of ["st", "ocean", "uPts", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "sw0", "sw1"]) {
+  for (const name of ["st", "ocean", "uPts", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
     ploc[name] = gl.getUniformLocation(probeProg, name);
   }
   const probeTex = gl.createTexture();
@@ -586,6 +590,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
         gl.uniform1f(loc.uShoreMix, shoreNow ? shoreNow.mix : 0);
         gl.uniform4f(loc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
         gl.uniform1f(loc.uShoreSw, shoreNow ? shoreNow.swell : 0);
+        gl.uniform1f(loc.uSwMod, shoreNow ? shoreNow.swMod : 0);
         if (shoreNow) { gl.uniform4fv(loc.sw0, shoreNow.sw0); gl.uniform4fv(loc.sw1, shoreNow.sw1); }
       }
       for (const [stage, from, to] of [[0, cur, mid], [1, mid, nxt]]) {
@@ -633,6 +638,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.uniform1f(ploc.uShoreMix, shoreNow ? shoreNow.mix : 0);
       gl.uniform4f(ploc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
       gl.uniform1f(ploc.uShoreSw, shoreNow ? shoreNow.swell : 0);
+      gl.uniform1f(ploc.uSwMod, shoreNow ? shoreNow.swMod : 0);
       if (shoreNow) { gl.uniform4fv(ploc.sw0, shoreNow.sw0); gl.uniform4fv(ploc.sw1, shoreNow.sw1); }
     }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
