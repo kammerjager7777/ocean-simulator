@@ -5,7 +5,8 @@
 // 2. Shape: C0 and C1 at every join, no cliff, the toe landing on the shelf at Rbank with ~0
 //    slope, the reef flat nearly flat, a fore-reef at a mean 30-45 degrees (steeper only where
 //    the box forces it), the beach shoreface on its Dean curve (A 0.1 from the shoreline),
-//    concave, and its toe no steeper than the beach cap unless the box forces it.
+//    concave, a nearshore zone after a cut-short shoreface (monotone, at most its 1:10), and
+//    its toe no steeper than the beach cap unless the box forces it.
 // 3. The box: the toe lands at or inside Rland (inside the shallowest lumped wall radius), so
 //    every point of the wall and every corner is on the shelf.
 // 4. Visual sister: monotone, C1 at the keep depth, the shallows at real height (the waterline
@@ -99,6 +100,7 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
   // 2. joins, C0 and C1, on several angles.
   const joins = [["Rberm", I.Rberm], ["Rt0", I.Rt0], ["Rbank", I.Rbank]];
   if (type === "beach") joins.push(["Rbeach", I.Rbeach]);
+  if (type === "beach" && I.Rdean > 0) joins.push(["Rdean", I.Rdean], ["zone ease", I.Rdean + Math.min(6, 0.5 * (I.Rt0 - I.Rdean))]);
   else joins.push(["join0", I.Rface - I.ease], ["join1", I.Rface + I.ease], ["Rshelf", I.Rshelf]);
   for (const th of ANGLES) {
     const f = prof(I, D, th);
@@ -125,7 +127,7 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
     }
     if (maxJump > dr * Math.max(0.6, 1.6 * I.toeSlope + 0.25)) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over ${dr.toFixed(2)} m (a cliff)`);
     // The toe's own peak, shoulders and spurs and all, stays near its mean.
-    if (peakSlope > 1.45 * I.toeSlope + 0.25 * (type === "reef" ? 1 : 0.02)) fail(`${tag} th=${th.toFixed(2)}: toe peak slope ${peakSlope.toFixed(3)} vs mean ${I.toeSlope.toFixed(3)}`);
+    if (peakSlope > Math.max(1.45 * I.toeSlope + 0.25 * (type === "reef" ? 1 : 0.02), (I.zoneSlope || 0) + 1e-3)) fail(`${tag} th=${th.toFixed(2)}: toe peak slope ${peakSlope.toFixed(3)} vs mean ${I.toeSlope.toFixed(3)}`);
   }
   // Shape of each type on the bare angle.
   const f = prof(I, D, TH0);
@@ -147,7 +149,8 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
   } else {
     // Dean on the shoreface, within a millimetre (less the berm crest, the only decoration this close in).
     let worst = 0;
-    for (let r = I.Rbeach + 0.5; r < I.Rt0; r += Math.max(0.5, (I.Rt0 - I.Rbeach) / 2000)) {
+    const Rd = I.Rdean > 0 ? I.Rdean : I.Rt0;
+    for (let r = I.Rbeach + 0.5; r < Rd; r += Math.max(0.5, (Rd - I.Rbeach) / 2000)) {
       const x = r - I.Rbeach;
       const want = -I.deanA * (Math.pow(x + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3)) + 0.16 * I.peak * Math.exp(-(((r - I.Rberm) / 4) ** 2));
       worst = Math.max(worst, Math.abs(f(r) - want));
@@ -156,10 +159,18 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
     if (Math.abs(I.deanA - ISLAND_DEFAULTS.deanA) > 1e-12) fail(`${tag}: Dean A is ${I.deanA}, not ${ISLAND_DEFAULTS.deanA}`);
     // Concave from the waterline to the closure depth: the downslope never steepens.
     let prev = Infinity;
-    for (let r = I.Rbeach; r < I.Rt0 - 0.05; r += Math.max(0.5, (I.Rt0 - I.Rbeach) / 2000)) {
+    for (let r = I.Rbeach; r < Rd - 0.05; r += Math.max(0.5, (Rd - I.Rbeach) / 2000)) {
       const s = -slopeAt(f, r, 0.05);
       if (s > prev + 2e-3) { fail(`${tag}: shoreface steepens offshore at r=${r.toFixed(1)} (${prev.toFixed(4)} -> ${s.toFixed(4)})`); break; }
       prev = s;
+    }
+    // The nearshore zone: monotone, never steeper than its slope, and no step at either end.
+    if (I.Rdean > 0) {
+      if (!(I.zoneSlope > 0 && I.Rt0 > I.Rdean)) fail(`${tag}: nearshore zone ${I.Rdean} -> ${I.Rt0} slope ${I.zoneSlope}`);
+      for (let r = I.Rdean; r < I.Rt0 - 0.02; r += 0.02) {
+        const s = -(f(r + 0.02) - f(r)) / 0.02;
+        if (s < -1e-6 || s > I.zoneSlope + 1e-3) { fail(`${tag}: nearshore zone slope ${s.toFixed(4)} at r=${r.toFixed(1)}`); break; }
+      }
     }
     // The toe: rises once to its peak and falls to 0 on the shelf, never past 1.3x the beach cap.
     {
@@ -172,7 +183,7 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
         else if (!up && s > last + 2e-4) { fail(`${tag}: beach toe slope not single-peaked at r=${r.toFixed(1)}`); break; }
         last = s;
       }
-      if (pk > (I.toeForced ? 1.35 * I.toeSlope : 1.3 * ISLAND_DEFAULTS.beachMaxSlope) + 1e-4) fail(`${tag}: beach toe peaks at ${pk.toFixed(4)}, cap ${ISLAND_DEFAULTS.beachMaxSlope}`);
+      if (pk > Math.max((I.toeForced ? 1.35 * I.toeSlope : 1.3 * ISLAND_DEFAULTS.beachMaxSlope), I.zoneSlope || 0) + 1e-4) fail(`${tag}: beach toe peaks at ${pk.toFixed(4)}, cap ${ISLAND_DEFAULTS.beachMaxSlope}`);
     }
   }
   // 3. The box: the toe lands inside the wall, and the wall and the corners are on the shelf.
@@ -271,7 +282,7 @@ if (process.argv.includes("--report")) {
     const f = prof(I, SHELF_DEFAULT, TH0);
     let pk = 0; for (let r = I.Rt0; r < I.Rbank; r += 0.05) pk = Math.max(pk, -(f(r + 0.05) - f(r)) / 0.05);
     const mean = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
-    out.push(`${type} 250 m, shelf ${SHELF_DEFAULT} m: ${type === "reef" ? `reef flat ${fmt(I.Rface + I.ease)}-${fmt(I.Rt0)} m at ${fmt(I.yT0, 2)} m; fore-reef` : `Dean shoreface ${fmt(I.Rbeach)}-${fmt(I.Rt0)} m to ${fmt(-I.yT0, 1)} m (A ${I.deanA}, face ${I.faceSlope.toFixed(3)}); toe`} ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`);
+    out.push(`${type} 250 m, shelf ${SHELF_DEFAULT} m: ${type === "reef" ? `reef flat ${fmt(I.Rface + I.ease)}-${fmt(I.Rt0)} m at ${fmt(I.yT0, 2)} m; fore-reef` : `Dean shoreface ${fmt(I.Rbeach)}-${fmt(I.Rdean > 0 ? I.Rdean : I.Rt0)} m (A ${I.deanA}, face ${I.faceSlope.toFixed(3)})${I.Rdean > 0 ? `, nearshore zone ${fmt(I.Rdean)}-${fmt(I.Rt0)} m at ${I.zoneSlope.toFixed(3)}` : ""} to ${fmt(-I.yT0, 1)} m; toe`} ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`);
   }
   console.log(out.join("\n") + "\n");
 }

@@ -11,8 +11,9 @@
 // The depth setting is the open-shelf depth, and the box shows it: the toe lands on the
 // shelf at or inside the shallowest lumped radius of the wall (Rland), steepening as much
 // as it must to get there, and the bed holds the shelf from there out to the corners. On
-// the beach the Dean shoreface is kept to half the room between the waterline and Rland
-// (or to the closure depth, if that is nearer), so the toe has the other half.
+// the beach the Dean shoreface is kept to 35% of the room between the waterline and Rland
+// (or to the closure depth, if that is nearer), then a 1:10 nearshore zone runs to about
+// 3.5 m, and the scarp takes the rest (at least a quarter of the room).
 // 512x512 over 400 m (at 250 m) is 0.78 m cells, finer than the shoreline mesh.
 // Ocean size does not scale this grid; a smaller sea crops it and a larger
 // one shows more open floor.
@@ -69,8 +70,12 @@ export const ISLAND_DEFAULTS = Object.freeze({
   deanA: 0.1,
   beachFace: 0.15,
   // Closure depth: where the Dean shoreface hands over to the toe (at most 0.8 of the shelf,
-  // and no further out than half the room from the waterline to Rland).
+  // and no further out than 35% of the room from the waterline to Rland).
   shorefaceDepth: 8,
+  // The nearshore zone between a cut-short Dean shoreface and the scarp: its slope (scaled with
+  // the island's slopes) and the depth it runs down to (at most 0.6 of the shelf).
+  nearSlope: 0.1,
+  nearDepth: 3.5,
   // The beach's mean slope from the closure depth to the shelf (1:50) when the box has the
   // room; steeper (toeForced) when it does not. The toe eases from the Dean slope into it
   // and onto the shelf, peaking about 1.3x this.
@@ -113,7 +118,7 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
   const foreDeg = Math.min(60, Math.max(5, Number(P.foreReefDeg) || 35));
   const deanA = Math.max(0.02, Number(P.deanA) || 0.1);
   let faceSlope, Rberm, Rt0, yT0, a0, m, B, deanX0 = 0, Rshelf, yShelf;
-  let drop;
+  let drop, Rdean = 0, zoneSlope = 0;
   // The shallowest lump-normalised radius of the wall, and where the toe must have landed.
   let Rwall = Infinity;
   for (let a = 0; a < 1440; a += 1) {
@@ -129,12 +134,37 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     deanX0 = Math.pow((2 * deanA) / (3 * faceSlope), 3);
     const hsf0 = Math.max(0.2, Math.min(Number(P.shorefaceDepth) || 8, 0.8 * D));
     const xsf0 = Math.pow(hsf0 / deanA + Math.pow(deanX0, 2 / 3), 1.5) - deanX0;
-    // The shoreface, kept to half the room to Rland (and to the closure depth).
-    const xsf = Math.max(0.5, Math.min(xsf0, 0.5 * (Rland - Rbeach)));
-    const hsf = Math.min(deanA * (Math.pow(xsf + deanX0, 2 / 3) - Math.pow(deanX0, 2 / 3)), 0.8 * D);
-    Rt0 = Rbeach + xsf;
-    yT0 = -hsf;
-    a0 = (2 / 3) * deanA * Math.pow(xsf + deanX0, -1 / 3);
+    // The room from the waterline to where the toe must have landed. The Dean shoreface keeps
+    // 35% of it (or stops at the closure depth, if that is nearer). When it is cut short, a
+    // nearshore zone follows: the slope eases from Dean's into nearSlope (1:10) and holds it
+    // down to nearDepth, over at most 75% of the room in all, so the swell shoals and breaks
+    // over a band of depths instead of all at once on a ~1 m shelf edge. The scarp takes the rest.
+    const room = Rland - Rbeach;
+    const dean = (x) => deanA * (Math.pow(x + deanX0, 2 / 3) - Math.pow(deanX0, 2 / 3));
+    const xsf = Math.max(0.5, Math.min(xsf0, 0.35 * room));
+    const hD = Math.min(dean(xsf), 0.8 * D);
+    const aD = (2 / 3) * deanA * Math.pow(xsf + deanX0, -1 / 3);
+    let Lz = 0, sZ = 0, hZ = hD;
+    if (xsf < xsf0) {
+      sZ = Math.max((Number(P.nearSlope) || 0.1) * slopeK, aD);
+      const want = Math.min(Number(P.nearDepth) || 3.5, 0.6 * D) - hD;
+      if (want > 0.05 && sZ > aD + 1e-4) {
+        // Depth gained over Lz: the slope ramps aD -> sZ over e = min(6, Lz / 2), then holds sZ.
+        Lz = want / (0.75 * sZ + 0.25 * aD);
+        if (Lz > 12) Lz = (want + 3 * (sZ - aD)) / sZ;
+        Lz = Math.min(Lz, Math.max(0, 0.75 * room - xsf));
+        if (Lz < 0.5) Lz = 0;
+      }
+      if (Lz > 0) {
+        const e = Math.min(6, 0.5 * Lz);
+        hZ = hD + 0.5 * (aD + sZ) * e + sZ * (Lz - e);
+      }
+    }
+    Rdean = Lz > 0 ? Rbeach + xsf : 0;
+    zoneSlope = Lz > 0 ? sZ : 0;
+    Rt0 = Rbeach + xsf + Lz;
+    yT0 = -hZ;
+    a0 = Lz > 0 ? sZ : aD;
     m = Math.max(0.002, Number(P.beachMaxSlope) || 0.02);
     Rshelf = Rt0;
     yShelf = yT0;
@@ -196,6 +226,9 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     deanX0,
     beachFace: kind === "beach" ? faceSlope : Number(P.beachFace) || 0.15,
     shorefaceDepth: kind === "beach" ? -yT0 : Number(P.shorefaceDepth) || 8,
+    // End of the Dean shoreface where a nearshore zone follows it (0: none), and the zone's slope.
+    Rdean,
+    zoneSlope,
     visKeep: Math.max(0.2, Number(P.visKeep) || 4),
     // Radii and heights.
     Rbeach,
@@ -352,7 +385,15 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
     y = I.yT0 - Math.max(I.yT0 - yFloor, 0) * islandToe((r - I.Rt0) / span, I.toeA0, I.toeM, I.toeShoulder);
   } else if (I.type === "beach") {
     if (r <= I.Rbeach) y = I.yBerm - I.faceSlope * (r - Rb);
-    else y = -I.deanA * (Math.pow(r - I.Rbeach + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+    else if (!(I.Rdean > 0) || r <= I.Rdean) y = -I.deanA * (Math.pow(r - I.Rbeach + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+    else {
+      // The nearshore zone: the slope eases from Dean's to zoneSlope over e, then holds it.
+      const xd = I.Rdean - I.Rbeach;
+      const yD = -I.deanA * (Math.pow(xd + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+      const aD = (2 / 3) * I.deanA * Math.pow(xd + I.deanX0, -1 / 3);
+      const sZ = I.zoneSlope, t = r - I.Rdean, e = Math.min(6, 0.5 * (I.Rt0 - I.Rdean));
+      y = yD - (t < e ? aD * t + ((sZ - aD) * t * t) / (2 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+    }
   } else {
     const ease = I.ease > 0 ? I.ease : 8;
     const join0 = I.Rface - ease;
@@ -433,7 +474,7 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     uIsC: [I.type === "beach" ? 1 : 0, I.deanA, I.deanX0, I.Rbeach],
     uIsD: [I.Rt0, I.yT0, I.Rbank, I.toeA0],
     uIsE: [I.toeM, I.spur, I.visKeep, I.toeShoulder],
-    uIsF: [Number.isFinite(I.visSquash) ? I.visSquash : 1, 0, 0, 0],
+    uIsF: [Number.isFinite(I.visSquash) ? I.visSquash : 1, I.Rdean > 0 ? I.Rdean : 0, I.zoneSlope || 0, 0],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -481,7 +522,16 @@ float islandBedRel(float rx, float rz, float D) {
   } else if (uIsC.x > 0.5) {
     float Rw = uIsC.w;
     if (r <= Rw) y = yB - face * (r - Rb);
-    else y = -uIsC.y * (pow(r - Rw + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
+    else if (uIsF.y <= 0.0 || r <= uIsF.y) y = -uIsC.y * (pow(r - Rw + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
+    else {
+      float xd = uIsF.y - Rw;
+      float yD = -uIsC.y * (pow(xd + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
+      float aD = (2.0 / 3.0) * uIsC.y * pow(xd + uIsC.z, -1.0 / 3.0);
+      float sZ = uIsF.z;
+      float t = r - uIsF.y;
+      float e = min(6.0, 0.5 * (Rt0 - uIsF.y));
+      y = yD - (t < e ? aD * t + (sZ - aD) * t * t / (2.0 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+    }
   } else {
     float Rf = uIsA.y;
     float ease = uIsA.z > 0.0 ? uIsA.z : 8.0;
@@ -534,7 +584,7 @@ uniform vec4 uIsB; // yBerm, yFace, faceSlope, shelfSlope
 uniform vec4 uIsC; // type (0 reef, 1 beach), Dean A, Dean x0, Rbeach (waterline)
 uniform vec4 uIsD; // toe start radius, toe start height, Rbank, toe start slope (drop / span units)
 uniform vec4 uIsE; // toe mid slope (drop / span units), spur height, visual keep depth, toe shoulder
-uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), unused, unused, unused
+uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), end of the Dean shoreface before the nearshore zone (0: none), zone slope, unused
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;
