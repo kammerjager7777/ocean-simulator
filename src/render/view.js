@@ -392,6 +392,9 @@ uniform float sfRaw;
 #ifdef ISLAND_ON
 uniform float uIsland;
 uniform float uR2;
+// Still depth (m) over the island's bed between which the open-sea foam fades out (PHYS_SEA).
+#define FOAM_SHOAL_LO 2.0
+#define FOAM_SHOAL_HI 7.0
 // islandBed (the physics bed), islandBedVis and islandFloorV (the drawn bank):
 // one source in island.js, shared with the sea vertex shader.
 ${ISLAND_VIS_GLSL}
@@ -776,6 +779,15 @@ const PHYS_SEA = String.raw`
       H = mix(openH, min(openH, localH), toe);
       shoreK = toe * (1.0 - smoothstep(0.7, 1.3, H)) * step(0.5, uIsland);
     }
+    // The foam coverage is the open sea's: its whitecaps are the breaking of waves that have not
+    // felt the bed, and the field knows nothing of the island. Read over the bank (and, turned to
+    // the shore, from deeper and choppier water) it stamped them on the reef flat and in the
+    // shallow lee as soft white patches. It is faded out with the still depth over the island's
+    // bed: all of it in FOAM_SHOAL_HI metres of water and deeper, none in FOAM_SHOAL_LO and
+    // shallower. The white, the residual foam, the folding lip and the bubble halo under them go
+    // together; the far (mip) coverage takes the same weight below.
+    float foamSh = mix(1.0, smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy)), step(0.5, uIsland));
+    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
 #endif
     vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
     // Ankle-deep water stays clear over the sand. Past the drop-off the
@@ -1013,6 +1025,9 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     float lodK = log2(max(fpM * float(kN) / fftL, 1.0));
     vec4 Kf = textureLod(physK, uvK, lodK + 0.5);
     float FmF = clamp(max(Kf.x, Kf.y) / (0.9 * jv), 0.0, 1.0);
+#ifdef ISLAND_ON
+    FmF *= foamSh;
+#endif
     float farW = max(smoothstep(0.35, 1.0, fpM), smoothstep(120.0, 180.0, eyeD));
     float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
     float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
