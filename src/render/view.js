@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
-import { SHORE_DBG } from "../physics/shoreWaves.js";
+import { SHORE_DBG, SHORE_ROT, SHORE_ROT_BIN } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
@@ -1048,6 +1048,47 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     if (SAND_DBG2) color = texture(sceneTex, gl_FragCoord.xy / vec2(textureSize(sceneTex, 0))).rgb;
   }
 `;
+// The foam turned to the shore waves (fftView.js, SHORE_ROT_GLSL). vRot is the turn at this
+// pixel, cut into 9 degree steps; the foam coverage and the wind-streak field are read in the
+// frames turned by the two nearest steps about the island centre and cross-faded. A step of 0 is
+// the read the open sea already makes, so away from the island nothing changes and nothing more
+// is fetched. Same samplers (physK), other coordinates.
+const SHORE_FRAG_DECL = SHORE_ROT ? `in float vRot;
+uniform vec2 uShoreC;
+const float RBIN = ${SHORE_ROT_BIN.toFixed(8)};
+vec2 shoreTurnP(vec2 p, float th) { float c = cos(th), s = sin(th); vec2 d = p - uShoreC; return uShoreC + vec2(c * d.x + s * d.y, -s * d.x + c * d.y); }
+float shoreStrk(vec2 qd, vec2 dd, float oSm, float oSf) {
+  vec2 qw = vec2(dot(qd, dd), dot(qd, vec2(-dd.y, dd.x)));
+  return 0.5 * valueNoise(vec2(qw.x / 16.0, qw.y / 2.2) + 71.0)
+       + 0.3 * mix(0.5, valueNoise(vec2(qw.x / 7.0, qw.y / 0.8) + 77.0), oSm)
+       + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);
+}
+` : "";
+function shoreRotSea(src) {
+  if (!SHORE_ROT) return src;
+  const swap = (a, b) => { if (!src.includes(a)) throw new Error("shore foam turn: the sea shader changed under it"); src = src.replace(a, b); };
+  // the coverage, near (the cubic read stays the step-0 read; a turned step is one bilinear tap)
+  swap("    float J = mix(mix(JAT(ivec2(0,0)), JAT(ivec2(1,0)), kf.x), mix(JAT(ivec2(0,1)), JAT(ivec2(1,1)), kf.x), kf.y);",
+    `    float J = mix(mix(JAT(ivec2(0,0)), JAT(ivec2(1,0)), kf.x), mix(JAT(ivec2(0,1)), JAT(ivec2(1,1)), kf.x), kf.y);
+    bool rotOn = abs(vRot) > 1e-3;
+    float iRot = floor(vRot / RBIN), fRot = vRot / RBIN - iRot;
+    vec2 uRA = vec2(0.0), uRB = vec2(0.0);
+    if (rotOn) {
+      uRA = ((shoreTurnP(pw, iRot * RBIN) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
+      uRB = ((shoreTurnP(pw, (iRot + 1.0) * RBIN) + 0.5 * fftL) / spK * rK + 0.5) / float(kN);
+      vec4 KA = iRot == 0.0 ? K : textureLod(physK, uRA, 0.0), KB = iRot == -1.0 ? K : textureLod(physK, uRB, 0.0);
+      K = mix(KA, KB, fRot);
+    }`);
+  // the wind streaks old foam lines up along
+  swap("               + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);",
+    `               + 0.2 * mix(0.5, valueNoise(vec2(qw.x / 3.0, qw.y / 0.35) + 83.0), oSf);
+    if (rotOn) strk = mix(shoreStrk(shoreTurnP(vSea.xy, iRot * RBIN) - foamOff, dd, oSm, oSf), shoreStrk(shoreTurnP(vSea.xy, (iRot + 1.0) * RBIN) - foamOff, dd, oSm, oSf), fRot);`);
+  // the coverage, far (the mip the pixel's footprint asks for)
+  swap("    vec4 Kf = textureLod(physK, uvK, lodK + 0.5);",
+    `    vec4 Kf = textureLod(physK, uvK, lodK + 0.5);
+    if (rotOn) Kf = mix(iRot == 0.0 ? Kf : textureLod(physK, uRA, lodK + 0.5), iRot == -1.0 ? Kf : textureLod(physK, uRB, lodK + 0.5), fRot);`);
+  return src;
+}
 function toEs3(source, stage) {
   let out = source.replace(/^#extension[^\n]*\n/gm, "");
   out = out.replace(/\btexture2D\b/g, "texture");
@@ -1832,7 +1873,7 @@ export function seaFragmentSources(derivatives, island) {
     .replace("varying float vAge;", "varying float vAge;\nfloat fAge; float rawAge() { return vAge; }\n#define vAge fAge\n")
     .replace("varying float vAhead;", "varying float vAhead;\nfloat fAhead; float rawAhead() { return vAhead; }\n#define vAhead fAhead\n")
     .replace("varying float vRun;", "varying float vRun;\nfloat fRun; float rawRun() { return vRun; }\n#define vRun fRun\n")
-    .replace("  // Break flags. Red: samples flagged now", PHYS_SEA + "  // Break flags. Red: samples flagged now")
+    .replace("  // Break flags. Red: samples flagged now", shoreRotSea(PHYS_SEA) + "  // Break flags. Red: samples flagged now")
     .replace("gl_FragColor = vec4(color, 1.0);", `${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `if (uIsland > 0.5) {
     // The beach is the bed, already in the mesh. This only paints that sand
     // and the sheet that is actually on it. It does not tint the sea, so
@@ -1933,7 +1974,7 @@ ${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope directio
 ` : ""}  }` : ""}
   color *= dayTint;
   gl_FragColor = vec4(color, 1.0);`)
-    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
+    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${causLiveGlsl()}
 ${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `in vec4 vCoast;
@@ -3128,6 +3169,10 @@ export function createView(canvas) {
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
+              const lk = gl.getUniformLocation(program, "uShoreK");
+              if (lk) { gl.uniform4f(lk, S.turn.k[0], S.turn.k[1], S.turn.k[2], S.turn.k[3]); gl.uniform2f(gl.getUniformLocation(program, "uShoreWind"), S.turn.wind[0], S.turn.wind[1]); }
+              const lc = gl.getUniformLocation(program, "uShoreC");
+              if (lc) gl.uniform2f(lc, C.cx || 0, C.cz || 0);
               const ld = gl.getUniformLocation(program, "uShoreDbg");
               if (ld && S.dbg) gl.uniform4f(ld, S.dbg[0], S.dbg[1], S.dbg[2], S.dbg[3]);
             }

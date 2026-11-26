@@ -23,6 +23,12 @@ export const SHORE_DBG = SHORE_ON && DBG !== null && DBG !== "0" ? (DBG.startsWi
 export const SHORE_DBG_ARRIVAL = SHORE_DBG >= 0 && DBG.endsWith("r") ? 1 : 0;
 // ?shoreT=<s>: bake the peak band at this period (to compare the overlay with a reference figure).
 const FORCE_T = Number(Q.get("shoreT")) > 0 ? Number(Q.get("shoreT")) : 0;
+// ?shorerot=0: the faded FFT sea's chop, sparkle and foam keep the wind's direction in the
+// shallows (as they did before they were turned). For comparison only.
+export const SHORE_ROT = SHORE_ON && Q.get("shorerot") !== "0";
+// The turned chop and foam are read in frames turned by whole steps of this angle (9 degrees), the
+// two nearest steps cross-faded, so each read is a rigid turn and nothing is stretched.
+export const SHORE_ROT_BIN = 0.05 * Math.PI;
 export const SHORE_COMPS = 4 * SHORE_BANDS;
 // Two tiles wide, one row of tiles per band (its two arrivals side by side): six 256-cell tiles
 // in a 512 x 768 block of atlas rows. Tile 2 b + a is band b, arrival a.
@@ -154,8 +160,13 @@ export function createShoreWaves() {
     const kp = wavenumber(TAU / bake.periods[1], bake.depth, GRAVITY);
     const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kp) * 0.9999);
     const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / bake.periods[SHORE_DBG], bake.depth, GRAVITY), Math.cos(bake.dir + (SHORE_DBG_ARRIVAL ? -1 : 1) * bake.spread[SHORE_DBG]), Math.sin(bake.dir + (SHORE_DBG_ARRIVAL ? -1 : 1) * bake.spread[SHORE_DBG]), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
+    // The chop band's two arrivals in the open sea (wavevectors), and the wind: what the turn of
+    // the fine chop and the foam is measured from.
+    const k0 = wavenumber(TAU / bake.periods[0], bake.depth, GRAVITY);
+    const hL = bake.dir + bake.spread[0], hR = bake.dir - bake.spread[0];
+    const turn = { k: [k0 * Math.cos(hL), k0 * Math.sin(hL), k0 * Math.cos(hR), k0 * Math.sin(hR)], wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
     stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth;
-    return { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, t: simTime };
+    return { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime };
   }
 
   return { update, get bake() { return bake; }, stats };
