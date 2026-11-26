@@ -577,6 +577,14 @@ vec4 seafloorShade() {
   // The drawn cut is 38% of the real column, so a point z below the surface on the cut stands for z / 0.38
   // of real water. The floor behind it is shaded at the real depth; the wall darkens to match.
   float zR = z / 0.38;
+#ifdef ISLAND_ON
+  // With the island on, the cut is only drawn at 38% where the whole wall stands on the shelf
+  // (uIsF.x 1). Where the bed runs off the edge on its slope the wall is drawn at its real height
+  // (uIsF.x 0): a point z down it is z of real water, not z / 0.38, and it was shaded as if it were
+  // 2.6 times deeper than it is. z is put on the 38% scale here, so the body falloff and the shafts
+  // below see the same real depth either way; the meniscus test further down gets the drawn z back.
+  if (uHasIsland > 0.5) { float cutK = mix(1.0, 0.38, clamp(uIsF.x, 0.0, 1.0)); zR = z / cutK; z *= 0.38 / cutK; }
+#endif
   vec3 v = normalize(eye - vWorld);
   // QM corner fix: the wall's face and corner line come from the undisplaced perimeter position
   // (vSea.xy, linear along each wall, exactly |x| = |z| on the shared corner edge), not from the
@@ -619,6 +627,9 @@ vec4 seafloorShade() {
     linW += shaftW.rgb;
     dbgIn = true;
   }
+#ifdef ISLAND_ON
+  z = max(vSurfY - vWorld.y, 0.0);
+#endif
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
   // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
   linW = mix(linW, SF_SKY * vec3(0.45, 0.85, 0.85), min(F, 0.04));
