@@ -154,7 +154,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
-import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
@@ -486,7 +486,8 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
         float s = sin(ph), c = cos(ph);
         hS += amp * s;
         shS += amp * c * kv / max(length(kv), 1e-5);
-        slS += amp * c * kv;
+        // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
+        slS += (b < 3 ? amp : ${SWELL_SHADE.toFixed(3)} * amp) * c * kv;
         var += 0.5 * amp * amp;
       }
     }

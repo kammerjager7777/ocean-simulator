@@ -68,6 +68,13 @@ export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 // metres, its significant height (4 sigma) in the open water of the box, before the bed shoals it.
 export const SWELL_DEFAULT = Object.freeze({ on: false, dir: 45, period: 13, height: 0.8 });
 export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, 2.5] });
+// How strongly the swell's own slope tilts the shading normal (fftView.js, shoreMod). A 13 s swell
+// 0.8 m high has a slope of 0.02 to 0.05, a fifth of the wind chop's beside it, so drawn at its
+// true slope its crests are there but cannot be picked out from above. Its height, its shift, the
+// solver's feed and the boat and buoy probe are untouched: only the light on it. 1 is the true
+// slope; ?swellshade=<n> sets it, for comparison only.
+const SHADE_Q = Number(Q.get("swellshade"));
+export const SWELL_SHADE = Q.get("swellshade") !== null && Number.isFinite(SHADE_Q) ? Math.min(8, Math.max(0, SHADE_Q)) : 3;
 // ?swell=1 turns it on (0 off); ?swelldir=<deg>, ?swellT=<s>, ?swellH=<m> set it. A ?swellH above
 // 0 also turns it on unless ?swell=0 says otherwise; ?swellH=0 is off.
 export function swellFromSearch(search) {
