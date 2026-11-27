@@ -269,6 +269,36 @@ void main() {
   r2 = vec4(a.xy, b.xy);
   r3 = vec4(b.z, 0.0, 0.0, 1.0);
 }`;
+// Issue #14: the in-water light-shaft field, written into the free R3.y after the copies are mipmapped
+// (R3 is then mipmapped again). For each surface texel it is the focusing of the refracted sun under
+// the live FFT surface, as causLive does for the floor (det(I + a H), Evan Wallace's area ratio), at a
+// focal factor held at SHAFT_FOCAL_M (so the gain is constant along each refracted sun ray) and with
+// the Hessian taken at mip 1 (central differences two texels wide: the long waves' broad gathers, not
+// the fine net). Stored soft-compressed, 2.5 f / (1 + 2.5 |f|) (troughs at half), so the mip chain is
+// the beam pattern averaged over ever wider footprints: the renderer marches the whole water column
+// with one tap per sample, each at the mip that matches its spacing, and nothing aliases into bands.
+const SHAFT_FS = HEAD + `
+uniform sampler2D tR1; uniform sampler2D tR2;
+uniform float uL;
+out vec4 o;
+#define SHAFT_FFT_GAIN 6.0
+#define SHAFT_FOCAL_M 5.0
+void main() {
+  vec2 uv = gl_FragCoord.xy / float(uN);
+  float e = 2.0 * uL / float(uN);
+  vec2 du = vec2(2.0 / float(uN), 0.0);
+  float hxx = textureLod(tR1, uv + du, 1.0).z - textureLod(tR1, uv - du, 1.0).z;
+  float hxz = textureLod(tR2, uv + du, 1.0).x - textureLod(tR2, uv - du, 1.0).x;
+  float hzz = textureLod(tR2, uv + du.yx, 1.0).x - textureLod(tR2, uv - du.yx, 1.0).x;
+  vec3 H = SHAFT_FFT_GAIN * vec3(hxx, hzz, hxz) / (2.0 * e);
+  float a = 0.2521 * SHAFT_FOCAL_M;
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+  float g = min(1.0 / max(abs(det), 0.25), 3.5);
+  float ridge = pow(max(1.0 - abs(det) * 2.2, 0.0), 3.0);
+  float f = clamp(g - 1.0 + 1.2 * ridge, -0.6, 3.0);
+  f = 2.5 * f / (1.0 + 2.5 * abs(f));
+  o = vec4(0.0, f > 0.0 ? f : 0.5 * f, 0.0, 0.0);
+}`;
 // Shading-slope variance (sxN^2 + szN^2, real parts) of each mip level of the copies:
 // rows summed in 16 chunks per level, then the chunks.
 const STATS_A_FS = HEAD + `
@@ -461,6 +491,7 @@ export function createFftSea(gl, N) {
     fft4: program(gl, fftFS(4), "fft"),
     fft1: program(gl, fftFS(1), "fft"),
     copy: program(gl, COPY_FS, "copy"),
+    shaft: program(gl, SHAFT_FS, "shaft"),
     statsA: program(gl, STATS_A_FS, "stats"),
     statsB: program(gl, STATS_B_FS, "stats"),
     ex4: program(gl, EXTRAP4_FS, "extrap"),
@@ -505,6 +536,16 @@ export function createFftSea(gl, N) {
   const fbs = new Map([Tc, Tp, Tx].map((set) => [set, fbOf(set)]));
   const R = Array.from({ length: 4 }, () => tex(N, N, gl.RGBA16F, gl.LINEAR, levels, gl.REPEAT));
   const copyFb = target(R);
+  const shaftFb = target([R[3]]);
+  // The mip chain of the copies, then the shaft field into R3.y (issue #14) and R3's chain again.
+  function mipmapR() {
+    timed("sea:mipmap", () => { for (const t of R.slice(0, 3)) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
+    gl.colorMask(false, true, false, false);
+    run(progs.shaft, shaftFb, N, N, [["tR1", R[1]], ["tR2", R[2]]], (u) => gl.uniform1f(u.uL, lastL));
+    gl.colorMask(true, true, true, true);
+    timed("sea:mipmap", () => { gl.bindTexture(gl.TEXTURE_2D, R[3]); gl.generateMipmap(gl.TEXTURE_2D); });
+  }
+  let lastL = 250;
   const statsATex = tex(16, levels, gl.RGBA32F);
   const statsAFb = target([statsATex]);
   const statsTex = tex(16, 1, gl.RGBA32F);
@@ -568,7 +609,7 @@ export function createFftSea(gl, N) {
       const w = Math.min(sinceFft / lastInterval, 1.5);
       extrap(Tx, sets.Tc, sets.Tp, w);
       run(progs.copy, copyFb, N, N, [["t0", Tx[0]], ["t1", Tx[1]], ["t2", Tx[2]], ["t3", Tx[3]]]);
-      timed("sea:mipmap", () => { for (const t of R) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
+      mipmapR();
       return { T: Tx, R, statsTex, levels, N, L, extrapolated: true };
     }
     const out = fullStep(setup, depth, gravity, L, dt);
@@ -580,6 +621,7 @@ export function createFftSea(gl, N) {
     return out;
   }
   function fullStep(setup, depth, gravity, L, dt) {
+    lastL = L;
     lastArgs = [setup, depth, gravity, L];
     run(progs.phase, phaseFb[1 - phaseCur], N, N, [["tPhase", phase[phaseCur]]], (u) => {
       modeUniforms(u, setup, depth, gravity, L);
@@ -600,7 +642,7 @@ export function createFftSea(gl, N) {
     }
     final = src;
     run(progs.copy, copyFb, N, N, [["t0", T[src][0]], ["t1", T[src][1]], ["t2", T[src][2]], ["t3", T[src][3]]]);
-    timed("sea:mipmap", () => { for (const t of R) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
+    mipmapR();
     run(progs.statsA, statsAFb, 16, levels, [["tR1", R[1]], ["tR2", R[2]]]);
     run(progs.statsB, statsFb, levels, 1, [["tA", statsATex]]);
     return { T: T[final], R, statsTex, levels, N, L };

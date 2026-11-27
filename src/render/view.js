@@ -467,7 +467,8 @@ float shadowVis(vec3 w) {
 // further down, where the FFT samplers are declared). fp is the bed's pixel footprint.
 uniform float uCausPix;
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
-float causShaft(vec3 pR, vec3 sunDir, float fp);
+float shaftField(vec2 xzS, float fp);
+float shaftFieldMean();
 vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
   float col = max(0.0, -bedP.y);
@@ -480,57 +481,73 @@ vec3 floorMul(vec3 bedP) {
   float strength = ashore * clamp(fine * 0.9 + far * 0.14, 0.0, 0.78) * max(uCausDay, 0.0);
   return mix(vec3(1.0), ratio, strength);
 }
-// v32-light-subtle: faint light shafts in the water volume, one term for the sea seen from above
-// (PHYS_SEA) and the cut-away wall (a slice of the same volume). Single scatter along the refracted
-// view ray from p0 (real water: y = -depth below still water), direction dr, over the first len
-// metres (at most SHAFT_LEN): four evenly spaced samples of the live FFT's sun-projected focusing
-// (causShaft, 6 taps each at a beam footprint of at least 2 m, so the beams are the long waves' broad
-// gathers, not the fine net or a rain of streaks). causShaft is constant along a refracted sun ray, so
-// what the view ray crosses is the beams themselves: a gather at the surface is smeared, in the image,
-// along the difference between the view ray and the refracted sun, which is how a slanted beam looks
-// through the surface, and it turns with the time of day. (A0 sampled along the sun ray instead, where
-// the term does not change, so nothing slanted and nothing showed in deep water.) Plus the
-// bottom of the column from the floor caustic the caller already computed (bedF = its luma minus the
-// flat-sea level; no new taps). Each sample is weighted by the light left after the sun's path down to
-// it and the view path back, exp(-Kd (z + t)), so the upper column counts most, and red drops out of
-// the deeper samples (a pale cyan, never a colour fringe).
-// causShaft at a beam footprint is small (v32-sidewater3 measured it at ~1/255 on the wall), so each
-// sample is soft-compressed, 2.5 f / (1 + 2.5 |f|): a weak gather still shows its shape, a strong fold
-// saturates near 1, and the troughs between beams only dip half as far (no dark gaps). The weighted
-// mean S (about -0.2..1) is the shape; the amount of water in front, 1 - exp(-len / 2.5), the clarity
-// (gone by a Secchi depth of ~5 m) and SHAFT_K set the amplitude: SHAFT_K is the linear lift, before
-// exposure, of a fully gathered beam in clear water (~6% over the shallow body). Returns rgb (not yet
-// lit by the sun colour) and S raw, for ?shaftdbg=1.
-#define SHAFT_K 0.024
-#define SHAFT_LEN 12.0
-float shaftSoft(float f) {
-  f = clamp(f, -0.6, 3.0);
-  float g = 2.5 * f / (1.0 + 2.5 * abs(f));
-  return g > 0.0 ? g : 0.5 * g;
-}
-vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF) {
+// Issue #14: faint light shafts through the whole water column, one term for the sea seen from above
+// (PHYS_SEA) and the cut-away wall (a slice of the same volume). Single scatter along the refracted view
+// ray from p0 (real water: y = -depth below still water), direction dr, all the way to the bed len metres
+// away (no 12 m cap). The light at a point is the live FFT's focusing where the refracted sun ray through
+// it leaves the surface (shaftField: the field the sea step bakes into R3.y, the same surface and the same
+// det(I + a H) focusing as the floor caustic, at the long waves' scale, less its tile mean), so a beam is
+// constant along a refracted sun ray: what the view ray crosses are the beams themselves, leaning with
+// the sun, from the surface down to the bed.
+// SHAFT_N samples, placed by the view path's own extinction, exp(-SHAFT_C Kd t) (the beam attenuation of
+// the line of sight, a few times the diffuse Kd): equal shares of it, so each sample counts the same, the
+// near water, which shows the most, gets the closest ones, and the last are in the haze or at the bed.
+// Each tap reads the field at the mip that covers its own spacing on the surface, so the sum is the beam
+// pattern averaged along the ray, never a few sharp copies of it (the old four taps over 12 m drew stripes
+// on the wall and stopped 12 m down). The footprint also widens with depth (SHAFT_SPREAD), so a beam
+// softens on its way down. Each sample is weighted by the sun's path down to it, exp(-Kd z), and red drops
+// out of the deeper ones (a pale cyan, never a colour fringe). In the shallows the bed's own caustic
+// (bedF: its luma minus the flat-sea level) closes the column. The weighted mean S (about -0.3..0.5,
+// troughs halved) is the shape; the water in front, 1 - exp(-len / 2.5), the clarity and SHAFT_K set the
+// amplitude. The callers use it as a relative change of the sunlit in-scatter (the wall's lit body, the
+// sea's body), so a beam brightens the water it is in and can never go black. Returns rgb (not yet lit
+// by the sun colour) and S raw, for ?shaftdbg=1. ?shaftk=, ?shaftc=, ?shafttop= try other values.
+#define SHAFT_K ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftk") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "2.5"; })()}
+#define SHAFT_N 12
+// From above, a near-vertical ray stays in the same few beams (it drifts up-sun only ~0.7 m per metre
+// down), so its mean S is several times the wall's, where a level ray crosses many: SHAFT_TOP scales the
+// sea's share so both read at about the same strength.
+#define SHAFT_TOP ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shafttop") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "0.2"; })()}
+#define SHAFT_C ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftc") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v > 0 ? v.toFixed(4) : "2.0"; })()}
+#define SHAFT_SPREAD 0.06
+vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF, float leanK) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
-  float L = clamp(len, 0.05, SHAFT_LEN);
-  // A beam is at least 2 m wide: the long waves' gathers, not a fine rain of streaks on the wall.
-  float fpS = max(fp, 2.0);
+  vec3 Rf = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 lean = leanK * Rf.xz / Rf.y;         // xz of the surface exit = xz + depth * lean (leanK: see the wall)
+  vec2 rate = dr.xz - dr.y * lean;          // how fast that exit point moves per metre of view ray
+  float rateL = length(rate);
+  float kv = SHAFT_C * max(Kd.g, 0.005);
+  float L = max(len, 0.05);
+  float eT = 1.0 - exp(-kv * min(L, 2e3));
+  float fMean = shaftFieldMean();
+  // A beam is at least 2 m wide: the long waves' gathers, not a fine rain of streaks.
+  float fp0 = max(fp, 2.0);
   vec3 acc = vec3(0.0);
   vec3 wsum = vec3(0.0);
-  for (int i = 0; i < 4; i++) {
-    float t = L * (0.125 + 0.25 * float(i));
+  for (int i = 0; i < SHAFT_N; i++) {
+    float u = (float(i) + 0.5) / float(SHAFT_N);
+    float q = 1.0 - u * eT;
+    float t = -log(q) / kv;
+    float dt = eT / (kv * q * float(SHAFT_N));
     vec3 p = p0 + dr * t;
-    vec3 w = exp(-Kd * (max(-p.y, 0.0) + t));
-    acc += w * shaftSoft(causShaft(p, lightDir, fpS));
+    float d = max(-p.y, 0.0);
+    float f = (shaftField(p.xz + d * lean, max(fp0, max(rateL * dt, SHAFT_SPREAD * d))) - fMean) * smoothstep(0.0, 2.0, d);
+    vec3 w = exp(-Kd * d - (SHAFT_C * Kd - kv) * t);
+    acc += w * f;
     wsum += w;
   }
-  // The column just above the bed, when the bed is inside the integrated range (the shallows); half
-  // weight, so the fine floor net only nudges the column.
-  if (len < SHAFT_LEN) {
-    vec3 pB = p0 + dr * len;
-    vec3 w = 0.5 * exp(-Kd * (max(-pB.y, 0.0) + len));
-    acc += w * shaftSoft(bedF);
+  // The bed's caustic, when the bed is close enough to be seen (the shallows); about a sample and a half
+  // there, gone once the bed is deep in the haze.
+  {
+    vec3 pB = p0 + dr * L;
+    vec3 w = 1.5 * exp(-Kd * (max(-pB.y, 0.0) + L));
+    float g = 2.5 * clamp(bedF, -0.6, 3.0) / (1.0 + 2.5 * abs(clamp(bedF, -0.6, 3.0)));
+    acc += w * (g > 0.0 ? g : 0.5 * g);
     wsum += w;
   }
   vec3 S = acc / max(wsum.g, 1e-4);   // red's own weight is lower: the deeper samples go cyan
+  S = max(S, 0.0) + 0.5 * min(S, 0.0); // the gaps between beams only dim half as far (no dark holes)
   float clarK = exp(-6.0 * Kd.g);     // ~0.63 at the default water, ~0.77 at clarity 40, ~0.13 by Zsd 5 m
   float k = SHAFT_K * clarK * (1.0 - exp(-L / 2.5)) * clamp(uCausDay, 0.0, 1.0);
   return vec4(S * k, S.g);
@@ -604,13 +621,14 @@ vec4 seafloorShade() {
   // The drawn cut is 38% of the real column, so a point z below the surface on the cut stands for z / 0.38
   // of real water. The floor behind it is shaded at the real depth; the wall darkens to match.
   float zR = z / 0.38;
+  float cutK = 0.38; // drawn height / real depth on this face
 #ifdef ISLAND_ON
   // With the island on, the cut is only drawn at 38% where the whole wall stands on the shelf
   // (uIsF.x 1). Where the bed runs off the edge on its slope the wall is drawn at its real height
   // (uIsF.x 0): a point z down it is z of real water, not z / 0.38, and it was shaded as if it were
   // 2.6 times deeper than it is. z is put on the 38% scale here, so the body falloff and the shafts
   // below see the same real depth either way; the meniscus test further down gets the drawn z back.
-  if (uHasIsland > 0.5) { float cutK = mix(1.0, 0.38, clamp(uIsF.x, 0.0, 1.0)); zR = z / cutK; z *= 0.38 / cutK; }
+  if (uHasIsland > 0.5) { cutK = mix(1.0, 0.38, clamp(uIsF.x, 0.0, 1.0)); zR = z / cutK; z *= 0.38 / cutK; }
 #endif
   vec3 v = normalize(eye - vWorld);
   // QM corner fix: the wall's face and corner line come from the undisplaced perimeter position
@@ -635,22 +653,38 @@ vec4 seafloorShade() {
   vec3 topC = body3 * WALL_SIDE * vec3(3.2, 3.0, 1.9);
   vec3 deepC = body3 * vec3(0.40, 0.70, 0.82) * 0.40;
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * (1.6 * z));
-  // v32-light-subtle: the cut is a slice of the same water, so its shafts are the same term as the sea's
-  // (shaftScatter), at the real depth this point stands for, integrated a few metres into the volume
-  // along the refracted view ray. Added in linear light before the exposure and the shoulder, at the same
-  // amplitude as from above: a faint lean on the face, not separate bright streaks. (The v32-sidewater3
-  // hashed 13 m beam field and its post-shoulder SHAFT_VIS 0.075 add are gone.)
+  // The cut is a slice of the same water, so its shafts are the same term as the sea's (shaftScatter), at
+  // the real depth this point stands for, integrated through the volume behind the face along the
+  // refracted view ray (issue #14: to the bed or into the haze, not 9 m). It scales the sunlit part of the
+  // face's body (topC - deepC at this depth), in linear light before the exposure and the shoulder: beams
+  // seen in the water behind the face, not streaks painted on it.
   vec4 shaftW = vec4(0.0);
   bool dbgIn = false; // SHAFT_DBG: was the shaft term evaluated
   if (cosV > 0.0) {
     // The same beam footprint as from above (the old lean and turbidity widening blurred the term away).
     float fpW = max(uCausPix * length(eye - vWorld), 0.002) * 2.0;
     vec3 dIn = refract(-v, nW, 1.0 / 1.333);
-    shaftW = shaftScatter(vec3(vWorld.x, -zR, vWorld.z), dIn, 9.0, Kd3, fpW, 0.0);
+    // Into the volume behind the face as far as the real bed (the march stops earlier in the haze).
+#ifdef ISLAND_ON
+    float bedW = sfRealBed(vWorld.xz);
+#else
+    float bedW = -depth + bedRelief(vWorld.xz, depth);
+#endif
+    float lenW = dIn.y < -1e-3 ? max(-bedW - zR, 0.0) / -dIn.y : 1e3;
+    // The face is drawn at cutK of the real depth, so a beam's sideways drift is taken over the drawn
+    // depth: on screen it leans at the refracted sun's own angle, not 2.6 times flatter (which read as
+    // layers across the face). Its light and blur still go by the real depth.
+    shaftW = shaftScatter(vec3(vWorld.x, -zR, vWorld.z), dIn, lenW, Kd3, fpW, 0.0, cutK);
     // Down the face it fades with the light left at that depth, on the same 1.6x drawn-depth falloff
     // as the wall body (so it goes cyan, then out, with the water); off on the sand strip, as before.
+    // The floor line under this face as the sand strip below finds it (the drawn bank with the island on:
+    // there the face runs deeper than 38% of the open depth, and fading at that height cut the shafts off
+    // in a hard line partway down).
     float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
-    shaftW.rgb *= exp(-Kd3 * (1.6 * z)) * smoothstep(SF_SLICE, SF_SLICE + 0.8, vWorld.y - yFloorV) * mix(vec3(1.0), uSunC, 0.5);
+#ifdef ISLAND_ON
+    if (uHasIsland > 0.5) yFloorV = islandFloorV(vWorld.xz);
+#endif
+    shaftW.rgb *= (topC - deepC) * exp(-Kd3 * (1.6 * z)) * smoothstep(SF_SLICE, SF_SLICE + 0.8, vWorld.y - yFloorV) * mix(vec3(1.0), uSunC, 0.5);
     linW += shaftW.rgb;
     dbgIn = true;
   }
@@ -964,13 +998,12 @@ ${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bu
     // facet (that was the dashes and the milky film). A hint of sheen is kept; full Fresnel by ~3 m.
     float FrS = Fr * mix(1.0, 0.15, shoreK);
     vec3 lin = (1.0 - FrS) * body + FrS * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
-    // v32-light-subtle: faint in-water shafts (shaftScatter), seen through the surface like the body.
-    // Full in the shallows and over the bank. Over the open deep column (A0b) 1.7x, where the old
-    // fifth could not be seen at all: the four samples there average a long path and the mean is
-    // small. Off in the surf's first half metre (the sand and the swash own that), in a sun shadow,
-    // and under foam.
+    // Faint in-water shafts (shaftScatter), seen through the surface like the body, marched down the
+    // refracted ray to the floor (issue #14). Full in the shallows and over the bank. Over the open deep
+    // column 1.7x: the march there averages a long path and the mean is small. Off in the surf's first
+    // half metre (the sand and the swash own that), in a sun shadow, and under foam.
     vec4 shaftW = vec4(0.0);
-    // Past ~200 m the beams are sub-pixel and the 12 extra FFT taps are skipped (most of an oblique view).
+    // Past ~200 m the beams are sub-pixel and the march is skipped (most of an oblique view).
     {
       float eyeS = length(eye - vWorld);
       float deepF = mix(1.7, 1.0, 1.0 - smoothstep(6.0, 25.0, H)) * smoothstep(0.3, 0.9, H)
@@ -978,8 +1011,8 @@ ${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bu
       if (deepF * exp(-6.0 * Kd.g) > 0.01 || SHAFT_DBG) {
         float fpS = max(uCausPix * eyeS, 0.002) * 2.0;
         float bedF = dot(causC, vec3(0.2126, 0.7152, 0.0722)) - 1.0;
-        shaftW = shaftScatter(vWorld, dr, tb, Kd, fpS, bedF);
-        lin += shaftW.rgb * deepF * mix(vec3(1.0), uSunC, 0.5) * mix(0.3, 1.0, shSurf)
+        shaftW = shaftScatter(vWorld, dr, tb, Kd, fpS, bedF, 1.0);
+        lin += (1.0 - FrS) * body * shaftW.rgb * SHAFT_TOP * deepF * mix(vec3(1.0), uSunC, 0.5) * mix(0.3, 1.0, shSurf)
              * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
       }
     }
@@ -2299,6 +2332,16 @@ ${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope directio
     .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${causLiveGlsl()}
+// Issue #14: the baked shaft field (R3.y, SHAFT_FS in fftSea.js) at surface point xz, averaged over a
+// footprint of fp metres (the mip chain; never finer than mip 1, the scale it was made at).
+float shaftField(vec2 xz, float fp) {
+  float texel = fftL / float(physN);
+  float lod = clamp(log2(max(fp / texel, 1.0)), 1.0, log2(float(physN)) - 2.0);
+  return textureLod(fftR3, (xz + 0.5 * fftL) / fftL + 0.5 / float(physN), lod).y;
+}
+// Its mean over the whole tile (the last mip): taken off, so the shafts are beams and the gaps between
+// them, not a lift of the whole column.
+float shaftFieldMean() { return textureLod(fftR3, vec2(0.5), log2(float(physN))).y; }
 ${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `in vec4 vCoast;
 in vec2 vBedG;
 in float vFloorGrid;

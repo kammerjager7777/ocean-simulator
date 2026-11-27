@@ -96,7 +96,6 @@ export function causLiveGlsl() {
 #define CAUS_FOCAL_MAX 12.0
 #define CAUS_FFT_GAIN ${CAUS_CHOP ? "4.0" : "6.0"}
 #define CAUS_CHOP_GAIN 1.0
-#define SHAFT_FFT_GAIN 6.0
 #define CAUS_LINE 4.5
 #if CAUS_CHOP
 // One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
@@ -187,27 +186,8 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   vec3 dark = 0.15 * (1.0 - exp(min(v, 0.0) / 0.15));
   return vec3(0.9) + max(v, 0.0) - dark;
 }
-// v32 side water: light shafts, by sun projection. For a point pR of the real water column (y below still
-// water), the refracted sun ray through pR leaves the surface at xzS, up-sun of pR, and the light along
-// that ray is the live FFT's focusing there: 6 taps, blurred to the footprint fp the caller asks for (shafts
-// are the long waves' broad beams, not the fine net). Below the first two metres the focal factor is held
-// (SHAFT_FOCAL_M), so the gain is constant along each sun ray: on a vertical cut the shafts lean with the
-// refracted sun and move with the wave field, never a constant x/z map painted down the face. Returns the
-// gain relative to a flat sea minus one: > 0 in a gathered beam, < 0 between beams. A soft 1 / |det| plus
-// a narrow fold ridge, so a beam has an edge without being a hard slab.
-#define SHAFT_FOCAL_M 5.0
-float causShaft(vec3 pR, vec3 sunDir, float fp) {
-  float d = max(-pR.y, 0.0);
-  vec3 Rf = refract(-normalize(sunDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
-  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
-  vec2 xzS = pR.xz + d * Rf.xz / Rf.y;
-  vec3 H = SHAFT_FFT_GAIN * causFftHess(xzS, max(fp, 2.0 * fftL / float(physN)));
-  float a = 0.2521 * SHAFT_FOCAL_M * smoothstep(0.0, 2.0, d);
-  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
-  float g = min(1.0 / max(abs(det), 0.25), 3.5);
-  float ridge = pow(max(1.0 - abs(det) * 2.2, 0.0), 3.0);
-  return clamp(g - 1.0 + 1.2 * ridge, -0.6, 3.0);
-}
+// The in-water light shafts (issue #14) read the same live FFT focusing from a field the sea step
+// bakes into R3.y (SHAFT_FS in fftSea.js); shaftField / shaftScatter in view.js march it.
 `;
 }
 
