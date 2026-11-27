@@ -886,6 +886,61 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
 #ifdef ISLAND_ON
     if (shoreK > 0.001) albShore = clamp(sfSandDetail(vSea.xy + dr.xz * min(tb, 2.0 * H)), 0.0, 1.0) * SAND_K;
 #endif
+#ifdef ISLAND_ON
+    {
+      // Past the island's shelf the refracted rays run on down the scarp and leave the block before
+      // they reach the floor (the scene pass draws no walls), so the scene is black there: a miss,
+      // which is right. Two things drew the shelf's edge as a rim on the water there (issue 16):
+      //  - a filtered read across the edge mixed that black into the sand, still passed the hit
+      //    test, and came out as dark sand: a dark dotted line along the edge;
+      //  - a miss was shaded another way (a flat SAND_ALBEDO, 2 H of water) than the hit next to it
+      //    (the scene's sand, H plus the slant), so the shelf stood out as a paler slab.
+      // The four texels are read one by one here: only the hits are averaged, and their share (cov)
+      // blends the hit into the miss. The miss is shaded as a hit on the sand the scene pass would
+      // have drawn at the same point (sfSandDetail, as albShore), so nothing marks the boundary.
+      float cov = 0.0;
+      vec4 sc = vec4(0.0);
+      if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
+        vec2 sxy = suv * vec2(textureSize(sceneTex, 0)) - 0.5;
+        ivec2 s00 = ivec2(floor(sxy)), sMax = textureSize(sceneTex, 0) - 1;
+        vec2 sfr = sxy - vec2(s00);
+        for (int k = 0; k < 4; k += 1) {
+          ivec2 o = ivec2(k & 1, k >> 1);
+          vec4 t = texelFetch(sceneTex, clamp(s00 + o, ivec2(0), sMax), 0);
+          float w = (o.x == 1 ? sfr.x : 1.0 - sfr.x) * (o.y == 1 ? sfr.y : 1.0 - sfr.y);
+          if (t.a > 0.001 || dot(t.rgb, vec3(1.0)) > 0.04) { sc += w * t; cov += w; }
+        }
+        sc /= max(cov, 1e-4);
+      }
+      Rw = vec3(0.0);
+      if (cov > 1e-4) {
+        vec3 alb = pow(sc.rgb, vec3(2.2)) * SAND_K;
+        float sandK = sc.a > 0.001 ? 0.0 : shoreK;
+        alb = mix(alb, albShore, sandK);
+        float hr = sc.a * 4.0;
+        float down = max(H - hr, 0.0), path = tb * (down / max(H, 1e-3));
+        path = mix(path, min(path, 2.0 * down), sandK); // shore: a short optical path, on the order of the column
+        vec3 T = exp(-Kd * (down + path));
+        T = mix(vec3(1.0), T, veil);
+        // Rock and coral (scene alpha > 0) are already shaded with their own
+        // shadow in the cluster pass. The bed point under them would put the
+        // rock in its own shadow a second time.
+        float shF = sc.a > 0.001 ? 1.0 : shB;
+        Rw = Rcol * (1.0 - T) + alb * T * floorLight(causC, H, shF);
+      }
+      if (cov < 0.999) {
+        vec3 T = exp(-Kd * (H + mix(tb, min(tb, 2.0 * H), shoreK)));
+        T = mix(vec3(1.0), T, veil);
+        // The sand's own texture only where the bed still shows through (deep, T is a few
+        // thousandths and the flat albedo is the same to the eye): it costs a sand read a pixel.
+        float sandW = smoothstep(0.004, 0.02, max(T.g, T.b));
+        vec3 albM = SAND_ALBEDO;
+        if (sandW > 0.0) albM = mix(albM, clamp(sfSandDetail(vWorld.xz + dr.xz * tb), 0.0, 1.0) * SAND_K, sandW);
+        albM = mix(albM, albShore, shoreK);
+        Rw = mix(Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB), Rw, cov);
+      }
+    }
+#else
     if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
       vec4 sc = texture(sceneTex, suv);
       // The scene is cleared black. A ray that misses the floor used to read
@@ -920,6 +975,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
       float shF = shB;
       Rw = Rcol * (1.0 - T) + mix(SAND_ALBEDO, albShore, shoreK) * T * floorLight(causC, H, shF);
     }
+#endif
     // v30.6 aeration: bubbles are bright, non-absorbing scatterers; in a shallow layer (za ~ 2 m) they
     // raise the backscatter, so light comes back up after a short path: red still absorbed, green-blue
     // kept -> lighter turquoise, through the same Beer-Lambert. Mottled at metre scale.
