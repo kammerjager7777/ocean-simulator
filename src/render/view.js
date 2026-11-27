@@ -1165,8 +1165,8 @@ function shoreRotSea(src) {
 //  - Outside, the baked sea: the swell, the wind sea's longer waves and its chop. Where the wave
 //    passing a point is higher than SWELL_BREAK (0.78, Miche) of the still depth there, it
 //    breaks: a roller along the crest, in long sections that are not the same from one wave to
-//    the next (surfLine). On the beach this runs on in to the bake's end in a third of a metre of water;
-//    on the reef it stops where the solver's water takes the flat over.
+//    the next (surfLine). On the beach the swell's runs on past the bake's end (a third of a metre
+//    of water) to the swash; on the reef it stops where the solver's water takes the flat over.
 //  - Inside, over the reef flat and the beach face, the solver's own water: the roller is the face
 //    of a bore (the surface falling steeply toward the shore), read from the solver in the vertex
 //    stage. This is foam on the water that is drawn there, whatever made the bore: the swell, or
@@ -1280,13 +1280,16 @@ float surfCount(float y, float est, inout float g) {
 // The surf needs the phase to run on at about the rate of a wave of this period in this depth
 // (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands in blocks a few
 // metres wide with no slope of its own: no crest runs there.
-// The bake runs on to 0.3 m of water, and so does its surf: it used to fade out from 0.55 m,
-// which left the last of the beach face to the solver's swash line alone.
-vec4 surfTrain(vec3 B, float T, float d, float w) {
+// The bake runs on to 0.3 m of water, and so does the wind sea's surf.
+// In from there the bake's tiles hold the last phase they had (shoreBake.js). On the beach the
+// swell is run on in from it to the swash by hand (tau: how long a wave takes from 0.31 m of
+// water to here, s; inn 1): there its phase falls behind by tau, and its length and speed are
+// those of a shallow-water wave in this depth.
+vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
   float c = sqrt(9.81 * d);
-  float kRel = B.z * T * c / 6.2831853;
-  float g = smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * w * smoothstep(0.3, 0.38, d); // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
-  return vec4(g, 0.8 - atan(B.x, B.y) / 6.2831853, 6.2831853 / max(B.z, 0.02), c);
+  float kRel = B.z * T * sqrt(9.81 * max(d, 0.31 * inn)) / 6.2831853;
+  float g = smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * w * (inn > 0.5 ? smoothstep(0.03, 0.08, d) : smoothstep(0.3, 0.38, d)); // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
+  return vec4(g, 0.8 - atan(B.x, B.y) / 6.2831853 - tau / T, tau > 0.0 ? c * T : 6.2831853 / max(B.z, 0.02), c);
 }
 ` : "";
 // The wind sea rides the swell in what the pixel draws, too. The vertex stage lifts and lowers the
@@ -1318,7 +1321,7 @@ function swellFoamSea(src) {
       // the beach face the solver only has a bore at the waterline, so the baked surf carries on.
       float wSol = vSwS.z * (1.0 - smoothstep(1.2, 1.7, dSw));
       float wBk = 1.0 - (1.0 - uIsC.x) * vSwS.z * (1.0 - smoothstep(0.75, 1.05, dSw));
-      bool brk = eSw > 0.04 && dSw > 0.3 && wBk > 0.01 && (2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw || eSw * max(vSwB.z, max(vWsB.z, vWcB.z)) > 0.2);
+      bool brk = eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && (2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw || eSw * max(vSwB.z, max(vWsB.z, vWcB.z)) > 0.2);
       // a bore's face here, or the foam of one further in (under these the solver has no surf)
       bool sol = wSol > 0.01 && (vSwS.y > 0.01 || vSwS.x > 0.05 * max(dSw, 0.25));
       if (uIsland > 0.5 && (brk || sol)) {
@@ -1341,9 +1344,19 @@ function swellFoamSea(src) {
           // steep and irregular, the wind sea goes at 0.6 of the depth, not 0.78: 1.3 times over.
           float lQ = 0.39 * dSw;
           vec3 bW = vec3(1.3 * vWsB.xy, vWsB.z), bC = vec3(1.3 * vWcB.xy, vWcB.z);
-          float eQ = length(vSwB.xy), eW = length(bW.xy), eC = length(bC.xy);
-          vec4 tQ = surfTrain(vSwB, uSwellT, dSw, wBk), tW = surfTrain(bW, uWindT, dSw, wBk), tC = surfTrain(bC, uChopT, dSw, wBk);
-          vec3 cU = 0.8 - vSwU + uSurfN;
+          // On the beach the swell runs on in past the bake's end to the swash, over the last
+          // few metres of the face (the bed there is Dean's, d = A ((x + x0)^2/3 - x0^2/3), x
+          // metres out from the waterline; island.js), losing height with the depth: every
+          // crest that gets there is a bore.
+          float inQ = uIsC.x, tau = 0.0;
+          if (inQ > 0.5 && dSw < 0.31) {
+            float x23 = pow(uIsC.z, 2.0 / 3.0), dIn = max(dSw, 0.02);
+            float xR = pow(0.31 / uIsC.y + x23, 1.5), xI = pow(dIn / uIsC.y + x23, 1.5);
+            tau = 2.0 * (xR - xI) / (3.1321 * (0.5568 + sqrt(dIn)));
+          }
+          float eQ = length(vSwB.xy) * (tau > 0.0 ? sqrt(max(dSw, 0.0) / 0.31) : 1.0), eW = length(bW.xy), eC = length(bC.xy);
+          vec4 tQ = surfTrain(vSwB, uSwellT, dSw, wBk, tau, inQ), tW = surfTrain(bW, uWindT, dSw, wBk, 0.0, 0.0), tC = surfTrain(bC, uChopT, dSw, wBk, 0.0, 0.0);
+          vec3 cU = 0.8 - vSwU + uSurfN - vec3(tau / uSwellT, 0.0, 0.0);
           float uQ = surfCount(tQ.y, cU.x, tQ.x), uW = surfCount(tW.y, cU.y, tW.x), uC = surfCount(tC.y, cU.z, tC.x);
           // metres round the island, and out from its middle
           vec2 rI = vSea.xy - uIslandC;
@@ -1351,6 +1364,9 @@ function swellFoamSea(src) {
           float tI = 1.0 - tex, clm = 0.0;
           float lS = clamp(0.5 * (vWsB.x + vWcB.x), -0.5 * lQ, lQ), lW = clamp(vSwB.x + 0.5 * vWcB.x, -0.5 * lQ, lQ), lC = clamp(vSwB.x + vWsB.x, -0.5 * lQ, lQ);
           surfLine(tQ, uQ, eQ, vSwB.z, lS, 1.0, dSw, pol, vec3(0.11, 26.0, 0.0), nA, nB, tex, clm, roll, near, far);
+          // (the waves riding on the swell are not run on past the bake's end: in there one bore
+          // a swell wave)
+          tQ.x *= 1.0 - inQ + inQ * smoothstep(0.3, 0.38, dSw);
           surfLine(tQ, uQ, 0.6 * eQ, 2.0 * vSwB.z, lS + 0.5 * vSwB.x, 2.0, dSw, pol, vec3(0.23, 18.0, 0.0), 1.0 - nA, 1.0 - nB, tI, clm, roll, near, far);
           surfLine(tQ, uQ, 0.45 * eQ, 3.0 * vSwB.z, lS + 0.5 * vSwB.x, 3.0, dSw, pol, vec3(0.31, 14.0, 0.04), nA, 1.0 - nB, tex, clm, roll, near, far);
           surfLine(tW, uW, eW, bW.z, lW, 1.0, dSw, pol, vec3(0.37, 18.0, 0.06), 1.0 - nA, 1.0 - nB, tex, clm, roll, near, far);
