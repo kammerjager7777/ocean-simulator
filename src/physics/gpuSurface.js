@@ -1729,7 +1729,7 @@ export function createGpuSurface(gl, scenario, wind) {
   const lamBuf = new Float32Array(LAM_BINS * 16 * 4);
   let lamFence = null, lamT = -1e9, coverAcc = 0, lamChopK = 1, lamChopBase = 0;
   const probeBufs = [new Float32Array(PROBE_W * 4), new Float32Array(PROBE_W * 4)]; let probeBi = 0; const covBuf = new Float32Array(1024); // v30.22g perf: reused readback arrays (no per-frame garbage)
-  let probeFence = null; let probePts = null; let uiPts = new Float32Array(32); let uiSec = [0, 0, 0, 0]; let uiOn = false; const probeOut = { data: null, time: -1 }; let probeTime = 0;
+  let probeFence = null; let probePts = null; let uiPts = new Float32Array(32); let uiSec = [0, 0, 0, 0]; let uiSecOn = false; let uiOn = false; const probeOut = { data: null, time: -1 }; let probeTime = 0;
   let current = 0; // tex.S[current] holds the latest foam state
   let curlAxis = { x: 1, ax: [1, 0], bx: [0, 1] }; let ctCur = 0;
 
@@ -2391,7 +2391,7 @@ export function createGpuSurface(gl, scenario, wind) {
     const out = new Float32Array(n * n * 4); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbs.curlField.fb); gl.readBuffer(gl.COLOR_ATTACHMENT0);
     gl.readPixels(0, 0, n, n, gl.RGBA, gl.FLOAT, out); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); return out; }
   globalThis.__oceanCurl = readCurl;
-  const api = { readCurl, testState, N: n, joinBlocks, passTimes, takeLags, backlog, readSea, readPatches, step, refresh, countsNow, readFields, kind: "gpu", onCounts: null, setProbe(pts) { probePts = pts; }, get uiPts() { return uiOn ? uiPts : null; }, get uiSec() { return uiOn ? uiSec : null; }, setUiProbe(pts, sec, edges) { uiOn = !!(pts || sec || edges); if (pts) uiPts = pts; if (sec) uiSec = sec; } };
+  const api = { readCurl, testState, N: n, joinBlocks, passTimes, takeLags, backlog, readSea, readPatches, step, refresh, countsNow, readFields, kind: "gpu", onCounts: null, setProbe(pts) { probePts = pts; }, get uiPts() { return uiOn ? uiPts : null; }, get uiSec() { return uiOn && uiSecOn ? uiSec : null; }, setUiProbe(pts, sec, edges) { uiOn = !!(pts || sec || edges); uiSecOn = !!sec; if (pts) uiPts = pts; if (sec) uiSec = sec; } };
   globalThis.__oceanGpu = api;
   return api;
 }
