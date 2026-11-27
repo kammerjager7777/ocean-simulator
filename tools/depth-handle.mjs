@@ -14,7 +14,7 @@
 import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
-const { snapDepth, depthAxis, depthFromPixel, bedFor, depthArrow, DEPTH_MIN, DEPTH_MAX, ARROW_HEADS_MIN } = await import("../src/ui/v23/depthDrag.js");
+const { snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, depthArrow, DEPTH_MIN, DEPTH_MAX, ARROW_HEADS_MIN } = await import("../src/ui/v23/depthDrag.js");
 const { islandAt, sandbarBed, islandFloorVisual } = await import("../src/physics/island.js");
 const { bedY, bedRelief, visualBedY, VISUAL_CUT } = await import("../src/render/seabed.js");
 
@@ -84,6 +84,18 @@ for (const [name, eye] of Object.entries(CAMS)) for (const S of [100, 250, 1000]
 if (checked < 40) fail(`only ${checked} camera/corner cases on screen`);
 // Snap and clamp.
 for (const [v, want] of [[1.2, DEPTH_MIN], [2.4, 2], [39.5, 40], [40.49, 40], [95, DEPTH_MAX]]) if (snapDepth(v) !== want) fail(`snapDepth(${v}) = ${snapDepth(v)}, want ${want}`);
+// The cap: island off keeps 2-80 at every size; island on stops at maxShelfDepth and says why.
+for (const S of [100, 250, 500, 1000]) {
+  if (depthMax(S, false, "reef") !== DEPTH_MAX) fail(`island off ${S} m: depthMax ${depthMax(S, false, "reef")}, want ${DEPTH_MAX}`);
+  if (snapDepth(95, 1, depthMax(S, false, "beach")) !== DEPTH_MAX || snapDepth(0, 1, depthMax(S, false, "beach")) !== DEPTH_MIN) fail(`island off ${S} m: snap range is not ${DEPTH_MIN}-${DEPTH_MAX}`);
+  if (depthLabel(80, S, false, "reef") !== "80 m") fail(`island off ${S} m: label "${depthLabel(80, S, false, "reef")}"`);
+  for (const type of ["reef", "beach"]) {
+    const cap = depthMax(S, true, type);
+    if (snapDepth(95, 1, cap) !== cap) fail(`${type} ${S} m: snap 95 -> ${snapDepth(95, 1, cap)}, want the cap ${cap}`);
+    if (cap < DEPTH_MAX && !/max · \d+ m ocean$/.test(depthLabel(cap, S, true, type))) fail(`${type} ${S} m: no cap hint in "${depthLabel(cap, S, true, type)}"`);
+  }
+}
+if (depthMax(100, true, "reef") >= DEPTH_MAX) fail("a 100 m reef still allows 80 m");
 // A degenerate camera (corner off screen) still gives a usable, downward axis.
 const dead = depthAxis(() => null, 0, 0, 30, -11.4);
 if (!(dead.screen[1] === 1 && dead.mPerPx > 0)) fail("off-screen corner has no fallback axis");

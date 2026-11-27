@@ -5,7 +5,7 @@ import { arrange } from "./controls.js";
 import { textRow, inside, seaHides, showM } from "./geometry.js";
 import { cancel } from "./coast.js";
 import { useIsland, currentIsland } from "../../physics/island.js";
-import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, ARROW_HEADS_MIN, snapDepth, depthAxis, depthFromPixel, bedFor, cornerBed, depthArrow } from "./depthDrag.js";
+import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, ARROW_HEADS_MIN, snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, cornerBed, depthArrow } from "./depthDrag.js";
 import { rippleHeight } from "../../physics/ripples.js";
 const num = (k) => Number(ui.inputs[k].value), clamp = (v) => Math.min(1, Math.max(0, v)), T = ui.theme;
 export const zsdBand = (z) => z < 6 ? "Murky" : z < 15 ? "Coastal" : z < 30 ? "Open ocean" : "Clear tropical";
@@ -457,7 +457,7 @@ function make(o) {
         if (next !== st.target) st.settleAt = ui.now;
         st.target = next;
       } else if (o.key === "depth" && st.axis) {
-        const next = snapDepth(depthFromPixel(st.axis, st.grabDepth, st.grabX, st.grabY, x, y), DEPTH_STEP);
+        const next = snapDepth(depthFromPixel(st.axis, st.grabDepth, st.grabX, st.grabY, x, y), DEPTH_STEP, depthCap());
         if (next !== st.target) st.settleAt = ui.now;
         st.target = next;
       }
@@ -472,7 +472,7 @@ function make(o) {
         st.lastSet = applied;
       }
       if (o.key === "depth" && st.target != null && st.axis) {
-        const applied = snapDepth(st.target, DEPTH_STEP);
+        const applied = snapDepth(st.target, DEPTH_STEP, depthCap());
         if (applied !== num("depth")) ui.set("depth", applied);
         st.shown = applied;
         st.vel = 0;
@@ -573,7 +573,7 @@ function make(o) {
           }
         });
       }
-      if (o.key === "depth" && st.dragging && st.target != null && cursor) dragValue(ctx, cursor[0], cursor[1], `${st.target} m`, 1);
+      if (o.key === "depth" && st.dragging && st.target != null && cursor) dragValue(ctx, cursor[0], cursor[1], depthText(st.target), 1);
       else if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
       ui.debug[o.key] = { v: o.get(), live, mode: o.key === "size" ? (st.mode || "edge") : "edge" };
     },
@@ -581,4 +581,7 @@ function make(o) {
   return obj;
 }
 make({ key: "size", label: "Size", aria: "Ocean size", get: () => num("size"), vt: (v) => `${v} metres`, val: () => `${num("size")} m`, set: (v) => ui.set("size", Math.min(1000, Math.max(100, v))), keys: (e) => /Arrow(Left|Right)/.test(e.key) ? num("size") + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 100 : 10) : null });
-make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => `${v} metres`, val: () => `${num("depth")} m`, set: (v) => ui.set("depth", Math.min(80, Math.max(2, v))), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? num("depth") + (e.key === "ArrowDown" ? 1 : -1) * (e.shiftKey ? 10 : 1) : null });
+// The top of the depth range for the size and type now (maxShelfDepth with the island on).
+function depthCap() { return depthMax(num("size"), ui.P.get("island") === "1", currentIsland().type); }
+function depthText(v) { return depthLabel(v, num("size"), ui.P.get("island") === "1", currentIsland().type); }
+make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => { const t = depthText(v); return t === `${v} m` ? `${v} metres` : `${v} metres, the most this ocean size allows`; }, val: () => depthText(num("depth")), set: (v) => ui.set("depth", snapDepth(v, DEPTH_STEP, depthCap())), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? num("depth") + (e.key === "ArrowDown" ? 1 : -1) * (e.shiftKey ? 10 : 1) : null });

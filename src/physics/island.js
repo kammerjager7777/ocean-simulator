@@ -9,8 +9,10 @@
 //          shoreface h = A x^(2/3) (A 0.1 m^1/3, x from the shoreline) down to the
 //          closure depth, then a toe no steeper than the beach cap (0.02) to the shelf.
 // The depth setting is the open-shelf depth, and the box shows it: the toe lands on the
-// shelf at or inside the shallowest lumped radius of the wall (Rland), steepening as much
-// as it must to get there, and the bed holds the shelf from there out to the corners. On
+// shelf at or inside the shallowest lumped radius of the wall (Rland), and the bed holds the
+// shelf from there out to the corners. The slider stops at maxShelfDepth, the deepest shelf
+// the type's own slope reaches by Rland; islandAt still steepens the toe (toeForced) for a
+// deeper shelf asked of it directly, so it never fails to land. On
 // the beach the Dean shoreface is kept to 35% of the room between the waterline and Rland
 // (or to the closure depth, if that is nearer), then a 1:10 nearshore zone runs to about
 // 3.5 m, and the scarp takes the rest (at least a quarter of the room).
@@ -90,6 +92,49 @@ export const ISLAND_DEFAULTS = Object.freeze({
 // The slopes below the reef flat or the Dean shoreface are not scaled: they are the
 // type's own (35 degrees, 0.02), so a small beach island stays shallow near its sand.
 export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) {
+  const I = islandShape(size, depth, type, opts);
+  // The bed at the wall (the shelf, all round, now that the toe lands inside it).
+  // visSquash stays 0: the island is drawn at its real height all the way down, so the
+  // floor is at the slider depth and the walls, the buoy and the section agree with it.
+  // (1 would draw the shelf at the island-off 38% cut; the shader path is kept for that.)
+  const [wMin, wMax] = wallDepths(I, I.size, I.depth);
+  I.wallMin = wMin;
+  I.wallMax = wMax;
+  I.visSquash = 0;
+  return I;
+}
+
+// The depth slider's range. With the island on, the top of it is maxShelfDepth below.
+export const SHELF_MIN = 2;
+export const SHELF_MAX = 80;
+
+// The deepest whole-metre shelf this sea and type can hold with the type's own outer slope
+// (foreReefDeg on the reef, beachMaxSlope on the beach): the toe, from where the reef flat or
+// the nearshore zone ends (Rt0, yT0) down to the shelf, lands inside Rland without the box
+// forcing a steeper scarp (toeForced). The inner profile moves a little with the depth on the
+// beach (the closure and zone depths are capped by it), so this asks islandShape itself, from
+// SHELF_MAX down, rather than solving D = m (Rland - Rt0) - yT0 once. Never under SHELF_MIN.
+const capCache = new Map();
+export function maxShelfDepth(size, type = "reef", opts = null) {
+  const L = Math.max(40, Number(size) || BASE_SIZE);
+  const kind = islandTypeOf(type);
+  const key = opts ? null : `${L}|${kind}`;
+  if (key && capCache.has(key)) return capCache.get(key);
+  let cap = SHELF_MIN;
+  for (let D = SHELF_MAX; D >= SHELF_MIN; D -= 1) {
+    if (!islandShape(L, D, kind, opts || {}).toeForced) { cap = D; break; }
+  }
+  if (key) capCache.set(key, cap);
+  return cap;
+}
+// A depth the slider may hold for this sea: whole metres, SHELF_MIN..cap (SHELF_MAX with the island off).
+export function clampShelfDepth(depth, size, type, islandOn = true) {
+  const hi = islandOn ? maxShelfDepth(size, type) : SHELF_MAX;
+  return Math.max(SHELF_MIN, Math.min(hi, Math.round(Number(depth) || 0)));
+}
+
+// islandAt without the wall pass: the profile only.
+function islandShape(size, depth, type, opts) {
   const L = Math.max(40, Number(size) || BASE_SIZE);
   const D = Math.max(0.5, Number(depth) || SHELF_DEFAULT);
   const kind = islandTypeOf(type);
@@ -262,14 +307,6 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
     ease,
     bedFloor: -200,
   };
-  // The bed at the wall (the shelf, all round, now that the toe lands inside it).
-  // visSquash stays 0: the island is drawn at its real height all the way down, so the
-  // floor is at the slider depth and the walls, the buoy and the section agree with it.
-  // (1 would draw the shelf at the island-off 38% cut; the shader path is kept for that.)
-  const [wMin, wMax] = wallDepths(I, L, D);
-  I.wallMin = wMin;
-  I.wallMax = wMax;
-  I.visSquash = 0;
   return I;
 }
 

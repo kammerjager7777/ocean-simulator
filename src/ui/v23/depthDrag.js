@@ -3,10 +3,10 @@
 // along it, target snaps instantly, the displayed depth eases (critically damped,
 // DEPTH_TAU), and the sim only rebuilds on pointerup or after DEPTH_SETTLE ms still.
 import { bedY, bedRelief, visualBedY, VISUAL_CUT } from "../../render/seabed.js";
-import { islandAt, sandbarBed, islandFloorVisual } from "../../physics/island.js";
+import { islandAt, sandbarBed, islandFloorVisual, maxShelfDepth, SHELF_MIN, SHELF_MAX } from "../../physics/island.js";
 
-export const DEPTH_MIN = 2;
-export const DEPTH_MAX = 80;
+export const DEPTH_MIN = SHELF_MIN;
+export const DEPTH_MAX = SHELF_MAX;
 // The depth input steps in whole metres (index.html), so Shift does not go finer.
 export const DEPTH_STEP = 1;
 export const DEPTH_TAU = 0.1;
@@ -18,8 +18,21 @@ const MIN_PX_PER_M = 3;
 // under 14 px they are scaled down to fit.
 export const ARROW_HEADS_MIN = 6;
 
-export function snapDepth(v, step = DEPTH_STEP) {
-  return Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, Math.round(v / step) * step));
+// max: the top of the range for this sea (depthMax), DEPTH_MAX when not given.
+export function snapDepth(v, step = DEPTH_STEP, max = DEPTH_MAX) {
+  return Math.max(DEPTH_MIN, Math.min(max, DEPTH_MAX, Math.round(v / step) * step));
+}
+
+// The top of the depth range: with the island on, the deepest shelf the type's own outer
+// slope reaches inside this sea (maxShelfDepth); DEPTH_MAX with it off.
+export function depthMax(size, islandOn, type) {
+  return islandOn ? Math.min(DEPTH_MAX, maxShelfDepth(size, type)) : DEPTH_MAX;
+}
+
+// The handle's value text: "41 m", and at a cap the sea size set, why it stopped there.
+export function depthLabel(v, size, islandOn, type) {
+  const cap = depthMax(size, islandOn, type);
+  return cap < DEPTH_MAX && v >= cap ? `${cap} m max · ${Math.round(size)} m ocean` : `${v} m`;
 }
 
 // Frozen at pointerdown: the screen direction from the still-water surface (y = 0)

@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea } from "./physics/shoreWaves.js";
-import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT } from "./physics/island.js";
+import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, islandTypeFromSearch } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -98,6 +98,25 @@ function swellNow(windDir) {
 // (60 m, island.js). The open ocean keeps its 40 m, so the island-off page does not change.
 let depth = scenario.depth;
 if (params.get("island") === "1") { depth = SHELF_DEFAULT; depthInput.value = String(SHELF_DEFAULT); }
+// With the island on, the deepest shelf is what the type's own outer slope (35 degrees on the
+// reef, 1:50 on the beach) can reach inside this sea (maxShelfDepth), so a small sea never gets
+// a forced near-vertical scarp. The range input's max carries it, and a deeper value drops to
+// it: at load (a type change reloads), on every depth set, and when the size changes.
+// __depthCap is what the HUD and the depth handle read to say the size set the limit.
+const ISLAND_TYPE = islandTypeFromSearch(location.search);
+function depthCapNow() {
+  return params.get("island") === "1" ? maxShelfDepth(Number(sizeInput.value), ISLAND_TYPE) : SHELF_MAX;
+}
+function applyDepthCap() {
+  const cap = depthCapNow();
+  const was = depthInput.value; // before the max: a range input drops its value to a lower max itself
+  if (depthInput.max !== String(cap)) depthInput.max = String(cap);
+  if (Number(depthInput.value) > cap) depthInput.value = String(cap);
+  depth = Number(depthInput.value);
+  label("#depth-val", `${depthInput.value} m`);
+  globalThis.__depthCap = { cap, size: Number(sizeInput.value), type: ISLAND_TYPE, limited: cap < SHELF_MAX, atCap: cap < SHELF_MAX && depth >= cap };
+  return depthInput.value !== was;
+}
 let last = performance.now();
 // Sim time is the sum of the steps taken, not the wall clock, so pausing holds one
 // moment: the same sea, redrawn, while flags or the camera change.
@@ -124,7 +143,9 @@ gust.addEventListener("change", () => {
 depthInput.addEventListener("input", () => {
   depth = Number(depthInput.value);
   label("#depth-val", `${depthInput.value} m`);
+  applyDepthCap();
 });
+applyDepthCap();
 const ageInput = document.querySelector("#age");
 const curInput = document.querySelector("#cur");
 let chopOverride = params.has("chop") || !!(shareBoot && shareBoot.override);
@@ -172,6 +193,12 @@ if (curInput) curInput.addEventListener("input", () => { setCurrentAlong(Number(
 sizeInput.addEventListener("input", () => {
   scenario.size = Number(sizeInput.value);
   label("#size-val", `${sizeInput.value} m`);
+  // A smaller sea can lower the cap under the set depth: drop it there, and tell the
+  // depth input's other listeners (onsea.js, the panel) as a set would.
+  if (applyDepthCap()) {
+    depthInput.dispatchEvent(new Event("input", { bubbles: true }));
+    depthInput.dispatchEvent(new Event("change", { bubbles: true }));
+  }
 });
 
 function readout(state) {

@@ -35,7 +35,7 @@ hud.innerHTML = `
   </div>
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
   <div id="hud-pl"><span class="l1 plate" id="hud-pause-l">Pause</span><span class="n4 plate">Space</span></div>
-  <div id="hud-stats" class="plate"><span class="l1 mu">FPS</span> <span class="n3" id="hs-fps">--</span><span class="sep">·</span><span class="l1 mu">Foam</span> <span class="n3" id="hs-foam">--</span><span class="sep">·</span><span class="n3 ac" id="hs-f">F-</span></div>
+  <div id="hud-stats" class="plate"><span class="l1 mu">FPS</span> <span class="n3" id="hs-fps">--</span><span class="sep">·</span><span class="l1 mu">Foam</span> <span class="n3" id="hs-foam">--</span><span class="sep">·</span><span class="n3 ac" id="hs-f">F-</span><span id="hs-dcap" hidden><span class="sep">·</span><span class="l1 mu">Depth</span> <span class="n3" id="hs-dcap-v">--</span> <span class="l1 mu">max · limited by ocean size</span></span></div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
   <div id="chop-note" hidden role="note">
     <p>Real seas mix two kinds of waves. <span class="k sea">Wind-sea</span> (orange) is short, steep chop from the wind right here. <span class="k swell">Swell</span> (cyan) is long, smooth waves from storms far away. Young seas are mostly wind-sea; old seas are mostly swell. The mix sets the chop number.</p>
@@ -162,6 +162,10 @@ setInterval(() => {
   if (!hud.classList.contains("nostats")) {
     put("#hs-fps", txt("st-fps")); const f = txt("st-foam"); put("#hs-foam", f === "--" ? "--" : `${f}%`); put("#hs-f", txt("st-sea"));
   }
+  // Island on and the depth at the most this sea size allows (main.js applyDepthCap): say so.
+  const dc = globalThis.__depthCap, capOn = !!(dc && dc.atCap && new URLSearchParams(location.search).get("island") === "1");
+  const hint = q("#hs-dcap"); if (hint && hint.hidden === capOn) hint.hidden = !capOn;
+  if (capOn) put("#hs-dcap-v", `${dc.cap} m`);
 }, 500);
 syncPanel(); syncHud();
 if (new URLSearchParams(location.search).get("notext") === "1") document.documentElement.classList.add("notext");

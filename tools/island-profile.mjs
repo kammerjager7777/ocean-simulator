@@ -18,7 +18,7 @@ register("./query-loader.mjs", import.meta.url);
 
 const I_ = await import("../src/physics/island.js");
 const { bedRelief, VISUAL_CUT } = await import("../src/render/seabed.js");
-const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, ISLAND_CORE_GLSL, ISLAND_DEFAULTS, SHELF_DEFAULT } = I_;
+const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, ISLAND_CORE_GLSL, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_MAX } = I_;
 
 const fails = [];
 const fail = (msg) => { fails.push(msg); };
@@ -266,7 +266,35 @@ for (const type of TYPES) for (const size of [100, 250, 1000]) for (const D of [
   if (Math.abs(s.wall - D) > 1e-6 || Math.abs(s.corner - D) > 1e-6) fail(`${type} L=${size} D=${D}: ${s.wall.toFixed(2)} m at the wall, ${s.corner.toFixed(2)} m at the corner`);
 }
 
+// ---- the depth cap (maxShelfDepth) ----------------------------------------------------------
+// With the island on the slider stops at the deepest whole-metre shelf the type's own outer slope
+// reaches inside the box: there the toe is not forced (unless the cap is already SHELF_MIN), one
+// metre deeper it would be (unless the cap is SHELF_MAX). Never falls as the sea grows. Island off: 2-80.
+for (const type of ["reef", "beach"]) {
+  let prev = SHELF_MIN;
+  for (let L = 100; L <= 1000; L += 10) {
+    const cap = maxShelfDepth(L, type);
+    if (!Number.isInteger(cap) || cap < SHELF_MIN || cap > SHELF_MAX) fail(`${type} ${L} m: cap ${cap} outside ${SHELF_MIN}-${SHELF_MAX}`);
+    if (cap < prev) fail(`${type}: cap falls from ${prev} to ${cap} m at ${L} m`);
+    prev = cap;
+    const I = islandAt(L, cap, type);
+    if (cap > SHELF_MIN && I.toeForced) fail(`${type} ${L} m: toe forced at the cap ${cap} m (slope ${I.maxSlope.toFixed(3)})`);
+    if (cap < SHELF_MAX && !islandAt(L, cap + 1, type).toeForced) fail(`${type} ${L} m: ${cap + 1} m is not forced, so the cap ${cap} is too low`);
+    if (!I.toeForced) {
+      const want = type === "reef" ? Math.tan((ISLAND_DEFAULTS.foreReefDeg * Math.PI) / 180) : ISLAND_DEFAULTS.beachMaxSlope;
+      if (Math.abs(I.maxSlope - want) > 1e-9) fail(`${type} ${L} m: toe slope ${I.maxSlope} at the cap, want the designed ${want}`);
+    }
+    if (clampShelfDepth(SHELF_MAX, L, type) !== cap) fail(`${type} ${L} m: clampShelfDepth(80) = ${clampShelfDepth(SHELF_MAX, L, type)}, want ${cap}`);
+  }
+}
+for (const L of [100, 250, 1000]) {
+  if (clampShelfDepth(80, L, "reef", false) !== 80 || clampShelfDepth(1, L, "reef", false) !== 2 || clampShelfDepth(95, L, "beach", false) !== 80) fail(`island off ${L} m: the range is not 2-80`);
+}
+
 if (process.argv.includes("--report")) {
+  const caps = (type) => [100, 250, 500, 750, 1000].map((L) => `${L}:${maxShelfDepth(L, type)}`).join(" ");
+  console.log(`depth cap (m) reef  ${caps("reef")}`);
+  console.log(`depth cap (m) beach ${caps("beach")}`);
   const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "--");
   const out = [];
   out.push(`Depth (m) along +x from the shoreline. "off" = past the wall (the analytic bed there, not drawn).`);
@@ -292,5 +320,5 @@ if (fails.length) {
   for (const m of fails.slice(0, 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, Dean A 0.1 shoreface, beach toe under its cap (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed");
+  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, Dean A 0.1 shoreface, beach toe under its cap (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (2-80 with the island off)");
 }
