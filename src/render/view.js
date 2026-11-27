@@ -1336,9 +1336,14 @@ function swellFoamSea(src) {
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
           // is the roller, and the water it has just crossed carries the foam it left.
-          float thS = max(dSw, 0.25) * (0.07 + 0.1 * tex);
+          // On the sand itself (under half a metre, and up the beach face) only the steepest part
+          // of the face is white, more in some clumps than others, and it leaves little behind
+          // it: the swash is a thin bright line in pieces, not a band three metres wide. (The
+          // face is read over 3 m, so anything that counts the whole of it draws it 3 m wide.)
+          float sand = 1.0 - smoothstep(0.1, 0.6, dSw);
+          float thS = max(dSw, 0.25) * (0.07 + 0.1 * tex) * (1.0 + sand * (2.5 + 3.0 * nB));
           float fS = wSol * smoothstep(thS, 1.5 * thS, vSwS.x * (0.75 + 0.5 * nA));
-          float oS = wSol * vSwS.y * smoothstep(-0.05, 0.15, dSw);
+          float oS = wSol * vSwS.y * smoothstep(-0.05, 0.15, dSw) * (1.0 - 0.6 * sand);
           roll = max(roll, fS);
           near = max(near, max(fS, 0.9 * smoothstep(0.55, 0.9, oS)));
           far = max(far, 0.7 * oS);
