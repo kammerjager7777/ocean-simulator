@@ -1281,10 +1281,12 @@ float surfCount(float y, float est, inout float g) {
 // The surf needs the phase to run on at about the rate of a wave of this period in this depth
 // (k = omega / sqrt(g d)). Hard against the lee shore the bake's phase stands in blocks a few
 // metres wide with no slope of its own: no crest runs there.
+// The bake runs on to 0.3 m of water, and so does its surf: it used to fade out from 0.55 m,
+// which left the last of the beach face to the solver's swash line alone.
 vec4 surfTrain(vec3 B, float T, float d, float w) {
   float c = sqrt(9.81 * d);
   float kRel = B.z * T * c / 6.2831853;
-  float g = smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * w * smoothstep(0.32, 0.55, d); // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
+  float g = smoothstep(0.3, 0.6, kRel) * (1.0 - smoothstep(2.5, 4.0, kRel)) * w * smoothstep(0.3, 0.38, d); // the bake ends in 0.3 m of water (shoreBake.js, LAND_DEPTH)
   return vec4(g, 0.8 - atan(B.x, B.y) / 6.2831853, 6.2831853 / max(B.z, 0.02), c);
 }
 ` : "";
