@@ -1273,6 +1273,17 @@ vec4 surfTrain(vec3 B, float T, float d, float w) {
   return vec4(g, 0.8 - atan(B.x, B.y) / 6.2831853, 6.2831853 / max(B.z, 0.02), c);
 }
 ` : "";
+// The wind sea rides the swell in what the pixel draws, too. The vertex stage lifts and lowers the
+// wind sea's height with the swell under it (fftView.js, shoreMod), but nearly all the wind sea
+// the eye sees is in the slopes each pixel reads for itself: the FFT's slope maps and the two
+// ripple patches. Those are scaled here by the same swell height, and further: on a swell crest
+// the short waves stand steeper and closer (all their slopes up to twice over), and in a trough
+// they are drawn out and laid flat (a fifth of their slope, and the shortest of them left out
+// altogether, by reading the slope maps up to two levels coarser). Island on only.
+const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.8, 1.0);
+  vec3 nPix = seaNormalPix(vSea.xy, vSea.z + 2.5 * max(1.0 - rideM, 0.0));
+  nPix = normalize(vec3(rideM * nPix.x, nPix.y, rideM * nPix.z));
+  vec3 nBig = normalize(mix(normalize(vNormal), nPix, clamp(vSea.w, 0.0, 1.0)));`;
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
@@ -2140,7 +2151,8 @@ export function seaFragmentSources(derivatives, island) {
     .replace("uniform float subMss;", "uniform float subMssU;\nvarying float vLodLost;\nfloat subMss;")
     // v31.8: do not gate vThin through smoothstep(0.14, 0.18) * 4.2. That isosurface was a
     // second hard lip. The live colour is PHYS_SEA; this path stays the continuous transmission.
-    .replace("vec3 nBig = normalize(vNormal);", "vec3 nBig = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0)));")
+    .replace("vec3 nBig = normalize(vNormal);", SHORE_ON ? SWELL_RIDE_NBIG : "vec3 nBig = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0)));")
+    .replace("  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;", SHORE_ON ? "  vec2 fsN = fs * glintFade * rideM;\n  vec2 ffN = ff * glintFade * rideM;" : "  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;")
     // GAD per-pixel foam (see foamPix in fftView.js): the foam varyings become globals set per pixel.
     .replace("varying float vFoam;", "varying float vFoam;\nfloat fFoam; float rawFoam() { return vFoam; }\n#define vFoam fFoam\n")
     .replace("varying float vFlag;", "varying float vFlag;\nfloat fFlag; float rawFlag() { return vFlag; }\n#define vFlag fFlag\n")
