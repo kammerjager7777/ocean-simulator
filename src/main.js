@@ -335,6 +335,14 @@ function frame(now) {
       const up = surface.uiPts;
       if (up) islandProbePts.set(up.subarray(0, 8), 32);
       islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0);
+      // The cross-section (key 3) plots the drawn height too: texels 20..83 of the surface's
+      // probe readback (the FFT height along the line) are replaced by the island's section, the
+      // same packing (4 heights a texel, + 1000 where breaking), the faded FFT + shore waves and the
+      // solver's water as the sea draws them (islandGpu.section).
+      const secLine = surface.uiSec;
+      const isec = secLine && state.gpu.G ? islandGpu.section(secLine, state.gpu.A, state.gpu.G, state.gpu.fft.L, state.gpu.fft.N, r2, H0) : null;
+      const pdS = state.probe && state.probe.data;
+      if (isec && isec.ready && pdS && pdS.length >= 84 * 4) pdS.set(isec.data, 20 * 4);
       // __shoreParity(): the drawn height at 200 points round the island, the GPU's (the probe
       // shader) against the CPU's (shoreWaves.etaAt, islandGpu.drawnHeight). Worst differences, m.
       if (!globalThis.__shoreParity) globalThis.__shoreParity = () => {

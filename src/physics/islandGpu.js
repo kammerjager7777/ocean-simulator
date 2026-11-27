@@ -7,7 +7,7 @@
 import { GRAVITY } from "./gravity.js";
 import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2, sandbarBed, ISLAND_GLSL, setIslandUniforms } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
-import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL } from "./shoreWaves.js";
+import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -84,12 +84,14 @@ const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
 // PROBE_PTS points in a row of texels: (drawn height, faded FFT + shore waves, raw FFT height,
 // the solver's depth there or -1 off its grid). Keep in step with ISLAND_VERT_MAIN.
 export const PROBE_PTS = 20;
-const PROBE_FRAG = `#version 300 es
+// The shared part of the probe and the section (SECTION_FRAG): the uniforms, the solver and FFT
+// reads, and drawnAt(p), the drawn height at p. It leaves behind, in g*, what the section's break
+// flags need: the still depth, the bed, and the solver's weight in the drawn sea.
+const PROBE_COMMON = `#version 300 es
 precision highp float;
 precision highp int;
 uniform sampler2D st;
 uniform sampler2D ocean;
-uniform vec2 uPts[${PROBE_PTS}];
 uniform float uL;
 uniform int uPhysN;
 uniform float uDepth;
@@ -118,8 +120,8 @@ vec3 sweBlur(vec2 world) {
   return mix(mix(sweCell(i0), sweCell(i0 + ivec2(1, 0)), f.x), mix(sweCell(i0 + ivec2(0, 1)), sweCell(i0 + ivec2(1, 1)), f.x), f.y);
 }
 float fftAt(ivec2 c) { return texelFetch(ocean, (c % uPhysN + uPhysN) % uPhysN, 0).x; }
-void main() {
-  vec2 p = uPts[int(gl_FragCoord.x)];
+float gD = 0.0, gBed = 0.0, gSol = 0.0, gSweTop = 0.0;
+vec4 drawnAt(vec2 p) {
   float sp = uL / float(uPhysN);
   vec2 u = (p + 0.5 * uL) / sp;
   vec2 i0 = floor(u);
@@ -146,7 +148,112 @@ void main() {
   float sweWgt = sweOk * sweEdge * (1.0 - tS * tS * (3.0 - 2.0 * tS));
   float yReef = mix(ySea, yBed + sweH, sweWgt);
   float y = mix(ySheet, yReef, smoothstep(-0.06, 0.4, D));
-  o = vec4(y, eta, hF, sweOk > 0.5 ? sweH : -1.0);
+  gD = D; gBed = yBed; gSol = sweWgt * smoothstep(-0.06, 0.4, D); gSweTop = sweTop;
+  return vec4(y, eta, hF, sweOk > 0.5 ? sweH : -1.0);
+}
+`;
+const PROBE_FRAG = PROBE_COMMON + `
+uniform vec2 uPts[${PROBE_PTS}];
+void main() { o = drawnAt(uPts[int(gl_FragCoord.x)]); }`;
+
+// The wave cross-section (key 3): the drawn height (drawnAt) at 256 points along uSec (x0, z0,
+// x1, z1), four to a texel in 64 texels, + 1000 where the sea is breaking there. That is the same
+// packing as the FFT-only section in gpuSurface.js (texels 20..83), which main.js replaces with
+// this one while the island is on. A point breaks
+//  - where the FFT carries the drawn sea (its weight over a half): the FFT's own break flag (tG .w),
+//    read as gpuSurface.js reads it;
+//  - on the baked shore waves, where the surf (view.js, the island's surf) has a train past its
+//    depth limit: (2 x envelope + what it rides on) over SWELL_BREAK (0.78) of the depth, or steeper
+//    than k a = 0.3, by its surfLine test, at the crest of that train's wave (its height now at least
+//    0.7 of its envelope). The drawn surf whitens only some stretches of such a crest, at random
+//    from wave to wave; the strip marks the crest wherever it is past the limit;
+//  - in the solver's water (under 1.7 m), on the face of a bore: its surface falling toward the shore
+//    more steeply than the surf's threshold (view.js, fS: 0.12 x the depth, more on the sand).
+const SECTION_TEXELS = 64;
+const SECTION_FRAG = PROBE_COMMON + `
+uniform vec4 uSec;
+uniform sampler2D brk; // gpuSurface.js tG: the FFT's break flag in .w
+${SHORE_ON ? `float shoreW(vec2 p, float D, out float wE) {
+  vec2 uv = (p - uMapOrigin) / uMapSpan;
+  float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  wE = (e <= 0.0 || uShoreMix <= 0.0) ? 0.0 : uShoreMix * smoothstep(0.0, 0.08, e);
+  return mix(1.0, shoreFadeW(D), wE);
+}
+// the shore layer's three trains here, as shoreMod (fftView.js) works them out for the surf:
+// per train the sum of amplitude x (sin, cos) of its phase, and its mean wavenumber
+void shoreTrains(vec2 p, float D, out vec3 bQ, out vec3 bW, out vec3 bC) {
+  bQ = vec3(0.0); bW = vec3(0.0); bC = vec3(0.0);
+  float aQ = 0.0, aW = 0.0, aC = 0.0, wE;
+  float wF = shoreW(p, D, wE);
+  float wW = uShoreSw * wE;
+  bool wind = wF < 0.9999;
+  if (!wind && wW <= 0.0) return;
+  float wS = sqrt(max(0.0, 1.0 - wF * wF));
+  for (int b = 0; b < 4; b += 1) {
+    if (b < 3 ? !wind : wW <= 0.0) continue;
+    float wB = b < 3 ? wS : wW;
+    for (int r = 0; r < 2; r += 1) {
+      vec4 B = shoreTile(2 * b + r, p);
+      if (B.y < 0.004) continue;
+      for (int j = 0; j < 4; j += 1) {
+        vec4 a = sw0[4 * b + j];
+        vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
+        float amp = a.x * B.y * wB;
+        float ph = a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j));
+        float kl = max(length(a.y * d + a.w * B.zw), 1e-5);
+        vec3 t = amp * vec3(sin(ph), cos(ph), kl);
+        if (b == 3) { bQ += t; aQ += amp; } else if (b == 0) { bC += t; aC += amp; } else { bW += t; aW += amp; }
+      }
+    }
+  }
+  bQ.z /= max(aQ, 1e-5); bW.z /= max(aW, 1e-5); bC.z /= max(aC, 1e-5);
+}
+// one train's own wave past its depth limit (surfLine's test, fh 1), at its crest
+bool trainBreaks(vec3 B, float eh, float lh, float d) {
+  if (eh < 0.09) return false; // the surf's smoothstep(0.04, 0.14, eh), at its middle
+  float over = max((2.0 * eh + lh) / (${SWELL_BREAK.toFixed(3)} * d), eh * B.z / 0.3);
+  return over >= 1.1 && B.x >= 0.7 * eh;
+}
+` : ""}float sweSurf(vec2 p) {
+  vec3 s = sweBlur(p);
+  float b = islandBedD(p, uDepth);
+  return b + (s.z > 0.5 ? min(max(s.x, 0.0), max(0.0, gSweTop - b)) : 0.0);
+}
+float breakAt(vec2 p, float D, float yBed, float sol) {
+  float sp = uL / float(uPhysN);
+  ivec2 q = ivec2(floor((p + 0.5 * uL) / sp + 0.5));
+  bool fft = texelFetch(brk, (q % uPhysN + uPhysN) % uPhysN, 0).w > 0.0;
+  float wF = 1.0;
+${SHORE_ON ? `  float wE; wF = shoreW(p, D, wE);
+  float wBk = 1.0 - (1.0 - uIsC.x) * sol * (1.0 - smoothstep(0.75, 1.05, D));
+  if (D > 0.32 && wBk > 0.5) {
+    vec3 bQ, bW, bC;
+    shoreTrains(p, D, bQ, bW, bC);
+    bW.xy *= 1.3; bC.xy *= 1.3; // the wind sea goes at 0.6 of the depth (view.js)
+    float lQ = 0.39 * D;
+    float lS = clamp(0.5 * (bW.x / 1.3 + bC.x / 1.3), -0.5 * lQ, lQ), lW = clamp(bQ.x + 0.5 * bC.x / 1.3, -0.5 * lQ, lQ), lC = clamp(bQ.x + bW.x / 1.3, -0.5 * lQ, lQ);
+    if (trainBreaks(bQ, length(bQ.xy), lS, D) || trainBreaks(bW, length(bW.xy), lW, D) || trainBreaks(bC, length(bC.xy), lC, D)) return 1.0;
+  }
+` : ""}  float wSol = sol * (1.0 - smoothstep(1.2, 1.7, D));
+  if (wSol > 0.5) {
+    float eS = 1.5;
+    vec2 bg = vec2(islandBedD(p + vec2(eS, 0.0), uDepth) - islandBedD(p - vec2(eS, 0.0), uDepth), islandBedD(p + vec2(0.0, eS), uDepth) - islandBedD(p - vec2(0.0, eS), uDepth));
+    vec2 dS = bg / max(length(bg), 1e-4); // up the bed: toward the shore
+    float fN = (sweSurf(p - eS * dS) - sweSurf(p + eS * dS)) / (2.0 * eS);
+    float sand = 1.0 - smoothstep(0.1, 0.6, D);
+    if (fN > 1.25 * max(D, 0.25) * 0.12 * (1.0 + 4.0 * sand)) return 1.0;
+  }
+  return fft && wF * (1.0 - wSol) > 0.5 ? 1.0 : 0.0;
+}
+void main() {
+  int k = int(gl_FragCoord.x);
+  vec4 r = vec4(0.0);
+  for (int j = 0; j < 4; j += 1) {
+    vec2 p = mix(uSec.xy, uSec.zw, float(k * 4 + j) / 255.0);
+    float y = drawnAt(p).x;
+    r[j] = y + 1000.0 * breakAt(p, gD, gBed, gSol);
+  }
+  o = r;
 }`;
 const FRAG = `#version 300 es
 precision highp float;
@@ -513,23 +620,37 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   let shoreNow = null; // this frame's shore-wave components (shoreWaves.js), or null before the first bake
   // The surface probe (PROBE_FRAG): its own small program and a row of texels, read back without
   // waiting (one read in flight, a fence, two buffers in turn as gpuSurface.js does).
-  const probeProg = gl.createProgram();
-  gl.attachShader(probeProg, compile(gl, gl.VERTEX_SHADER, VERT));
-  gl.attachShader(probeProg, compile(gl, gl.FRAGMENT_SHADER, PROBE_FRAG));
-  gl.linkProgram(probeProg);
-  if (!gl.getProgramParameter(probeProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(probeProg) || "island probe link");
-  const ploc = {};
-  for (const name of ["st", "ocean", "uPts", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
-    ploc[name] = gl.getUniformLocation(probeProg, name);
+  // The section (SECTION_FRAG) is the same read along a line: its own program and 64 texels.
+  const PROBE_UNIFORMS = ["st", "ocean", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"];
+  function probeProgram(frag, extra, what) {
+    const pr = gl.createProgram();
+    gl.attachShader(pr, compile(gl, gl.VERTEX_SHADER, VERT));
+    gl.attachShader(pr, compile(gl, gl.FRAGMENT_SHADER, frag));
+    gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr) || what);
+    const l = {};
+    for (const name of [...PROBE_UNIFORMS, ...extra]) l[name] = gl.getUniformLocation(pr, name);
+    return [pr, l];
   }
-  const probeTex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, probeTex);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, PROBE_PTS, 1);
-  for (const q of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, q, gl.NEAREST);
-  const probeFb = gl.createFramebuffer();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, probeFb);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex, 0);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  function rowTarget(w) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, w, 1);
+    for (const q of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, q, gl.NEAREST);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return fb;
+  }
+  const [probeProg, ploc] = probeProgram(PROBE_FRAG, ["uPts"], "island probe link");
+  const probeFb = rowTarget(PROBE_PTS);
+  const [secProg, sloc] = probeProgram(SECTION_FRAG, ["uSec", "brk"], "island section link");
+  const secFb = rowTarget(SECTION_TEXELS);
+  const secPbo = [gl.createBuffer(), gl.createBuffer()];
+  let secPi = 0, secCur = null, secFence = null;
+  const secAsk = new Float32Array(4); // the line of the read in flight
+  const secOut = { data: new Float32Array(SECTION_TEXELS * 4), sec: new Float32Array(4), ready: false };
   const probePbo = [gl.createBuffer(), gl.createBuffer()];
   let probePi = 0, probeCur = null, probeFence = null;
   const probeAsk = new Float32Array(PROBE_PTS * 2); // the points of the read in flight
@@ -611,13 +732,32 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     gl.viewport(0, 0, PROBE_PTS, 1);
     gl.useProgram(probeProg);
     gl.bindFramebuffer(gl.FRAMEBUFFER, probeFb);
+    gl.uniform2fv(ploc.uPts, pts);
+    probeUniforms(probeProg, ploc, oceanTex, L, physN, r2, hs);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  function drawSection(line, oceanTex, brkTex, L, physN, r2, hs) {
+    gl.viewport(0, 0, SECTION_TEXELS, 1);
+    gl.useProgram(secProg);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, secFb);
+    gl.uniform4f(sloc.uSec, line[0], line[1], line[2], line[3]);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, brkTex);
+    gl.uniform1i(sloc.brk, 2);
+    probeUniforms(secProg, sloc, oceanTex, L, physN, r2, hs);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  function probeUniforms(probeProg, ploc, oceanTex, L, physN, r2, hs) {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, oceanTex);
     gl.uniform1i(ploc.ocean, 1);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, state[cur]);
     gl.uniform1i(ploc.st, 0);
-    gl.uniform2fv(ploc.uPts, pts);
     gl.uniform1f(ploc.uL, L);
     gl.uniform1i(ploc.uPhysN, physN);
     gl.uniform1f(ploc.uDepth, bedDepth);
@@ -641,7 +781,6 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.uniform1f(ploc.uSwMod, shoreNow ? shoreNow.swMod : 0);
       if (shoreNow) { gl.uniform4fv(ploc.sw0, shoreNow.sw0); gl.uniform4fv(ploc.sw1, shoreNow.sw1); }
     }
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
   // Once a frame, with the points to float things on (x, z pairs, up to PROBE_PTS), the sea's
@@ -676,6 +815,40 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     ask.set(pts.subarray(0, Math.min(pts.length, PROBE_PTS * 2)));
     const data = new Float32Array(PROBE_PTS * 4);
     guard(() => { drawProbe(ask, oceanTex, L, physN, r2, hs); gl.readPixels(0, 0, PROBE_PTS, 1, gl.RGBA, gl.FLOAT, data); });
+    return data;
+  }
+
+  // Once a frame while the cross-section is open, its line (x0, z0, x1, z1), the sea's height
+  // texture, its break-flag texture (gpuSurface.js tG) and tile: the drawn height at 256 points
+  // along the line, packed as gpuSurface.js packs its section (4 to a texel, + 1000 where
+  // breaking). Returns { data, sec, ready }: the last finished read and the line it was for.
+  function section(line, oceanTex, brkTex, L, physN, r2, hs) {
+    guard(() => {
+      if (secFence && gl.clientWaitSync(secFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, secCur);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, secOut.data);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        gl.deleteSync(secFence); secFence = null;
+        secOut.sec.set(secAsk); secOut.ready = true;
+      }
+      if (!secFence && line && oceanTex && brkTex) {
+        for (let i = 0; i < 4; i += 1) secAsk[i] = line[i];
+        drawSection(secAsk, oceanTex, brkTex, L, physN, r2, hs);
+        secCur = secPbo[secPi]; secPi ^= 1;
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, secCur);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, SECTION_TEXELS * 16, gl.STREAM_READ);
+        gl.readPixels(0, 0, SECTION_TEXELS, 1, gl.RGBA, gl.FLOAT, 0);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        secFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      }
+    });
+    return secOut;
+  }
+
+  // The same section, now, waiting for it (checks only).
+  function sectionNow(line, oceanTex, brkTex, L, physN, r2, hs) {
+    const data = new Float32Array(SECTION_TEXELS * 4);
+    guard(() => { drawSection(line, oceanTex, brkTex, L, physN, r2, hs); gl.readPixels(0, 0, SECTION_TEXELS, 1, gl.RGBA, gl.FLOAT, data); });
     return data;
   }
 
@@ -925,7 +1098,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   }
 
   return {
-    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, drawnHeight,
+    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, section, sectionNow, drawnHeight,
     setShoreWaves(u) { shoreNow = u || null; },
     get shoreRow() { return HM + ny; },
     get depth() { return bedDepth; },

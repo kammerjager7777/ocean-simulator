@@ -2391,7 +2391,7 @@ export function createGpuSurface(gl, scenario, wind) {
     const out = new Float32Array(n * n * 4); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbs.curlField.fb); gl.readBuffer(gl.COLOR_ATTACHMENT0);
     gl.readPixels(0, 0, n, n, gl.RGBA, gl.FLOAT, out); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); return out; }
   globalThis.__oceanCurl = readCurl;
-  const api = { readCurl, testState, N: n, joinBlocks, passTimes, takeLags, backlog, readSea, readPatches, step, refresh, countsNow, readFields, kind: "gpu", onCounts: null, setProbe(pts) { probePts = pts; }, get uiPts() { return uiOn ? uiPts : null; }, setUiProbe(pts, sec, edges) { uiOn = !!(pts || sec || edges); if (pts) uiPts = pts; if (sec) uiSec = sec; } };
+  const api = { readCurl, testState, N: n, joinBlocks, passTimes, takeLags, backlog, readSea, readPatches, step, refresh, countsNow, readFields, kind: "gpu", onCounts: null, setProbe(pts) { probePts = pts; }, get uiPts() { return uiOn ? uiPts : null; }, get uiSec() { return uiOn ? uiSec : null; }, setUiProbe(pts, sec, edges) { uiOn = !!(pts || sec || edges); if (pts) uiPts = pts; if (sec) uiSec = sec; } };
   globalThis.__oceanGpu = api;
   return api;
 }
