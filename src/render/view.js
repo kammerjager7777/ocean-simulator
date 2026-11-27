@@ -1278,10 +1278,11 @@ vec4 surfTrain(vec3 B, float T, float d, float w) {
 // the eye sees is in the slopes each pixel reads for itself: the FFT's slope maps and the two
 // ripple patches. Those are scaled here by the same swell height, and further: on a swell crest
 // the short waves stand steeper and closer (all their slopes up to twice over), and in a trough
-// they are drawn out and laid flat (a fifth of their slope, and the shortest of them left out
-// altogether, by reading the slope maps up to two levels coarser). Island on only.
-const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.8, 1.0);
-  vec3 nPix = seaNormalPix(vSea.xy, vSea.z + 2.5 * max(1.0 - rideM, 0.0));
+// they are drawn out and laid flatter (down to a third of their slope, and the shortest of them
+// left out, by reading the slope maps up to 1.3 levels coarser): flatter, but not glass, in a
+// 12 m/s wind. Island on only.
+const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);
+  vec3 nPix = seaNormalPix(vSea.xy, vSea.z + 2.0 * max(1.0 - rideM, 0.0));
   nPix = normalize(vec3(rideM * nPix.x, nPix.y, rideM * nPix.z));
   vec3 nBig = normalize(mix(normalize(vNormal), nPix, clamp(vSea.w, 0.0, 1.0)));`;
 function swellFoamSea(src) {
