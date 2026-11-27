@@ -69,14 +69,15 @@ export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 //  - period: 8 s as it first appears, 13 s in the oldest sea, in steps of a quarter second (each
 //    new period is a new bake);
 //  - height (significant, in the open water of the box): the amount times an eighth of the wind
-//    speed in m/s, held between 0.3 and 1.5 m, so 0.5 m at 4 m/s and 1.5 m at 12 m/s and over;
+//    speed in m/s, held between 0.3 and 2.5 m, so 0.5 m at 4 m/s, 1.5 m at 12 m/s and 2.5 m at
+//    20 m/s and over (an old sea in a gale; the wind slider goes to 25);
 //  - direction: SWELL_OFFSET_DEG (25 degrees) off the wind's heading. A swell is old wind sea
 //    from somewhere else and is seldom dead in line with the local wind; a quarter of a right
 //    angle is enough for its crests to cross the wind sea's and wrap the island from their own
 //    side.
 export const SWELL_OFFSET_DEG = 25;
 export const SWELL_PERIODS = Object.freeze([8, 13]);
-export const SWELL_HEIGHTS = Object.freeze([0.3, 1.5]);
+export const SWELL_HEIGHTS = Object.freeze([0.3, 2.5]);
 // age: 0 young .. 1 old. windSpeed: m/s. windDir: radians, the wind's heading (as the bake's dir).
 // Returns { on, dir (radians, toward), period (s), height (m, significant), amount (0..1) }.
 export function swellFromSea(age, windSpeed, windDir) {

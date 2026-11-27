@@ -2,6 +2,7 @@
 // so a drag cannot orbit the camera, and they do not change size with the sea.
 import { ui } from "./core.js";
 import { skyAt } from "./sky.js";
+import { SWELL_HEIGHTS } from "../../physics/shoreWaves.js";
 
 const W = 400, H = 176, CHOP_W = 400;
 // Wide chop box over two square boxes. Canvases are 2× the CSS size.
@@ -104,8 +105,9 @@ function drawChop() {
   const age = Number.isFinite(st.age) ? st.age : 0.28;
   const swell = Number.isFinite(st.swell) ? st.swell : age;
   // With the island on the swell is a sea of its own (shoreWaves.js): its line is the swell that
-  // is drawn now, flat when there is none and full height at 1.5 m.
-  const drawn = ISLAND_SWELL && Number.isFinite(st.swellHs) ? Math.min(1, Math.max(0, st.swellHs / 1.5)) : -1;
+  // is drawn now, flat when there is none and full height at the
+  // swell's top height (SWELL_HEIGHTS[1], 2.5 m).
+  const drawn = ISLAND_SWELL && Number.isFinite(st.swellHs) ? Math.min(1, Math.max(0, st.swellHs / SWELL_HEIGHTS[1])) : -1;
   caption(ctx, "CHOP", v.toFixed(1), CHOP_H, CHOP_W);
   ctx.font = "500 13px Barlow, sans-serif";
   ctx.textAlign = "left";
