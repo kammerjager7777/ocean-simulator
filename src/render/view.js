@@ -8,7 +8,7 @@ import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY } from "./
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
-import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl } from "./light.js";
+import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // Beach bisect toggles: ?beach=nodamp drops the damp darkening, ?beach=nosurf the shore foam.
 const BEACH_MODE = (() => {
@@ -466,6 +466,10 @@ float shadowVis(vec3 w) {
 // v32 side water: the caustic is the live surface's own focusing (causLive in light.js, defined
 // further down, where the FFT samplers are declared). fp is the bed's pixel footprint.
 uniform float uCausPix;
+// ?causdbg=1 / 2 (issue #24): the sea pixel shows the floor's raw caustic multiplier / the one after the
+// fade below, as grey at value / 2 (so 0.5 is a flat sea's 1.0); 3: the raw one at value / 4.
+#define CAUS_DBG ${CAUS_KNOBS.dbg | 0}
+vec3 gCausDbg = vec3(-1.0);
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
 float shaftField(vec2 xzS, float fp);
 float shaftFieldMean();
@@ -476,9 +480,14 @@ vec3 floorMul(vec3 bedP) {
   vec3 ratio = (uBisect > 1.5 && uBisect < 2.5) ? vec3(1.0) : causLive(bedP, lightDir, fp);
   // Off the dry beach and the swash. Strongest from about 0.3 m to 3 m, then it fades.
   float ashore = smoothstep(0.08, 0.45, col);
-  float fine = exp(-max(col - 0.5, 0.0) * 0.28);
+  // Issue #24: the new shaping is energy-normalised (mean ~1, bands paid for by the gaps), so the
+  // shallows take more of it and it fades a little more slowly with depth (?causold=1: as before).
+  float fine = exp(-max(col - 0.5, 0.0) * ${CAUS_KNOBS.old ? "0.28" : "0.2"});
   float far = exp(-col * max(uClarK, 0.35) / 12.0);
-  float strength = ashore * clamp(fine * 0.9 + far * 0.14, 0.0, 0.78) * max(uCausDay, 0.0);
+  float strength = ashore * ${CAUS_KNOBS.old ? "clamp(fine * 0.9 + far * 0.14, 0.0, 0.78)" : "clamp(fine * 1.05 + far * 0.14, 0.0, 0.95)"} * max(uCausDay, 0.0);
+#if CAUS_DBG
+  gCausDbg = CAUS_DBG == 2 ? mix(vec3(1.0), ratio, strength) : ratio;
+#endif
   return mix(vec3(1.0), ratio, strength);
 }
 // Issue #14: faint light shafts through the whole water column, one term for the sea seen from above
@@ -895,6 +904,9 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
     float tb = H / max(-dr.y, 0.08);
     vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
     vec3 causC = floorMul(vWorld + dr * tb); // the live caustic at the refracted floor hit, once
+    // Issue #24: rock and coral hits (already lit by the same caustic in their own pass) take its light
+    // and shade but only a trace of the sand's warm-band / blue-gap tint, so a stone is not painted navy.
+    vec3 causRock = ${CAUS_KNOBS.old ? "causC" : "mix(vec3(dot(causC, vec3(0.2126, 0.7152, 0.0722))), causC, 0.3)"};
     float shB = shadowVis(vWorld + dr * tb);  // and its sun shadow, once (each call was inlined three times)
     vec2 suv = cp.xy / cp.w * 0.5 + 0.5;
     // Shore (A): the beach sand a short step down the refracted ray (at most ~2 H of travel, not H / 0.08),
@@ -945,7 +957,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         // shadow in the cluster pass. The bed point under them would put the
         // rock in its own shadow a second time.
         float shF = sc.a > 0.001 ? 1.0 : shB;
-        Rw = Rcol * (1.0 - T) + alb * T * floorLight(causC, H, shF);
+        Rw = Rcol * (1.0 - T) + alb * T * floorLight(sc.a > 0.001 ? causRock : causC, H, shF);
       }
       if (cov < 0.999) {
         vec3 T = exp(-Kd * (H + mix(tb, min(tb, 2.0 * H), shoreK)));
@@ -981,7 +993,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         // shadow in the cluster pass. The bed point under them would put the
         // rock in its own shadow a second time.
         float shF = sc.a > 0.001 ? 1.0 : shB;
-        Rw = Rcol * (1.0 - T) + alb * T * floorLight(causC, H, shF);
+        Rw = Rcol * (1.0 - T) + alb * T * floorLight(sc.a > 0.001 ? causRock : causC, H, shF);
       } else {
         vec3 T = exp(-2.0 * Kd * H);
         T = mix(vec3(1.0), T, veil);
@@ -2403,6 +2415,9 @@ ${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope directio
     }
 ` : ""}  }` : ""}
   color *= dayTint;
+#if CAUS_DBG
+  if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
+#endif
   gl_FragColor = vec4(color, 1.0);`)
     .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
@@ -2560,7 +2575,7 @@ void main() {
     // v32 side water: the same live-surface caustic as the sand (refracted through the real FFT normal,
     // focused by the live Hessian), on the coral's own depth.
     vec3 ratio = causLive(vW, uSun, max(uCausPix * length(uEye - vW), 0.002));
-    float clar = max(uClarK, 0.35);
+${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.0722))), ratio, 0.3); // issue #24: a trace of the sand's tint\n"}    float clar = max(uClarK, 0.35);
     float near = exp(-col * clar / 2.6);
     float deep = uCausDeep * 0.08 * exp(-col * clar / 16.0);
     float strength = clamp(near + deep, 0.0, 1.0) * uCausDay;
@@ -2825,6 +2840,7 @@ export function createView(canvas) {
     clusters.caustTile = gl.getUniformLocation(prog, "uCaustTile");
     clusters.causT = gl.getUniformLocation(prog, "uCausT");
     clusters.causRough = gl.getUniformLocation(prog, "uCausRough");
+    clusters.causK = gl.getUniformLocation(prog, "uCausK");
     clusters.wave = Object.fromEntries(["fftR1", "fftR2", "fftL", "physN", "chopTex", "chopSize", "chopScale", "chopN", "chopOn", "fineTex", "fineSize", "fineScale", "fineN", "fineOn", "uCausPix", "uEye"].map((n) => [n, gl.getUniformLocation(prog, n)]));
     // unit dome: 10 segments x 3 rings + apex, base ring slightly flared, flattened top
     const SEG = 10, RINGS = 3, P = [], I = [];
@@ -3532,6 +3548,7 @@ export function createView(canvas) {
     gl.uniform1f(clusters.causDay, I.day);
     if (clusters.causT) gl.uniform1f(clusters.causT, I.t || 0);
     if (clusters.causRough) gl.uniform1f(clusters.causRough, I.rough || 0);
+    if (clusters.causK) gl.uniform4f(clusters.causK, CAUS_KNOBS.gap, CAUS_KNOBS.soft, CAUS_KNOBS.warm, CAUS_KNOBS.ripple);
     gl.uniform1f(clusters.causDeep, I.deep);
     gl.uniform1f(clusters.seaL, I.seaL);
     if (clusters.caustO) gl.uniform2f(clusters.caustO, I.origin[0], I.origin[1]);
