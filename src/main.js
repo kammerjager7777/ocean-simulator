@@ -328,6 +328,15 @@ function frame(now) {
     state.boat = on ? boat : null;
     state.clarity = clarityIn ? Number(clarityIn.value) : 22.3024; // Secchi depth, m
   }
+  {
+    // Geometric sun by day (sky.js sunVector). At night that vector is below the horizon and the
+    // bake would flatten the island, so the moon (opposite the sun) casts it. Set with the island
+    // off too (issue #26): the floor caustic and the light shafts refract it (view.js causSunDir).
+    const todMin = globalThis.__oceanTodMin;
+    let sun = Number.isFinite(todMin) ? sunVector(todMin) : globalThis.__oceanSun;
+    if (sun && sun[1] <= 0.03 && Number.isFinite(todMin)) sun = sunVector(todMin + 720);
+    if (sun) globalThis.__oceanShadeSun = sun;
+  }
   if (islandGpu && state) {
     if (islandGpu.sync) islandGpu.sync(depth, scenario.size);
     // This frame's shore-wave components, before the solver steps: it is handed the same sea.
@@ -340,12 +349,7 @@ function frame(now) {
     islandGpu.setShoreWaves(shoreU);
     // the chop card's swell line shows the swell that is drawn (metres, significant)
     if (window.__steep) window.__steep.swellHs = shoreU ? shoreU.swellHs : 0;
-    const todMin = globalThis.__oceanTodMin;
-    // Geometric sun by day. At night that vector is below the horizon and the
-    // bake would flatten the island, so the moon (opposite the sun) casts it.
-    let sun = Number.isFinite(todMin) ? sunVector(todMin) : globalThis.__oceanSun;
-    if (sun && sun[1] <= 0.03 && Number.isFinite(todMin)) sun = sunVector(todMin + 720);
-    if (sun) globalThis.__oceanShadeSun = sun;
+    const sun = globalThis.__oceanShadeSun;
     if (sun) {
       const prev = islandGpu._sun;
       if (!prev || Math.hypot(sun[0] - prev[0], sun[1] - prev[1], sun[2] - prev[2]) > 0.05) {

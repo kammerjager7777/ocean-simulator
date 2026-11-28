@@ -499,11 +499,18 @@ vec3 gCausDbg = vec3(-1.0);
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
 vec3 shaftField(vec2 xzS, vec2 seg, float fp);
 vec3 shaftFieldMean();
+// Issue #26: the sun the water refracts, for the floor caustic and the light shafts: the clock sun on
+// the sky dome and the dial (uShadeSun, sky.js sunVector; the moon at night), the same one the rock
+// clusters' caustic and the shadows use. lightDir, the surface's shading light, keeps the same azimuth
+// at an art-directed lower elevation (about 0.39x: 26 deg when the disc is at 67 deg), and refracting
+// that leaned the shafts 42 deg off vertical under a 67 deg sun instead of Snell's 17.
+// ?causun=art: the old behaviour (refract lightDir), for A/B only.
+vec3 causSunDir() { return ${typeof location !== "undefined" && new URLSearchParams(location.search).get("causun") === "art" ? "lightDir" : "uShadeSun.y > 0.02 ? uShadeSun : lightDir"}; }
 vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
   float col = max(0.0, -bedP.y);
   float fp = max(uCausPix * length(eye - bedP), 0.002);
-  vec3 ratio = (uBisect > 1.5 && uBisect < 2.5) ? vec3(1.0) : causLive(bedP, lightDir, fp);
+  vec3 ratio = (uBisect > 1.5 && uBisect < 2.5) ? vec3(1.0) : causLive(bedP, causSunDir(), fp);
   // Off the dry beach and the swash. Strongest from about 0.3 m to 3 m, then it fades.
   float ashore = smoothstep(0.08, 0.45, col);
   // Issue #24: the new shaping is energy-normalised (mean ~1, bands paid for by the gaps), so the
@@ -588,7 +595,7 @@ float shaftPhase(float c) {
 }
 vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, float cutK, float offB, float dBed) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
-  vec3 Rf = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  vec3 Rf = refract(-normalize(causSunDir()), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
   vec2 lean = Rf.xz / Rf.y;                 // xz of the surface exit = xz + depth * lean
   vec2 rate = dr.xz - dr.y * lean;          // how fast that exit point moves per metre of view ray
