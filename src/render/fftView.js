@@ -185,7 +185,7 @@ uniform float uSweN;
 uniform vec2 uSweOrigin;
 uniform float uSweSpan;
 uniform float uHs;
-uniform sampler2D coastState;
+uniform highp sampler2D coastState; // highp: the fragment stage reads it too (view.js, sweSmooth), and the two must agree
 out vec4 vCoast;
 out vec2 vBedG;
 out float vFloorGrid;
