@@ -2884,6 +2884,9 @@ vec4 bspl3(float t) {
   float u = 1.0 - t, t2 = t * t, t3 = t2 * t;
   return vec4(u * u * u, 3.0 * t3 - 6.0 * t2 + 4.0, -3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0, t3) / 6.0;
 }
+uniform float uSweLin; // 1 when the atlas is linear-filtered (OES_texture_float_linear, islandGpu.js)
+uniform highp float uAtlasW;
+uniform highp float uAtlasH;
 vec2 sweSmooth(vec2 world) {
   vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN - 0.5;
   vec2 c = floor(g);
@@ -2891,6 +2894,22 @@ vec2 sweSmooth(vec2 world) {
   ivec2 c0 = ivec2(c) - 1;
   int nM = int(uSweN) - 1, row = int(uHm);
   vec2 acc = vec2(0.0);
+  // With hardware filtering the same B-spline is four bilinear taps (each pair of weights folded into
+  // one tap placed between its two cells), a quarter of the fetches. Not on the grid's last two cells
+  // (a tap there would blend in the atlas rows next to the solver's).
+  if (uSweLin > 0.5 && c0.x >= 0 && c0.y >= 0 && c0.x + 3 <= nM && c0.y + 3 <= nM) {
+    vec2 g0 = vec2(wx.x + wx.y, wy.x + wy.y), g1 = vec2(wx.z + wx.w, wy.z + wy.w);
+    vec2 h0 = c - 1.0 + vec2(wx.y, wy.y) / max(g0, 1e-6), h1 = c + 1.0 + vec2(wx.w, wy.w) / max(g1, 1e-6);
+    vec2 sz = vec2(max(uAtlasW, 1.0), max(uAtlasH, 1.0));
+    vec2 oT = vec2(0.0, uHm);
+    vec4 t00 = textureLod(coastState, (oT + vec2(h0.x, h0.y) + 0.5) / sz, 0.0);
+    vec4 t10 = textureLod(coastState, (oT + vec2(h1.x, h0.y) + 0.5) / sz, 0.0);
+    vec4 t01 = textureLod(coastState, (oT + vec2(h0.x, h1.y) + 0.5) / sz, 0.0);
+    vec4 t11 = textureLod(coastState, (oT + vec2(h1.x, h1.y) + 0.5) / sz, 0.0);
+    vec4 m = g0.y * (g0.x * t00 + g1.x * t10) + g1.y * (g0.x * t01 + g1.x * t11);
+    // Finite (a NaN fails the test and reads as dry), as below.
+    return vec2(m.r > 0.0 ? (m.r < 1.0e3 ? m.r : 1.0e3) : 0.0, m.a > 0.0 ? (m.a < 1.0 ? m.a : 1.0) : 0.0);
+  }
   for (int j = 0; j < 4; j++) {
     for (int i = 0; i < 4; i++) {
       ivec2 q = c0 + ivec2(i, j);
@@ -4222,6 +4241,7 @@ export function createView(canvas) {
         gl.uniform1f(gl.getUniformLocation(program, "uSweN"), C.sweN || 256);
         gl.uniform2f(gl.getUniformLocation(program, "uSweOrigin"), C.sweOx || -90, C.sweOz || -90);
         gl.uniform1f(gl.getUniformLocation(program, "uSweSpan"), C.sweSpan || 180);
+        { const ll = gl.getUniformLocation(program, "uSweLin"); if (ll) gl.uniform1f(ll, gl.getExtension("OES_texture_float_linear") ? 1 : 0); }
         gl.uniform1f(gl.getUniformLocation(program, "uHs"), C.hs > 0 ? C.hs : 0.2);
         {
           // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
