@@ -405,6 +405,7 @@ float sfFloorZ(float dReal) { return min(dReal, max(3.0, 0.6164 * dReal)); }
 uniform float sfRaw;
 #define SAND_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("sanddbg") === "1" ? "true" : "false"}
 #define SAND_DBG2 SAND_DBG
+#define SAND_SAT ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("sandsat") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 1 && v <= 4 ? v.toFixed(3) : "2.2"; })()}
 // ?shaftdbg=1: the shared in-water shaft term (shaftScatter), raw: its integrated signed focus before any
 // amplitude, sun, clarity or depth fade, magenta where beams gather and green between them, on black. Both
 // the sea seen from above (PHYS_SEA) and the cut-away wall show it; on the wall, dark green where the term is
@@ -712,6 +713,18 @@ vec4 seafloorShade() {
       float rip = (sin(ph) + 0.35 * sin(2.0 * ph + 1.0)) * (1.0 - smoothstep(0.2, 0.6, fpS)) * mix(0.5, 1.0, valueNoise(sp * 0.12 + 4.0));
       al = vec3(0.5 + 0.5 * rip, fpS, 0.0);
     }
+    // v32-realism fix 3: the sand colours here are display-like values, and the sea's exposure, shoulder
+    // and 1/2.2 gamma flatten them, so the bed under 0.5-1 m of clear water came out a neutral grey
+    // instead of the beige the beach overlay shows. Under the first ~1.5 m of water the bed albedo is
+    // taken as that display colour, linearised (pow SAND_SAT) at the same luma; deeper it is left as it
+    // was, so the teal ring (sand seen through 2 m and more) keeps its hue. ?sandsat=1 is the old albedo.
+#ifdef ISLAND_ON
+    float hSat = max(-sfRealBed(vWorld.xz), 0.0);
+#else
+    float hSat = max(depth - bedRelief(vWorld.xz, depth), 0.0);
+#endif
+    float eSat = mix(1.0, SAND_SAT, 1.0 - smoothstep(0.6, 1.5, hSat));
+    al = eSat > 1.001 ? pow(max(al, 0.0), vec3(eSat)) * (dot(al, vec3(0.2126, 0.7152, 0.0722)) / max(dot(pow(max(al, 0.0), vec3(eSat)), vec3(0.2126, 0.7152, 0.0722)), 1e-4)) : al;
     return vec4(sfEncode(clamp(al, 0.0, 1.0)), 0.0);
   }
   if (vKind > 1.5) {
