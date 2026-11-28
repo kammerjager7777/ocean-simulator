@@ -4173,6 +4173,12 @@ export function createView(canvas) {
       camTarget[2] + Math.cos(camera.pitch) * Math.cos(camera.yaw) * camDist,
     ];
     if (!topView && eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
+    // v33: with a target on the island and a low pitch the eye could sit inside the land. Keep it
+    // 0.7 m above the island's ground at its own x, z (sandbarBed is continuous, so the lift is smooth).
+    if (!topView && state.island && state.island.on) {
+      const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7;
+      if (eye[1] < gY) eye[1] = gY;
+    }
     const view = lookAt(eye, topView ? [0, 0, 0] : camTarget, topView ? [0, 0, -1] : [0, 1, 0]);
     globalThis.__oceanCam = topView ? [0, 0] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.

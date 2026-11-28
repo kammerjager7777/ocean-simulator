@@ -63,7 +63,7 @@ export const ui = {
   toPlane(sx, sy, level = 0) { // screen px -> the point on the plane y = level
     if (!ui.VI) return null; const nx = (sx / ui.V.cw) * 2 - 1, ny = 1 - (sy / ui.V.ch) * 2, m = ui.VI;
     const un = (z) => { const x = m[0] * nx + m[4] * ny + m[8] * z + m[12], y = m[1] * nx + m[5] * ny + m[9] * z + m[13], zz = m[2] * nx + m[6] * ny + m[10] * z + m[14], w = m[3] * nx + m[7] * ny + m[11] * z + m[15]; return [x / w, y / w, zz / w]; };
-    const rz = ui.V.revz, a = un(rz ? 1 : -1), b = un(rz ? 0 : 1), dy = b[1] - a[1]; // v33: near, far (reversed-Z: 1, 0) if (Math.abs(dy) < 1e-9) return null; const t = (level - a[1]) / dy; if (t < 0) return null;
+    const rz = ui.V.revz, a = un(rz ? 1 : -1), b = un(rz ? 0 : 1), dy = b[1] - a[1]; if (Math.abs(dy) < 1e-9) return null; const t = (level - a[1]) / dy; if (t < 0) return null; // v33: near, far (reversed-Z: 1, 0)
     return [a[0] + (b[0] - a[0]) * t, level, a[2] + (b[2] - a[2]) * t];
   },
   // block corners (Michael's camera looks from +x,+z): N near, A left, R right, F back; y = 0 top or -D bottom
