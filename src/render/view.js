@@ -2344,11 +2344,27 @@ export function seaFragmentSources(derivatives, island) {
     // the differences are the slope. One tap per pixel let the contour follow
     // a single chord of the mesh; the box mean is smooth across triangles.
     const float eB = 0.8;
-    float bPP = islandBed(rest + vec2(eB, eB));
+${ISLAND_PAGE_TYPE === "beach" ? `    // Beach page: the toe runs out to the wall, so the four taps ran the whole bed on nearly every sea
+    // pixel. Every term below (cover, inland, dry, damp, the surf band and lip, the aeration skirt) is
+    // exactly 0 once rel = box mean + grain (under 0.08) - vEta is at or below -0.68 and the box mean is
+    // at or below cap - 0.35 (cap >= 0.15). The box mean is within 1.1314 uIsJ.y of the centre (uIsJ.y:
+    // the bed's slope bound, island.js islandTapSlope). Where the centre is that far under, it stands in
+    // for the four taps: the same zeros, the same pixel, one bed call instead of four.
+    float bC = islandBed(rest);
+    float bHi = bC + 1.1314 * uIsJ.y;
+    bool farB = bHi + 0.08 - vEta < -0.69 && bHi < -0.21;
+    float bPP = bC, bPM = bC, bMP = bC, bMM = bC;
+    if (!farB) {
+      bPP = islandBed(rest + vec2(eB, eB));
+      bPM = islandBed(rest + vec2(eB, -eB));
+      bMP = islandBed(rest + vec2(-eB, eB));
+      bMM = islandBed(rest + vec2(-eB, -eB));
+    }
+` : `    float bPP = islandBed(rest + vec2(eB, eB));
     float bPM = islandBed(rest + vec2(eB, -eB));
     float bMP = islandBed(rest + vec2(-eB, eB));
     float bMM = islandBed(rest + vec2(-eB, -eB));
-    float bedS = 0.25 * (bPP + bPM + bMP + bMM);
+`}    float bedS = 0.25 * (bPP + bPM + bMP + bMM);
     float cap = max(uR2, 0.15);
     float inland = smoothstep(cap - 0.35, cap + 0.55, bedS);
     // Sand grain and a broader mottle move the contour, so no fade draws a

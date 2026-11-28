@@ -41,6 +41,10 @@ export const SHORE_SPREAD = [0.45, 0.35, 0.25];
 export const SWELL_SPREAD = 0.12;
 export const REEF_DEPTH = 2;      // metres: shallower than this a ray is on the reef flat
 export const REEF_LOSS = 30;      // depths of travel on the flat for the wave's energy to fall by e
+// On the beach a sand bed takes no such toll until the swash: under this much water only. (With the
+// reef's 2 m the whole of a 2-3 m beach shelf was a reef flat, and the swell reached the sandbar
+// at three quarters of its height, too low to break on it.)
+export const BEACH_LOSS_DEPTH = 0.6;
 export const RAY_SMOOTH = 3;      // metres: blur of the counted ray energy (takes the count's grain off, no more)
 export const DIFFRACT_RANGE = 40;  // metres: the range the diffraction into a shadow is worked out for (the island's own scale)
 export const SHORE_CUT = 0.3;     // the cut line, radians past an arrival's own downwind line
@@ -54,7 +58,7 @@ function groupSpeed(omega, k, h) {
 // One field. bed(x, z) is the ground height (negative under water); cells sit at the centres
 // originX + (i + 0.5) span / n, the frame of the coast heightmap.
 // Returns Float32Array n*n*4 (psi, A, dpsi/dx, dpsi/dz) and, for tests, the raw phase S.
-export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0, holdBorder = false }) {
+export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0, holdBorder = false, lossDepth = REEF_DEPTH }) {
   const N = n * n;
   const cell = span / n;
   const omega = (2 * Math.PI) / period;
@@ -192,11 +196,11 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
         const a = kAt(x, z);
         if (!a) break;
         const c = a[3], tx = a[4], tz = a[5];
-        // On the reef flat (under REEF_DEPTH of water) a wave loses energy to the bed as it runs:
+        // On the reef flat (under REEF_DEPTH of water; lossDepth, less on the beach) a wave loses energy to the bed as it runs:
         // an e-fold in REEF_LOSS depths. A wave that crosses the flat to the beach keeps most of
         // it; one that skims round the island along the flat does not arrive.
         const hr = h[a[6]];
-        if (hr < REEF_DEPTH) { left *= Math.exp(-ds / (REEF_LOSS * Math.max(hr, LAND_DEPTH))); if (left < 0.002 * unit) break; }
+        if (hr < lossDepth) { left *= Math.exp(-ds / (REEF_LOSS * Math.max(hr, LAND_DEPTH))); if (left < 0.002 * unit) break; }
         rayE[c] += left * (1 - tx) * (1 - tz); rayE[c + 1] += left * tx * (1 - tz);
         rayE[c + n] += left * (1 - tx) * tz; rayE[c + n + 1] += left * tx * tz;
         // midpoint step
@@ -398,7 +402,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
       const heading = bDir + sg * bSpread;
       const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut) } : null;
       const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH, holdBorder: true,
-        rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE });
+        rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE, lossDepth: I.type === "beach" ? BEACH_LOSS_DEPTH : REEF_DEPTH });
       if (wall) {
         // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.
         const wx = Math.cos(wall.angle), wz = Math.sin(wall.angle);

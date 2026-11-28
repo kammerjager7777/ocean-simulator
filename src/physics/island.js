@@ -243,6 +243,9 @@ function islandShape(size, depth, type, opts) {
   // Beach only (0 on the reef): the crown's exponent, the face's depth and where its straight part
   // ends, the knee onto the terrace, and the depth over which the terrace hands over to the shoreface.
   let crownK = 0, hFace = 0, RfaceS = 0, kneeW = 0, blendK = 0;
+  // Beach only: the surf-zone bars (#18). nBars 0, 1 or 2; the trough's foot and depth, each crest's
+  // radius and depth, the outer trough's; barVar, how much the crests rise and fall alongshore.
+  let nBars = 0, RtrC = 0, yTr = 0, Rc1 = 0, yC1 = 0, Rtr2 = 0, yTr2 = 0, Rc2 = 0, yC2 = 0, barVar = 0;
   // The shallowest lump-normalised radius of the wall, and where the toe must have landed.
   let Rwall = Infinity;
   for (let a = 0; a < 1440; a += 1) {
@@ -310,6 +313,59 @@ function islandShape(size, depth, type, opts) {
     RfaceS = Rbeach + (0.85 * hFace) / faceSlope;
     kneeW = (2 * 0.15 * hFace) / faceSlope;
     blendK = Math.min(0.25, 0.5 * (-yT0 - hFace));
+    // The surf-zone bar (#18), between the face and Rt0, so the toe and the cap do not move. Off the
+    // foot of the face a trough; then a bar with its crest in about 0.4 of the shelf's depth (1.2-3 m,
+    // at most half of it); on a shelf of 6 m and more with the room, a lower outer bar. On a 2-3 m
+    // shelf the bar shrinks and stays under water and above the toe start. Their widths are the
+    // design's, scaled to the room (at most 2x); no flank is steeper than 0.25 on the mean. Past the
+    // last crest the bed holds the crest's depth until the shoreface is deeper (the same hand-over).
+    {
+      const room = Rt0 - RfaceS;
+      const y0 = -0.85 * hFace;
+      const two = D >= 6 && room > 50;
+      const wantT = Math.min(12, Math.max(5, 6 * Math.min(s, 1.5)));
+      const wantB = Math.min(28, Math.max(8, 12 * Math.min(s, 1.8)));
+      const wantG = two ? Math.min(14, Math.max(6, 6 * Math.min(s, 1.5))) : 0;
+      const wantB2 = two ? Math.min(24, Math.max(10, 10 * Math.min(s, 1.8))) : 0;
+      const need = wantT + 0.45 * wantB + (two ? 0.55 * wantB + wantG + 0.4 * wantB2 : 0);
+      const sc = Math.min(2, (room - Math.max(2, 0.12 * room)) / need);
+      const Wt = wantT * sc, Wr = 0.45 * wantB * sc, Wf = (0.55 * wantB + 0.5 * wantG) * sc, Wr2 = (0.5 * wantG + 0.4 * wantB2) * sc;
+      // Depths, as designed (design-profiles.mjs, proposedBeachFeatures).
+      const crestDeep = Math.min(3, Math.max(1.2, 0.4 * D), 0.5 * D);
+      const barH = Math.min(2.5, Math.max(0.45, 0.4 * D));
+      let yC = Math.min(-0.35, -crestDeep);
+      let yT = yC - barH;
+      if (yT < -0.85 * D) {
+        yT = -0.85 * D;
+        if (yC - yT < 0.3) yC = Math.min(-0.35, yT + Math.max(0.3, 0.2 * D));
+      }
+      if (yT > -hFace - 0.2) yT = Math.min(-hFace - 0.25, yC - 0.3);
+      // Flanks no steeper than 0.25 on the mean, crest 0.2 m clear of the toe start.
+      yT = Math.max(yT, y0 - 0.25 * Wt);
+      yC = Math.max(Math.min(yC, yT + 0.25 * Wr), yT0 + 0.2);
+      yT = Math.max(yT, yC - 0.25 * Wr);
+      if (Wr >= 2 && yC - yT >= 0.2 && yT <= y0 - 0.15 && yC <= -0.3) {
+        nBars = 1;
+        RtrC = RfaceS + Wt; yTr = yT;
+        Rc1 = RtrC + Wr; yC1 = yC;
+        if (two) {
+          let yT2 = Math.max(-Math.min(5, 0.8 * D), yT - 0.8);
+          let yCc = Math.min(-3.2, yT2 + Math.min(1.6, 0.25 * D));
+          yCc = Math.min(Math.max(yCc, yT2 + 0.5), -0.5);
+          yT2 = Math.max(yT2, yC - 0.25 * Wf);
+          yCc = Math.max(Math.min(yCc, yT2 + 0.25 * Wr2), yT0 + 0.2);
+          yT2 = Math.max(yT2, yCc - 0.25 * Wr2);
+          if (yCc - yT2 >= 0.3 && yC - yT2 >= 0.3) {
+            nBars = 2;
+            Rtr2 = Rc1 + Wf; yTr2 = yT2;
+            Rc2 = Rtr2 + Wr2; yC2 = yCc;
+          }
+        }
+        const yLast = nBars === 2 ? yC2 : yC1;
+        barVar = Math.max(0, Math.min(0.1, (0.5 * (yLast - yT0 - 0.2)) / -yLast));
+        blendK = Math.min(blendK, 0.5 * (yLast * (1 + barVar) - yT0));
+      }
+    }
   } else if (kind === "rocky") {
     // The crown edge (Rberm), the cliff to its foot (Rshore), the bench to Rt0, then the drop.
     cliffDeg = Math.min(85, Math.max(30, Number(P.rockyCliffDeg) || 70));
@@ -393,6 +449,16 @@ function islandShape(size, depth, type, opts) {
     deanX0,
     beachFace: kind === "beach" ? faceSlope : Number(P.beachFace) || 0.15,
     crownK,
+    nBars,
+    RtrC,
+    yTr,
+    Rc1,
+    yC1,
+    Rtr2,
+    yTr2,
+    Rc2,
+    yC2,
+    barVar,
     hFace,
     RfaceS,
     kneeW,
@@ -572,7 +638,7 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
     const span = Math.max(I.Rbank - I.Rt0, 1);
     y = I.yT0 - Math.max(I.yT0 - yFloor, 0) * islandToe((r - I.Rt0) / span, I.toeA0, I.toeM, I.toeShoulder);
   } else if (I.type === "beach") {
-    y = beachFaceBed(r, I);
+    y = beachFaceBed(r, th, I);
     if (r > I.Rbeach) {
       // The shoreface: Dean, then the nearshore zone (the slope eases from Dean's to zoneSlope over e).
       let yo;
@@ -629,13 +695,31 @@ function beachHandOver(u) {
   const v = u - 0.15;
   return 0.08625 + 1.15 * v - (0.15 * v * v) / 1.7;
 }
-// The beach's swash face (#19) inside Rt0, before the shoreface takes over: straight from the berm
-// at faceSlope down to 0.85 hFace (RfaceS), a knee over kneeW where the slope eases to 0, then
-// a terrace at hFace. ISLAND_CORE_GLSL has the same lines.
-function beachFaceBed(r, I) {
+// The beach inside Rt0 before the shoreface takes over: the swash face (#19), straight from the berm
+// at faceSlope down to 0.85 hFace (RfaceS). Without a bar: a knee over kneeW where the slope eases
+// to 0, then a terrace at hFace. With one (#18): the face runs on into the trough (C1, flat at its
+// foot), a cosine up to the crest, then either the crest's depth held or a cosine down into the
+// outer trough and up to the outer crest, held. The crests rise and fall a little alongshore
+// (barVar). ISLAND_CORE_GLSL has the same lines.
+function beachCos(u, a, b) {
+  return a + (b - a) * (0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, u))));
+}
+function beachFaceBed(r, th, I) {
   if (r <= I.RfaceS) return I.yBerm - I.faceSlope * (r - I.Rberm);
-  const t = Math.min(r - I.RfaceS, I.kneeW);
-  return -0.85 * I.hFace - I.faceSlope * (t - (t * t) / (2 * I.kneeW));
+  if (!(I.nBars > 0)) {
+    const t = Math.min(r - I.RfaceS, I.kneeW);
+    return -0.85 * I.hFace - I.faceSlope * (t - (t * t) / (2 * I.kneeW));
+  }
+  if (r < I.RtrC) {
+    const w = I.RtrC - I.RfaceS;
+    return hermite((r - I.RfaceS) / w, -0.85 * I.hFace, I.yTr, -I.faceSlope * w, 0);
+  }
+  const v = 1 + I.barVar * (0.67 * Math.sin(2 * th + 0.6) + 0.33 * Math.sin(5 * th + 2.3));
+  const c1 = I.yC1 * v;
+  if (r < I.Rc1) return beachCos((r - I.RtrC) / (I.Rc1 - I.RtrC), I.yTr, c1);
+  if (!(I.nBars > 1)) return c1;
+  if (r < I.Rtr2) return beachCos((r - I.Rc1) / (I.Rtr2 - I.Rc1), c1, I.yTr2);
+  return beachCos((r - I.Rtr2) / (I.Rc2 - I.Rtr2), I.yTr2, I.yC2 * v);
 }
 
 // The visual sister. With the island off the block draws its open floor at
@@ -681,6 +765,33 @@ export function islandFloorVisual(x, z, depth, I, yOpenV) {
   return islandFloorSink(sandbarBedVisual(x, z, depth, I, yOpenV), islandDrawnShelf(yOpenV, I.visSquash));
 }
 
+// The beach page's bound on the bed's slope (view.js: the four-tap bed box stands down where the
+// centre is too deep for any shore paint, and this is what bounds the box mean from the centre). The
+// largest |grad| of sandbarBed over the beach outside the crown, on a polar grid (128 angles, 0.2 m),
+// with 30% and 0.02 of margin; the sampled taps the skip can reach stay under it (0.13-0.32 against
+// 0.30-0.44 at the caps). The crown (r < Rberm, where the ripples' angle term is not smooth at the
+// centre) is left out: it stands above yBerm, more than 1.7 m of this slope from any centre deep
+// enough to skip, or the bound is made too large to skip at all. 0 off the beach (unused).
+const TAP_SLOPE = new WeakMap();
+function islandTapSlope(I) {
+  if (I.type !== "beach") return 0;
+  if (TAP_SLOPE.has(I)) return TAP_SLOPE.get(I);
+  const D = I.depth, NA = 128, dr = 0.2, dt = (2 * Math.PI) / NA / 8;
+  let g = 0;
+  for (let a = 0; a < NA; a += 1) {
+    const th = (a / NA) * 2 * Math.PI, c = Math.cos(th), sn = Math.sin(th), c2 = Math.cos(th + dt), s2 = Math.sin(th + dt);
+    for (let r = I.Rberm; r < I.Rbank + 1; r += dr) {
+      const b0 = sandbarBed(I.cx + r * c, I.cz + r * sn, D, I);
+      const gr = (sandbarBed(I.cx + (r + dr) * c, I.cz + (r + dr) * sn, D, I) - b0) / dr;
+      const gt = (sandbarBed(I.cx + r * c2, I.cz + r * s2, D, I) - b0) / (r * dt);
+      g = Math.max(g, Math.hypot(gr, gt));
+    }
+  }
+  let G = 1.3 * g + 0.02;
+  if (!((I.yBerm + 0.8) / G > 1.7)) G = 1e3;
+  TAP_SLOPE.set(I, G);
+  return G;
+}
 function islandDeanK(I) {
   if (I.type !== "beach") return [I.crownK || 0, 0, 0, 0];
   const x23 = Math.pow(I.deanX0, 2 / 3);
@@ -703,6 +814,9 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     // here instead of in every bed call of every pixel: x0^(2/3), and the depth and slope where the Dean
     // shoreface hands over to the nearshore zone (0 without a zone).
     uIsK: islandDeanK(I),
+    uIsH: [I.nBars > 0 ? I.RtrC : 0, I.yTr || 0, I.Rc1 || 0, I.yC1 || 0],
+    uIsI: [I.nBars > 1 ? I.Rtr2 : 0, I.yTr2 || 0, I.Rc2 || 0, I.yC2 || 0],
+    uIsJ: [I.barVar || 0, islandTapSlope(I), 0, 0],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -750,9 +864,23 @@ ${GLSL_TOE}  } else {
 ${GLSL_TOE}  } else {
     float Rw = uIsC.w;
     if (r <= uIsG.y) y = yB - face * (r - Rb);
-    else {
+    else if (uIsH.x <= 0.0) {
       float tk = min(r - uIsG.y, uIsG.z);
       y = -0.85 * uIsG.x - face * (tk - tk * tk / (2.0 * uIsG.z));
+    } else if (r < uIsH.x) {
+      float wT = uIsH.x - uIsG.y;
+      y = iHermite((r - uIsG.y) / wT, -0.85 * uIsG.x, uIsH.y, -face * wT, 0.0);
+    } else {
+      // The crests' alongshore rise and fall, 0.67 sin(2 th + 0.6) + 0.33 sin(5 th + 2.3), from the unit
+      // vector's powers (no trig), and one bar segment picked, then drawn once.
+      float bv = 1.0 + uIsJ.x * (${trig("2", 0.6, 0.67)} + ${trig("5", 2.3, 0.33)});
+      float c1 = uIsH.w * bv;
+      float uB = 1.0, yA = c1, yZ = c1;
+      if (r < uIsH.z) { uB = (r - uIsH.x) / (uIsH.z - uIsH.x); yA = uIsH.y; }
+      else if (uIsI.x <= 0.0) uB = 1.0;
+      else if (r < uIsI.x) { uB = (r - uIsH.z) / (uIsI.x - uIsH.z); yZ = uIsI.y; }
+      else { uB = (r - uIsI.x) / (uIsI.z - uIsI.x); yA = uIsI.y; yZ = uIsI.w * bv; }
+      y = beachCos(uB, yA, yZ);
     }
     if (r > Rw) {
       float yo = 0.0;
@@ -788,7 +916,10 @@ ${GLSL_TOE.replace("  } else if (r >= Rt0) {", "  } else {")}  }
 };
 const GLSL_HELPERS = {
   reef: "",
-  beach: `float beachHandOver(float u) {
+  beach: `float beachCos(float u, float a, float b) {
+  return a + (b - a) * (0.5 - 0.5 * cos(3.14159265 * clamp(u, 0.0, 1.0)));
+}
+float beachHandOver(float u) {
   if (u >= 1.0) return u;
   if (u <= 0.15) return 1.15 * u * u / 0.3;
   float v = u - 0.15;
@@ -811,8 +942,38 @@ const GLSL_CROWN_SAND = `  float rb4 = (r - Rb) / 4.0;
   y += 0.16 * peak * exp(-rb4 * rb4);
   if (r < Rb) y += 0.1 * peak * sin(0.42 * r + 2.0 * th) * sin(0.28 * r - 3.0 * th) * (1.0 - smoothstep(0.75, 1.0, r / max(Rb, 1.0)));
 `;
+// a sin(n th + b) from the unit vector's n-th power (zc, zs: cos and sin of n th), for the beach page.
+function trig(n, b, a = 1) {
+  const f = (v) => v.toFixed(8);
+  return `${f(a * Math.cos(b))} * zs${n} + ${f(a * Math.sin(b))} * zc${n}`;
+}
+// The angle terms in the beach's bed. The beach's toe runs out to the box wall, so nearly every sea
+// pixel and vertex runs the whole bed, at 15-17 call sites a program. Its atan and 8 sines of the
+// angle cost more than the rest of the beach bed: here they are cos / sin (n th) from the powers of the
+// unit vector (complex products, exact to float). The same numbers as the JS bed's own trig (1e-6 m).
+const GLSL_HEAD_ANGLE = {
+  polar: `  float th = atan(rz, rx);
+  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
+  float r = sqrt(rx * rx + rz * rz) / max(1.0 + lump, 0.75);
+`,
+  powers: `  float rho = sqrt(rx * rx + rz * rz);
+  float zc1 = rho > 0.0 ? rx / rho : 1.0, zs1 = rho > 0.0 ? rz / rho : 0.0;
+  float zc2 = zc1 * zc1 - zs1 * zs1, zs2 = 2.0 * zc1 * zs1;
+  float zc3 = zc2 * zc1 - zs2 * zs1, zs3 = zs2 * zc1 + zc2 * zs1;
+  float zc5 = zc3 * zc2 - zs3 * zs2, zs5 = zs3 * zc2 + zc3 * zs2;
+  float zc7 = zc5 * zc2 - zs5 * zs2, zs7 = zs5 * zc2 + zc5 * zs2;
+  float zc8 = zc5 * zc3 - zs5 * zs3, zs8 = zs5 * zc3 + zc5 * zs3;
+  float lump = 0.055 * zs3 + 0.032 * (${trig("5", 1.7)}) + 0.018 * (${trig("8", 0.4)});
+  float r = rho / max(1.0 + lump, 0.75);
+`,
+};
+// The beach's crown ripples: sin(0.42 r + 2 th) sin(0.28 r - 3 th), expanded on the same powers.
+const GLSL_CROWN_SAND_POWERS = GLSL_CROWN_SAND.replace(
+  "sin(0.42 * r + 2.0 * th) * sin(0.28 * r - 3.0 * th)",
+  "(sin(0.42 * r) * zc2 + cos(0.42 * r) * zs2) * (sin(0.28 * r) * zc3 - cos(0.28 * r) * zs3)");
 export function islandCoreGlsl(type = URL_TYPE) {
   const t = islandTypeOf(type);
+  const pw = t === "beach";
   return `
 float iHermite(float s, float y0, float y1, float m0, float m1) {
   float s2 = s * s;
@@ -825,10 +986,7 @@ float islandToe(float u, float a0, float m, float b) {
   return b * (a0 + m) * 0.5 + m * (u - b);
 }
 ${GLSL_HELPERS[t]}float islandBedRel(float rx, float rz, float D) {
-  float th = atan(rz, rx);
-  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
-  float r = sqrt(rx * rx + rz * rz) / max(1.0 + lump, 0.75);
-  float yFloor = -max(D, 0.5);
+${GLSL_HEAD_ANGLE[pw ? "powers" : "polar"]}  float yFloor = -max(D, 0.5);
   float Rbank = uIsD.z;
   if (r >= Rbank) return yFloor;
   float Rb = uIsA.x;
@@ -838,9 +996,9 @@ ${GLSL_HELPERS[t]}float islandBedRel(float rx, float rz, float D) {
   float Rt0 = uIsD.x;
   float yT0 = uIsD.y;
   float y = 0.0;
-${GLSL_BED[t]}${t === "rocky" ? "" : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
+${GLSL_BED[t]}${t === "rocky" ? "" : pw ? GLSL_CROWN_SAND_POWERS : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
   float sp = sin(3.14159265 * uS);
-  y += uIsE.y * sin(7.0 * th + 0.8) * sp * sp;
+  y += uIsE.y * ${pw ? `(${trig("7", 0.8)})` : "sin(7.0 * th + 0.8)"} * sp * sp;
   return max(y, yFloor);
 }
 float islandDrawnShelf(float T) {
@@ -876,6 +1034,9 @@ uniform vec4 uIsE; // toe mid slope (drop / span units), spur height, visual kee
 uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), end of the Dean shoreface before the nearshore zone (0: none), zone slope (rocky: crown relief), rocky (1) or not (0)
 uniform vec4 uIsG; // beach swash face: terrace depth hFace, end of its straight part, knee length, shoreface blend depth
 uniform vec4 uIsK; // beach crown exponent (0: the reef's cubic crown or the rocky crown), Dean x0^(2/3), depth and slope at the end of the Dean shoreface (beach)
+uniform vec4 uIsH; // beach bar: trough foot radius (0: no bar), trough depth, crest radius, crest depth
+uniform vec4 uIsI; // beach outer bar: trough foot radius (0: none), its depth, crest radius, crest depth
+uniform vec4 uIsJ; // beach bar crests' alongshore rise and fall (share of the depth), the bed's slope bound (view.js), unused x2
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;
