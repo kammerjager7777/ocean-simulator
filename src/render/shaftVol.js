@@ -31,18 +31,23 @@ export function shaftVolGlsl() {
 // Field excess gain: the bake is soft-compressed to about -0.5..1 (fftSea.js); a beam's core is a few
 // times the mean light in it.
 #define SV_FOCUS 2.5
+// The beam's colour. Per channel (b from bb, the sun and view paths from Kd) the added light came out
+// (0.17, 0.40, 0.31)-weighted: green over blue with the near-surface red not yet absorbed, an olive /
+// yellow-brown fringe on the beams over blue water. The sum is taken on green alone and given one
+// blue-green-white tint (the sunlit water's own colour, never warmer than the water it lights).
+#define SV_TINT vec3(0.5, 0.88, 1.0)
 float svHG(float c) {
   float g = SV_G, g2 = g * g;
   return 0.0795775 * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5);   // 1 / (4 pi) normalised
 }
 // p0: the surface point, dr: the refracted view ray (down), len: metres to the bed along it, Kd: diffuse
-// attenuation, dBed: the bed's depth under p0. Returns reflectance (rgb), before the sun colour.
+// attenuation, dBed: the bed's depth under p0. Returns reflectance (rgb, SV_TINT), before the sun colour.
 vec3 shaftVol(vec3 p0, vec3 dr, float len, vec3 Kd, vec3 bb, float dBed) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(0.0);
   vec3 Ls = normalize(causSunDir());
   vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   if (Rf.y > -0.02) return vec3(0.0);
-  vec3 b = bb / SV_BBF;
+  float b = bb.g / SV_BBF;
   float ph = svHG(dot(Rf, -dr));
   float kv = SV_C * max(Kd.g, 0.005);
   float L = max(len, 0.05);
@@ -54,7 +59,7 @@ vec3 shaftVol(vec3 p0, vec3 dr, float len, vec3 Kd, vec3 bb, float dBed) {
   float tM = min(L, 1.0 / kv);
   vec2 s0 = shaftSlope(p0.xz + dr.xz * tM + (-dr.y * tM) * lean, Ls);   // once a pixel (see light.js)
   float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-  vec3 acc = vec3(0.0);
+  float acc = 0.0;
   for (int i = 0; i < SV_N; i++) {
     float u = (float(i) + jit) / float(SV_N);
     float qv = 1.0 - u * eT;
@@ -69,9 +74,9 @@ vec3 shaftVol(vec3 p0, vec3 dr, float len, vec3 Kd, vec3 bb, float dBed) {
     if (ex <= 0.0) continue;
     // The sample stands for eT / SV_N of the view path's extinction: its length is that over kv q.
     float dt = eT / (kv * qv * float(SV_N));
-    acc += ex * shadowFactorFast(vec3(p.x, -max(d, 0.05), p.z)) * exp(-Kd * d - (Kd * SV_C - kv) * t) * exp(-kv * t) * dt;
+    acc += ex * shadowFactorFast(vec3(p.x, -max(d, 0.05), p.z)) * exp(-Kd.g * d - kv * t) * dt;
   }
-  return SV_K * 3.14159265 * b * ph * acc;
+  return SV_K * 3.14159265 * b * ph * acc * SV_TINT;
 }
 `;
 }
