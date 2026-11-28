@@ -64,8 +64,8 @@ check("Snell on a straight beach within 2 deg", worst < 2, `worst ${worst.toFixe
   check("shoaling head-on: A = Ks within 3%", worstK < 0.03, `baked/Ks at ${rows.join(", ")}`);
 }
 
-// 4. the live island, both types
-for (const type of ["reef", "beach"]) {
+// 4. the live island, every type
+for (const type of ["reef", "beach", "rocky"]) {
   const r = bakeShore({ size: 250, depth: 40, type, dir: Math.PI / 2, periods: shoreBandPeriods(5.83) });
   let finite = true;
   for (let c = 0; c < r.tiles.length; c += 1) if (!Number.isFinite(r.tiles[c])) { finite = false; break; }

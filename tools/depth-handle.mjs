@@ -89,7 +89,7 @@ for (const S of [100, 250, 500, 1000]) {
   if (depthMax(S, false, "reef") !== DEPTH_MAX) fail(`island off ${S} m: depthMax ${depthMax(S, false, "reef")}, want ${DEPTH_MAX}`);
   if (snapDepth(95, 1, depthMax(S, false, "beach")) !== DEPTH_MAX || snapDepth(0, 1, depthMax(S, false, "beach")) !== DEPTH_MIN) fail(`island off ${S} m: snap range is not ${DEPTH_MIN}-${DEPTH_MAX}`);
   if (depthLabel(80, S, false, "reef") !== "80 m") fail(`island off ${S} m: label "${depthLabel(80, S, false, "reef")}"`);
-  for (const type of ["reef", "beach"]) {
+  for (const type of ["reef", "beach", "rocky"]) {
     const cap = depthMax(S, true, type);
     if (snapDepth(95, 1, cap) !== cap) fail(`${type} ${S} m: snap 95 -> ${snapDepth(95, 1, cap)}, want the cap ${cap}`);
     if (cap < DEPTH_MAX && !/max · \d+ m ocean$/.test(depthLabel(cap, S, true, type))) fail(`${type} ${S} m: no cap hint in "${depthLabel(cap, S, true, type)}"`);
@@ -130,6 +130,16 @@ if (depthMax(100, true, "reef") >= DEPTH_MAX) fail("a 100 m reef still allows 80
     for (let S = 1000; S >= 100; S -= 10) if (live(S, t) !== Math.max(2, Math.min(r, cap(S, t)))) fail(`request ${r} ${t} shrinking to ${S} m: live ${live(S, t)}`);
     if (R.request !== r) fail(`request ${r} ${t}: the sweep changed it to ${R.request}`);
   }
+  // Rocky spring-back by name (merge of #20 and #17): 60 asked at 100 m is held at the rocky
+  // cap (31), and growing the sea to 250 m brings back the 60.
+  if (types.includes("rocky")) {
+    R.edit(60);
+    want("rocky cap 100", cap(100, "rocky"), 31);
+    want("rocky request 60 at 100", live(100, "rocky"), 31);
+    want("rocky request 60 grown to 250", live(250, "rocky"), 60);
+    want("rocky back to 100", live(100, "rocky"), 31);
+    if (R.request !== 60) fail(`rocky spring-back changed the request to ${R.request}`);
+  }
 }
 // A degenerate camera (corner off screen) still gives a usable, downward axis.
 const dead = depthAxis(() => null, 0, 0, 30, -11.4);
@@ -156,7 +166,7 @@ const check = (type, S, D, I, x, z, label) => {
   rows.push([type, S, label ?? D, D, `${Math.sign(x) > 0 ? "+" : "-"},${Math.sign(z) > 0 ? "+" : "-"}`, A.reached.toFixed(2), (-drawn).toFixed(2), len.toFixed(2), label ? "unchanged" : D]);
   return A;
 };
-for (const type of ["reef", "beach"]) for (const [S, D] of [[100, 20], [100, 80], [250, 20], [250, 40], [250, 60], [250, 80], [1000, 60], [1000, 80]]) {
+for (const type of ["reef", "beach", "rocky"]) for (const [S, D] of [[100, 20], [100, 80], [250, 20], [250, 40], [250, 60], [250, 80], [1000, 60], [1000, 80]]) {
   const I = islandAt(S, D, type);
   const h = S / 2;
   for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
@@ -181,7 +191,7 @@ let heads = 0, headMin = Infinity;
 for (const [name, eye] of Object.entries(CAMS)) {
   if (name === "far" || name === "high") continue;
   const proj = camera(eye);
-  for (const type of ["reef", "beach"]) for (const S of [100, 250]) for (const D of [20, 40, 80]) {
+  for (const type of ["reef", "beach", "rocky"]) for (const S of [100, 250]) for (const D of [20, 40, 80]) {
     const bed = bedFor(S, D, true, type);
     for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
       const x = sx * S / 2, z = sz * S / 2;

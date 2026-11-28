@@ -6,7 +6,10 @@
 //    slope, the reef flat nearly flat, a fore-reef at a mean 30-45 degrees (steeper only where
 //    the box forces it), the beach shoreface on its Dean curve (A 0.1 from the shoreline),
 //    concave, a nearshore zone after a cut-short shoreface (monotone, at most its 1:10), and
-//    its toe no steeper than the beach cap unless the box forces it.
+//    its toe no steeper than the beach cap unless the box forces it. Rocky: the cliff at a mean
+//    rockyCliffDeg (70) from the crown edge to the bench, rounded at both ends (no crease), the
+//    bench nearly flat at -1.2 m and rockyBenchWidth (8 m at 250 m) wide, then a drop at a mean
+//    rockySlopeDeg (40) to the shelf unless the box forces it; the only cliff is that face.
 // 3. The box: the toe lands at or inside Rland (inside the shallowest lumped wall radius), so
 //    every point of the wall and every corner is on the shelf.
 // 4. Visual sister: monotone, C1 at the keep depth, the shallows at real height (the waterline
@@ -18,7 +21,7 @@ register("./query-loader.mjs", import.meta.url);
 
 const I_ = await import("../src/physics/island.js");
 const { bedRelief, VISUAL_CUT } = await import("../src/render/seabed.js");
-const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, ISLAND_CORE_GLSL, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_MAX } = I_;
+const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_MAX } = I_;
 
 const fails = [];
 const fail = (msg) => { fails.push(msg); };
@@ -41,7 +44,14 @@ const glslMath = {
   smoothstep: (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); },
   mix: (a, b, t) => a + (b - a) * t,
 };
-const coreJs = glslToJs(ISLAND_CORE_GLSL);
+// The shaders carry the page's type alone (islandCoreGlsl(type)): each island runs its own type's text.
+const coreJs = Object.fromEntries(["reef", "beach", "rocky"].map((t) => [t, glslToJs(islandCoreGlsl(t))]));
+// None of the other types' lines are in a type's text (the reef's shader pays for no rock or beach).
+{
+  const only = { reef: [], beach: [], rocky: ["rockRelief", "rockFace"] };
+  for (const t of Object.keys(only)) for (const o of Object.keys(only)) if (o !== t) for (const w of only[o])
+    if (new RegExp(`\\b${w}\\b`).test(islandCoreGlsl(t))) fail(`islandCoreGlsl(${t}) carries ${o}'s ${w}`);
+}
 const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF"];
 function glslFor(I) {
   const u = islandUniformVecs(I);
@@ -49,7 +59,7 @@ function glslFor(I) {
   const v4 = (a) => ({ x: f32(a[0]), y: f32(a[1]), z: f32(a[2]), w: f32(a[3]) });
   const names = Object.keys(glslMath);
   const fn = new Function(...UNIS, ...names,
-    `${coreJs}\nreturn { islandBedRel, islandVisMap, islandFloorSink, islandDrawnShelf };`);
+    `${coreJs[I.type]}\nreturn { islandBedRel, islandVisMap, islandFloorSink, islandDrawnShelf };`);
   return fn(...UNIS.map((k) => v4(u[k])), ...names.map((k) => glslMath[k]));
 }
 
@@ -70,7 +80,7 @@ const waterline = (I, D) => { const f = prof(I, D, TH0); let lo = 0, hi = I.Rt0;
 
 const DEPTHS = [2, 5, 10, 20, 40, 50, 60, 80];
 const SIZES = [60, 100, 180, 250, 1000];
-const TYPES = ["reef", "beach"];
+const TYPES = ["reef", "beach", "rocky"];
 
 for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
   const I = islandAt(size, D, type);
@@ -101,7 +111,8 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
   const joins = [["Rberm", I.Rberm], ["Rt0", I.Rt0], ["Rbank", I.Rbank]];
   if (type === "beach") joins.push(["Rbeach", I.Rbeach]);
   if (type === "beach" && I.Rdean > 0) joins.push(["Rdean", I.Rdean], ["zone ease", I.Rdean + Math.min(6, 0.5 * (I.Rt0 - I.Rdean))]);
-  else joins.push(["join0", I.Rface - I.ease], ["join1", I.Rface + I.ease], ["Rshelf", I.Rshelf]);
+  else if (type === "rocky") { const W = I.Rshore - I.Rberm; joins.push(["cliff top fillet", I.Rberm + 0.2 * W], ["cliff foot fillet", I.Rshore - 0.2 * W], ["Rshore", I.Rshore]); }
+  else if (type !== "beach") joins.push(["join0", I.Rface - I.ease], ["join1", I.Rface + I.ease], ["Rshelf", I.Rshelf]);
   for (const th of ANGLES) {
     const f = prof(I, D, th);
     for (const [name, R] of joins) {
@@ -125,9 +136,12 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       maxJump = Math.max(maxJump, d);
       if (r > I.Rt0) peakSlope = Math.max(peakSlope, d / dr);
     }
-    if (maxJump > dr * Math.max(0.6, 1.6 * I.toeSlope + 0.25)) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over ${dr.toFixed(2)} m (a cliff)`);
+    // The rocky cliff face is the one place steeper than that (its peak, the rounded ends and all).
+    let cliffOk = Math.max(0.6, 1.6 * I.toeSlope + 0.25);
+    if (type === "rocky") cliffOk = Math.max(cliffOk, 1.02 * Math.tan((76 * Math.PI) / 180));
+    if (maxJump > dr * cliffOk) fail(`${tag} th=${th.toFixed(2)}: ${maxJump.toFixed(4)} m change over ${dr.toFixed(2)} m (a cliff)`);
     // The toe's own peak, shoulders and spurs and all, stays near its mean.
-    if (peakSlope > Math.max(1.45 * I.toeSlope + 0.25 * (type === "reef" ? 1 : 0.02), (I.zoneSlope || 0) + 1e-3)) fail(`${tag} th=${th.toFixed(2)}: toe peak slope ${peakSlope.toFixed(3)} vs mean ${I.toeSlope.toFixed(3)}`);
+    if (peakSlope > Math.max(1.45 * I.toeSlope + 0.25 * (type !== "beach" ? 1 : 0.02), (I.zoneSlope || 0) + 1e-3)) fail(`${tag} th=${th.toFixed(2)}: toe peak slope ${peakSlope.toFixed(3)} vs mean ${I.toeSlope.toFixed(3)}`);
   }
   // Shape of each type on the bare angle.
   const f = prof(I, D, TH0);
@@ -145,6 +159,30 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       if (deg(mean) < 30 || (!I.toeForced && deg(mean) > 45)) fail(`${tag}: fore-reef mean ${deg(mean).toFixed(1)} deg`);
       if (!I.toeForced && deg(pk) > 45) fail(`${tag}: fore-reef peaks at ${deg(pk).toFixed(1)} deg`);
       if (I.toeForced && Math.abs(I.Rbank - I.Rland) > 1e-6) fail(`${tag}: forced fore-reef lands at ${I.Rbank.toFixed(2)}, not Rland ${I.Rland.toFixed(2)}`);
+    }
+  } else if (type === "rocky") {
+    const sc = size / 250, hS = Math.min(sc, 4 / 2.2);
+    // Crown: dome from the peak, falling all the way to the cliff top at 1.6 m (x height scale).
+    if (Math.abs(f(I.Rberm) - 1.6 * hS) > 1e-6 || Math.abs(I.Rberm - ISLAND_DEFAULTS.rockyCoreR * sc) > 1e-9) fail(`${tag}: cliff top ${f(I.Rberm).toFixed(3)} m at r=${I.Rberm.toFixed(2)}`);
+    for (let r = 0.25; r < I.Rberm; r += 0.25) if (slopeAt(prof(I, D, TH0), r) > 0.6) { fail(`${tag}: crown rises seaward at r=${r.toFixed(2)}`); break; }
+    // Cliff: mean rockyCliffDeg from the crown edge to the foot, peak (the rounded ends' cost) under 76.
+    const cMean = deg((f(I.Rberm) - f(I.Rshore)) / (I.Rshore - I.Rberm));
+    let cPk = 0; for (let r = I.Rberm; r < I.Rshore; r += 0.002) cPk = Math.max(cPk, -(f(r + 0.002) - f(r)) / 0.002);
+    if (Math.abs(cMean - ISLAND_DEFAULTS.rockyCliffDeg) > 0.5) fail(`${tag}: cliff mean ${cMean.toFixed(2)} deg`);
+    if (deg(cPk) > 76) fail(`${tag}: cliff peaks at ${deg(cPk).toFixed(2)} deg`);
+    // Bench: at the bench depth at the cliff foot, nearly flat (its dip) out to Rt0, rockyBenchWidth x scale wide.
+    if (Math.abs(f(I.Rshore) + ISLAND_DEFAULTS.rockyBenchDepth) > 1e-6) fail(`${tag}: bench at ${f(I.Rshore).toFixed(3)} m at the cliff foot`);
+    if (Math.abs(I.Rt0 - I.Rshore - ISLAND_DEFAULTS.rockyBenchWidth * sc) > 1e-9) fail(`${tag}: bench ${(I.Rt0 - I.Rshore).toFixed(2)} m wide`);
+    for (let r = I.Rshore + 0.01; r < I.Rt0; r += 0.1) { const sl = -slopeAt(f, r); if (sl < 0 || sl > ISLAND_DEFAULTS.rockyBenchDip + 1e-3) { fail(`${tag}: bench slope ${sl.toFixed(4)} at r=${r.toFixed(2)}`); break; } }
+    // The waterline is on the cliff face.
+    if (!(I.Rbeach > I.Rberm && I.Rbeach < I.Rshore && Math.abs(f(I.Rbeach)) < 1e-3)) fail(`${tag}: waterline ${I.Rbeach.toFixed(3)} not on the cliff (${I.Rberm.toFixed(2)}-${I.Rshore.toFixed(2)})`);
+    // The drop: mean rockySlopeDeg unless forced (then steeper, landing at Rland); peak under 50.
+    if (D >= 10) {
+      const mean = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
+      let pk = 0; for (let r = I.Rt0; r < I.Rbank; r += 0.02) pk = Math.max(pk, -(f(r + 0.02) - f(r)) / 0.02);
+      if (deg(mean) < 25 || (!I.toeForced && Math.abs(deg(mean) - ISLAND_DEFAULTS.rockySlopeDeg) > 0.5)) fail(`${tag}: rocky drop mean ${deg(mean).toFixed(1)} deg`);
+      if (!I.toeForced && deg(pk) > 50) fail(`${tag}: rocky drop peaks at ${deg(pk).toFixed(1)} deg`);
+      if (I.toeForced && Math.abs(I.Rbank - I.Rland) > 1e-6) fail(`${tag}: forced rocky drop lands at ${I.Rbank.toFixed(2)}, not Rland ${I.Rland.toFixed(2)}`);
     }
   } else {
     // Dean on the shoreface, within a millimetre (less the berm crest, the only decoration this close in).
@@ -242,6 +280,7 @@ for (const size of SIZES) {
       if (Math.abs(w - ref[type]) > 1e-3) fail(`L=${size} ${type} D=${D}: waterline at ${w.toFixed(4)} m, at ${SHELF_DEFAULT} m it is ${ref[type].toFixed(4)} m`);
     }
   }
+  // (The rocky coast's waterline is on its cliff, well inside the sand types'; it is only held fixed.)
   if (Math.abs(ref.reef - ref.beach) > 0.5) fail(`L=${size}: reef waterline ${ref.reef.toFixed(3)} m, beach ${ref.beach.toFixed(3)} m`);
 }
 
@@ -270,7 +309,7 @@ for (const type of TYPES) for (const size of [100, 250, 1000]) for (const D of [
 // With the island on the slider stops at the deepest whole-metre shelf the type's own outer slope
 // reaches inside the box: there the toe is not forced (unless the cap is already SHELF_MIN), one
 // metre deeper it would be (unless the cap is SHELF_MAX). Never falls as the sea grows. Island off: 2-80.
-for (const type of ["reef", "beach"]) {
+for (const type of TYPES) {
   let prev = SHELF_MIN;
   for (let L = 100; L <= 1000; L += 10) {
     const cap = maxShelfDepth(L, type);
@@ -281,7 +320,7 @@ for (const type of ["reef", "beach"]) {
     if (cap > SHELF_MIN && I.toeForced) fail(`${type} ${L} m: toe forced at the cap ${cap} m (slope ${I.maxSlope.toFixed(3)})`);
     if (cap < SHELF_MAX && !islandAt(L, cap + 1, type).toeForced) fail(`${type} ${L} m: ${cap + 1} m is not forced, so the cap ${cap} is too low`);
     if (!I.toeForced) {
-      const want = type === "reef" ? Math.tan((ISLAND_DEFAULTS.foreReefDeg * Math.PI) / 180) : ISLAND_DEFAULTS.beachMaxSlope;
+      const want = type === "reef" ? Math.tan((ISLAND_DEFAULTS.foreReefDeg * Math.PI) / 180) : type === "rocky" ? Math.tan((ISLAND_DEFAULTS.rockySlopeDeg * Math.PI) / 180) : ISLAND_DEFAULTS.beachMaxSlope;
       if (Math.abs(I.maxSlope - want) > 1e-9) fail(`${type} ${L} m: toe slope ${I.maxSlope} at the cap, want the designed ${want}`);
     }
     if (clampShelfDepth(SHELF_MAX, L, type) !== cap) fail(`${type} ${L} m: clampShelfDepth(80) = ${clampShelfDepth(SHELF_MAX, L, type)}, want ${cap}`);
@@ -295,6 +334,7 @@ if (process.argv.includes("--report")) {
   const caps = (type) => [100, 250, 500, 750, 1000].map((L) => `${L}:${maxShelfDepth(L, type)}`).join(" ");
   console.log(`depth cap (m) reef  ${caps("reef")}`);
   console.log(`depth cap (m) beach ${caps("beach")}`);
+  console.log(`depth cap (m) rocky ${caps("rocky")}`);
   const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "--");
   const out = [];
   out.push(`Depth (m) along +x from the shoreline. "off" = past the wall (the analytic bed there, not drawn).`);
@@ -310,6 +350,7 @@ if (process.argv.includes("--report")) {
     const f = prof(I, SHELF_DEFAULT, TH0);
     let pk = 0; for (let r = I.Rt0; r < I.Rbank; r += 0.05) pk = Math.max(pk, -(f(r + 0.05) - f(r)) / 0.05);
     const mean = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
+    if (type === "rocky") { out.push(`rocky 250 m, shelf ${SHELF_DEFAULT} m: crown to ${fmt(I.Rberm)} m, cliff ${fmt(I.Rberm)}-${fmt(I.Rshore, 2)} m (mean ${I.cliffDeg} deg), bench ${fmt(I.Rshore, 2)}-${fmt(I.Rt0, 2)} m at ${fmt(I.yFace, 2)}..${fmt(I.yT0, 2)} m; drop ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`); continue; }
     out.push(`${type} 250 m, shelf ${SHELF_DEFAULT} m: ${type === "reef" ? `reef flat ${fmt(I.Rface + I.ease)}-${fmt(I.Rt0)} m at ${fmt(I.yT0, 2)} m; fore-reef` : `Dean shoreface ${fmt(I.Rbeach)}-${fmt(I.Rdean > 0 ? I.Rdean : I.Rt0)} m (A ${I.deanA}, face ${I.faceSlope.toFixed(3)})${I.Rdean > 0 ? `, nearshore zone ${fmt(I.Rdean)}-${fmt(I.Rt0)} m at ${I.zoneSlope.toFixed(3)}` : ""} to ${fmt(-I.yT0, 1)} m; toe`} ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`);
   }
   console.log(out.join("\n") + "\n");
@@ -320,5 +361,5 @@ if (fails.length) {
   for (const m of fails.slice(0, 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, Dean A 0.1 shoreface, beach toe under its cap (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (2-80 with the island off)");
+  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (2-80 with the island off)");
 }

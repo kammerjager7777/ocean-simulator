@@ -8,6 +8,9 @@
 //   beach: a steeper sand face through the waterline, then a gentle Dean
 //          shoreface h = A x^(2/3) (A 0.1 m^1/3, x from the shoreline) down to the
 //          closure depth, then a toe no steeper than the beach cap (0.02) to the shelf.
+//   rocky: a compact rock crown (no sand), a 70 degree cliff into the water, a narrow,
+//          nearly flat rock bench at about -1.2 m, then a 40 degree drop to the shelf
+//          with the same toe shoulders. The type for deep water close in.
 // The depth setting is the open-shelf depth, and the box shows it: the toe lands on the
 // shelf at or inside the shallowest lumped radius of the wall (Rland), and the bed holds the
 // shelf from there out to the corners. The slider stops at maxShelfDepth, the deepest shelf
@@ -46,15 +49,18 @@ export function wallDepths(I, size = I.size, depth = I.depth) {
   return [lo, hi];
 }
 
-export const ISLAND_TYPES = Object.freeze(["reef", "beach"]);
+export const ISLAND_TYPES = Object.freeze(["reef", "beach", "rocky"]);
 export function islandTypeOf(v) {
-  return String(v || "").toLowerCase() === "beach" ? "beach" : "reef";
+  const t = String(v || "").toLowerCase();
+  return t === "beach" ? "beach" : t === "rocky" ? "rocky" : "reef";
 }
-// ?islandtype=beach. Anything else (or nothing) is the reef.
+// ?islandtype=beach or rocky. Anything else (or nothing) is the reef.
 export function islandTypeFromSearch(search) {
   try { return islandTypeOf(new URLSearchParams(search || "").get("islandtype")); } catch { return "reef"; }
 }
 const URL_TYPE = typeof location !== "undefined" ? islandTypeFromSearch(location.search) : "reef";
+// The page's island type: fixed for the page (a type pick reloads), so the shaders are built for it alone.
+export const ISLAND_PAGE_TYPE = URL_TYPE;
 
 // The builder knobs. Slopes are rise over run.
 export const ISLAND_DEFAULTS = Object.freeze({
@@ -84,7 +90,56 @@ export const ISLAND_DEFAULTS = Object.freeze({
   beachMaxSlope: 0.02,
   // The drawn bank keeps the real height down to this depth (islandVisMap).
   visKeep: 4,
+  // Rocky type. Mean angle of the cliff from the crown edge to the rock bench, the bench's
+  // width (m at 250 m, scaled with the sea), its depth at the cliff foot (m, not scaled:
+  // wave-cut benches stay shallow) and its seaward dip, the crown radius (m at 250 m), and the
+  // mean angle of the drop from the bench edge to the shelf (25-45 on a steep volcanic coast),
+  // which sets the depth cap. The drop turns in and out over rockyShoulder like the fore-reef.
+  rockyCliffDeg: 70,
+  rockyBenchWidth: 8,
+  rockyBenchDepth: 1.2,
+  rockyBenchDip: 0.03,
+  rockyCoreR: 12,
+  rockySlopeDeg: 40,
+  rockyShoulder: 6,
 });
+// The share of the cliff's run spent at each end turning from the crown into the face and
+// from the face onto the bench (so the cliff top and foot are rounded, not creased).
+const ROCK_FILLET = 0.2;
+
+// The drop 0..1 over u 0..1 with slope s0 at the start and s1 at the end (in drop / span
+// units), held at m through the middle, each change spread over a share b of the span. Its
+// area is 1 because m = (1 - b (s0 + s1) / 2) / (1 - b). The rocky cliff's shape.
+export function rockFace(u, s0, s1, b) {
+  const m = (1 - (b * (s0 + s1)) / 2) / (1 - b);
+  if (u < b) return s0 * u + ((m - s0) * u * u) / (2 * b);
+  if (u > 1 - b) { const v = 1 - u; return 1 - s1 * v - ((m - s1) * v * v) / (2 * b); }
+  return (b * (s0 + m)) / 2 + m * (u - b);
+}
+// Rock relief on the crown, -1..1: low ridges and knobs about 4-13 m across at 250 m (scaled with
+// the island), the same sines in ISLAND_CORE_GLSL. u, v are metres from the centre over the scale.
+export function rockRelief(u, v) {
+  return 0.45 * Math.sin(0.52 * u + 0.9) * Math.sin(0.47 * v + 2.3) + 0.3 * Math.sin(0.38 * u + 0.61 * v + 1.1) + 0.25 * Math.sin(1.15 * u - 0.83 * v + 0.4);
+}
+// The rocky crown, cliff and bench (r under Rt0): the bed before the decorations. The crown is
+// a flat-ended dome from peak - crownRelief to the cliff top (a 70 degree end slope on so short a
+// crown would overshoot the peak) with rock relief of up to crownRelief on it (so its top is the
+// peak), faded out over the outer 30% so the cliff top is a clean edge; the cliff runs at a mean
+// cliffDeg from (Rcore, yTop) to (Rshore, yBench), rounded at both ends, and the bench dips at
+// benchDip to (Rt0, yT0). dx, dz: metres from the island centre.
+function rockyInner(r, I, dx, dz) {
+  if (r <= I.Rberm) {
+    const t = r / Math.max(I.Rberm, 1);
+    const k = Math.min(1, Math.max(0, (t - 0.7) / 0.3));
+    const fade = 1 - k * k * (3 - 2 * k);
+    return hermite(t, I.peak - I.crownRelief, I.yBerm, 0, -I.crownSlope * I.Rberm) + I.crownRelief * 0.5 * (1 + rockRelief(dx / I.scale, dz / I.scale)) * fade;
+  }
+  if (r < I.Rshore) {
+    const W = Math.max(I.Rshore - I.Rberm, 1e-3), H = I.yBerm - I.yFace;
+    return I.yBerm - H * rockFace((r - I.Rberm) / W, (I.crownSlope * W) / H, (I.shelfSlope * W) / H, ROCK_FILLET);
+  }
+  return I.yFace - I.shelfSlope * (r - I.Rshore);
+}
 
 // The 250 m island, scaled by L/250. Radii scale all the way. Heights scale
 // until PEAK_CAP, which is why a 100 m sea gets a low sandbar that a developed
@@ -171,13 +226,14 @@ function islandShape(size, depth, type, opts) {
   const Rbeach = 48 * s;
   const Rface = 66.75 * s;
   const yFace = -1.5 * hScale;
-  const shelfSlope = 0.03 * slopeK;
+  let shelfSlope = 0.03 * slopeK;
   const ease = 8 * s;
   const reefWidth = Math.max(0, Number.isFinite(P.reefWidth) ? P.reefWidth : 7.25 * s);
   const foreDeg = Math.min(60, Math.max(5, Number(P.foreReefDeg) || 35));
   const deanA = Math.max(0.02, Number(P.deanA) || 0.1);
   let faceSlope, Rberm, Rt0, yT0, a0, m, B, deanX0 = 0, Rshelf, yShelf;
   let drop, Rdean = 0, zoneSlope = 0;
+  let Rshore = 0, crownSlope = 0, crownRelief = 0, cliffDeg = null, rockyDeg = null, yTop = yBerm, yBench = yFace, RbeachR = Rbeach;
   // The shallowest lump-normalised radius of the wall, and where the toe must have landed.
   let Rwall = Infinity;
   for (let a = 0; a < 1440; a += 1) {
@@ -231,6 +287,34 @@ function islandShape(size, depth, type, opts) {
     if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = true; }
     // A long, even turn from the Dean slope into the toe and out onto the shelf.
     B = 0.25;
+  } else if (kind === "rocky") {
+    // The crown edge (Rberm), the cliff to its foot (Rshore), the bench to Rt0, then the drop.
+    cliffDeg = Math.min(85, Math.max(30, Number(P.rockyCliffDeg) || 70));
+    rockyDeg = Math.min(60, Math.max(5, Number(P.rockySlopeDeg) || 40));
+    const benchDip = Math.max(0, Number.isFinite(P.rockyBenchDip) ? P.rockyBenchDip : 0.03);
+    yTop = 1.6 * hScale;
+    yBench = -Math.min(1.8, Math.max(0.8, Number(P.rockyBenchDepth) || 1.2));
+    faceSlope = Math.tan((cliffDeg * Math.PI) / 180);
+    Rberm = (Number(P.rockyCoreR) || 12) * s;
+    crownRelief = 0.5 * hScale;
+    crownSlope = Math.min(1.6 * (peak - crownRelief - yTop), 0.4 * Rberm) / Math.max(Rberm, 1);
+    Rshore = Rberm + Math.max(0.4, (yTop - yBench) / faceSlope);
+    Rt0 = Rshore + Math.max(0, Number.isFinite(P.rockyBenchWidth) ? P.rockyBenchWidth : 8) * s;
+    yT0 = yBench - benchDip * (Rt0 - Rshore);
+    shelfSlope = benchDip;
+    Rshelf = Rt0;
+    yShelf = yT0;
+    a0 = benchDip;
+    m = Math.tan((rockyDeg * Math.PI) / 180);
+    drop = Math.max(yT0 + D, 0.01);
+    if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = true; }
+    const shoulder = Math.max(0.5, Number(P.rockyShoulder) || 6);
+    B = Math.min(0.25, Math.max(0.02, shoulder / Math.max(drop / m, 1)));
+    // The waterline on the cliff face (what the swash and the run-up call the shoreline).
+    const H = yTop - yBench, W = Rshore - Rberm;
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 50; i += 1) { const u = 0.5 * (lo + hi); if (yTop - H * rockFace(u, (crownSlope * W) / H, (benchDip * W) / H, ROCK_FILLET) > 0) lo = u; else hi = u; }
+    RbeachR = Rberm + 0.5 * (lo + hi) * W;
   } else {
     faceSlope = 0.08 * slopeK;
     Rberm = 30.5 * s;
@@ -257,6 +341,7 @@ function islandShape(size, depth, type, opts) {
   // Spurs and grooves on the toe, zero slope at both ends of it. At most 0.08 of the
   // drop, so they add under a quarter of the mean slope and never dig below the shelf.
   const spur = Math.min(0.55 * peak, 0.08 * drop) * (kind === "beach" ? 0.5 : 1);
+
   const I = {
     id: "sandbar",
     type: kind,
@@ -289,13 +374,27 @@ function islandShape(size, depth, type, opts) {
     Rdean,
     zoneSlope,
     visKeep: Math.max(0.2, Number(P.visKeep) || 4),
-    // Radii and heights.
-    Rbeach,
+    // Rocky: the cliff's and the drop's mean angles (null on the other types), the cliff foot,
+    // and the crown's end slope (the cliff top's inner side).
+    cliffDeg,
+    rockySlopeDeg: rockyDeg,
+    Rshore,
+    crownSlope,
+    // The highest the swash may stand above still water (islandR2). Stockdon's run-up is for a beach
+    // and caps its slope at 0.2, so a 70 degree cliff got the most of any type (5-7 m in a gale, over the
+    // 1.6 m cliff). On the rocky island what reaches the cliff has crossed the bench and broken there,
+    // at most 0.78 of its depth high (0.94 m on the 1.2 m bench), and that is as high as it climbs the
+    // face. No bound on the reef and the beach.
+    runupMax: kind === "rocky" ? 0.78 * -yBench : Infinity,
+    crownRelief,
+    // Radii and heights. On the rocky type Rberm is the crown edge (the cliff top), yBerm the
+    // cliff top's height, yFace the bench at the cliff foot and shelfSlope the bench's dip.
+    Rbeach: RbeachR,
     Rberm,
-    yBerm,
+    yBerm: yTop,
     faceSlope,
     Rface,
-    yFace,
+    yFace: yBench,
     shelfSlope,
     Rshelf,
     yShelf,
@@ -322,6 +421,13 @@ function islandShape(size, depth, type, opts) {
     bedFloor: -200,
   };
   return I;
+}
+
+// The run-up the swash solver and the drawn sheet use for this island: Stockdon's, held under the
+// type's own bound (runupMax: the rocky island's depth-limited bore; none on the reef and the beach).
+export function islandR2(I, hs, tp) {
+  const r = stockdonR2(hs, tp, I.faceSlope);
+  return I.runupMax > 0 ? Math.min(r, I.runupMax) : r;
 }
 
 // Stockdon et al. 2006, the 2% run-up. Vertical metres above still water.
@@ -426,7 +532,9 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   if (r >= I.Rbank) return yFloor;
   const Rb = I.Rberm;
   let y;
-  if (r <= Rb) {
+  if (I.type === "rocky" && r < I.Rt0) {
+    y = rockyInner(r, I, dx, dz);
+  } else if (r <= Rb) {
     // Flat crown into the berm. Slope is 0 at the centre and the face slope
     // where the beach starts, so the join is not a kink.
     y = hermite(r / Math.max(Rb, 1), I.peak, I.yBerm, 0, -I.faceSlope * Rb);
@@ -464,9 +572,11 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   // Berm crest and low crown dunes on the dry sand. Spurs and grooves on the
   // toe, so it is not a circular slope. Heights follow the peak scale.
   const scH = I.peak;
-  y += 0.16 * scH * Math.exp(-Math.pow((r - Rb) / 4, 2));
+  // (Not on the rocky type: there Rb is the cliff top, and a crest would stand a lip on it and
+  // lift the bench.)
+  if (I.type !== "rocky") y += 0.16 * scH * Math.exp(-Math.pow((r - Rb) / 4, 2));
   // The dunes fade out over the outer quarter of the crown. They used to stop at Rberm, a step of up to 0.2 m.
-  if (r < Rb) y += 0.1 * scH * Math.sin(0.42 * r + 2 * th) * Math.sin(0.28 * r - 3 * th) * crownFade(r / Rb);
+  if (r < Rb && I.type !== "rocky") y += 0.1 * scH * Math.sin(0.42 * r + 2 * th) * Math.sin(0.28 * r - 3 * th) * crownFade(r / Rb);
   const uS = Math.min(1, Math.max(0, (r - I.Rt0) / Math.max(I.Rbank - I.Rt0, 1)));
   const sp = Math.sin(Math.PI * uS);
   y += I.spur * Math.sin(7 * th + 0.8) * sp * sp;
@@ -520,12 +630,12 @@ export function islandFloorVisual(x, z, depth, I, yOpenV) {
 export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
   return {
     uIslandC: [cx, cz],
-    uIsA: [I.Rberm, I.Rface, I.ease, I.peak],
+    uIsA: [I.Rberm, I.type === "rocky" ? I.Rshore : I.Rface, I.type === "rocky" ? I.crownSlope : I.ease, I.peak],
     uIsB: [I.yBerm, I.yFace, I.faceSlope, I.shelfSlope],
-    uIsC: [I.type === "beach" ? 1 : 0, I.deanA, I.deanX0, I.Rbeach],
+    uIsC: [I.type === "beach" ? 1 : 0, I.type === "rocky" ? I.scale : I.deanA, I.deanX0, I.Rbeach],
     uIsD: [I.Rt0, I.yT0, I.Rbank, I.toeA0],
     uIsE: [I.toeM, I.spur, I.visKeep, I.toeShoulder],
-    uIsF: [Number.isFinite(I.visSquash) ? I.visSquash : 1, I.Rdean > 0 ? I.Rdean : 0, I.zoneSlope || 0, 0],
+    uIsF: [Number.isFinite(I.visSquash) ? I.visSquash : 1, I.Rdean > 0 ? I.Rdean : 0, I.type === "rocky" ? I.crownRelief : I.zoneSlope || 0, I.type === "rocky" ? 1 : 0],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -540,50 +650,18 @@ export function setIslandUniforms(gl, program, I, cx, cz) {
 
 // The island in GLSL, scalar only, so tools/island-profile.mjs can run this very
 // text on the CPU against sandbarBed. Needs the uniforms in ISLAND_GLSL.
-export const ISLAND_CORE_GLSL = `
-float iHermite(float s, float y0, float y1, float m0, float m1) {
-  float s2 = s * s;
-  float s3 = s2 * s;
-  return (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * m0 + (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * m1;
-}
-float islandToe(float u, float a0, float m, float b) {
-  if (u < b) return a0 * u + (m - a0) * u * u / (2.0 * b);
-  if (u > 1.0 - b) return 1.0 - m * (1.0 - u) * (1.0 - u) / (2.0 * b);
-  return b * (a0 + m) * 0.5 + m * (u - b);
-}
-float islandBedRel(float rx, float rz, float D) {
-  float th = atan(rz, rx);
-  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
-  float r = sqrt(rx * rx + rz * rz) / max(1.0 + lump, 0.75);
-  float yFloor = -max(D, 0.5);
-  float Rbank = uIsD.z;
-  if (r >= Rbank) return yFloor;
-  float Rb = uIsA.x;
-  float peak = uIsA.w;
-  float yB = uIsB.x;
-  float face = uIsB.z;
-  float Rt0 = uIsD.x;
-  float yT0 = uIsD.y;
-  float y = 0.0;
-  if (r <= Rb) {
-    y = iHermite(r / max(Rb, 1.0), peak, yB, 0.0, -face * Rb);
-  } else if (r >= Rt0) {
+// It is built for one type: the type is fixed for the page (a type pick reloads), and the GPU
+// pays for every line of a shader, branched off or not (the compiler may flatten the branch
+// and keeps the registers). So the reef's bed has no rock or beach lines in it, the beach's no
+// rock or reef flat, the rocky's no beach or reef flat (#17-#19: about 4 fps on the reef).
+const GLSL_TOE = `  } else if (r >= Rt0) {
     float spanT = max(Rbank - Rt0, 1.0);
     y = yT0 - max(yT0 - yFloor, 0.0) * islandToe((r - Rt0) / spanT, uIsD.w, uIsE.x, uIsE.w);
-  } else if (uIsC.x > 0.5) {
-    float Rw = uIsC.w;
-    if (r <= Rw) y = yB - face * (r - Rb);
-    else if (uIsF.y <= 0.0 || r <= uIsF.y) y = -uIsC.y * (pow(r - Rw + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
-    else {
-      float xd = uIsF.y - Rw;
-      float yD = -uIsC.y * (pow(xd + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
-      float aD = (2.0 / 3.0) * uIsC.y * pow(xd + uIsC.z, -1.0 / 3.0);
-      float sZ = uIsF.z;
-      float t = r - uIsF.y;
-      float e = min(6.0, 0.5 * (Rt0 - uIsF.y));
-      y = yD - (t < e ? aD * t + (sZ - aD) * t * t / (2.0 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
-    }
-  } else {
+`;
+const GLSL_BED = {
+  reef: `  if (r <= Rb) {
+    y = iHermite(r / max(Rb, 1.0), peak, yB, 0.0, -face * Rb);
+${GLSL_TOE}  } else {
     float Rf = uIsA.y;
     float ease = uIsA.z > 0.0 ? uIsA.z : 8.0;
     float join0 = Rf - ease;
@@ -599,10 +677,87 @@ float islandBedRel(float rx, float rz, float D) {
       y = uIsB.y - uIsB.w * (r - Rf);
     }
   }
-  float rb4 = (r - Rb) / 4.0;
+`,
+  beach: `  if (r <= Rb) {
+    y = iHermite(r / max(Rb, 1.0), peak, yB, 0.0, -face * Rb);
+${GLSL_TOE}  } else {
+    float Rw = uIsC.w;
+    if (r <= Rw) y = yB - face * (r - Rb);
+    else if (uIsF.y <= 0.0 || r <= uIsF.y) y = -uIsC.y * (pow(r - Rw + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
+    else {
+      float xd = uIsF.y - Rw;
+      float yD = -uIsC.y * (pow(xd + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
+      float aD = (2.0 / 3.0) * uIsC.y * pow(xd + uIsC.z, -1.0 / 3.0);
+      float sZ = uIsF.z;
+      float t = r - uIsF.y;
+      float e = min(6.0, 0.5 * (Rt0 - uIsF.y));
+      y = yD - (t < e ? aD * t + (sZ - aD) * t * t / (2.0 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+    }
+  }
+`,
+  // Rocky: crown (uIsA.z its end slope), cliff to uIsA.y, bench at uIsB.y dipping at uIsB.w.
+  rocky: `  if (r < Rt0) {
+    float Rs = uIsA.y;
+    if (r <= Rb) {
+      float tC = r / max(Rb, 1.0);
+      float relief = uIsF.z;
+      y = iHermite(tC, peak - relief, yB, 0.0, -uIsA.z * Rb) + relief * 0.5 * (1.0 + rockRelief(rx / uIsC.y, rz / uIsC.y)) * (1.0 - smoothstep(0.7, 1.0, tC));
+    }
+    else if (r < Rs) {
+      float W = max(Rs - Rb, 0.001);
+      float H = yB - uIsB.y;
+      y = yB - H * rockFace((r - Rb) / W, uIsA.z * W / H, uIsB.w * W / H, ${ROCK_FILLET.toFixed(4)});
+    } else y = uIsB.y - uIsB.w * (r - Rs);
+${GLSL_TOE.replace("  } else if (r >= Rt0) {", "  } else {")}  }
+`,
+};
+const GLSL_HELPERS = {
+  reef: "",
+  beach: "",
+  rocky: `float rockRelief(float u, float v) {
+  return 0.45 * sin(0.52 * u + 0.9) * sin(0.47 * v + 2.3) + 0.3 * sin(0.38 * u + 0.61 * v + 1.1) + 0.25 * sin(1.15 * u - 0.83 * v + 0.4);
+}
+float rockFace(float u, float s0, float s1, float b) {
+  float m = (1.0 - b * (s0 + s1) * 0.5) / (1.0 - b);
+  if (u < b) return s0 * u + (m - s0) * u * u / (2.0 * b);
+  if (u > 1.0 - b) return 1.0 - s1 * (1.0 - u) - (m - s1) * (1.0 - u) * (1.0 - u) / (2.0 * b);
+  return b * (s0 + m) * 0.5 + m * (u - b);
+}
+`,
+};
+// The sand crown's berm bump and its low ripples (not on the rocky crown, which has its own relief).
+const GLSL_CROWN_SAND = `  float rb4 = (r - Rb) / 4.0;
   y += 0.16 * peak * exp(-rb4 * rb4);
   if (r < Rb) y += 0.1 * peak * sin(0.42 * r + 2.0 * th) * sin(0.28 * r - 3.0 * th) * (1.0 - smoothstep(0.75, 1.0, r / max(Rb, 1.0)));
-  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
+`;
+export function islandCoreGlsl(type = URL_TYPE) {
+  const t = islandTypeOf(type);
+  return `
+float iHermite(float s, float y0, float y1, float m0, float m1) {
+  float s2 = s * s;
+  float s3 = s2 * s;
+  return (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * m0 + (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * m1;
+}
+float islandToe(float u, float a0, float m, float b) {
+  if (u < b) return a0 * u + (m - a0) * u * u / (2.0 * b);
+  if (u > 1.0 - b) return 1.0 - m * (1.0 - u) * (1.0 - u) / (2.0 * b);
+  return b * (a0 + m) * 0.5 + m * (u - b);
+}
+${GLSL_HELPERS[t]}float islandBedRel(float rx, float rz, float D) {
+  float th = atan(rz, rx);
+  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
+  float r = sqrt(rx * rx + rz * rz) / max(1.0 + lump, 0.75);
+  float yFloor = -max(D, 0.5);
+  float Rbank = uIsD.z;
+  if (r >= Rbank) return yFloor;
+  float Rb = uIsA.x;
+  float peak = uIsA.w;
+  float yB = uIsB.x;
+  float face = uIsB.z;
+  float Rt0 = uIsD.x;
+  float yT0 = uIsD.y;
+  float y = 0.0;
+${GLSL_BED[t]}${t === "rocky" ? "" : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
   float sp = sin(3.14159265 * uS);
   y += uIsE.y * sin(7.0 * th + 0.8) * sp * sp;
   return max(y, yFloor);
@@ -627,15 +782,17 @@ float islandFloorSink(float yv, float Tv) {
   return y;
 }
 `;
+}
+export const ISLAND_CORE_GLSL = islandCoreGlsl(URL_TYPE);
 // Declarations and the physics bed, for any program (vertex or fragment).
 export const ISLAND_GLSL = `
 uniform vec2 uIslandC;
-uniform vec4 uIsA; // Rberm, Rface, ease, peak
-uniform vec4 uIsB; // yBerm, yFace, faceSlope, shelfSlope
-uniform vec4 uIsC; // type (0 reef, 1 beach), Dean A, Dean x0, Rbeach (waterline)
+uniform vec4 uIsA; // Rberm, Rface, ease, peak (rocky: crown edge, cliff foot, crown end slope, peak)
+uniform vec4 uIsB; // yBerm, yFace, faceSlope, shelfSlope (rocky: cliff top, bench, cliff mean slope, bench dip)
+uniform vec4 uIsC; // type (0 reef, 1 beach), Dean A (rocky: the island scale, size / 250), Dean x0, Rbeach (waterline)
 uniform vec4 uIsD; // toe start radius, toe start height, Rbank, toe start slope (drop / span units)
 uniform vec4 uIsE; // toe mid slope (drop / span units), spur height, visual keep depth, toe shoulder
-uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), end of the Dean shoreface before the nearshore zone (0: none), zone slope, unused
+uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), end of the Dean shoreface before the nearshore zone (0: none), zone slope (rocky: crown relief), rocky (1) or not (0)
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;

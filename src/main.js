@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea } from "./physics/shoreWaves.js";
-import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch } from "./physics/island.js";
+import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -379,7 +379,7 @@ function frame(now) {
       for (let s = 0; s < nSub && sub > 0; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp);
     }
     const shore = islandGpu.profile || useIsland(scenario.size, depth);
-    const r2 = stockdonR2(H0, Tp, shore.faceSlope);
+    const r2 = islandR2(shore, H0, Tp);
     globalThis.__swashCap = { r2, hs: H0, tp: Tp, dx: islandGpu.dx, n: islandGpu.nx, slope: shore.faceSlope };
     state.island = {
       shore: shoreU, shoreRow: islandGpu.shoreRow,

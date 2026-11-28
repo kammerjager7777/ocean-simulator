@@ -152,7 +152,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 `;
 
 import { BED_GLSL } from "./seabed.js";
-import { currentIsland, ISLAND_VIS_GLSL } from "../physics/island.js";
+import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
@@ -238,6 +238,30 @@ float coastShadow(vec2 p) {
   vec2 a = vec2(clamp((uv.x * (uHm - 1.0) + 0.5) / uAtlasW, inset, xMax), clamp((uv.y * (uHm - 1.0) + 0.5) / uAtlasH, inset, yMax));
   return clamp(textureLod(coastState, a, 0.0).g, 0.0, 1.0);
 }` : "";
+// The rocky island's cliff (island.js) drops 2.8-4 m over 0.7-1.6 m of run, inside one mesh cell. On
+// the plain grid each vertex landed on the crown or the bench by chance, so the face was a staircase of
+// slanted triangles (curtain drips and teeth along its foot). Here a vertex within about a cell of the
+// cliff is slid along its ray onto the nearer of the two rings, the crown edge (Rberm, uIsA.x) or the
+// cliff foot (Rshore, uIsA.y): every triangle across the cliff then runs from the top ring to the foot
+// ring, a clean wall. rockXZ fades the chop's sideways shift to 0 over the bench next to the foot, so a
+// foot vertex is not pushed back up the face. Built into the rocky page's shader only: on the other types
+// rockXZ is the constant 1 and nothing of this is in the program.
+const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
+const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float rockXZ = 1.0;
+  {
+    vec2 rel = p - uIslandC;
+    float rw = length(rel);
+    float th = atan(rel.y, rel.x);
+    float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
+    float r = rw / kL;
+    float hS = 1.06 * spacing / kL;
+    if (rw > 1e-3 && r > uIsA.x - hS && r < uIsA.y + hS) {
+      r = r < 0.5 * (uIsA.x + uIsA.y) ? uIsA.x : uIsA.y;
+      p = uIslandC + rel * (r * kL / rw);
+    }
+    rockXZ = smoothstep(uIsA.y, uIsA.y + 2.0 + 2.0 * spacing / kL, r);
+  }
+`;
 const ISLAND_VERT_MAIN = FFT_ISLAND ? `
   vCoast = vec4(-depth, 0.0, 1.0, 0.0);
   vBedG = vec2(0.0);
@@ -266,11 +290,11 @@ ${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coa
     // Ease the chop to zero across the waterline. A hard hold tore a gap
     // between the FFT surface and the sheet.
     float join = smoothstep(0.02, 0.7, D);
-    vec2 xz = mix(p, xzWave, join);
+    vec2 xz = mix(p, xzWave, join * rockXZ);
     yBed = islandBed(xz);
     D = max(0.0, -yBed);
     join = smoothstep(0.02, 0.7, D);
-    xz = mix(p, xzWave, join);
+    xz = mix(p, xzWave, join * rockXZ);
     yBed = islandBed(xz);
     float yWave = yWave0 * join;
     float cap = max(uR2, 0.15);
@@ -319,7 +343,9 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     // are 0, where an interpolated y minus an interpolated bed would not be.
     vEta = y - max(yBed, 0.0);
     vCoast = vec4(yBed, wI, shad, film);
-    // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
+    // Rocky: 1 where this vertex is the rock itself (out of the water, on the bed), so the land paint
+    // covers the whole cliff face between the top ring and the water at its foot (view.js).
+${ROCKY_PAGE ? "    vBedG.x = (yBed > 0.0 && yBed + 0.02 >= yWave) ? 1.0 : 0.0;\n" : ""}    // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
     // A0b: central differences over 3 m of the solver's own surface (bed + h). The one-sided
     // 1 m step against the blended y picked up cell-scale steps and drew the reef in blotches.
     float nS = sweWgt * smoothstep(-0.06, 0.4, D);
@@ -381,7 +407,10 @@ ${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x:
     // A slope that has not reached the shelf inside the box stays a slope.
     // Under the free surface at the waterline.
     vWorld.y = islandFloorV(p);
-    vCoast = vec4(yBed, wI, shad, 0.0);
+    // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
+    // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
+    // Its dry part is kept under the sea instead, out of sight under the crown.
+${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
   } else if (meta.w > 2.5 && meta.w < 3.5) {
     // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
     // floor's edge also lies on, so the cut shows the profile with no step.
@@ -806,7 +835,7 @@ void main() {
   float spacing = fftL / float(physN);
   float half_ = 0.5 * fftL;
   vec2 p = xz;
-  // footprint lod (the same function of position on both sides of every seam)
+${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of position on both sides of every seam)
   float d = length(eye - vec3(p.x, 0.0, p.y));
   float graze = max(eye.y / max(d, 1e-3), 0.05);
   float foot = lodBias * d * pixAngle / (spacing * sqrt(graze));

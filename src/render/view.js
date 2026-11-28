@@ -1,6 +1,9 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
 import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK } from "../physics/shoreWaves.js";
-import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL } from "../physics/island.js";
+import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE } from "../physics/island.js";
+// The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
+// for the page), so the reef and the beach pay nothing for them.
+const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
@@ -439,11 +442,30 @@ float sfRealBed(vec2 xz) {
 // axis-aligned stair, and the sea refracts the scene pass, so the stair
 // showed through the shallows. Blend the two looks across the analytic
 // bed instead, with a little mottle so the blend is not a clean ring.
-vec3 sfSandShore(vec2 sp, float b, float y) {
+// The rocky island (uIsF.w 1) is rock, not sand, from its crown down most of its drop: a dark
+// grey-brown with a broad and a fine mottle (both under a few cycles a metre, so a far view does not
+// sparkle), handing over to the shelf's sand over the last quarter of the drop. Off the rocky type
+// the colour is returned as it was.
+${ROCKY_PAGE ? `vec3 sfRock(vec2 sp, vec3 c, float y) {
+  vec2 rel = sp - uIslandC;
+  float th = atan(rel.y, rel.x);
+  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
+  float r = length(rel) / max(1.0 + lump, 0.75);
+  float w = 1.0 - smoothstep(uIsD.z - 0.25 * (uIsD.z - uIsD.x), uIsD.z, r);
+  if (w < 0.001) return c;
+  float m = 0.6 * sfNoise(sp * 0.7) + 0.4 * sfNoise(sp * 2.3 + 7.0);
+  // Dark grey basalt, a little browner in broad patches, with a finer mottle; under water (y, the bed
+  // height) cooler and greener (wet, with a film of algae), so the bench reads as rock, not a brown smear.
+  float hue = smoothstep(0.3, 0.8, sfNoise(sp * 0.13 + 3.0));
+  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.65 + 0.7 * m);
+  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.7 + 0.6 * m), smoothstep(0.1, -0.6, y));
+  return mix(c, rock, 0.85 * w);
+}
+` : "vec3 sfRock(vec2 sp, vec3 c, float y) { return c; }\n"}vec3 sfSandShore(vec2 sp, float b, float y) {
   float w = smoothstep(0.08, 0.55, b);
-  if (w < 0.001) return sfSandTex(sp, min(y, 0.0));
-  if (w > 0.999) return sfSandTex(sp, max(y, 0.05));
-  return mix(sfSandTex(sp, min(b, 0.0)), sfSandTex(sp, max(b, 0.05)), w);
+  if (w < 0.001) return sfRock(sp, sfSandTex(sp, min(y, 0.0)), y);
+  if (w > 0.999) return sfRock(sp, sfSandTex(sp, max(y, 0.05)), y);
+  return sfRock(sp, mix(sfSandTex(sp, min(b, 0.0)), sfSandTex(sp, max(b, 0.05)), w), y);
 }
 vec3 sfSandDetail(vec2 sp) {
   if (uIsland < 0.5) return sfSandTex(sp, sfRealBed(sp));
@@ -1112,7 +1134,11 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     // lifted toward that overlay sand, a little darker and warmer (wet), keeping a share of the water's
     // own colour as a light turquoise wash. Before the foam, so the swash stays white on top.
     {
-      float warmW = 0.7 * shoreK * (1.0 - smoothstep(0.1, 0.9, H));
+      float warmK = 1.0;
+#ifdef ISLAND_ON
+      // Rocky: the dark rock under the first metre would pull this into a brown halo at the cliff foot.
+${ROCKY_PAGE ? "      warmK = 0.3;\n" : ""}#endif
+      float warmW = 0.7 * shoreK * (1.0 - smoothstep(0.1, 0.9, H)) * warmK;
       vec3 sandD = (albShore / SAND_K) * vec3(0.86, 0.82, 0.76) * mix(0.7, 1.0, shB);
       water = mix(water, sandD, warmW);
     }
@@ -2337,7 +2363,17 @@ export function seaFragmentSources(derivatives, island) {
     // few cm; a thinner film is damp sand, which the damp term below already darkens).
     float dryK = smoothstep(0.0, 0.08, bedN) * (1.0 - smoothstep(0.02, 0.08, vEta));
     float cover = max(max(smoothstep(-0.1, 0.32, rel), inland), dryK);
-    // Damp only darkens sand that is already covering: a band a couple of
+    // The rocky cliff face (vBedG.x, fftView): rock wherever a triangle reaches up to the cliff top.
+${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
+    // ... and anything drawn inside the cliff foot (uIsA.y) more than ~0.2 m up is the face itself: thin
+    // face triangles whose corners all sit near the foot ring left a few pale specks.
+    {
+      vec2 rq = rest - uIslandC;
+      float thq = atan(rq.y, rq.x);
+      float kq = max(1.0 + 0.055 * sin(3.0 * thq) + 0.032 * sin(5.0 * thq + 1.7) + 0.018 * sin(8.0 * thq + 0.4), 0.75);
+      if (length(rq) / kq < uIsA.y + 0.1) cover = max(cover, smoothstep(0.1, 0.3, vWorld.y));
+    }
+` : ""}    // Damp only darkens sand that is already covering: a band a couple of
     // metres wide just above the waterline, between the dry sand and the
     // clear shallows. It never replaces the sea colour.
     float damp = smoothstep(0.0, 0.2, rel) * (1.0 - smoothstep(0.34, 0.6, rel));
@@ -2370,13 +2406,32 @@ ${hazeOff("surf") ? "    surf = 0.0; surfA = 0.0; // ?hazedbg=surf (aerS kept)\n
     // milky turquoise), broken by the drifting noise, dying out into the clear shallows.
     float aerS = smoothstep(c0 - 0.7, c0 - 0.3, rel) * (1.0 - smoothstep(c0 - 0.1, c0 + 0.05, rel))
                * mix(0.3, 1.0, smoothstep(0.3, 0.7, foamN)) * (1.0 - inland) * surfOn;
-${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}${SHORE_SMUDGE ? "" : "    damp = 0.0; surf = 0.0; surfA = 0.0; aerS = 0.0; // the painted shore ring is off (?smudge=1 draws it)\n"}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
+${hazeOff("aer") ? "    aerS = 0.0; // ?hazedbg=aer\n" : ""}${SHORE_SMUDGE ? "" : "    damp = 0.0; surf = 0.0; surfA = 0.0; aerS = 0.0; // the painted shore ring is off (?smudge=1 draws it)\n"}    // Rocky: the painted surf, its aeration skirt and the damp band belong at the water's edge, not up the
+    // cliff face: off on the face triangles (vBedG.x, 1 at the cliff top; 0 off the rocky type).
+${ROCKY_PAGE ? "    { float rockF = smoothstep(0.1, 0.5, vBedG.x); surf *= 1.0 - rockF; surfA *= 1.0 - rockF; aerS *= 1.0 - rockF; damp *= 1.0 - rockF; }\n" : ""}    if (cover > 0.002 || surf > 0.002 || aerS > 0.002) {
       // Dry and wet sand blended on the smooth contour, not the vertex height.
       vec3 sand = sfSandShore(rest, bedN${SHORE_SMUDGE ? "" : " + 0.45"}, bedN);
       vec3 nBed = normalize(vec3(-(bPP + bPM - bMP - bMM) * 0.5, 2.0 * eB, -(bPP + bMP - bPM - bMM) * 0.5));
       float ndl = clamp(dot(nBed, normalize(lightDir)), 0.0, 1.0);
       sand *= 0.94 + 0.1 * ndl;
-      color = mix(color, sand, clamp(cover, 0.0, 1.0));
+${ROCKY_PAGE ? `      {
+        // Rocky: the crown's relief shaded a little harder than sand, and the cliff (the drawn triangle's own
+        // normal, steep) lit by its own facing with faint vertical striations, so it reads as a rock face.
+        vec3 nG = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+        if (nG.y < 0.0) nG = -nG;
+        // (The drawn face runs from the cliff top to the water at its foot, about 55 degrees: steep from ~25.)
+        float steep = smoothstep(0.1, 0.35, 1.0 - nG.y);
+        vec2 rr = rest - uIslandC;
+        float arc = atan(rr.y, rr.x) * length(rr);
+        float stri = 0.6 * sfNoise(vec2(arc * 2.2, vWorld.y * 0.35)) + 0.4 * sfNoise(vec2(arc * 6.0, vWorld.y * 0.8 + 3.0));
+        float ndlG = clamp(dot(nG, normalize(lightDir)), 0.0, 1.0);
+        // Crown: the relief's own height (rockRelief, island.js) darkens its hollows and lifts its knobs.
+        float crownW = 1.0 - smoothstep(0.75, 1.0, length(rr) / max(uIsA.x, 1.0));
+        float knob = 0.5 + 0.5 * rockRelief(rr.x / uIsC.y, rr.y / uIsC.y);
+        float crownK = (0.62 + 0.6 * ndl) * mix(1.0, 0.72 + 0.5 * knob, crownW);
+        sand *= mix(crownK, (0.42 + 0.6 * ndlG) * (0.72 + 0.45 * stri), steep);
+      }
+` : ""}      color = mix(color, sand, clamp(cover, 0.0, 1.0));
       // Damp sand is darker and a little warmer (water in the pores), not a cool grey film.
       color = mix(color, color * vec3(0.76, 0.72, 0.66), damp * smoothstep(0.1, 0.6, cover) * 0.7);
       // The milky aeration skirt belongs to the water: only on the part of the pixel that is still sea.

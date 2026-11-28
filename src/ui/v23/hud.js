@@ -20,7 +20,7 @@ hud.innerHTML = `
     ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
     ${row("hr-stats", "Stats", '<span class="tg"></span>')}
     ${row("hr-island", "Island", '<span class="tg"></span>')}
-    <div class="hrow" id="hr-itype" role="radiogroup" aria-label="Island type"><span class="nm l1"><span class="plate">Island type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="reef">Reef</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="beach">Beach</span></div>
+    <div class="hrow" id="hr-itype" role="radiogroup" aria-label="Island type"><span class="nm l1"><span class="plate">Island type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="reef">Reef</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="beach">Beach</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="rocky">Rocky</span></div>
     <div class="hrow" id="hr-waves" role="radiogroup" aria-label="Waves"><span class="nm l1">Waves</span><span class="n4" id="waves-read">Spectral</span></div>
     <div class="hrow waves-soon" id="hr-waves-hybrid" aria-disabled="true" title="Hybrid breakers are coming soon"><span class="nm l1">Hybrid</span><span class="n4">coming soon</span></div>
     <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
@@ -124,15 +124,16 @@ act(q("#hr-island"), () => {
   else u.searchParams.set("island", "1");
   location.assign(u.toString());
 });
-// Reef / Beach. The profile is baked at load (shaders, heightmap, swash), so this
+// Reef / Beach / Rocky. The profile is baked at load (shaders, heightmap, swash), so this
 // reloads like the Island row. Reef is the default and leaves the query clean.
-const islandTypeNow = () => (new URLSearchParams(location.search).get("islandtype") === "beach" ? "beach" : "reef");
+const itypeOf = (v) => (v === "beach" || v === "rocky" ? v : "reef");
+const islandTypeNow = () => itypeOf(new URLSearchParams(location.search).get("islandtype"));
 for (const el of hud.querySelectorAll("#hr-itype .ity")) {
   const pick = () => {
-    const t = el.dataset.t === "beach" ? "beach" : "reef";
+    const t = itypeOf(el.dataset.t);
     if (t === islandTypeNow()) return;
     const u = carryDepth(new URL(location.href));
-    if (t === "beach") u.searchParams.set("islandtype", "beach");
+    if (t !== "reef") u.searchParams.set("islandtype", t);
     else u.searchParams.delete("islandtype");
     location.assign(u.toString());
   };

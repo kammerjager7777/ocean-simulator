@@ -5,7 +5,7 @@
 // shallow-water equations. The spectral elevation is not added on again.
 
 import { GRAVITY } from "./gravity.js";
-import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, stockdonR2, sandbarBed, ISLAND_GLSL, setIslandUniforms } from "./island.js";
+import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
 import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK } from "./shoreWaves.js";
 
@@ -74,6 +74,26 @@ ${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
 }
 ` : "";
 const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
+// The rocky island (built into the rocky page's solver only; the reef and the beach are as they were).
+// There the forced band (D > 1 m) runs right up to the cliff foot: a bench 1.2 m deep, 8 m wide, at the
+// top of a 40 degree drop, so the open sea's full swell reaches it. In a gale (wind 20, an old sea) the
+// sea's linear flux eta omega / k in a trough as deep as the water, against a depth held at 0.1 D, asked
+// for 50-170 m/s; past the CFL bound the cells blew up, a column stood at the drawn bound (sweTop) and the
+// NaNs spread across the solver's square, which drew the sea down onto the bed there (the brown slab).
+// So on the rocky page (1) the forced crest and trough are both held to 0.45 D and the forced flux is the
+// linear one of that held height, and (2) every cell the pass writes is kept to the drawn bound (the
+// vertex shader's sweTop) and to a speed under 1.5 cMax less its wave speed, which keeps |u| + c inside
+// the CFL bound the step was sized for (main.js, CFL 0.25 of cMax). Neither binds on healthy water.
+const ROCKY_SWE = ISLAND_PAGE_TYPE === "rocky";
+const ROCKY_GUARD_GLSL = ROCKY_SWE ? `vec4 sweGuard(vec4 s, float b) {
+  float top = max(0.45 * uDHi, uR2) + uHs + 1.0;
+  s.r = clamp(s.r, 0.0, max(0.0, top - b));
+  float lim = max(0.0, 1.5 * (sqrt(uG * uDHi * 1.45) + 3.0) - sqrt(uG * s.r));
+  float q = length(s.gb);
+  if (q > lim * max(s.r, 0.02)) s.gb *= lim * max(s.r, 0.02) / q;
+  return s;
+}
+` : "";
 
 // The drawn surface at a point: what the sea's vertex shader (fftView.js: shoreMod, then
 // ISLAND_VERT_MAIN) puts there, for the things that float on it. The FFT height read as the
@@ -276,7 +296,7 @@ uniform float uAtlasW;
 uniform float uSweY;
 uniform float uR2;
 uniform float uDLo, uDHi;
-uniform float uOmega;
+${ROCKY_SWE ? "uniform float uHs;\n" : ""}uniform float uOmega;
 uniform int uN;
 uniform float uK;
 out vec4 o;
@@ -375,7 +395,7 @@ vec2 specFlux(vec2 world, float etaS, float D) {
   return inland * (etaS * uOmega / k) * faceW;
 }
 
-${SHORE_SWE_GLSL}
+${SHORE_SWE_GLSL}${ROCKY_GUARD_GLSL}
 Cell specAt(vec2 world) {
   Cell c;
   c.b = bedAt(world);
@@ -404,7 +424,7 @@ void main() {
 ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : ""}  float hS = max(0.0, etaS - b);
   vec2 flux = specFlux(world, etaS, D);
   vec4 spec = vec4(hS, flux.x, flux.y, 0.0);
-  if (w < 0.02) { o = spec; return; }
+  if (w < 0.02) { o = ${ROCKY_SWE ? "sweGuard(spec, b)" : "spec"}; return; }
   Cell C = loadAt(p.x, p.y);
   Cell L = loadAt(p.x - 1, p.y);
   Cell R = loadAt(p.x + 1, p.y);
@@ -501,11 +521,13 @@ ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : 
     // slower blend stays.
     float tau = D < 2.4 ? 0.22 : (D > uDHi ? 0.35 : 1.2);
     float a = 1.0 - exp(-uDt / tau);
-    float crest = min(max(etaS, -0.9 * D), 0.45 * max(D, 0.3));
+${ROCKY_SWE ? `    float crest = min(max(etaS, -0.45 * D), 0.45 * max(D, 0.3));
+    vec2 fC = specFlux(world, crest, D);` : `    float crest = min(max(etaS, -0.9 * D), 0.45 * max(D, 0.3));
+    vec2 fC = flux;`}
     float hCap = max(0.0, crest - b);
     hn = mix(hn, hCap, a);
-    hun = mix(hun, flux.x, a);
-    hvn = mix(hvn, flux.y, a);
+    hun = mix(hun, fC.x, a);
+    hvn = mix(hvn, fC.y, a);
   }
   float wet = un.a;
   if (hn > 0.012) wet = min(1.0, wet + uDt * 1.4);
@@ -514,7 +536,7 @@ ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : 
   vec4 swe = vec4(hn, hun, hvn, wet);
   o = mix(spec, swe, w);
   o.a = wet;
-}`;
+${ROCKY_SWE ? "  o = sweGuard(o, b);\n" : ""}}`;
 
 function compile(gl, type, src) {
   const sh = gl.createShader(type);
@@ -613,7 +635,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "island link");
   const loc = {};
-  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
+  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uHs", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
     loc[name] = gl.getUniformLocation(prog, name);
   }
   let cur = 0;
@@ -675,7 +697,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     // step on a slow first frame left columns of 1e24 m that took over 10 s to drain.
     if (!(dt > 0)) return;
     const period = Math.max(2, Number(tp) || 5);
-    lastR2 = stockdonR2(hs || 0.8, period, profile.faceSlope);
+    lastR2 = islandR2(profile, hs || 0.8, period);
     const mid = (cur + 1) % 3, nxt = (cur + 2) % 3;
     guard(() => {
       gl.viewport(0, HM, nx, ny);
@@ -705,6 +727,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.uniform1f(loc.uDHi, profile.dHi);
       gl.uniform1f(loc.uOmega, 6.2831853 / period);
       gl.uniform1f(loc.uR2, lastR2);
+      if (loc.uHs) gl.uniform1f(loc.uHs, hs || 0.8);
       gl.uniform1i(loc.uN, nx);
       gl.uniform1f(loc.uK, 0.012);
       if (loc.uShoreMix) {
