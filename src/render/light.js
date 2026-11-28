@@ -211,7 +211,26 @@ vec2 causFftSlope(vec2 xz, float lod) {
 #define SHAFT_BEND ${causQ("shaftbend", SHAFT_LOOK29 ? 0 : 7.0, 0, 12).toFixed(3)}
 #define SHAFT_BEND_LOD ${causQ("shaftbendlod", 3.5, 0, 6).toFixed(3)}
 #define SHAFT_BEND_MAX ${causQ("shaftbendmax", 8.0, 0.1, 50).toFixed(3)}
+// shaftExitS: the same with the surface slope s0 given. The views from above march a nearly vertical ray
+// whose exit points stay within a few metres, so they read the slope once a pixel (shaftSlope) and pass
+// it to every sample (a per-sample read there cost ~10 fps close over the sea); the wall's level march
+// crosses many beams and reads it per sample (shaftExit).
+vec2 shaftSlope(vec2 xz, vec3 sunDir) {
+  vec3 Rf = refract(-normalize(sunDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  return SHAFT_BEND <= 0.0 ? vec2(0.0) : causFftSlope(xz, SHAFT_BEND_LOD);
+}
+vec2 shaftExitS(vec2 xz, float dR, vec3 sunDir, float dBedR, vec2 s0);
 vec2 shaftExit(vec2 xz, float dR, vec3 sunDir, float dBedR) {
+  vec3 Ls = normalize(sunDir);
+  vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 xz0 = xz + dR * Rf.xz / Rf.y;
+  if (SHAFT_BEND <= 0.0) return xz0;
+  float u = clamp(dR / max(dBedR, 1.0), 0.0, 1.0);
+  return shaftExitS(xz, dR, sunDir, dBedR, causFftSlope(xz0, mix(SHAFT_BEND_LOD, 1.0, smoothstep(0.6, 1.0, u))));
+}
+vec2 shaftExitS(vec2 xz, float dR, vec3 sunDir, float dBedR, vec2 s0) {
   vec3 Ls = normalize(sunDir);
   vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
@@ -219,7 +238,6 @@ vec2 shaftExit(vec2 xz, float dR, vec3 sunDir, float dBedR) {
   vec2 xz0 = xz + dR * lean;
   if (SHAFT_BEND <= 0.0) return xz0;
   float u = clamp(dR / max(dBedR, 1.0), 0.0, 1.0);
-  vec2 s0 = causFftSlope(xz0, mix(SHAFT_BEND_LOD, 1.0, smoothstep(0.6, 1.0, u)));
   vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
   if (Rn.y > -0.02) Rn = Rf;
   // A low sun already leans the beams, and its long slanted path turns a large gain into sample-to-sample
