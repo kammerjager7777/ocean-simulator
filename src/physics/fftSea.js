@@ -253,7 +253,7 @@ ${body}
 }`;
 }
 // Half-float copies for the renderer (filterable, mipmapped): R0 = Zh, Zdx; R1 = Zdz, ZsxN;
-// R2 = ZszN, sqXX, sqZZ; R3 = sqXZ.
+// R2 = ZszN, sqXX, sqZZ; R3 = sqXZ (R3.yzw: the shaft fields, SHAFT_FS).
 const COPY_FS = HEAD + `
 uniform sampler2D t0; uniform sampler2D t1; uniform sampler2D t2; uniform sampler2D t3;
 layout(location = 0) out vec4 r0;
@@ -269,35 +269,41 @@ void main() {
   r2 = vec4(a.xy, b.xy);
   r3 = vec4(b.z, 0.0, 0.0, 1.0);
 }`;
-// Issue #14: the in-water light-shaft field, written into the free R3.y after the copies are mipmapped
-// (R3 is then mipmapped again). For each surface texel it is the focusing of the refracted sun under
-// the live FFT surface, as causLive does for the floor (det(I + a H), Evan Wallace's area ratio), at a
-// focal factor held at SHAFT_FOCAL_M (so the gain is constant along each refracted sun ray) and with
-// the Hessian taken at mip 1 (central differences two texels wide: the long waves' broad gathers, not
-// the fine net). Stored soft-compressed, 2.5 f / (1 + 2.5 |f|) (troughs at half), so the mip chain is
-// the beam pattern averaged over ever wider footprints: the renderer marches the whole water column
-// with one tap per sample, each at the mip that matches its spacing, and nothing aliases into bands.
+// Issue #14 / #23: the in-water light-shaft fields, written into the free R3.yzw after the copies are
+// mipmapped (R3 is then mipmapped again; R3.x, sqXZ, is left alone by the colour mask). For each surface
+// texel, the focusing of the refracted sun under the live FFT surface, exactly as causLive does for the
+// floor caustic (det(I + a H), Evan Wallace's area ratio, the same fold: 0.22 (1/|det| - 1) + 1.5 ridge,
+// CAUS_LINE 4.5, the deep-water CAUS_FFT_GAIN 4 and its Hessian at mip 0.5), at three focal factors:
+// y = 3 m, z = 6 m, w = 12 m (CAUS_FOCAL_MAX, what the floor caustic uses under any bed deeper than
+// 2.2 m). A crest is a lens: just under the surface its light is a broad gather (y), deeper it narrows
+// (z) and near the focus it is the floor's own thin filaments (w). The renderer blends the three by each
+// sample's depth (shaftScatter in view.js), so a beam narrows on the way down and lands on the caustic
+// line it makes. The focus is nonlinear in H, so it is baked first and then mipmapped: a tap at any mip
+// is the beam pattern averaged over that footprint (averaging the Hessian instead would lose the folds).
+// Stored soft-compressed, 2.5 f / (1 + 2.5 |f|), troughs at half.
 const SHAFT_FS = HEAD + `
 uniform sampler2D tR1; uniform sampler2D tR2;
 uniform float uL;
 out vec4 o;
-#define SHAFT_FFT_GAIN 6.0
-#define SHAFT_FOCAL_M 5.0
+#define SHAFT_FFT_GAIN 4.0
+float shaftFold(vec3 H, float focal) {
+  float a = 0.2521 * focal;
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+  float g = min(1.0 / max(abs(det), 0.1), 5.0);
+  float ridge = pow(max(1.0 - abs(det) * 4.5, 0.0), 6.0);
+  float f = clamp(0.22 * (g - 1.0) + 1.5 * ridge, -0.6, 3.0);
+  f = 2.5 * f / (1.0 + 2.5 * abs(f));
+  return f > 0.0 ? f : 0.5 * f;
+}
 void main() {
   vec2 uv = gl_FragCoord.xy / float(uN);
-  float e = 2.0 * uL / float(uN);
-  vec2 du = vec2(2.0 / float(uN), 0.0);
-  float hxx = textureLod(tR1, uv + du, 1.0).z - textureLod(tR1, uv - du, 1.0).z;
-  float hxz = textureLod(tR2, uv + du, 1.0).x - textureLod(tR2, uv - du, 1.0).x;
-  float hzz = textureLod(tR2, uv + du.yx, 1.0).x - textureLod(tR2, uv - du.yx, 1.0).x;
+  float e = 1.41421356 * uL / float(uN);
+  vec2 du = vec2(1.41421356 / float(uN), 0.0);
+  float hxx = textureLod(tR1, uv + du, 0.5).z - textureLod(tR1, uv - du, 0.5).z;
+  float hxz = textureLod(tR2, uv + du, 0.5).x - textureLod(tR2, uv - du, 0.5).x;
+  float hzz = textureLod(tR2, uv + du.yx, 0.5).x - textureLod(tR2, uv - du.yx, 0.5).x;
   vec3 H = SHAFT_FFT_GAIN * vec3(hxx, hzz, hxz) / (2.0 * e);
-  float a = 0.2521 * SHAFT_FOCAL_M;
-  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
-  float g = min(1.0 / max(abs(det), 0.25), 3.5);
-  float ridge = pow(max(1.0 - abs(det) * 2.2, 0.0), 3.0);
-  float f = clamp(g - 1.0 + 1.2 * ridge, -0.6, 3.0);
-  f = 2.5 * f / (1.0 + 2.5 * abs(f));
-  o = vec4(0.0, f > 0.0 ? f : 0.5 * f, 0.0, 0.0);
+  o = vec4(0.0, shaftFold(H, 3.0), shaftFold(H, 6.0), shaftFold(H, 12.0));
 }`;
 // Shading-slope variance (sxN^2 + szN^2, real parts) of each mip level of the copies:
 // rows summed in 16 chunks per level, then the chunks.
@@ -535,12 +541,18 @@ export function createFftSea(gl, N) {
   const fbOf = (set) => ({ fb4: target(set.slice(0, 4)), fb1: target([set[4]]) });
   const fbs = new Map([Tc, Tp, Tx].map((set) => [set, fbOf(set)]));
   const R = Array.from({ length: 4 }, () => tex(N, N, gl.RGBA16F, gl.LINEAR, levels, gl.REPEAT));
+  // Issue #23: the shaft march reads R3.yzw with textureGrad, averaged along each sample's stretch of the
+  // view ray (its path over the surface field) and only a pixel across it: anisotropic, so a beam it
+  // crosses between two samples still counts and is not blurred sideways. (Every other R3 read is a
+  // textureLod, which this does not touch.)
+  const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+  if (aniso) { gl.bindTexture(gl.TEXTURE_2D, R[3]); gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(16, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)); }
   const copyFb = target(R);
   const shaftFb = target([R[3]]);
-  // The mip chain of the copies, then the shaft field into R3.y (issue #14) and R3's chain again.
+  // The mip chain of the copies, then the shaft fields into R3.yzw (issues #14, #23) and R3's chain again.
   function mipmapR() {
     timed("sea:mipmap", () => { for (const t of R.slice(0, 3)) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
-    gl.colorMask(false, true, false, false);
+    gl.colorMask(false, true, true, true);
     run(progs.shaft, shaftFb, N, N, [["tR1", R[1]], ["tR2", R[2]]], (u) => gl.uniform1f(u.uL, lastL));
     gl.colorMask(true, true, true, true);
     timed("sea:mipmap", () => { gl.bindTexture(gl.TEXTURE_2D, R[3]); gl.generateMipmap(gl.TEXTURE_2D); });
