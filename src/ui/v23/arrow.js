@@ -2,6 +2,7 @@
 // labeled N, 90 is +Z and is labeled E, matching the sea's (cos θ, sin θ) wind.
 // Dragging the ring sets direction only. The fixed card sets speed only.
 import { ui } from "./core.js";
+import { showM } from "./geometry.js";
 import { skyAt } from "./sky.js";
 import { sample, release, cancel, velocity } from "./coast.js";
 const LO = [0, .3, 1.6, 3.4, 5.5, 8, 10.8, 13.9, 17.2, 20.8, 24.5, 28.5, 32.7, 36.9];
@@ -53,7 +54,9 @@ function textGlow(ctx) {
 function ringRadius() {
   const S = ui.S();
   // A little outside the block's diagonal. v31.8 is slightly larger than the 0.06 S + 8 m ring.
-  return (S / 2) * Math.SQRT2 + S * 0.1 + 18;
+  // v33 (#21): the gap past the diagonal is 43 display metres (0.1 x 250 + 18 at the opening
+  // view), so the ring hugs a bigger block instead of drifting out with Size.
+  return (S / 2) * Math.SQRT2 + 43 * showM(S);
 }
 function worldAt(deg, radius = ringRadius()) {
   const a = deg * Math.PI / 180;

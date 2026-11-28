@@ -1,6 +1,7 @@
 import { MEGA_GLSL } from "./seabed.js";
 import { ISLAND_GLSL } from "../physics/island.js";
 import { sunVector } from "../ui/v23/sky.js";
+import { standardDepth, reversedDepth } from "./depth.js";
 // Caustics and sun shadows for the underwater scene.
 // Caustics: Evan Wallace. A coarse grid of the live surface is refracted along
 // the clock sun and drawn into a small map; triangles that shrink are brighter.
@@ -832,7 +833,10 @@ void main() {
     const measuring = info.costFrames < 2 && (globalThis.__glDebug === true || (typeof location !== "undefined" && /[?&]gldebug=1/.test(location.search)));
     if (measuring) {
       const flush = new Uint8Array(4);
+      const rf = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); // v33: the main target may be multisampled (reversed-Z)
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, flush);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rf);
     }
     const t0 = performance.now();
     // Procedural caustic: the pattern is computed in the floor shader.
@@ -843,6 +847,7 @@ void main() {
     if (gpuQuery) { gl.endQuery(timer.TIME_ELAPSED_EXT); gl.deleteQuery(gpuQuery); }
     const t1 = performance.now();
     gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
+    standardDepth(gl); // v33: the shadow map keeps standard depth (it encodes gl_FragCoord.z); the main view is reversed-Z
     gl.viewport(0, CAUST, SHADOW, SHADOW);
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, CAUST, SHADOW, SHADOW);
@@ -872,6 +877,7 @@ void main() {
     if (!(info.causGpu > 0)) info.causMs = t1 - t0;
     info.shMs = t2 - t1;
     info.deep = 1;
+    reversedDepth(gl);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo0);
     gl.viewport(vx, vy, vw, vh);
     gl.scissor(sx, sy, sw, sh);
