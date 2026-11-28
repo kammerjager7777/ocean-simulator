@@ -52,6 +52,7 @@ float lightSh(vec2 uv) {
 }
 uniform float uCausT;      // kept for the bindings; the caustics no longer scroll with time
 uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
+uniform vec4 uCausK;       // issue #24 knobs: gap, soft, warm, ripple (CAUS_KNOBS)
 `;
 }
 
@@ -79,9 +80,33 @@ uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
 // faded out below ~6 m where those folds blur anyway. One copy of causLive per program, as before.
 // ?causchop=0 drops the chop band for an A/B. The fine patch stays out.
 const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(location.search));
+// Issue #24 look knobs. Read once from the address; the numbers go to the shaders as one uniform
+// (uCausK, set with the other caustic uniforms), the switches that change the code as defines.
+//   ?causgap=    1.0  gap darkness: 0 = the old look's 0.9 floor with the light on top, 1 = full-energy gaps
+//   ?caussoft=   1.0  multiplier on the sun-disk floor of |det| and on the Hessian pre-blur (larger = softer)
+//   ?causwarm=   1.0  lit bands toward a warm white, gaps toward blue (0 = no tint)
+//   ?causripple= 1.0  strength of the shallow ripple shimmer (0 = off, and its code is left out)
+//   ?causold=1        the exact pre-#24 shaping (thin pow-6 net on a 0.9 floor), for a live A/B
+//   ?causdbg=1        the raw caustic multiplier as grey (value / 2) on the floor; 2 = after floorMul's fade;
+//                     3 = raw at value / 4 (reads up to 4 without clipping)
+const causQ = (name, def, lo, hi) => {
+  const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null;
+  const v = q === null ? NaN : Number(q);
+  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def;
+};
+export const CAUS_KNOBS = Object.freeze({
+  gap: causQ("causgap", 1.0, 0, 1.5),
+  soft: causQ("caussoft", 1.0, 0.25, 4),
+  warm: causQ("causwarm", 1.0, 0, 2),
+  ripple: causQ("causripple", 1.0, 0, 3),
+  old: typeof location !== "undefined" && /[?&]causold=1\b/.test(location.search),
+  dbg: causQ("causdbg", 0, 0, 3),
+});
 export function causLiveGlsl() {
   return `
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
+#define CAUS_OLD ${CAUS_KNOBS.old ? 1 : 0}
+#define CAUS_RIPPLE ${CAUS_KNOBS.ripple > 0 && !CAUS_KNOBS.old ? 1 : 0}
 // v32-light-subtle: a slight rainbow edge back on the bright shallow lines (sidewater2 look, not the
 // 09bd7fd grease outline: that was gain 5.0, fringe 0.075 / max 0.09, chroma 0.8 / 1.4). The shallows
 // (0.3-3 m) split red and blue 5% of the focal length either side of green at full chroma; past ~5 m it
@@ -97,6 +122,20 @@ export function causLiveGlsl() {
 #define CAUS_FFT_GAIN ${CAUS_CHOP ? "4.0" : "6.0"}
 #define CAUS_CHOP_GAIN 1.0
 #define CAUS_LINE 4.5
+// Issue #24 shaping (see causShape). Knob defaults are in CAUS_KNOBS above (uCausK = gap, soft, warm, ripple).
+#define CAUS_SOFT0 0.2
+#define CAUS_KNEE 2.2
+#define CAUS_NORM_SH 0.5
+#define CAUS_GAMMA 0.7
+#define CAUS_RIP_AMP 0.5
+#define CAUS_RIP_MEAN 0.42
+#define CAUS_CHROMA_NEW 0.35
+#define CAUS_CHROMA_NEW_SH 0.5
+#define CAUS_TINT_LIT vec3(1.1, 1.0, 0.88)
+#define CAUS_TINT_GAP vec3(0.12, 0.64, 1.85)
+#define CAUS_LONG_FLOOR 0.55
+#define CAUS_PREBLUR_C 0.25
+#define CAUS_PREBLUR_F 1.8
 #if CAUS_CHOP
 // One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
 vec2 causPatch(sampler2D tex, float size, float scale, vec2 q, float lod, float psi) {
@@ -134,27 +173,30 @@ vec3 causFftHess(vec2 xz, float fp) {
   float hzz = textureLod(fftR2, uv + du.yx, lod).x - textureLod(fftR2, uv - du.yx, lod).x;
   return vec3(hxx, hzz, hxz) / (2.0 * e);
 }
-// The live surface Hessian over the bed point bedP (y = -depth), lit by sunDir. Also returns the
-// surface point the refracted sun ray leaves from.
-vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fp, out vec2 xzS) {
+// The live surface Hessian over the bed point bedP (y = -depth), lit by sunDir, read over a footprint of
+// fpF (FFT) / fpC (chop) metres. Also returns the surface point the refracted sun ray leaves from (xzS),
+// where a flat sea would have it leave (xz0), and the FFT's share of H alone (Hf).
+vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fpF, float fpC, out vec2 xzS, out vec2 xz0, out vec3 Hf) {
   float d = max(-bedP.y, 0.0);
   vec3 Ls = normalize(sunDir);
   vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
-  vec2 xz0 = bedP.xz + d * Rf.xz / Rf.y;
+  xz0 = bedP.xz + d * Rf.xz / Rf.y;
   // Refract through the live FFT normal at that point, and step to where that ray leaves the surface.
   vec2 s0 = causFftSlope(xz0, 1.0);
   vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
   if (Rn.y > -0.02) Rn = Rf;
   xzS = bedP.xz + d * Rn.xz / Rn.y;
-  vec3 H = CAUS_FFT_GAIN * causFftHess(xzS, fp);
+  Hf = CAUS_FFT_GAIN * causFftHess(xzS, fpF);
+  vec3 H = Hf;
 #if CAUS_CHOP
   // Its weight is 0 below 6 m: skip the 3 taps there (the open floor and the deep slope).
-  if (d < 6.0) H += chopOn * CAUS_CHOP_GAIN * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fp);
+  if (d < 6.0) H += chopOn * CAUS_CHOP_GAIN * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fpC);
 #endif
   return H;
 }
-// Focus and fold ridge for one colour at focal factor a.
+#if CAUS_OLD
+// ?causold=1: the pre-#24 shaping, exactly. Focus and fold ridge for one colour at focal factor a.
 float causFold(vec3 H, float a) {
   float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
   float g = min(1.0 / max(abs(det), 0.1), 5.0);
@@ -167,8 +209,9 @@ float causFold(vec3 H, float a) {
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   float d = max(-bedP.y, 0.0);
   if (d < 0.02) return vec3(1.0);
-  vec2 xzS;
-  vec3 H = causLiveHess(bedP, sunDir, fp, xzS);
+  vec2 xzS, xz0;
+  vec3 Hf;
+  vec3 H = causLiveHess(bedP, sunDir, fp, fp, xzS, xz0, Hf);
   float a = 0.2521 * min(CAUS_FOCAL0 + CAUS_FOCAL_K * d, CAUS_FOCAL_MAX);   // (1 - 1/1.337) x focal length
   // Dispersion: half the red-blue spread of (1 - 1/n) is 1.33% of green's; x CAUS_DISP_GAIN, and held
   // at least CAUS_FRINGE in the ankle-to-waist shallows, where the fringe has to read.
@@ -186,6 +229,133 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   vec3 dark = 0.15 * (1.0 - exp(min(v, 0.0) / 0.15));
   return vec3(0.9) + max(v, 0.0) - dark;
 }
+#else
+// Issue #24: the light is the focusing itself, 1 / |det|, not a line drawn at the fold.
+// - Sun-disk floor: the sun is half a degree wide, so a cusp lands as a soft band, never a line:
+//   g = 1 / sqrt(det^2 + soft^2), which peaks at 1 / soft with a round top (no plateau, no kink),
+//   scaled so a flat sea (det 1) is still exactly 1 whatever the softness.
+// - Soft knee above CAUS_KNEE: the peaks keep their gradation toward white instead of one clipped level.
+// - Energy: a bright band is paid for by darker gaps; the multiplier's mean over the floor is about 1
+//   (causLive's norm; check with ?causdbg=1 or 3). No 0.9 floor, no cap on the chop-scale gaps.
+float causShape(vec3 H, float a, float soft) {
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+  return sqrt((1.0 + soft * soft) / (det * det + soft * soft));   // 1 under a flat sea
+}
+// Contrast (gamma, from ?causgap=), then the soft knee, then the energy normalisation.
+vec3 causTone(vec3 g, float gam, float norm) {
+  g = pow(g, vec3(gam));
+  vec3 over = max(g - CAUS_KNEE, 0.0);
+  return (min(g, CAUS_KNEE) + over / (1.0 + over / CAUS_KNEE)) / norm;
+}
+// Softness with depth: the rays have not focused yet in the first metre and a half, and past ~5 m they
+// have crossed and the water scatters them, so the band is tightest at about 2-4 m and broader on both
+// sides. 1 at 2-4 m; it grows smoothly above and below (the same factor widens the Hessian pre-blur).
+float causSoftK(float d) {
+  return 1.0 + 1.4 * (1.0 - smoothstep(0.3, 1.8, d)) + 1.1 * smoothstep(4.0, 14.0, d);
+}
+#if CAUS_RIPPLE
+// Shallow ripples: the centimetre-to-decimetre ripples the 256^2 FFT and the chop patch do not carry
+// make the fine shimmer on real sand in the first few metres. Two scales of cellular (Worley F1) light,
+// from an integer hash (no texture), in world metres on the surface, so nothing tiles; combined with
+// min() as in the scrolled-texture trick. Soft: each layer is a smooth rise toward its cell edges.
+uvec2 causPcg(uvec2 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * 1664525u; v.y += v.x * 1664525u;
+  v ^= v >> 16u;
+  v.x += v.y * 1664525u; v.y += v.x * 1664525u;
+  v ^= v >> 16u;
+  return v;
+}
+vec2 causCell(ivec2 c) { return vec2(causPcg(uvec2(c + 32768))) * (1.0 / 4294967296.0); }
+// Smooth F1 (a log-sum-exp soft minimum of the squared distances, so the cell edges are round ridges,
+// never creases or lines) over the 3x3 neighbourhood, feature points anywhere in the cell.
+float causWorley3(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  float s = 0.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 o = vec2(float(x), float(y));
+    vec2 r = o + causCell(ivec2(i + o)) - f;
+    s += exp(-12.0 * dot(r, r));
+  }
+  return sqrt(max(-log(s) / 12.0, 0.0));
+}
+// The same over the 2x2 cells nearest p, feature points kept in the middle 0.4 of each cell: then the
+// points left out are at least 0.8 away (a weight under exp(-7.7)), so the cheap read has no seams.
+float causWorley2(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  vec2 b = i + step(0.5, f) - 1.0;
+  float s = 0.0;
+  for (int k = 0; k < 4; k++) {
+    vec2 c = b + vec2(float(k & 1), float(k >> 1));
+    vec2 r = c + 0.3 + 0.4 * causCell(ivec2(c) + 7919) - p;
+    s += exp(-12.0 * dot(r, r));
+  }
+  return sqrt(max(-log(s) / 12.0, 0.0));
+}
+// Mean-1 shimmer at surface point p (metres), t the sim time, fp the pixel footprint (fades out before the
+// cells get small on screen, so it never aliases).
+float causRipple(vec2 p, float t, float fp) {
+  const float C1 = 0.85, C2 = 1.37;
+  vec2 q1 = mat2(0.8, 0.6, -0.6, 0.8) * p / C1 + t * vec2(0.17, 0.05);
+  vec2 q2 = mat2(0.28, -0.96, 0.96, 0.28) * p / C2 + t * vec2(-0.06, 0.11);
+  float l1 = smoothstep(0.0, 0.75, causWorley3(q1));
+  float l2 = smoothstep(0.0, 0.62, causWorley2(q2));
+  float h = max(0.3 - abs(l1 - l2), 0.0) / 0.3;
+  float c = min(l1, l2) - 0.075 * h * h;   // a smooth min(): no crease where the layers cross
+  return 1.0 + (1.0 - smoothstep(0.05, 0.16, fp)) * CAUS_RIP_AMP * (c - CAUS_RIP_MEAN);
+}
+#endif
+// Light on the bed relative to a flat sea, per colour. fp: the pixel footprint on the bed (m).
+vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
+  float d = max(-bedP.y, 0.0);
+  if (d < 0.02) return vec3(1.0);
+  float rough = clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d);
+  // Softness: the sun-disk floor and the Hessian pre-blur (the normals blurred before the focusing, as
+  // Real Caustics' Pre-Blur: a wider difference step at a coarser mip, no extra taps). A rough sea
+  // smears the focus too (C3).
+  float sk = causSoftK(d) * uCausK.y * (1.0 + 0.6 * rough);
+  vec2 xzS, xz0;
+  vec3 Hf;
+  vec3 H = causLiveHess(bedP, sunDir, max(fp, CAUS_PREBLUR_F * (sk - 1.0)), max(fp, CAUS_PREBLUR_C * sk), xzS, xz0, Hf);
+  float a = 0.2521 * min(CAUS_FOCAL0 + CAUS_FOCAL_K * d, CAUS_FOCAL_MAX);   // (1 - 1/1.337) x focal length
+  // Dispersion: half the red-blue spread of (1 - 1/n) is 1.33% of green's; x CAUS_DISP_GAIN, and held
+  // at least CAUS_FRINGE in the ankle-to-waist shallows. On a wide band it is a slight edge split.
+  float shK = smoothstep(0.15, 0.4, d) * (1.0 - smoothstep(3.0, 5.0, d));
+  float sp = mix(0.0133 * CAUS_DISP_GAIN, clamp(max(0.0133 * CAUS_DISP_GAIN, CAUS_FRINGE), 0.0, CAUS_FRINGE_MAX), shK);
+  float soft = CAUS_SOFT0 * sk;
+  vec3 g = vec3(causShape(H, a * (1.0 - sp), soft), causShape(H, a, soft), causShape(H, a * (1.0 + sp), soft));
+  g = mix(vec3(dot(g, vec3(1.0 / 3.0))), g, mix(CAUS_CHROMA_NEW, CAUS_CHROMA_NEW_SH, shK));
+  // Energy: a backward lookup samples the surface evenly, not the bed, so 1 / |det| over-counts the
+  // focused side where the folds are dense (the chop band in the shallows). Measured with ?causdbg=3:
+  // the mean is ~1.45-1.7 x in 1-3 m and ~1.0 past ~7 m, less when the softness is raised.
+  float norm = 1.0 + CAUS_NORM_SH * (1.0 - smoothstep(3.0, 7.0, d)) / (sk * sk);
+  g = causTone(g, 1.0 + CAUS_GAMMA * clamp(uCausK.x, 0.0, 1.5), norm);
+  // The long FFT troughs run for tens of metres along the swell; at full depth they drew long navy
+  // streaks over the slope (the reason for the old 0.15 cap). Only their share is compressed: the FFT's
+  // own spread 1 / detF, where it darkens, is lifted to a smooth floor of CAUS_LONG_FLOOR, and the chop-
+  // scale gaps inside it keep their full depth.
+  float detF = (1.0 + a * Hf.x) * (1.0 + a * Hf.y) - a * a * Hf.z * Hf.z;
+  float tF = 1.0 / max(detF, 1.0);
+  float tC = 1.0 - (1.0 - CAUS_LONG_FLOOR) * (1.0 - exp(-(1.0 - tF) / (1.0 - CAUS_LONG_FLOOR)));
+  g *= tC / tF;
+#if CAUS_RIPPLE
+  // Ripples (1 to ~3 m, gone by 6 m), at the point the refracted sun ray leaves the surface, carried twice
+  // as far again by the live slope there, so they slide with the waves and the sun and never on their own.
+  // A rough sea breaks the ripples' focus up as it does the long waves' (C3): they fade out with it.
+  float rw = uCausK.w * smoothstep(0.08, 0.35, d) * (1.0 - smoothstep(3.0, 6.0, d)) * (1.0 - 0.8 * clamp(uCausRough, 0.0, 1.0));
+  if (d < 6.0 && rw > 0.001) g *= 1.0 + rw * (causRipple(xzS + 1.0 * (xzS - xz0), uCausT, fp) - 1.0);
+#endif
+  // C3 (Dera, via Tessendorf): a rougher sea smears the focused light past the first few tens of cm.
+  g = 1.0 + (g - 1.0) * mix(1.0, 0.55, rough);
+  // ?causgap=: 0 puts the light back on the old 0.9 floor, 1 lets the gaps pay for the bands.
+  g = mix(vec3(0.9) + max(g - 1.0, 0.0), g, uCausK.x);
+  // Colour: the bands carry the direct sun (warm white), the gaps see only the scattered skylight (blue).
+  float f = dot(g, vec3(0.2126, 0.7152, 0.0722));
+  float s = f < 1.0 ? -smoothstep(0.0, 0.6, 1.0 - f) : smoothstep(0.0, 1.2, f - 1.0);
+  vec3 tint = s < 0.0 ? mix(vec3(1.0), CAUS_TINT_GAP, -s) : mix(vec3(1.0), CAUS_TINT_LIT, s);
+  return max(g * mix(vec3(1.0), tint, uCausK.z), 0.0);
+}
+#endif
 // The in-water light shafts (issue #14) read the same live FFT focusing from a field the sea step
 // bakes into R3.y (SHAFT_FS in fftSea.js); shaftField / shaftScatter in view.js march it.
 `;
@@ -703,6 +873,7 @@ void main() {
     gl.uniform1f(u("uCausDay"), info.bisect > 0.5 && info.bisect < 1.5 ? 0.0 : info.day);
     gl.uniform1f(u("uCausT"), info.t || 0);
     gl.uniform1f(u("uCausRough"), info.rough || 0);
+    gl.uniform4f(u("uCausK"), CAUS_KNOBS.gap, CAUS_KNOBS.soft, CAUS_KNOBS.warm, CAUS_KNOBS.ripple);
     gl.uniform1f(u("uBisect"), info.bisect || 0);
     gl.uniform1f(u("uCausDeep"), info.deep);
     gl.uniform1f(u("uSeaL"), info.seaL);
