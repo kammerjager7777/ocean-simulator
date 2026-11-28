@@ -281,17 +281,33 @@ void main() {
 // line it makes. The focus is nonlinear in H, so it is baked first and then mipmapped: a tap at any mip
 // is the beam pattern averaged over that footprint (averaging the Hessian instead would lose the folds).
 // Stored soft-compressed, 2.5 f / (1 + 2.5 |f|), troughs at half.
+// Issue #29: the focus is the floor caustic's own #24 shape (causShape / causTone in light.js): the
+// sun-disk-softened 1 / |det|, sqrt((1 + s^2) / (det^2 + s^2)), at the floor's contrast exponent and soft
+// knee, minus 1. Every converging part of the surface lights its sheet, as on the floor, so the column
+// carries the whole caustic net (many sheets and filaments, broad near the top, narrowing toward the
+// focus) and not only the few crests that reach a fold (the old 0.22 (1/|det| - 1) + 1.5 ridge^6,
+// which at 3 and 6 m focal left about one beam per crest). ?shaftshape=old bakes the old fold.
+const SHAFT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftshape") === "old";
+const SHAFT_SOFT = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("shaftsoft")) : NaN; return Number.isFinite(v) && v > 0.02 ? v : 0.3; })();
 const SHAFT_FS = HEAD + `
 uniform sampler2D tR1; uniform sampler2D tR2;
 uniform float uL;
 out vec4 o;
 #define SHAFT_FFT_GAIN 4.0
+#define SHAFT_OLD ${SHAFT_OLD ? 1 : 0}
+#define SHAFT_SOFT ${SHAFT_SOFT.toFixed(3)}
 float shaftFold(vec3 H, float focal) {
   float a = 0.2521 * focal;
   float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+#if SHAFT_OLD
   float g = min(1.0 / max(abs(det), 0.1), 5.0);
   float ridge = pow(max(1.0 - abs(det) * 4.5, 0.0), 6.0);
   float f = clamp(0.22 * (g - 1.0) + 1.5 * ridge, -0.6, 3.0);
+#else
+  float g = pow(sqrt((1.0 + SHAFT_SOFT * SHAFT_SOFT) / (det * det + SHAFT_SOFT * SHAFT_SOFT)), 1.7);
+  float over = max(g - 2.2, 0.0);
+  float f = min(g, 2.2) + over / (1.0 + over / 2.2) - 1.0;
+#endif
   f = 2.5 * f / (1.0 + 2.5 * abs(f));
   return f > 0.0 ? f : 0.5 * f;
 }
