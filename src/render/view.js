@@ -1325,7 +1325,22 @@ function shoreRotSea(src) {
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
-const SWELL_FRAG_DECL = SHORE_ON ? `${BEACH_SURF ? "in float vSwR; // the swell's rms envelope, m (fftView.js)\nin float vShW; // the FFT sea's weight here over the shallows (fftView.js, shoreFade)\nuniform float uGridMss; // the FFT sea's resolved mean square slope (roughness.js, grid)\n" : ""}in vec3 vSwB;
+// ?seamdbg=1..11 (beach page only; compiled out otherwise): the boundaries under the surf, tinted.
+// 1: the foam's near (r) and far (b) path, farW, and the pixel footprint fpM / 1 m (g). 2: the tile
+// mesh: a vertex off the 2-cell lattice (r: a full-density or refined chunk shows a weave, a half-density
+// one none), the thinning morph mt (g), the 16 x 16 chunk checker (b). 3: the FFT tile's edge fade vSea.w
+// (r), the pixel lod / 8 (g). 4: vShW (r), the bake's Hs / 0.78 d (g), its
+// breaking bk.x (b). 5: the shore bake's bilinear cell checker (r), bk.x (g), the swell's wave count,
+// fract (b). 6: the surf's fresh (r) and old (g) mask and the foam's final opacity (b). 7: the swell's
+// wave count (surfCount): the share of its weight lost where the count and the drawn phase part (r), which
+// wave, odd or even (g), where on it (b). 8: the standing whitewater: the time since the last crest,
+// fract(uQ - 0.5) (r), sbB (g), its old-foam floor (b). 9: the far band: the pixel footprint fpM (r), the
+// flat-sea footprint its noise now scales with (g), that noise (b). 10: the lace: its threshold mT (r), the
+// lace detail it is cut against (g), the foam's final opacity (b). 11: raw inputs: which arrival the
+// swell's wave count took in the vertex stage (r), the shore bake's bilinear cell checker (g), the raw
+// polar angle round the island, 0 to 1 (b: its cut is the line out from the island's middle on -x).
+const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(PHYS_Q.get("seamdbg")) || 0))) : 0;
+const SWELL_FRAG_DECL = SHORE_ON ? `${BEACH_SURF ? "in float vSwR; // the swell's rms envelope, m (fftView.js)\nin float vShW; // the FFT sea's weight here over the shallows (fftView.js, shoreFade)\nuniform float uGridMss; // the FFT sea's resolved mean square slope (roughness.js, grid)\n" : ""}${SEAM_DBG ? "in vec4 vSeamDbg; // (?seamdbg: fftView.js)\n" : ""}in vec3 vSwB;
 in vec3 vWsB;
 in vec3 vWcB;
 in vec3 vSwU;
@@ -1386,7 +1401,76 @@ uniform highp float uSwMod; // the wind sea's lift per metre of swell (shoreWave
 // two thick; and its whitewater lasts 3 s behind it, not 1.3. (The bar is a ring 10 to 15 m deep
 // across and the swell's crests are 40 m apart and nearly straight: at any one time a crest crosses
 // it in short arcs only, and the rollers alone left a few isolated pieces on it.)` : ""}
-void surfLine(vec4 T4, float U, float eh, float kh, float lh, float fh, float d, vec2 pol, vec3 sd, float nA, float nB, float tex, ${BEACH_SURF ? "vec2 bk, " : ""}inout float clm, inout float roll, inout float near, inout float far) {
+${BEACH_SURF ? `
+// (Beach.) The along-crest pattern's noise, periodic in s with a whole period P. pol.x, metres round the
+// island, is the angle from atan and jumps by the whole way round across the line straight out from
+// the island's middle on its -x side (atan's cut, angle +-pi). Read through the 37 degree turned
+// valueNoise the sections, the roller's edge and its width all changed there at once: a straight seam
+// across the 1000 m sea's outer bar, which lies on that line. Here each of the four reads is scaled to
+// a whole number of cells round the island (within half a cell of its old scale) and its lattice wraps
+// after that many, so the pattern meets itself at the cut. The second lattice axis (which wave, which
+// line) is as before.
+// The share of a breaking crest's whitewater left a part phC of a wave after it went by (0 to 1 of a
+// wave; e-folding tau waves): exp(-phC / tau), as it was, save that it rises to it over the first 2%
+// (under the roller) from what is left a whole wave on, exp(-1 / tau), so it is continuous across the
+// crest line, where phC wraps from 1 to 0.
+float surfAfter(float phC, float tau) {
+  float e1 = exp(-1.0 / tau);
+  return e1 + smoothstep(0.0, 0.02, phC) * (exp(-phC / tau) - e1);
+}
+float crestNoise(float s, float y, float P) {
+  vec2 i = floor(vec2(s, y)), f = vec2(s, y) - i, u = f * f * (3.0 - 2.0 * f);
+  float i0 = i.x - P * floor((i.x + 0.5) / P); // (a whole lattice index 0 to P - 1, exactly: no mod on a rounded quotient)
+  float i1 = i0 + 1.0 > P - 0.5 ? 0.0 : i0 + 1.0;
+  return mix(mix(hash(vec2(i0, i.y)), hash(vec2(i1, i.y)), u.x), mix(hash(vec2(i0, i.y + 1.0)), hash(vec2(i1, i.y + 1.0)), u.x), u.y);
+}
+// (Beach.) The swell's own line over the bar (surfLine with bk; fh 1): its roller and the whitewater
+// behind it, for this wave and for the one before it. The straight seam the 1000 m sea's outer bar showed
+// (reviewed on 6c41df8) was not a tile, page or bake boundary: it moved with the waves. It was the bore
+// front, the crest line where this wave's fresh whitewater met what the last one had left. Behind it the
+// thick whitewater (near) ran up to 0.85; ahead of it the last wave's had been cut off at the middle of
+// the trough between them (where the count passes from one wave to the next), so ahead of the roller
+// there was only the bar's thin standing floor; and the 13 s swell's crests are nearly straight across
+// the bar, so it was a straight cut 40 m and more long. Here the last wave's whitewater runs on, decaying,
+// up to this wave's roller: near over 3 s as before, the thin old foam (far) over 8 s, so the thinnest the
+// last wave's foam gets, just ahead of the next roller, is about a fifth of its far, over the bar's
+// standing floor. The two meet exactly where the count passes from one wave to the next: there the last
+// wave is the same wave, at the same distance behind its roller, read through the same noise. The front
+// itself is scalloped harder (the 2.5 m and 1 to 3 m clumps push it 0.9 and 0.45 m either way, not 0.55
+// and 0.15) and its crest meanders (surfMeander), so it is a lumpy roller line, not a ruled one.
+void surfBar(vec4 T4, float gU, float lab, float zn, float th, float sat, float d, vec2 pol, vec3 sd, float nA, float nB, float tex, inout float roll, inout float near, inout float far) {
+  float cA = max(6.2831853 * 1.4 * uIsC.w, 1.0);
+  for (int k = 0; k < 2; k += 1) { // 0: this wave, 1: the one before it
+    float lb = lab - float(k);
+    float wv = mod(lb, 61.0), ofs = 61.0 * fract(lb * 0.618034 + sd.x);
+    float pS = max(floor(cA / (sd.y * (0.85 + 0.3 * hash(vec2(wv, 17.0 * sd.x)))) + 0.5), 1.0);
+    vec4 pP = max(floor(vec4(1.0, 3.3, 1.7, 2.3) * pS + 0.5), 1.0);
+    vec4 sP = pol.x * pP / cA;
+    float mk = 0.68 * crestNoise(sP.x + ofs, 7.0 * sd.x + 3.1 * wv, pP.x) + 0.32 * crestNoise(sP.y - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv, pP.y);
+    float m = smoothstep(th - 0.05, th + 0.2, mk);
+    float q = m * zn;
+    if (q < 0.002) continue;
+    float x = (gU - lb - 0.5) * T4.z + 1.8 * (nB - 0.5) + 0.9 * (tex - 0.5) + 1.2 * (crestNoise(sP.z - ofs, 3.0 + wv, pP.z) - 0.5);
+    float front = min(1.0, 2.0 * q) * smoothstep(-0.3, 0.0, x);
+    float wR = (1.3 + 1.2 * sat) * (0.75 + 0.5 * nA) * (0.1 + 0.9 * smoothstep(0.0, 0.8, q)) * clamp(sqrt(d / 0.8), 0.6, 1.0)
+             * (0.55 + 0.9 * crestNoise(sP.w + ofs, 19.0 + 2.0 * wv, pP.w));
+    if (k == 0) roll = max(roll, front * (1.0 - smoothstep(0.3 * wR, wR, x - 0.9 * wR * (tex - 0.5))));
+    float xa = max(x - 0.5 * wR, 0.0);
+    float dk = exp(-xa / (3.0 * T4.w)), dkF = exp(-xa / (8.0 * T4.w));
+    near = max(near, front * smoothstep(0.05, 0.4, m - 0.35 * (1.0 - dk)) * (0.85 + 0.15 * sat) * dk * sqrt(dk));
+    far = max(far, front * smoothstep(0.05, 0.4, m - 0.35 * (1.0 - dkF)) * (0.3 + 0.4 * sat) * dkF);
+  }
+}
+// (Beach.) The swell's crest phase pushed on or held back along the crest, by up to 0.07 of a wave, by a
+// noise 25 m and 10 m across round the island and 18 m and 7.5 m across outward: periodic round it
+// (crestNoise), so no new cut. The swell's breaking lines and the bar's standing whitewater all read the
+// crest through it, so the bore front meanders as a whole; the drawn swell is not moved.
+float surfMeander(vec2 pol) {
+  float cA = max(6.2831853 * 1.4 * uIsC.w, 1.0), t = pol.x / cA;
+  float p1 = max(floor(cA / 25.0 + 0.5), 1.0), p2 = max(floor(cA / 10.0 + 0.5), 1.0);
+  return 0.14 * (0.7 * crestNoise(t * p1 + 5.0, pol.y / 18.0 + 3.0, p1) + 0.3 * crestNoise(t * p2 + 9.0, pol.y / 7.5 + 11.0, p2) - 0.5);
+}
+` : ""}void surfLine(vec4 T4, float U, float eh, float kh, float lh, float fh, float d, vec2 pol, vec3 sd, float nA, float nB, float tex, ${BEACH_SURF ? "vec2 bk, " : ""}inout float clm, inout float roll, inout float near, inout float far) {
   float over = max((2.0 * eh + lh) / (${SWELL_BREAK.toFixed(3)} * d), eh * kh / 0.3);${BEACH_SURF ? `
   bool bQ = bk.x >= 0.0;
   if (bQ) over = bk.x > 0.002 ? 0.7 + bk.x : 0.0;` : ""}
@@ -1401,8 +1485,13 @@ void surfLine(vec4 T4, float U, float eh, float kh, float lh, float fh, float d,
   // (more, the further past breaking the water is), so a section grows along its crest from where
   // it first went.
   float wv = mod(lab, 61.0), ofs = 61.0 * fract(lab * 0.618034 + sd.x);
-  float sA = pol.x / (sd.y * (0.85 + 0.3 * hash(vec2(wv, 17.0 * sd.x))));
-  float mk = 0.68 * valueNoise(vec2(sA + ofs, 7.0 * sd.x + 3.1 * wv)) + 0.32 * valueNoise(vec2(3.3 * sA - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv));
+${BEACH_SURF ? `  // (the four along-crest reads, each a whole number of cells round the island: crestNoise)
+  float cA = max(6.2831853 * 1.4 * uIsC.w, 1.0); // pol.x the whole way round, m
+  float pS = max(floor(cA / (sd.y * (0.85 + 0.3 * hash(vec2(wv, 17.0 * sd.x)))) + 0.5), 1.0);
+  vec4 pP = max(floor(vec4(1.0, 3.3, 1.7, 2.3) * pS + 0.5), 1.0);
+  vec4 sP = pol.x * pP / cA;
+  float mk = 0.68 * crestNoise(sP.x + ofs, 7.0 * sd.x + 3.1 * wv, pP.x) + 0.32 * crestNoise(sP.y - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv, pP.y);` : `  float sA = pol.x / (sd.y * (0.85 + 0.3 * hash(vec2(wv, 17.0 * sd.x))));
+  float mk = 0.68 * valueNoise(vec2(sA + ofs, 7.0 * sd.x + 3.1 * wv)) + 0.32 * valueNoise(vec2(3.3 * sA - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv));`}
   float th = 0.6 + sd.z - 0.36 * sat - 0.1 * (1.0 - smoothstep(0.6, 2.5, d)) - 0.1 * (1.0 - uIsC.x)${BEACH_SURF ? " - (bQ ? 0.45 * bk.x : 0.0)" : ""};
   float m = smoothstep(th - 0.05, th + 0.2, mk);
   float zn = T4.x * ${BEACH_SURF ? "(bQ ? bk.x * smoothstep(0.05, 0.35, bk.y) : smoothstep(0.85, 1.5, over * (0.85 + 0.3 * nA)))" : "smoothstep(0.85, 1.5, over * (0.85 + 0.3 * nA))"} * smoothstep(0.04, 0.14, eh);
@@ -1411,18 +1500,19 @@ void surfLine(vec4 T4, float U, float eh, float kh, float lh, float fh, float d,
   float xc = (gU - lab - 0.5) * T4.z / fh;
   float cl = clm;
   clm = max(clm, zn * (1.0 - smoothstep(0.6, 1.0, abs(xc - 1.0) / min(6.0, 0.3 * T4.z / fh))));
-  float q = (1.0 - cl) * m * zn; // (zn: a wave of a few centimetres makes no surf, however thin the water)
+  float q = (1.0 - cl) * m * zn; // (zn: a wave of a few centimetres makes no surf, however thin the water)${BEACH_SURF ? `
+  if (bQ) { surfBar(T4, gU, lab, (1.0 - cl) * zn, th, sat, d, pol, sd, nA, nB, tex, roll, near, far); return; }` : ""}
   if (q < 0.002) return;
   // metres behind the roller's leading edge (under 0: ahead of it). The clumps push the edge on
   // or hold it back by half a metre, so it is scalloped, and the crest's own wobble (which rides
   // with it) by as much again; less than the phase runs, so it is still one line.
-  float x = xc + 1.1 * (nB - 0.5) + 0.3 * (tex - 0.5) + 1.2 * (valueNoise(vec2(1.7 * sA - ofs, 3.0 + wv)) - 0.5);
+  float x = xc + 1.1 * (nB - 0.5) + 0.3 * (tex - 0.5) + 1.2 * (${BEACH_SURF ? "crestNoise(sP.z - ofs, 3.0 + wv, pP.z)" : "valueNoise(vec2(1.7 * sA - ofs, 3.0 + wv))"} - 0.5);
   float front = min(1.0, ${BEACH_SURF ? "(bQ ? 2.0 : 1.5)" : "1.5"} * q) * smoothstep(-0.3, 0.0, x);
   // the roller: a metre or two thick, thicker and thinner along the crest from wave to wave,
   // thinner toward wherever it ends (the section's frayed end, or where the wave is not
   // breaking yet, or a crest's claim), so it tapers to a point, and in thin water
   float wR = (1.3 + 1.2 * sat) * (0.75 + 0.5 * nA) * (fh > 1.5 ? 0.75 : 1.0) * (0.1 + 0.9 * smoothstep(0.0, 0.8, q)) * clamp(sqrt(d / 0.8), 0.6, 1.0)
-           * (0.55 + 0.9 * valueNoise(vec2(2.3 * sA + ofs, 19.0 + 2.0 * wv)));
+           * (0.55 + 0.9 * ${BEACH_SURF ? "crestNoise(sP.w + ofs, 19.0 + 2.0 * wv, pP.w)" : "valueNoise(vec2(2.3 * sA + ofs, 19.0 + 2.0 * wv))"});
   // (its back is torn: the whitewater pours off it in clumps)
   roll = max(roll, front * (1.0 - smoothstep(0.3 * wR, wR, x - 0.9 * wR * (tex - 0.5))));
   float dk = exp(-max(x - 0.5 * wR, 0.0) / (${BEACH_SURF ? "(bQ ? 3.0 : 1.3)" : "1.3"} * T4.w)); // 1.3 s since the roller went by; to the power 1.5, 0.9 s${BEACH_SURF ? " (the beach's swell: 3 s)" : ""}
@@ -1477,7 +1567,7 @@ function swellFoamSea(src) {
     // The wind sea rides the swell (fftView.js, shoreMod): it stands higher and steeper on a swell
     // crest and whitecaps more there, and lies lower in a trough and whitecaps less.
     { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }
-    float swFresh = 0.0, swOld = 0.0, swRel = 0.0;${SURF_DBG ? " vec3 surfDbg = vec3(0.0);" : ""}
+    float swFresh = 0.0, swOld = 0.0, swRel = 0.0;${SURF_DBG ? " vec3 surfDbg = vec3(0.0);" : ""}${SEAM_DBG ? " vec2 seamBk = vec2(0.0); vec3 seamU = vec3(0.0), seamC = vec3(0.0), seamF = vec3(0.0);" : ""}
     {
       float dSw = -islandBed(vSea.xy);
       float eSw = max(length(vSwB.xy), max(length(vWsB.xy), length(vWcB.xy)));
@@ -1529,17 +1619,17 @@ ${BEACH_SURF ? "      // (On the beach also wherever the bake has the swell brea
           float eQ = length(vSwB.xy) * (tau > 0.0 ? sqrt(max(dSw, 0.0) / 0.31) : 1.0), eW = length(bW.xy), eC = length(bC.xy);
           vec4 tQ = surfTrain(vSwB, uSwellT, dSw, wBk, tau, inQ), tW = surfTrain(bW, uWindT, dSw, wBk, 0.0, 0.0), tC = surfTrain(bC, uChopT, dSw, wBk, 0.0, 0.0);
           vec3 cU = 0.8 - vSwU + uSurfN - vec3(tau / uSwellT, 0.0, 0.0);
-          float uQ = surfCount(tQ.y, cU.x, tQ.x), uW = surfCount(tW.y, cU.y, tW.x), uC = surfCount(tC.y, cU.z, tC.x);
-          // metres round the island, and out from its middle
+${SEAM_DBG ? "          float seamG0 = tQ.x;\n" : ""}          float uQ = surfCount(tQ.y, cU.x, tQ.x), uW = surfCount(tW.y, cU.y, tW.x), uC = surfCount(tC.y, cU.z, tC.x);
+${SEAM_DBG ? "          seamU = vec3(seamG0 > 0.004 ? 1.0 - tQ.x / seamG0 : 0.0, mod(floor(uQ), 2.0), fract(uQ));\n" : ""}          // metres round the island, and out from its middle
           vec2 rI = vSea.xy - uIslandC;
           vec2 pol = vec2(atan(rI.y, rI.x) * 1.4 * uIsC.w, length(rI));
-          float tI = 1.0 - tex, clm = 0.0;
+${BEACH_SURF ? "          if (uIsC.x > 0.5) uQ += surfMeander(pol); // (the beach: the bore front meanders: surfMeander)\n" : ""}          float tI = 1.0 - tex, clm = 0.0;
           float lS = clamp(0.5 * (vWsB.x + vWcB.x), -0.5 * lQ, lQ), lW = clamp(vSwB.x + 0.5 * vWcB.x, -0.5 * lQ, lQ), lC = clamp(vSwB.x + vWsB.x, -0.5 * lQ, lQ);
           ${SURF_DBG === 2 ? "vec3 g1 = vec3(0.0), g2 = vec3(0.0), g3 = vec3(0.0);\n          " : ""}${BEACH_SURF ? `// (the beach: how far into breaking the bake has the swell here (surfLine, bk); its rms run in
           // past the bake's end as eQ is. Only on the beach island: on the page's reef the bake does not break it.)
           float rQ = vSwR * (tau > 0.0 ? sqrt(max(dSw, 0.0) / 0.31) : 1.0);
           vec2 bkQ = uIsC.x > 0.5 ? vec2(smoothstep(0.43, 0.55, 2.8284 * rQ / max(dSw, 0.02)), eQ / max(rQ, 1e-4)) : vec2(-1.0);
-          ` : ""}surfLine(tQ, uQ, eQ, vSwB.z, lS, 1.0, dSw, pol, vec3(0.11, 26.0, 0.0), nA, nB, tex, ${BEACH_SURF ? "bkQ, " : ""}clm, ${SURF_DBG === 2 ? "g1.x, g1.y, g1.z" : "roll, near, far"});
+${SEAM_DBG ? "          seamBk = vec2(2.8284 * rQ / max(dSw, 0.02) / 0.78, bkQ.x);\n" : ""}          ` : ""}surfLine(tQ, uQ, eQ, vSwB.z, lS, 1.0, dSw, pol, vec3(0.11, 26.0, 0.0), nA, nB, tex, ${BEACH_SURF ? "bkQ, " : ""}clm, ${SURF_DBG === 2 ? "g1.x, g1.y, g1.z" : "roll, near, far"});
           // (the waves riding on the swell are not run on past the bake's end: in there one bore
           // a swell wave)
           tQ.x *= 1.0 - inQ + inQ * smoothstep(0.3, 0.38, dSw);
@@ -1551,7 +1641,14 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
           surfDbg = vec3(max(g1.x, max(g1.y, g1.z)), max(g2.x, max(g2.y, g2.z)), max(g3.x, max(g3.y, g3.z)));\n` : ""}${SURF_DBG === 3 ? `          surfDbg = vec3(${BEACH_SURF ? "uIsC.x > 0.5 ? bkQ.x : " : ""}(2.0 * eQ + lS) / (${SWELL_BREAK.toFixed(3)} * dSw) / 3.0, (2.0 * eW + lW) / (${SWELL_BREAK.toFixed(3)} * dSw) / 3.0, (2.0 * eC + lC) / (${SWELL_BREAK.toFixed(3)} * dSw) / 3.0);\n` : ""}${BEACH_SURF ? `          // (the beach: where the swell breaks wave after wave, the water over the bar stays white with the
           // whitewater of the last few, between the crests too, densest just behind each crest: sbB, drawn
           // below as fresh foam through the lace. Round it, a thin old foam of 0.6 of the breaking (bk.x).)
-          if (bkQ.x > 0.0) { far = max(far, 0.6 * bkQ.x * (0.6 + 0.4 * exp(-fract(uQ - 0.5) / 0.35))); sbB = bkQ.x * (0.5 + 0.5 * exp(-fract(uQ - 0.5) / 0.3)); }
+          // How fresh it is runs with the time since the last crest went by, phC = fract(uQ - 0.5) of a wave
+          // (the roller sits at 0): surfAfter, a decay that is 0 at both ends of the wave and rises over its
+          // first 2%, under the roller. Its floor is 0.52 (was 0.5): with the last wave's trail carried up to the
+          // next roller (surfBar), the bar's foam is 1.94 times as much just behind a roller as 3.7 m ahead of
+          // it, and 1.04 times 6c41df8's over a wave (a node port of these lines, sections all breaking). (exp(-phC / 0.3) alone jumped from 0.04 to 1 at every crest, all along
+          // it, wherever the bar breaks and not only where a roller is drawn: a straight seam across the surf
+          // at each crest line, bright and fresh behind it, grey and old ahead.)
+          if (bkQ.x > 0.0) { float phC = fract(uQ - 0.5); far = max(far, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35))); sbB = bkQ.x * (0.52 + 0.48 * surfAfter(phC, 0.3));${SEAM_DBG ? " seamC = vec3(phC, sbB, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35)));" : ""} }
 ` : ""}        }
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
@@ -1586,11 +1683,21 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
         // The bar's standing whitewater (sbB), eaten into clumps and holes where tex stands above it, comes
         // in as fresh foam at up to 0.7: bright white through the lace's bubble pits, not the grey of old
         // foam. (As old foam alone it was a mask of 0.1 to 0.4: a faint grey film, the bar looked empty.)
+        // All of the beach's whitewater (the rollers' trails, the thin old foam, the bar's standing
+        // whitewater, the solver's bores) is one amount, aW, eaten into the same clumps and holes and
+        // textured by the same clumps: only how much there is changes from place to place, so across a
+        // bore front only the amount steps. (Each term had its own: the thick whitewater eaten where tex
+        // stood 0.8 of it, the thin 0.55, the standing 0.6, and the largest won, so the clumps and streaks
+        // changed with whichever term was largest: the texture changed at every bore front.)
+        // (The one erosion reads each term on the scale it used to be eaten at: the thick whitewater at
+        // 0.8 tex, so 0.75 near; the thin at 0.55 tex, so 1.09 far; the standing at 0.6 tex, as is. Each term
+        // keeps its own amount and brightness: the standing whitewater is fresh foam at 0.7 of sbB, the
+        // trails old foam at 0.8 of their 0.55 to 1 clumps.)
         if (uIsC.x > 0.5) {
           float clmp = mix(0.7, 1.0, smoothstep(0.3, 0.7, tex));
-          swFresh *= 0.8 * clmp; swOld *= 0.8 * clmp;
-          float sbE = sbB * smoothstep(-0.05, 0.15, sbB - 0.6 * tex);
-          swFresh = max(swFresh, 0.7 * sbE * clmp); swOld = max(swOld, swFresh);
+          float eW = smoothstep(-0.05, 0.15, max(max(0.75 * near, 1.09 * far), sbB) - 0.6 * tex);
+          swFresh = max(0.8 * clmp * roll * (0.85 + 0.15 * nB), 0.7 * sbB * clmp * eW);
+          swOld = max(swFresh, 0.8 * clmp * (0.55 + 0.45 * tex) * max(0.9 * near, far) * eW);
         }` : ""}${SURF_DBG === 4 ? "\n        swFresh = 0.0; swOld = 0.0; swRel = 0.0;" : ""}${SURF_DBG === 1 ? "\n        surfDbg = vec3(roll, nearE, farE);" : ""}
       }
     }
@@ -1598,6 +1705,13 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
   swap("    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + 0.08 * bh * o2;", "    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + swRel + 0.08 * bh * o2;");
   swap("    FmF *= foamSh;", "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
   if (SURF_DBG && SURF_DBG <= 3) swap("    if (FOAM_DEBUG) color = ", "    color = surfDbg;\n    if (FOAM_DEBUG) color = ");
+  if (SEAM_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = " + [
+    "vec3(1.0 - farW, clamp(fpM, 0.0, 1.0), farW)",
+    "vec3(vSeamDbg.x, vSeamDbg.y, mod(dot(floor((vSea.xy + 0.5 * fftL) / (fftL / 16.0)), vec2(1.0)), 2.0))",
+    "vec3(vSea.w, vSea.z / 8.0, 0.0)",
+    "vec3(vShW, clamp(seamBk.x, 0.0, 1.0), seamBk.y)",
+    "vec3(vSeamDbg.z, seamBk.y, fract(vSwU.x))",
+    "vec3(swFresh, swOld, fa)", "seamU", "seamC", "seamF", "vec3(1.0 - pow(Fm, 0.8), detail, fa)", "vec3(vSeamDbg.w, vSeamDbg.z, 0.5 + atan(vSea.y - uIslandC.y, vSea.x - uIslandC.x) / 6.2831853)"][SEAM_DBG - 1] + ";\n    if (FOAM_DEBUG) color = ");
   if (SURF_DBG === 5) swap("    if (FOAM_DEBUG) color = ", "    color = vec3(fa, FrS * seen, clamp(glintRadiance * PHYS_GLINT * uGlitM, 0.0, 1.0));\n    if (FOAM_DEBUG) color = ");
   swap("clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);", "clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);\n    freshV = max(freshV, swFresh);" + (BEACH_SURF ? `
     // (The beach island, far off (farW): the lace is under a pixel and the far path draws the mip-averaged
@@ -1610,14 +1724,32 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
     // island) with cells at least 1.2 m (4 px) across, and inside it the same noise only varies it: 0.75 to
     // 1 of the opacity, 0.6 to 1 of the fresh foam's brightness. No hard edge anywhere.)
     if (uIsC.x > 0.5) {
-      float sF = max(swFresh, swOld), scF = max(1.2, 4.0 * fpM);
-      vec2 rnF = normalize(vSea.xy - uIslandC + vec2(1e-4, 0.0));
-      vec2 qF = vec2(dot(vSea.xy, vec2(-rnF.y, rnF.x)) / (3.0 * scF), dot(vSea.xy, rnF) / scF);
-      float nF = 0.65 * valueNoise(qF + 17.0) + 0.35 * valueNoise(2.1 * qF + 29.0);
+      // (Its cells were max(1.2, 4 fpM) across, and fpM, the pixel's footprint on the drawn surface, changes
+      // from one displaced triangle to the next: the noise was rescaled triangle by triangle, in straight-
+      // edged blocks. And its along-crest coordinate, dot(p, the tangent round the island) with p from the
+      // island's middle, is 0 everywhere: the noise only ran outward. Now the footprint is that of the flat
+      // sea at this distance and angle (the pixel's own ray angle, which no triangle changes), the noise runs
+      // round the island as crestNoise does (a whole number of cells, so nothing changes across atan's cut)
+      // at two power-of-two cell sizes either side of max(1.2, 4 fp), mixed by where between them it is.)
+      float sF = max(swFresh, swOld);
+      vec3 vF = normalize(vWorld - eye);
+      float fpS = length(vWorld - eye) * max(length(dFdx(vF)), length(dFdy(vF))) / max(abs(vF.y), 0.05);
+      float lvF = log2(max(4.0 * fpS, 1.2) / 1.2), l0F = floor(lvF);
+      vec2 rIF = vSea.xy - uIslandC;
+      float thF = atan(rIF.y, rIF.x) / 6.2831853, rF = length(rIF), cAF = max(6.2831853 * 1.4 * uIsC.w, 1.0);
+      float nF = 0.0;
+      for (int lv = 0; lv < 2; lv += 1) {
+        float scF = 1.2 * exp2(l0F + float(lv));
+        float pA = max(floor(cAF / (3.0 * scF) + 0.5), 1.0), pB = max(floor(2.1 * pA + 0.5), 1.0);
+        float nL = 0.65 * crestNoise(thF * pA + 17.0, rF / scF + 17.0, pA) + 0.35 * crestNoise(thF * pB + 29.0, 2.1 * rF / scF + 29.0, pB);
+        nF += nL * (lv == 0 ? 1.0 - (lvF - l0F) : lvF - l0F);
+      }
+      // (two different noises mixed lose contrast toward the middle: give it back, as the shore turn does)
+      { float wF = lvF - l0F; nF = 0.5 + (nF - 0.5) / sqrt(wF * wF + (1.0 - wF) * (1.0 - wF)); }
       float coreF = smoothstep(0.06, 0.45, sF + 0.3 * (nF - 0.5));
       float laceF = smoothstep(0.2, 0.8, nF);
       fa = max(fa, farW * 0.95 * coreF * mix(0.75, 1.0, laceF));
-      freshV = max(freshV, farW * coreF * mix(0.6, 1.0, laceF));
+      freshV = max(freshV, farW * coreF * mix(0.6, 1.0, laceF));${SEAM_DBG === 9 ? "\n      seamF = vec3(clamp(fpM, 0.0, 1.0), clamp(fpS, 0.0, 1.0), nF);" : ""}
     }` : ""));
   return src;
 }

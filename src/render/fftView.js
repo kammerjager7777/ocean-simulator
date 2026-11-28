@@ -249,6 +249,8 @@ float coastShadow(vec2 p) {
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
 // The beach page's surf reads the swell's depth-limited height (view.js, surfLine): its own varying.
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// ?seamdbg=1..11 (beach page only; compiled out otherwise): see SEAM_DBG_V below and view.js.
+const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("seamdbg")) || 0))) : 0;
 const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float rockXZ = 1.0;
   {
     vec2 rel = p - uIslandC;
@@ -526,7 +528,7 @@ out float vSwR;
 float gSwR = 0.0;
 // The FFT sea's weight here (shoreFade): over the shallows its slopes are drawn at this share, and the
 // glint's lobe takes the rest of their variance back (view.js, mss).
-out float vShW;` : ""}
+out float vShW;` : ""}${SEAM_DBG ? "\nout vec4 vSeamDbg; // (?seamdbg: fftView.js, SEAM_DBG_V)\nfloat gSwPick = 0.0; // (?seamdbg) which arrival the swell's wave count took: 1 the first" : ""}
 // How much the swell's height here lifts or lowers the wind sea riding on it, per metre of swell
 // (shoreWaves.js, swMod; 0 with no swell).
 uniform highp float uSwMod;
@@ -609,7 +611,7 @@ ${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1
   // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
   gSwB.z /= max(gSwA, 1e-5); gWsB.z /= max(gWsA, 1e-5); gWcB.z /= max(gWcA, 1e-5);${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
   gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;
-  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
+${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
   // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
   // the back of a long one are squeezed and stand higher on its crest, and are drawn out and
   // lie lower in its trough (Longuet-Higgins and Stewart), so the wind sea's height, shift and
@@ -629,6 +631,16 @@ out vec2 vShoreDbg;` : ""}
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
 const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; vWsB = gWsB; vWcB = gWcB; vSwU = gSwU;" + (BEACH_SURF ? " vSwR = gSwR; vShW = wSh;" : "") + " }\n" : "";
+// ?seamdbg=1..11 (beach page, compiled out otherwise): the mesh, tile and bake boundaries under the surf,
+// for view.js's tints. x: 1 on a vertex off the 2-cell lattice (a half-density tile chunk has none),
+// y: the tile thinning's morph (mt), z: the shore bake's bilinear cell, checkered (0.5 off the map),
+// w: which arrival the swell's wave count took (shoreMod, gSwPick: 1 the first, 0 the second).
+const SEAM_DBG_V = SEAM_DBG ? `  { vec2 qO = (xz + half_) / spacing; vec2 eO = abs(mod(qO + 1.0, 2.0) - 1.0);
+    vec2 gB = floor((xz - uMapOrigin) / uMapSpan * uShoreAtlas.y - 0.5);
+    vec2 uvB = (xz - uMapOrigin) / uMapSpan;
+    float inB = step(0.0, min(min(uvB.x, 1.0 - uvB.x), min(uvB.y, 1.0 - uvB.y)));
+    vSeamDbg = vec4(max(eO.x, eO.y) > 0.25 ? 1.0 : 0.0, mt, mix(0.5, mod(gB.x + gB.y, 2.0), inB), gSwPick); }
+` : "";
 const VERT_FFT_SRC = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
@@ -994,7 +1006,7 @@ ${SHORE_TILE}  } else if (mYZ.x != 0.0 || mYZ.y != 0.0) {
     if (PIXN && !pixDone) explicitAt(p, lodPix, hx, shx, slx, sqx);
     vXs = vec4(slx, sqx.xy); vXq = sqx.z; }
   vSea = vec4(p, PIXN ? lodPix : lod, tile && mYZ.x == 0.0 && mYZ.y == 0.0 ? edgeW : 1.0);
-${SHORE_PIXW}  // v29.1 fix2: edge vertices move with the full chop shift again, so the outline stretches with
+${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop shift again, so the outline stretches with
   // the waves. (fix1 zeroed the shift across the wall and clamped xz to the block: every vertex
   // whose shift reached past a wall was pinned onto the wall plane, stacking vertices of different
   // heights at one x, z -> the tall thin fins and the "stuck" edge at high choppiness.) The wall-top
