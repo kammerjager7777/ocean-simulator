@@ -287,7 +287,12 @@ void main() {
 // carries the whole caustic net (many sheets and filaments, broad near the top, narrowing toward the
 // focus) and not only the few crests that reach a fold (the old 0.22 (1/|det| - 1) + 1.5 ridge^6,
 // which at 3 and 6 m focal left about one beam per crest). ?shaftshape=old bakes the old fold.
-const SHAFT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftshape") === "old";
+// v32-realism fix 1: the shafts are curtains again. Under the true 67 deg sun at 11:17 (#26, kept) the #29
+// net, extruded nearly straight down, cut by a wall read as a barcode of even upright stripes. The old fold
+// lights a sheet only under the crests that focus (a few broad, uneven beams that branch where their folds
+// meet), so it is the shafts' default again; the floor keeps the #24 net (causLive). ?shaftshape=net bakes
+// the #29 net for the shafts, for A/B; ?shaftlook=net all of the #29 shafts (light.js SHAFT_LOOK29).
+const SHAFT_OLD = !(typeof location !== "undefined" && (new URLSearchParams(location.search).get("shaftshape") === "net" || new URLSearchParams(location.search).get("shaftlook") === "net"));
 const SHAFT_SOFT = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("shaftsoft")) : NaN; return Number.isFinite(v) && v > 0.02 ? v : 0.3; })();
 const SHAFT_FS = HEAD + `
 uniform sampler2D tR1; uniform sampler2D tR2;

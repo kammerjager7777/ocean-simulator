@@ -11,7 +11,7 @@ import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY } from "./
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
-import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS } from "./light.js";
+import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29 } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // Beach bisect toggles: ?beach=nodamp drops the damp darkening, ?beach=nosurf the shore foam.
 const BEACH_MODE = (() => {
@@ -489,6 +489,7 @@ vec3 gCausDbg = vec3(-1.0);
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp);
 vec3 shaftField(vec2 xzS, vec2 seg, float fp);
 vec3 shaftFieldMean();
+vec2 shaftExit(vec2 xz, float dR, vec3 sunDir, float dBedR); // v32-realism fix 1 (light.js)
 // Issue #26: the sun the water refracts, for the floor caustic and the light shafts: the clock sun on
 // the sky dome and the dial (uShadeSun, sky.js sunVector; the moon at night), the same one the rock
 // clusters' caustic and the shadows use. lightDir, the surface's shading light, keeps the same azimuth
@@ -544,8 +545,12 @@ vec3 floorMul(vec3 bedP) {
 // relative change of the sunlit in-scatter, so a beam brightens the water it is in and can never go black.
 // Returns rgb (not yet lit by the sun colour) and S raw, for ?shaftdbg=1. ?shaftk=, ?shaftc=, ?shafttop=,
 // ?shaftfade=, ?shaftg=, ?shaftiso=, ?shaftknee=, ?shaftfocus=, ?shaftfpk= try other values.
-#define SHAFT_K ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftk") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "6.5"; })()}
+#define SHAFT_K ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftk") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : SHAFT_LOOK29 ? "6.5" : "10.0"; })()}
 #define SHAFT_N 16
+// v32-realism fix 1: the beams' bright side only. The add-only mean S is lifted by SHAFT_PEAK S^2, so a
+// curtain where several sheets gather stands out against the faint ones and the gaps get nothing (no
+// signed term, so #29's clamp stays and no purple bands come back at a low sun). ?shaftpeak=0 is off.
+#define SHAFT_PEAK ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftpeak") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : SHAFT_LOOK29 ? "0.0" : "3.0"; })()}
 // From above, a near-vertical ray stays in the same few beams, so its mean S is larger than the wall's,
 // where a level ray crosses many: SHAFT_TOP scales the sea's share so both read at about the same strength.
 // Issue #29: 0.2 -> 0.6, with SHAFT_C_TOP, so the beams read as light in the volume through the surface.
@@ -582,7 +587,10 @@ vec3 floorMul(vec3 bedP) {
 #define SHAFT_ISO ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftiso") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 && v <= 1 ? v.toFixed(4) : "0.1"; })()}
 // Soft knee on the bright side of the beams (relative lift of the lit water): a beam seen into the sun
 // along the crests rolls off instead of glaring, so the gain can lift the faint views.
-#define SHAFT_KNEE ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftknee") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v > 0 ? v.toFixed(4) : "0.6"; })()}
+// v32-realism fix 1: SHAFT_K 6.5 -> 10 and the knee 0.6 -> 1.6 with the curtain fold: the old fold's sheets
+// are fewer and fainter than #29's net, and at 0.6 the knee held every curtain at one flat level (the wall
+// read at 1.07-1.12 row-normalised p95/p5 against 1.41 in Michael's old shot).
+#define SHAFT_KNEE ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftknee") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v > 0 ? v.toFixed(4) : SHAFT_LOOK29 ? "0.6" : "1.6"; })()}
 // Two-lobe phase, relative to a side view (90 deg): (1 - iso) HG(c, g) + iso, over its value at c = 0.
 float shaftPhase(float c) {
   float g = SHAFT_G, g2 = g * g;
@@ -619,7 +627,7 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
     float F = 2.0 + 10.0 * clamp(d / dFoc, 0.0, 1.0);
     vec3 wF = F < 6.0 ? vec3(clamp((6.0 - F) / 3.0, 0.0, 1.0), clamp((F - 3.0) / 3.0, 0.0, 1.0), 0.0)
                       : vec3(0.0, (12.0 - F) / 6.0, (F - 6.0) / 6.0);
-    float f = dot(shaftField(p.xz + (dd + offB) * lean, SHAFT_FPK * rate * dt, fpA * (eyeD + t)) - fMean, wF)
+    float f = dot(shaftField(shaftExit(p.xz, dd + offB, causSunDir(), dBed), SHAFT_FPK * rate * dt, fpA * (eyeD + t)) - fMean, wF)
             * smoothstep(0.0, 2.0, d) * exp(-SHAFT_FADE * x * x);
     vec3 w = exp(-Kd * d - (cLos * Kd - kv) * t);
     acc += w * f;
@@ -646,6 +654,7 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
   // seen toward it, and since each colour has its own weight, red and green went below zero first: near-black
   // purple bands with green fringes on the wall (07:45, (15,3,19) on (18,67,78) teal).
   S = max(S, vec3(0.0));
+  S += SHAFT_PEAK * S * S;   // v32-realism fix 1: peaks only
   float clarK = exp(-6.0 * Kd.g);     // ~0.63 at the default water, ~0.77 at clarity 40, ~0.13 by Zsd 5 m
   // Phase: the light comes down along Rf and leaves toward the eye along -dr.
   float k = SHAFT_K * clarK * (1.0 - exp(-L / 2.5)) * clamp(uCausDay, 0.0, 1.0) * shaftPhase(dot(Rf, -dr));

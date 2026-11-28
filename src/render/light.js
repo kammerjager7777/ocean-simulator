@@ -114,6 +114,9 @@ export const CAUS_KNOBS = Object.freeze({
   smear: causQ("caussmear", 0.4, 0, 1),
   norm: causQ("causnorm", 0.8, 0, 3),
 });
+// v32-realism fix 1: ?shaftlook=net puts the #29 shafts back whole (the net fold, straight extrusion, no
+// peak lift, SHAFT_K 6.5, SHAFT_KNEE 0.6), for A/B. fftSea.js reads the same switch for the fold.
+export const SHAFT_LOOK29 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "net";
 export function causLiveGlsl() {
   return `
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
@@ -184,6 +187,37 @@ vec3 causChopHess(vec2 p, float fp) {
 vec2 causFftSlope(vec2 xz, float lod) {
   vec2 uv = (xz + 0.5 * fftL) / fftL + 0.5 / float(physN);
   return vec2(textureLod(fftR1, uv, lod).z, textureLod(fftR2, uv, lod).x);
+}
+// v32-realism fix 1: where the sun ray through an in-water point xz, dR metres down, left the surface.
+// A beam is a bundle of rays refracted by the live surface, not by a flat sea: each march sample finds
+// the flat exit point, refracts the sun through the live FFT normal there (as causLiveHess does for the
+// floor) and steps back up along that ray. Under a crest the rays tilt toward each other, so beams
+// converge, part and wobble with the waves instead of running as parallel straight lines. The normal is
+// read at mip SHAFT_BEND_LOD (3.5: the longer waves, several metres, that steer a whole beam), and the tilt
+// is raised by SHAFT_BEND (7) near the top of the column, easing to the true tilt (1x) over the last 40% of the way to the
+// bed (dBedR), so a beam still lands on the floor caustic's own exit point (causLiveHess at mip 1). The
+// real tilt is only (1 - 1/n) of the slope, a few degrees, hence the gain. ?shaftbend=0 is the old
+// straight extrusion; ?shaftbend= and ?shaftbendlod= try other values.
+#define SHAFT_BEND ${causQ("shaftbend", SHAFT_LOOK29 ? 0 : 7.0, 0, 12).toFixed(3)}
+#define SHAFT_BEND_LOD ${causQ("shaftbendlod", 3.5, 0, 6).toFixed(3)}
+#define SHAFT_BEND_MAX ${causQ("shaftbendmax", 8.0, 0.1, 50).toFixed(3)}
+vec2 shaftExit(vec2 xz, float dR, vec3 sunDir, float dBedR) {
+  vec3 Ls = normalize(sunDir);
+  vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 lean = Rf.xz / Rf.y;
+  vec2 xz0 = xz + dR * lean;
+  if (SHAFT_BEND <= 0.0) return xz0;
+  float u = clamp(dR / max(dBedR, 1.0), 0.0, 1.0);
+  vec2 s0 = causFftSlope(xz0, mix(SHAFT_BEND_LOD, 1.0, smoothstep(0.6, 1.0, u)));
+  vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
+  if (Rn.y > -0.02) Rn = Rf;
+  // A low sun already leans the beams, and its long slanted path turns a large gain into sample-to-sample
+  // noise (fine streaks on a wall at 07:45): the extra gain falls off as Rf.y^4 (0.28x at 07:45, 0.85x at
+  // 11:17), and the shift is soft-capped at SHAFT_BEND_MAX metres.
+  float G = 1.0 + (SHAFT_BEND - 1.0) * pow(-Rf.y, 4.0);
+  vec2 D = dR * (Rn.xz / Rn.y - lean) * (mix(G, 1.0, smoothstep(0.6, 1.0, u)) - 1.0);
+  return xz0 + dR * (Rn.xz / Rn.y - lean) + D / (1.0 + length(D) / SHAFT_BEND_MAX);
 }
 vec3 causFftHess(vec2 xz, float fp) {
   float texel = fftL / float(physN);
