@@ -147,8 +147,10 @@ export function causLiveGlsl() {
 #define CAUS_KNEE_SH ${causQ("causknee", 3.5, 1, 10).toFixed(3)}
 #define CAUS_FOCUS_OLD ${CAUS_FOCUS_OLD ? 1 : 0}
 #define CAUS_LACE ${CAUS_FOCUS_OLD ? "0.0" : causQ("causlace", 1.0, 0, 3).toFixed(3)}
-#define CAUS_LACE_LO 0.78
-#define CAUS_LACE_HI 2.4
+#define CAUS_LACE_HI 3.0
+#define CAUS_LACE_K 9.0
+#define CAUS_LACE_S 0.9
+#define CAUS_LACE_WARP 6.0
 #define CAUS_SKY ${CAUS_FOCUS_OLD ? "0.0" : causQ("caussky", 0.2, 0, 0.6).toFixed(3)}
 #define CAUS_NORM_SH ${CAUS_KNOBS.norm.toFixed(3)}
 #define CAUS_GAMMA 0.7
@@ -392,39 +394,25 @@ float causWorley2(vec2 p) {
   }
   return sqrt(max(-log(s) / 12.0, 0.0));
 }
-// v32-realism fix 3: the lace. Real sand under 0.3-1.5 m of water is lit by a net of thin, sharp lines
-// from the short capillary and gravity ripples (cells ~0.2-0.7 m), sharper than any fold the FFT or the chop band
-// can make that shallow (their curvature only folds deeper, so 0.5-1 m read as soft blobs). The net's lines
-// are the cell borders of a Worley field (F2 - F1, the distance to the nearest bisector), two layers
-// drifting at their own speeds, sliding with the same exit point as the ripples. Thinnest at 0.5-1 m,
-// wider by 2 m where it fades out; faded to its mean once a cell is under ~5 pixels. ?causlace=0 is off.
-float causEdge(vec2 p) {
-  vec2 i = floor(p), f = p - i;
-  float d1 = 8.0, d2 = 8.0;
-  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-    vec2 o = vec2(float(x), float(y));
-    vec2 r = o + causCell(ivec2(i + o) + 3571) - f;
-    float dd = dot(r, r);
-    if (dd < d1) { d2 = d1; d1 = dd; } else if (dd < d2) { d2 = dd; }
-  }
-  return sqrt(d2) - sqrt(d1);
+// v32-realism fix 3: the lace. Real sand under 0.3-1.5 m of water is lit by curved, merging filaments from
+// the short ripples (decimetre cells), sharper than any fold the FFT or the chop band can make that shallow
+// (their curvature only folds deeper, so 0.5-1 m read as soft blobs). Each of two smooth noise fields
+// (two octaves of valueNoise) is drawn as a ridge along its n = 0.5 contour, pow(1 - |2n - 1|, CAUS_LACE_K):
+// a curved line that is wide where the field is flat and thin where it is steep, so the width and the
+// brightness vary along it, and the lines run together; where the two fields' lines cross they add a
+// bright knot. The cells are warped by the live FFT slope (and drift slowly), so the net bends and slides
+// with the surface. The caller weights it by the focused band (causLive), so the gaps stay plain sand.
+// Gone by 2 m (smoothly), faded once the lines are under a pixel or two. ?causlace=0 is off.
+float causLaceLine(vec2 q) {
+  float n = 0.8 * valueNoise(q) + 0.2 * valueNoise(q * 2.13 + 7.7);
+  return pow(max(1.0 - abs(2.0 * n - 1.0) * 1.55, 0.0), CAUS_LACE_K);
 }
-float causLace(vec2 p, float t, float fp, float d) {
-  // Cells ~0.45 / 0.7 m, their borders bent by a smooth warp (so the lines curve and taper like a real
-  // ripple caustic, not a crackle glaze), brightest where they meet (two layers, max), and modulated by
-  // a broad brightness so some patches flare and others are faint.
-  const float S1 = 0.45, S2 = 0.7;
-  vec2 q1 = mat2(0.6, 0.8, -0.8, 0.6) * p / S1 + t * vec2(0.45, 0.12);
-  vec2 q2 = mat2(0.96, -0.28, 0.28, 0.96) * p / S2 + t * vec2(-0.16, 0.33);
-  // The warp is at about the cell's own scale, so each border bends once or twice along its length.
-  q1 += 0.7 * (vec2(valueNoise(q1 * 0.8 + 5.0), valueNoise(q1 * 0.8 + 17.0)) - 0.5);
-  q2 += 0.6 * (vec2(valueNoise(q2 * 0.8 + 29.0), valueNoise(q2 * 0.8 + 3.0)) - 0.5);
-  float w = mix(0.07, 0.16, smoothstep(1.0, 2.0, d));
-  float l1 = 1.0 - smoothstep(0.0, w, causEdge(q1));
-  float l2 = 1.0 - smoothstep(0.0, w * 1.2, causEdge(q2));
-  float line = max(l1 * l1, 0.7 * l2 * l2) * (0.55 + 0.9 * valueNoise(p * 0.6 + 41.0));
-  float vis = 1.0 - smoothstep(0.03, 0.08, fp);
-  return 1.0 + vis * (CAUS_LACE_LO + CAUS_LACE_HI * line - 1.0);
+float causLace(vec2 p, vec2 slope, float t, float fp) {
+  vec2 q = p / CAUS_LACE_S + CAUS_LACE_WARP * slope;
+  float a = causLaceLine(mat2(0.8, 0.6, -0.6, 0.8) * q + t * vec2(0.21, 0.07));
+  float b = causLaceLine(mat2(0.28, -0.96, 0.96, 0.28) * q * 1.27 + t * vec2(-0.09, 0.17) + 3.1);
+  float line = a + 0.8 * b + 2.5 * a * b;
+  return line * (1.0 - smoothstep(0.03, 0.08, fp));
 }
 // Mean-1 shimmer at surface point p (metres), t the sim time, fp the pixel footprint (fades out before the
 // cells get small on screen, so it never aliases).
@@ -479,7 +467,11 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   float rw = uCausK.w * smoothstep(0.08, 0.35, d) * (1.0 - smoothstep(3.0, 6.0, d)) * (1.0 - 0.8 * min(clamp(uCausRough, 0.0, 1.0), CAUS_SMEAR));
   if (d < 6.0 && rw > 0.001) g *= 1.0 + rw * (causRipple(xzS + 1.0 * (xzS - xz0), uCausT, fp) - 1.0);
   float lw = CAUS_LACE * smoothstep(0.08, 0.3, d) * (1.0 - smoothstep(1.0, 2.0, d)) * (1.0 - 0.8 * min(clamp(uCausRough, 0.0, 1.0), CAUS_SMEAR));
-  if (lw > 0.001) g *= 1.0 + lw * (causLace(xzS + 1.0 * (xzS - xz0), uCausT, fp, d) - 1.0);
+  if (lw > 0.001) {
+    // Only where the long waves already focus: the gaps keep plain sand (a trace of lace, 0.12, survives).
+    float band = 0.12 + 0.88 * smoothstep(0.85, 1.6, dot(g, vec3(0.2126, 0.7152, 0.0722)));
+    g *= 1.0 + lw * band * CAUS_LACE_HI * causLace(xzS, (xzS - xz0) / max(d, 0.1), uCausT, fp);
+  }
 #endif
   // C3 (Dera, via Tessendorf): a rougher sea smears the focused light past the first few tens of cm.
   g = 1.0 + (g - 1.0) * mix(1.0, 0.55, min(rough, CAUS_SMEAR));
