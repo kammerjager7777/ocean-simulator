@@ -367,7 +367,23 @@ ${ROCKY_PAGE ? "    vBedG.x = (yBed > 0.0 && yBed + 0.02 >= yWave) ? 1.0 : 0.0;\
       float gz = (bzp + min(szp.x, max(0.0, sweTop - bzp))) - (bzm + min(szm.x, max(0.0, sweTop - bzm)));
       vec3 nSwe = normalize(vec3(-gx, 2.0 * eS, -gz));
       vNormal = normalize(mix(vNormal, nSwe, clamp(nS * okN, 0.0, 1.0)));
-${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x: how steeply its surface falls
+${ISLAND_PAGE_TYPE === "reef" ? `      // Issue #6: soften a reef-flat bore's face. The solver carries the bore as a shock, a ~0.5 m
+      // step over one or two 0.35 m cells, and the mesh drew that as a vertical ledge; seen from
+      // seaward it hid the thin water behind it and read as a sandy step. Where the solver's surface
+      // is steep (over 4 cm a metre), the drawn height eases halfway to the mean of the four taps
+      // above (1.5 m either side): the jump keeps its height and the foam, but its face spreads over
+      // ~3 m instead of ~0.7. It never goes under the bed, and the fragment's waterline (vEta) and
+      // cover follow the softened surface. Reef page only: the beach's surf reads the raw solver.
+      {
+        float eC = yBed + sweH;
+        float eM = 0.25 * ((bxp + min(sxp.x, max(0.0, sweTop - bxp))) + (bxm + min(sxm.x, max(0.0, sweTop - bxm)))
+                         + (bzp + min(szp.x, max(0.0, sweTop - bzp))) + (bzm + min(szm.x, max(0.0, sweTop - bzm))));
+        float kF = 0.5 * clamp(nS * okN, 0.0, 1.0) * smoothstep(0.04, 0.16, length(vec2(gx, gz)) / (2.0 * eS));
+        y = max(y + kF * (eM - eC), min(y, yBed + 0.02));
+        vWorld.y = y;
+        vEta = y - max(yBed, 0.0);
+      }
+` : ""}${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x: how steeply its surface falls
       // toward the shore here, the face of a bore running in. y: the same face found up to
       // 11 m further in, counted for less the further it is: a bore that is there now passed here
       // one to four seconds ago, and this is the foam it left. z: the weight of the solver's water.
