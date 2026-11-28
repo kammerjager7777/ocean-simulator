@@ -501,7 +501,7 @@ vec3 floorMul(vec3 bedP) {
 // troughs halved) is the shape; the water in front, 1 - exp(-len / 2.5), the clarity and SHAFT_K set the
 // amplitude. The callers use it as a relative change of the sunlit in-scatter (the wall's lit body, the
 // sea's body), so a beam brightens the water it is in and can never go black. Returns rgb (not yet lit
-// by the sun colour) and S raw, for ?shaftdbg=1. ?shaftk=, ?shaftc=, ?shafttop= try other values.
+// by the sun colour) and S raw, for ?shaftdbg=1. ?shaftk=, ?shaftc=, ?shafttop=, ?shaftfade= try other values.
 #define SHAFT_K ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftk") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "2.5"; })()}
 #define SHAFT_N 12
 // From above, a near-vertical ray stays in the same few beams (it drifts up-sun only ~0.7 m per metre
@@ -510,6 +510,21 @@ vec3 floorMul(vec3 bedP) {
 #define SHAFT_TOP ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shafttop") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "0.2"; })()}
 #define SHAFT_C ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftc") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v > 0 ? v.toFixed(4) : "2.0"; })()}
 #define SHAFT_SPREAD 0.06
+// Issue #22: the beams fade with depth. The weights above dim a deep sample, but the callers scale S by
+// the lit water around it, which darkens just as fast, so a beam kept the same contrast to the bottom (and
+// on a deep wall stood out more in the dark lower half). Real beams lose contrast on the way down: the
+// water absorbs and scatters the focused light, and the waves' many focal patterns average out and fill
+// the gaps. So each sample's focus is faded by exp(-SHAFT_FADE x^2), x = Kd d (Kd / Kd0): the optical
+// depth, scaled again by how murky the water is against the default (Kd0 = 1.7 / 22.3 m), since murkier
+// water scatters more per metre of attenuation. Squared, so the top of the column keeps today's beams.
+// With SHAFT_FADE 0.3: at clarity 40 x is 0.28 at 12 m, 0.95 at 40 m and 1.9 at 80 m (0.98, 0.76 and
+// 0.34 of the focus); at the default 0.91 at 12 m and 2.3 at 30 m (0.78, 0.21); at clarity 10 (murky)
+// 1.1 at 3 m, 2.3 at 6 m and 3.8 at 10 m (0.68, 0.21, 0.01). The same x widens the beam footprint
+// (1 + 4 SHAFT_FADE x times SHAFT_SPREAD d, on the same mip chain, no extra taps), so a deep beam is
+// broad and soft before it is gone, and the contrast the eye sees falls a little faster than the factor.
+// It only touches the signed focus, never the weights or the body, so the column's mean colour is
+// unchanged. ?shaftfade=0 is the old shafts exactly; larger is a faster fade.
+#define SHAFT_FADE ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftfade") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "0.3"; })()}
 vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF, float leanK) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
   vec3 Rf = refract(-normalize(lightDir), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
@@ -518,6 +533,7 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF, fl
   vec2 rate = dr.xz - dr.y * lean;          // how fast that exit point moves per metre of view ray
   float rateL = length(rate);
   float kv = SHAFT_C * max(Kd.g, 0.005);
+  float xK = Kd.g * Kd.g / 0.076225;        // x per metre of depth (SHAFT_FADE)
   float L = max(len, 0.05);
   float eT = 1.0 - exp(-kv * min(L, 2e3));
   float fMean = shaftFieldMean();
@@ -532,7 +548,9 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF, fl
     float dt = eT / (kv * q * float(SHAFT_N));
     vec3 p = p0 + dr * t;
     float d = max(-p.y, 0.0);
-    float f = (shaftField(p.xz + d * lean, max(fp0, max(rateL * dt, SHAFT_SPREAD * d))) - fMean) * smoothstep(0.0, 2.0, d);
+    float x = xK * d;
+    float f = (shaftField(p.xz + d * lean, max(fp0, max(rateL * dt, SHAFT_SPREAD * d * (1.0 + 4.0 * SHAFT_FADE * x)))) - fMean)
+            * smoothstep(0.0, 2.0, d) * exp(-SHAFT_FADE * x * x);
     vec3 w = exp(-Kd * d - (SHAFT_C * Kd - kv) * t);
     acc += w * f;
     wsum += w;
@@ -543,7 +561,8 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fp, float bedF, fl
     vec3 pB = p0 + dr * L;
     vec3 w = 1.5 * exp(-Kd * (max(-pB.y, 0.0) + L));
     float g = 2.5 * clamp(bedF, -0.6, 3.0) / (1.0 + 2.5 * abs(clamp(bedF, -0.6, 3.0)));
-    acc += w * (g > 0.0 ? g : 0.5 * g);
+    float xB = xK * max(-pB.y, 0.0);
+    acc += w * (g > 0.0 ? g : 0.5 * g) * exp(-SHAFT_FADE * xB * xB);
     wsum += w;
   }
   vec3 S = acc / max(wsum.g, 1e-4);   // red's own weight is lower: the deeper samples go cyan
