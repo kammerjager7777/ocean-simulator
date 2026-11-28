@@ -119,6 +119,9 @@ export const CAUS_KNOBS = Object.freeze({
 // v32-realism fix 1: ?shaftlook=net puts the #29 shafts back whole (the net fold, straight extrusion, no
 // peak lift, SHAFT_K 6.5, SHAFT_KNEE 0.6), for A/B. fftSea.js reads the same switch for the fold.
 export const SHAFT_LOOK29 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "net";
+// v32-bundle3 rays follow-up: ?shaftlook=fix1 puts back the fix-1 look as v32-realism shipped it (SHAFT_K 10,
+// SHAFT_PEAK 3, SHAFT_KNEE 1.6, no floor gain, and fix 3's +0.35 caustic softness left on below 4 m), for A/B.
+export const SHAFT_LOOK_FIX1 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "fix1";
 // v32-realism fix 3: ?causfocus=old keeps the #24 focus-with-depth curve and the single knee (A/B).
 const CAUS_FOCUS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("causfocus") === "old";
 export function causLiveGlsl() {
@@ -352,7 +355,10 @@ float causSoftK(float d) {
 #if CAUS_FOCUS_OLD
   return 1.0 + 1.4 * (1.0 - smoothstep(0.3, 1.8, d)) + 1.1 * smoothstep(4.0, 14.0, d);
 #else
-  return 1.0 + 0.6 * (1.0 - smoothstep(0.15, 0.5, d)) + 0.35 * smoothstep(1.0, 4.0, d) + 1.1 * smoothstep(4.0, 14.0, d);
+  // v32-bundle3 rays follow-up: the 2-4 m easing (+0.35) goes back out over 4-6 m, so a deeper bed has the
+  // #24 width again (fix 3 left it on at every depth: 1.25x softer at 8 m, which smeared the floor's net and
+  // the curtains seen through a wall in 6-12 m of water). Unchanged at 4 m and above.
+  return 1.0 + 0.6 * (1.0 - smoothstep(0.15, 0.5, d)) + 0.35 * smoothstep(1.0, 4.0, d)${SHAFT_LOOK_FIX1 ? "" : " * (1.0 - smoothstep(4.0, 6.0, d))"} + 1.1 * smoothstep(4.0, 14.0, d);
 #endif
 }
 #if CAUS_RIPPLE

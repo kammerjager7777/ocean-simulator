@@ -12,7 +12,7 @@ import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY } from "./
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
-import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29 } from "./light.js";
+import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // Beach bisect toggles: ?beach=nodamp drops the damp darkening, ?beach=nosurf the shore foam.
@@ -596,6 +596,18 @@ vec3 floorMul(vec3 bedP) {
 // are fewer and fainter than #29's net, and at 0.6 the knee held every curtain at one flat level (the wall
 // read at 1.07-1.12 row-normalised p95/p5 against 1.41 in Michael's old shot).
 #define SHAFT_KNEE ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftknee") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v > 0 ? v.toFixed(4) : SHAFT_LOOK29 ? "0.6" : "1.6"; })()}
+// v32-bundle3 rays follow-up, for the walls only (the views down through the top surface, which carry the
+// floor caustic in 0.5-4 m, keep fix 1's K / peak / knee): fix 1's curtains read dim at Michael's shallow
+// wall camera, so a wall's march gets SHAFT_K x SHAFT_WALL_K (10 -> 14), SHAFT_PEAK -> SHAFT_WALL_PEAK (3 -> 5)
+// and SHAFT_KNEE -> SHAFT_WALL_KNEE (1.6 -> 2.5), and the bright side of each sample's focus grows toward the
+// bed, x (1 + SHAFT_FLOOR smoothstep(0.35, 1, d / dBed)): the beams gather where they meet the floor, as in
+// his old shot. The gaps are not touched (S stays clamped add-only). ?shaftfloor= tries others (0 is off);
+// ?shaftlook=fix1 (and =net) is the wall as fix 1 shipped it.
+#define SHAFT_WALL_NEW ${SHAFT_LOOK29 || SHAFT_LOOK_FIX1 ? 0 : 1}
+#define SHAFT_WALL_K 1.4
+#define SHAFT_WALL_PEAK 5.0
+#define SHAFT_WALL_KNEE 2.5
+#define SHAFT_FLOOR ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftfloor") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "1.0"; })()}
 // Two-lobe phase, relative to a side view (90 deg): (1 - iso) HG(c, g) + iso, over its value at c = 0.
 float shaftPhase(float c) {
   float g = SHAFT_G, g2 = g * g;
@@ -620,6 +632,7 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
   vec3 acc = vec3(0.0);
   vec3 wsum = vec3(0.0);
   // From above (cutK 1, offB 0): the surface slope once a pixel, at the march's mean exit (light.js shaftSlope).
+  bool wallNew = SHAFT_WALL_NEW > 0 && !(cutK > 0.999 && offB == 0.0);   // bundle3: the wall look
   vec2 sTop = cutK > 0.999 && offB == 0.0 ? shaftSlope(p0.xz + dr.xz * min(L, 1.0 / kv) + 0.5 * min(L, 1.0 / kv) * (-dr.y) * lean, causSunDir()) : vec2(0.0);
   for (int i = 0; i < SHAFT_N; i++) {
     float u = (float(i) + 0.5) / float(SHAFT_N);
@@ -636,6 +649,9 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
                       : vec3(0.0, (12.0 - F) / 6.0, (F - 6.0) / 6.0);
     float f = dot(shaftField(cutK > 0.999 && offB == 0.0 ? shaftExitS(p.xz, dd, causSunDir(), dBed, sTop) : shaftExit(p.xz, dd + offB, causSunDir(), dBed), SHAFT_FPK * rate * dt, fpA * (eyeD + t)) - fMean, wF)
             * smoothstep(0.0, 2.0, d) * exp(-SHAFT_FADE * x * x);
+#if SHAFT_WALL_NEW
+    if (wallNew && f > 0.0) f *= 1.0 + SHAFT_FLOOR * smoothstep(0.35, 1.0, d / max(dBed, 1.0));
+#endif
     vec3 w = exp(-Kd * d - (cLos * Kd - kv) * t);
     acc += w * f;
     wsum += w;
@@ -661,12 +677,16 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
   // seen toward it, and since each colour has its own weight, red and green went below zero first: near-black
   // purple bands with green fringes on the wall (07:45, (15,3,19) on (18,67,78) teal).
   S = max(S, vec3(0.0));
-  S += SHAFT_PEAK * S * S;   // v32-realism fix 1: peaks only
+  S += (wallNew ? SHAFT_WALL_PEAK : SHAFT_PEAK) * S * S;   // v32-realism fix 1: peaks only
+  // v32-bundle3 rays follow-up: at the wall's higher gain the colours' own weighted means drift apart where
+  // few beams overlap (an olive smudge where blue lags, a blue patch where it leads). Red may still drop out
+  // (the deeper samples' pale cyan), but blue stays within 0.85-1.1 of green and red at or under it.
+  if (wallNew) S = vec3(min(S.r, S.g), S.g, clamp(S.b, 0.85 * S.g, 1.1 * S.g));
   float clarK = exp(-6.0 * Kd.g);     // ~0.63 at the default water, ~0.77 at clarity 40, ~0.13 by Zsd 5 m
   // Phase: the light comes down along Rf and leaves toward the eye along -dr.
-  float k = SHAFT_K * clarK * (1.0 - exp(-L / 2.5)) * clamp(uCausDay, 0.0, 1.0) * shaftPhase(dot(Rf, -dr));
+  float k = SHAFT_K * (wallNew ? SHAFT_WALL_K : 1.0) * clarK * (1.0 - exp(-L / 2.5)) * clamp(uCausDay, 0.0, 1.0) * shaftPhase(dot(Rf, -dr));
   vec3 Sk = S * k;
-  Sk /= 1.0 + max(Sk, 0.0) / SHAFT_KNEE;
+  Sk /= 1.0 + max(Sk, 0.0) / (wallNew ? SHAFT_WALL_KNEE : SHAFT_KNEE);
   return vec4(Sk, S.g);
 }
 // Sun on the floor under the sea. The caustic sparkle needs the sun, so it
