@@ -1,5 +1,6 @@
 import { MEGA_GLSL } from "./seabed.js";
 import { ISLAND_GLSL } from "../physics/island.js";
+import { sunVector } from "../ui/v23/sky.js";
 // Caustics and sun shadows for the underwater scene.
 // Caustics: Evan Wallace. A coarse grid of the live surface is refracted along
 // the clock sun and drawn into a small map; triangles that shrink are brighter.
@@ -754,11 +755,7 @@ void main() {
     // 25° even at 11:57 and was stretching every rock into a long smear.
     const tod = globalThis.__oceanTodMin;
     let dir = sun;
-    if (Number.isFinite(tod)) {
-      const e = Math.asin(Math.cos(20 * Math.PI / 180) * Math.cos(((tod / 60 - 12) * 15) * Math.PI / 180));
-      const a = -Math.PI / 2 - (tod - 720) * Math.PI / 720;
-      dir = [Math.cos(e) * Math.cos(a), Math.sin(e), Math.cos(e) * Math.sin(a)];
-    }
+    if (Number.isFinite(tod)) dir = sunVector(tod); // sky.js, the one sun path (issue #27)
     const elev = dir ? dir[1] : 0;
     const on = elev > 0.02 ? 1 : 0;
     const day = on ? Math.min(1, Math.max(0, (elev - 0.02) / 0.28)) : 0;
