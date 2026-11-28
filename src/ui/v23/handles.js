@@ -2,7 +2,7 @@
 // Clarity and depth stay on the two different corners arrange() assigned.
 import { ui } from "./core.js";
 import { arrange } from "./controls.js";
-import { textRow, inside, seaHides, showM } from "./geometry.js";
+import { textRow, inside, seaHides, showM, mppAt } from "./geometry.js";
 import { cancel } from "./coast.js";
 import { useIsland, currentIsland } from "../../physics/island.js";
 import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, ARROW_HEADS_MIN, snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, cornerBed, depthArrow } from "./depthDrag.js";
@@ -341,8 +341,10 @@ function sizeCursor(sign) {
   return (p1[0] - p0[0]) * (p1[1] - p0[1]) >= 0 ? "nwse-resize" : "nesw-resize";
 }
 function diagArrow(ctx, sign, half, y) {
-  const m = showM();
-  const reach = 16 * m;
+  // 16 display metres (today's look at the opening view), held between 18 and 56 px at that
+  // corner (v33): a close view keeps a small screen-space grip, never a 64 m world arrow.
+  const mpp = mppAt([sign[0] * half, y, sign[1] * half]) || 1;
+  const reach = Math.max(18 * mpp, Math.min(56 * mpp, 16 * showM()));
   const a = ui.proj(sign[0] * half - sign[0] * reach, y, sign[1] * half - sign[1] * reach);
   const b = ui.proj(sign[0] * half + sign[0] * reach, y, sign[1] * half + sign[1] * reach);
   paintDoubleArrow(ctx, a, b);
@@ -391,9 +393,15 @@ function make(o) {
       for (let i = 0; i < g.verts.length; i++) {
         const v = g.verts[i];
         if (!v.top.p || !v.bot) continue;
-        if (ui.segDist([x, y], v.top.p, v.bot) > shaftPx()) continue;
-        const t = Math.min(1, Math.max(0, ui.segT([x, y], v.top.p, v.bot)));
-        if (t < 0.22 && Math.hypot(x - v.top.p[0], y - v.top.p[1]) <= cornerPx()) continue;
+        // v33: a shallow column seen from far off can be a few pixels long. The drawn shaft
+        // stays the real column; only the hit segment reaches at least SHAFT_HIT_MIN px down it.
+        let bot = v.bot;
+        const sx = bot[0] - v.top.p[0], sy = bot[1] - v.top.p[1], sl = Math.hypot(sx, sy), need = cornerPx() + 2 * shaftPx();
+        const short = sl < need;
+        if (short) bot = sl > 0.5 ? [v.top.p[0] + sx / sl * need, v.top.p[1] + sy / sl * need] : [v.top.p[0], v.top.p[1] + need];
+        if (ui.segDist([x, y], v.top.p, bot) > shaftPx()) continue;
+        const t = Math.min(1, Math.max(0, ui.segT([x, y], v.top.p, bot)));
+        if ((short || t < 0.22) && Math.hypot(x - v.top.p[0], y - v.top.p[1]) <= cornerPx()) continue;
         return "v" + i;
       }
       return null;

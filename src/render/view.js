@@ -19,23 +19,13 @@ const BEACH_MODE = (() => {
   return q === "nodamp" ? 1 : q === "nosurf" ? 2 : 0;
 })();
 import { SEABED_LUT } from "./seabedLut.js";
+import { revzWanted, enableRevz, bindMain, presentMain, perspectiveFor, polyOffset, sceneDepthFormat } from "./depth.js";
 import { CURL_SHAPE_GLSL, CURL_SLOTS, curlX } from "../physics/gpuSurface.js";
 const FAR_HALVE_DEFAULT = 0; // 05:16 horizon bar: quarter-density far rings flattened the sun25 silhouette (?farhalve=1 to test)
 const CHUNK_DEFAULT = 1; // v28 chunk (Michael 09:23): only the one square tile of sea (size slider), no horizon rings (?chunk=0 for the full sea)
 const ONE_COPY_DEFAULT = 0; // GAD 01:08: onecopy=0 (all three FFT copies at every distance)
 const TILE_THIN_DEFAULT = 1; // GAD 01:08: tile mesh at half density past ~100 m (?tilethin=0 off)
 const TILE_THIN_D1 = 75; // = fftView.js TILE_THIN_D1
-
-function perspective(fovy, aspect, near, far) {
-  const f = 1 / Math.tan(fovy / 2);
-  const nf = 1 / (near - far);
-  return new Float32Array([
-    f / aspect, 0, 0, 0,
-    0, f, 0, 0,
-    0, 0, (far + near) * nf, -1,
-    0, 0, (2 * far * near) * nf, 0,
-  ]);
-}
 
 function lookAt(eye, center, up) {
   let z0 = eye[0] - center[0];
@@ -2928,9 +2918,13 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
 
 export function createView(canvas) {
   // WebGL2 when available (GPU physics needs it); WebGL1 still draws the CPU physics.
-  const gl = canvas.getContext("webgl2", { antialias: true }) || canvas.getContext("webgl", { antialias: true });
+  // v33 (#21): reversed-Z needs EXT_clip_control; then the MSAA lives in the offscreen target (depth.js).
+  const revzOk = revzWanted();
+  const gl = canvas.getContext("webgl2", { antialias: !revzOk }) || canvas.getContext("webgl", { antialias: true });
   if (!gl) throw new Error("WebGL is not available");
   const webgl2 = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
+  const revz = webgl2 && revzOk ? enableRevz(gl) : null;
+  globalThis.__oceanDepth = revz ? "reversed-Z, float32 depth, clip 0..1 (EXT_clip_control)" : "standard depth (24-bit)";
   const bandStatsTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, bandStatsTex);
   if (webgl2) {
@@ -3714,46 +3708,84 @@ export function createView(canvas) {
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
   // handle. 460 keeps the fixed controls on screen at 1440 and 1024.
+  // v33 real scale (#21 phase 1): camera.distance is METRES from the look target. The eye no
+  // longer backs up with Size (v30.20's distance x size / 250 is gone), so a bigger Size is a
+  // bigger box in the window and the boat, buoy, foam and lips keep their true size on screen.
+  // A Size change keeps the metre distance, yaw, pitch and target (clamped into the new slice);
+  // Fit (the HUD's Fit, __oceanViewCmd.fit()) frames the whole slice again.
   const OPEN_DIST = 460;
   const camera = { yaw: 0.75, pitch: 0.5, distance: OPEN_DIST };
+  // Zoom: a few metres from the target at every Size, out to 5.6 x Size (1400 m at 250 m, as
+  // before), so the whole slice plus the left-hand controls always fit (5600 m at 1000 m).
+  const CAM_MIN = 4, CAM_MAX_K = 1400 / 250;
+  let viewSize = 250;
+  const camMax = () => Math.max(1400, CAM_MAX_K * viewSize);
+  const clampDist = (v) => Math.max(CAM_MIN, Math.min(camMax(), v));
+  let lastCamDist = OPEN_DIST;
   // v30.22e: the curl size boost (curlx) follows the live camera distance, also when physics steps run without a draw (?nodraw=1)
-  globalThis.__oceanCamDistFn = () => camera.distance * lastSizeK;
-  let lastSizeK = 1;
-  // v29 review camera from the address (?camdist=, ?campitch=, ?camyaw=); the size slider resets the
-  // distance as before unless camdist is given.
+  globalThis.__oceanCamDistFn = () => lastCamDist;
+  // v29 review camera from the address (?camdist=, ?campitch=, ?camyaw=, ?camtarget=). camdist is metres
+  // (the same number as before at 250 m).
   const camFixed = fftParams.has("camdist");
-  // v29.1 fix4: a Size change keeps the user's yaw, pitch and zoom: the orbit distance scales by
-  // new / old size (first build: the v29 default 0.62 x size). It used to reset to 0.62 x size.
-  // v30.20 (Michael): the block keeps one displayed size. camera.distance is in DISPLAY units of a
-  // 250 m block; the eye sits at distance x size / 250 metres, which is exactly the sea scaled by
-  // 250 / size (same FOV), so a bigger Size fits more ocean in the same block (boat, foam, lace and
-  // bumps all scale together; physics stays in metres). Zoom limits are display units, so the whole
-  // block is reachable at every Size.
-  const DISPLAY_SIZE = 250, CAM_MIN = 40, CAM_MAX = 1400;
-  // Opening distance frames the whole block plus the left-hand controls. 155 sat the
-  // eye inside the 250 m footprint, so those controls filled the settings column.
-  // Wheel zoom is unchanged (40..1400).
-  const sizeDistance = (oldSize, newSize) => (oldSize > 0 ? camera.distance : OPEN_DIST);
+  const camTarget = (fftParams.get("camtarget") || "0,0,0").split(",").map(Number);
+  const homeTarget = camTarget.slice();
+  // Click-to-look eases the target over EASE_S; a pan or a new click replaces the ease.
+  const EASE_S = 0.4;
+  let camEase = null;
+  const clampTarget = (t) => {
+    const h = viewSize / 2;
+    t[0] = Math.max(-h, Math.min(h, t[0]));
+    t[2] = Math.max(-h, Math.min(h, t[2]));
+    return t;
+  };
+  let sized = false;
+  const sizeChanged = (size) => {
+    viewSize = size || 250;
+    // The first size is the page's own: an address camdist is taken as given.
+    if (sized || !camFixed) camera.distance = clampDist(camera.distance);
+    sized = true;
+    if (camEase) clampTarget(camEase.to);
+    clampTarget(camTarget);
+  };
+  const lookTo = (p, dur = EASE_S) => {
+    const to = clampTarget([p[0], p[1], p[2]]);
+    camEase = { from: camTarget.slice(), to, t0: performance.now(), dur: Math.max(1e-3, dur) * 1000 };
+    globalThis.__oceanLook = { to: to.slice(), at: performance.now() };
+  };
+  const stepEase = (now) => {
+    if (!camEase) return;
+    const t = Math.min(1, (now - camEase.t0) / camEase.dur), e = 1 - (1 - t) * (1 - t) * (1 - t);
+    for (let i = 0; i < 3; i++) camTarget[i] = camEase.from[i] + (camEase.to[i] - camEase.from[i]) * e;
+    if (t >= 1) camEase = null;
+  };
   globalThis.__oceanViewCmd = {
-    reset() { camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; },
-    dist(v) { if (Number.isFinite(v)) camera.distance = Math.max(CAM_MIN, Math.min(CAM_MAX, v)); },
+    reset() { camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    dist(v) { if (Number.isFinite(v)) camera.distance = clampDist(v); },
+    look(x, y, z, dur) { lookTo([x, y || 0, z], dur); },
+    target: () => camTarget.slice(),
     fit() {
+      // Fit centres the slice (target back to its home) and then zooms until the projected
+      // footprint of the four top corners is 58% of the short viewport side.
+      camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget);
       const targetOf = () => {
         const V = globalThis.__oceanView, P = globalThis.__oceanUI23 && globalThis.__oceanUI23.proj;
         if (!V || !P) return 0;
         const h = (V.size || 250) / 2;
         const pts = [[-h, 0, -h], [-h, 0, h], [h, 0, -h], [h, 0, h]].map((p) => P(p[0], p[1], p[2])).filter(Boolean);
-        if (pts.length < 2) return 0;
+        if (pts.length < 4) return 0;
         const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
         return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
       };
       let guard = 0;
       const step = () => {
-        const V = globalThis.__oceanView, span = targetOf();
-        if (!V || !span || guard++ > 8) return;
+        const V = globalThis.__oceanView;
+        if (!V || guard++ > 12) return;
+        const span = targetOf();
+        // A corner behind the eye (a close view) does not project: back out and measure again.
+        if (!span) { camera.distance = clampDist(Math.max(camera.distance * 3, viewSize)); requestAnimationFrame(step); return; }
         const ratio = span / (Math.min(V.cw, V.ch) * 0.58);
         if (Math.abs(ratio - 1) < 0.05) return;
-        camera.distance = Math.max(CAM_MIN, Math.min(CAM_MAX, camera.distance * ratio));
+        camera.distance = clampDist(camera.distance * ratio);
         requestAnimationFrame(step);
       };
       requestAnimationFrame(step);
@@ -3762,30 +3794,106 @@ export function createView(canvas) {
   if (camFixed) camera.distance = Number(fftParams.get("camdist"));
   if (fftParams.has("campitch")) camera.pitch = Number(fftParams.get("campitch"));
   if (fftParams.has("camyaw")) camera.yaw = Number(fftParams.get("camyaw"));
-  const camTarget = (fftParams.get("camtarget") || "0,0,0").split(",").map(Number); // review only
   globalThis.__oceanCamCtl = { camTarget, camera }; // v30.22c review shots (aim at a curl)
-  let dragging = false;
-  let lastX = 0;
-  let lastY = 0;
-
+  // What the last frame drew, for picking a click: eye, camera basis, aspect, sea state.
+  const lastPick = { eye: null, state: null };
+  const PITCH_MIN = 0.15, PITCH_MAX = 1.2;
+  let drag = null;
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
-    dragging = true;
-    lastX = event.clientX;
-    lastY = event.clientY;
+    // Left drag orbits (as before). Right drag, middle drag or Shift + left drag pans the target.
+    // The on-sea UI (core.js) has already taken any press on a handle, the buoy or a slider.
+    const pan = event.button === 1 || event.button === 2 || (event.button === 0 && event.shiftKey);
+    if (event.button === 1) event.preventDefault();
+    drag = { pan, x0: event.clientX, y0: event.clientY, lastX: event.clientX, lastY: event.clientY, moved: false, button: event.button };
     canvas.setPointerCapture(event.pointerId);
   });
-  canvas.addEventListener("pointerup", () => { dragging = false; });
+  canvas.addEventListener("pointerup", (event) => {
+    const d = drag; drag = null;
+    if (!d || d.moved || d.pan || d.button !== 0 || event.__oceanUsed || topView) return;
+    const p = pickAt(event.offsetX, event.offsetY);
+    if (p) lookTo(p.p);
+    globalThis.__oceanPick = p ? { kind: p.kind, p: p.p.map((v) => Math.round(v * 100) / 100), x: event.offsetX, y: event.offsetY } : { kind: "miss", x: event.offsetX, y: event.offsetY };
+  });
+  canvas.addEventListener("pointercancel", () => { drag = null; });
   canvas.addEventListener("pointermove", (event) => {
-    if (!dragging) return;
-    camera.yaw -= (event.clientX - lastX) * 0.005;
-    camera.pitch = Math.max(0.15, Math.min(1.2, camera.pitch + (event.clientY - lastY) * 0.004));
-    lastX = event.clientX;
-    lastY = event.clientY;
+    if (!drag) return;
+    const dx = event.clientX - drag.lastX, dy = event.clientY - drag.lastY;
+    if (Math.hypot(event.clientX - drag.x0, event.clientY - drag.y0) >= 4) drag.moved = true;
+    drag.lastX = event.clientX; drag.lastY = event.clientY;
+    if (drag.pan) { if (drag.moved && !topView) panBy(dx, dy); return; }
+    camera.yaw -= dx * 0.005;
+    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch + dy * 0.004));
   });
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
-    camera.distance = Math.max(CAM_MIN, Math.min(CAM_MAX, camera.distance * (event.deltaY > 0 ? 1.08 : 0.92)));
+    camera.distance = clampDist(camera.distance * (event.deltaY > 0 ? 1.08 : 0.92));
   }, { passive: false });
+  // Grab-the-sea pan: the point under the cursor follows it across the sea plane (camera right,
+  // and camera forward foreshortened by the pitch), at the target's metres per pixel.
+  function panBy(dx, dy) {
+    camEase = null;
+    const ch = canvas.clientHeight || 800;
+    const mpp = lastCamDist * 2 * Math.tan(Math.PI / 8) / ch;
+    const sy = Math.sin(camera.yaw), cy = Math.cos(camera.yaw);
+    const fore = 1 / Math.max(0.25, Math.sin(camera.pitch));
+    camTarget[0] += (-cy * dx - sy * dy * fore) * mpp;
+    camTarget[2] += (sy * dx - cy * dy * fore) * mpp;
+    clampTarget(camTarget);
+  }
+  // Screen pixel -> what the eye sees there: the boat (a 5 m sphere round the hull, or 14 px
+  // round its centre on screen), else the island's land or the sea surface (y = 0), inside the
+  // slice. Null for the sky or beyond the walls.
+  function pickAt(sx, sy) {
+    const V = globalThis.__oceanView, eye = lastPick.eye;
+    if (!V || !eye || !V.vp) return null;
+    const cw = V.cw || 1, ch = V.ch || 1;
+    const nx = (sx / cw) * 2 - 1, ny = 1 - (sy / ch) * 2;
+    const f = [camTarget[0] - eye[0], camTarget[1] - eye[1], camTarget[2] - eye[2]];
+    const fl = Math.hypot(f[0], f[1], f[2]) || 1; f[0] /= fl; f[1] /= fl; f[2] /= fl;
+    const r = [-f[2], 0, f[0]]; const rl = Math.hypot(r[0], r[2]) || 1; r[0] /= rl; r[2] /= rl;
+    const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    const ty = Math.tan(Math.PI / 8), tx = ty * (cw / ch);
+    const d = [f[0] + r[0] * nx * tx + u[0] * ny * ty, f[1] + r[1] * nx * tx + u[1] * ny * ty, f[2] + r[2] * nx * tx + u[2] * ny * ty];
+    const dl = Math.hypot(d[0], d[1], d[2]); d[0] /= dl; d[1] /= dl; d[2] /= dl;
+    const st = lastPick.state, b = st && st.boat;
+    if (b && Number.isFinite(b.x)) {
+      const c = [b.x, (b.y || 0) + 0.4, b.z];
+      const oc = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]], tc = oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2];
+      const miss = Math.hypot(oc[0] - d[0] * tc, oc[1] - d[1] * tc, oc[2] - d[2] * tc);
+      const sp = V.vp, cwc = sp[3] * c[0] + sp[7] * c[1] + sp[11] * c[2] + sp[15];
+      let px = Infinity;
+      if (cwc > 1e-6) {
+        const bx = ((sp[0] * c[0] + sp[4] * c[1] + sp[8] * c[2] + sp[12]) / cwc * 0.5 + 0.5) * cw;
+        const by = (1 - ((sp[1] * c[0] + sp[5] * c[1] + sp[9] * c[2] + sp[13]) / cwc * 0.5 + 0.5)) * ch;
+        px = Math.hypot(bx - sx, by - sy);
+      }
+      if (tc > 0 && (miss < 5 || px < 14)) return { kind: "boat", p: c };
+    }
+    const h = (st && st.size ? st.size : viewSize) / 2;
+    const island = !!(st && st.island && st.island.on);
+    const ground = (x, z) => island ? Math.max(0, sandbarBed(x, z, st.depth, currentIsland())) : 0;
+    // March to the first point under the ground (sea or land), then bisect.
+    const tMax = Math.min(6 * h + 2 * lastCamDist + 200, 12000);
+    let t0 = 0, t = 0;
+    const step = Math.max(0.25, lastCamDist / 200);
+    for (let i = 0; i < 4000 && t < tMax; i++) {
+      const tn = t + step * (1 + t / Math.max(lastCamDist, 1));
+      const y = eye[1] + d[1] * tn;
+      if (y <= ground(eye[0] + d[0] * tn, eye[2] + d[2] * tn)) {
+        let lo = t, hi = tn;
+        for (let k = 0; k < 24; k++) { const m = (lo + hi) / 2; if (eye[1] + d[1] * m <= ground(eye[0] + d[0] * m, eye[2] + d[2] * m)) hi = m; else lo = m; }
+        const p = [eye[0] + d[0] * hi, 0, eye[2] + d[2] * hi];
+        if (Math.abs(p[0]) > h || Math.abs(p[2]) > h) return null;
+        p[1] = ground(p[0], p[2]);
+        return { kind: p[1] > 0.01 ? "land" : "sea", p };
+      }
+      t0 = t; t = tn;
+      if (d[1] >= 0 && y > 50 + eye[1]) break;
+    }
+    void t0;
+    return null;
+  }
 
   function buildGrid(n, size) {
     const xz = new Float32Array(n * n * 2);
@@ -3840,6 +3948,7 @@ export function createView(canvas) {
     const cw = canvas.clientWidth || w, ch = canvas.clientHeight || h;
     if ((lumProbe.n++ % 10) !== 0 && globalThis.__oceanLum) return;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (revz) { presentMain(gl); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); } // v33: read the resolved canvas, not the MSAA target
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     while (gl.getError()) { /* drop a stale error so this probe is not blamed for one */ }
     const toL = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
@@ -3926,7 +4035,12 @@ export function createView(canvas) {
     if (!n) return null;
     return { cx: (x0 + x1) / 2, cz: (z0 + z1) / 2, half: Math.max(36, Math.max(x1 - x0, z1 - z0) * 0.5 * 1.7) };
   }
+  // v33: every draw path ends by resolving the reversed-Z target into the canvas.
   function draw(state, showFlags) {
+    drawScene(state, showFlags);
+    if (revz) presentMain(gl);
+  }
+  function drawScene(state, showFlags) {
     // The GPU physics shares this context: take back the program, vertex state, target
     // and depth test every frame.
     const fromTextures = !!(state.gpu && gpuProgram);
@@ -4008,6 +4122,7 @@ export function createView(canvas) {
       canvas.width = width;
       canvas.height = height;
     }
+    if (revz) bindMain(gl, canvas.width, canvas.height); // v33: the reversed-Z target (depth.js)
     if (fft && fftMesh.key !== `${fft.N}/${fft.L}`) {
       const m = buildFftMesh(fft.N, fft.L, chunkOnly || blockOn ? 0 : undefined, farHalve > 0.5); // chunk: reach 0 = no rings
       fftMesh.cpu = m; edgeTf.n = 0;
@@ -4023,7 +4138,7 @@ export function createView(canvas) {
     }
     if (!fft && (builtFor !== state.n || builtSize !== state.size)) {
       buildGrid(state.n, state.size);
-      if (builtSize !== state.size) camera.distance = sizeDistance(builtSize, state.size);
+      if (builtSize !== state.size) sizeChanged(state.size);
       builtSize = state.size;
     }
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -4033,22 +4148,24 @@ export function createView(canvas) {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     if (fft && builtSize !== state.size) {
-      if (!camFixed) camera.distance = sizeDistance(builtSize, state.size);
+      sizeChanged(state.size);
       builtSize = state.size;
     }
-    const sizeK = Math.max(0.1, (state.size || DISPLAY_SIZE) / DISPLAY_SIZE); // v30.20 display scale
-    // v32: camera.distance is in 250 m display units (* sizeK). A low camtarget
-    // plus a short scaled camDist can put the orbit eye under the water
+    if (state.size && state.size !== viewSize) sizeChanged(state.size);
+    stepEase(performance.now());
+    // v32: a low camtarget plus a short camDist can put the orbit eye under the water
     // (SIDE100 at 100 m: y ≈ -6.25, 2.3 m inside the box). This sim is an
     // above-water aquarium view, so push camDist along the existing orbit ray
     // until the eye is in air. Flat or downward pitch cannot climb; clamp y.
+    // v33: camera.distance is metres (no v30.20 size / 250 display scale).
     const EYE_MIN_Y = 0.5;
-    let camDist = camera.distance * sizeK; lastSizeK = sizeK;
+    let camDist = camera.distance;
     if (!topView) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
       if (eyeY < EYE_MIN_Y && s > 1e-3) camDist = (EYE_MIN_Y - camTarget[1]) / s;
     }
+    lastCamDist = camDist;
     globalThis.__oceanCamDist = camDist; // v30.22e: the curl size boost (curlx) follows the camera distance
     const eye = topView ? [0, topHeight, 0] : [
       camTarget[0] + Math.cos(camera.pitch) * Math.sin(camera.yaw) * camDist,
@@ -4059,7 +4176,12 @@ export function createView(canvas) {
     const view = lookAt(eye, topView ? [0, 0, 0] : camTarget, topView ? [0, 0, -1] : [0, 1, 0]);
     globalThis.__oceanCam = topView ? [0, 0] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
-    const proj = perspective(Math.PI / 4, canvas.width / canvas.height, (fft ? 1 : 0.5) * Math.max(1, sizeK * 0.5), Math.max(fft ? (topView ? topHeight + 200 : 4500) : 2000, camDist + 1.5 * (state.size || 0) + 500)); // v30.20 far plane follows the zoom
+    // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);
+    // the old standard path keeps its 1 m / 0.5 m near, eased in for a close camera.
+    const near = revz ? 0.15 : Math.min(fft ? 1 : 0.5, Math.max(0.1, camDist * 0.01));
+    const far = Math.max(fft ? (topView ? topHeight + 200 : 4500) : 2000, camDist + 1.5 * (state.size || 0) + 500); // v30.20 far plane follows the zoom
+    const proj = perspectiveFor(gl, Math.PI / 4, canvas.width / canvas.height, near, far);
+    lastPick.eye = eye; lastPick.state = state;
     const vpMat = multiply(proj, view);
     if (drawSkyDome(gl, vpMat)) { gl.useProgram(program); if (vao) gl.bindVertexArray(vao); } // v30.23 sky dome backdrop
     gl.uniformMatrix4fv(locs.viewProj, false, vpMat);
@@ -4073,7 +4195,7 @@ export function createView(canvas) {
       const sd = globalThis.__oceanShadeSun;
       if (su) gl.uniform3f(su, sd ? sd[0] : sunU[0], sd ? sd[1] : sunU[1], sd ? sd[2] : sunU[2]);
     }
-    globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun };
+    globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), revz: !!revz, near, far };
     gl.uniform3f(locs.eye, eye[0], eye[1], eye[2]);
     gl.uniform1f(locs.depth, state.depth);
     if (locs.sceneOn) gl.uniform1f(locs.sceneOn, 0);
@@ -4329,7 +4451,7 @@ export function createView(canvas) {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
             gl.activeTexture(gl.TEXTURE0);
-            scene.rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, scene.rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+            scene.rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, scene.rb); gl.renderbufferStorage(gl.RENDERBUFFER, sceneDepthFormat(gl), w, h);
             scene.fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fb);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, scene.tex, 0);
             gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, scene.rb);
@@ -4347,7 +4469,7 @@ export function createView(canvas) {
           // legal without sampling the texture we are writing.
           gl.activeTexture(gl.TEXTURE16); gl.bindTexture(gl.TEXTURE_2D, islandDummy()); gl.activeTexture(gl.TEXTURE0);
           gl.enable(gl.POLYGON_OFFSET_FILL);
-          gl.polygonOffset(1.5, 2.0);
+          polyOffset(gl, 1.5, 2.0);
           if (vao) gl.bindVertexArray(vao);
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blockMesh.index);
           gl.drawElements(gl.TRIANGLES, blockMesh.count - blockMesh.wallCount, gl.UNSIGNED_INT, blockMesh.wallCount * 4);
@@ -4372,7 +4494,7 @@ export function createView(canvas) {
         // v29.1 fix4: opaque floor first (the wall quads are the first 6P indices, the floor fan after)
         timed("render:block", () => {
           gl.enable(gl.POLYGON_OFFSET_FILL);
-          gl.polygonOffset(1.5, 2.0);
+          polyOffset(gl, 1.5, 2.0);
           if (vao) gl.bindVertexArray(vao);
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blockMesh.index);
           gl.drawElements(gl.TRIANGLES, blockMesh.count - blockMesh.wallCount, gl.UNSIGNED_INT, blockMesh.wallCount * 4);
@@ -4467,7 +4589,7 @@ export function createView(canvas) {
   const fineOff = typeof location !== "undefined" && /[?&]fine=0\b/.test(location.search);
 
   function cameraHeight() {
-    return Math.sin(camera.pitch) * camera.distance * lastSizeK; // v30.20 metres
+    return lastPick.eye ? lastPick.eye[1] : Math.sin(camera.pitch) * camera.distance; // v33 metres
   }
 
   return { draw, cameraHeight, gl, webgl2 };

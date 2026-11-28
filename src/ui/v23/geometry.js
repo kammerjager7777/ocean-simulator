@@ -31,10 +31,26 @@ export function ppm(g, axis = 1) {
   return Math.max(0.2, Math.hypot(b[0] - a[0], b[1] - a[1]));
 }
 export function pxMetres(g, px, axis = 1) { return px / ppm(g, axis); }
-// World metres that match one metre of a 250 m sea at the same display zoom.
-// The eye already backs up with the domain, so a length written in these units
-// keeps its apparent size. A true ruler stays in raw metres instead.
-export const showM = (S = ui.S()) => S / 250;
+// Display metres: world metres per "glyph metre" (v33 real scale, #21 phase 1).
+// The eye no longer backs up with Size, so this follows the zoom instead of S / 250:
+// 1 at the 460 m opening distance (the 250 m opening view is unchanged), k at k x 460 m,
+// whatever the Size. A floor keeps a display metre at least SHOW_MIN_PX on screen at the
+// slice edge nearest the eye, so a close view still draws the glyphs, small. A true ruler
+// (the size edge, the depth column) stays in raw metres instead.
+export const SHOW_REF = 460, SHOW_MIN_PX = 1.6;
+// World metres per CSS pixel at a world point (45 degree FOV).
+export function mppAt(p) {
+  const V = ui.V; if (!V || !V.eye || !p) return 0;
+  return Math.hypot(p[0] - V.eye[0], p[1] - V.eye[1], p[2] - V.eye[2]) * 2 * Math.tan(Math.PI / 8) / (V.ch || 800);
+}
+export const showM = (S = ui.S()) => {
+  const V = ui.V; const d = V && V.camDist; if (!(d > 0) || !V.eye) return 1;
+  const h = S / 2, e = V.eye;
+  // nearest point of the slice's top edge (y = 0) to the eye
+  let x = Math.max(-h, Math.min(h, e[0])), z = Math.max(-h, Math.min(h, e[2]));
+  if (Math.abs(x) < h && Math.abs(z) < h) { if (h - Math.abs(x) < h - Math.abs(z)) x = Math.sign(x || 1) * h; else z = Math.sign(z || 1) * h; }
+  return Math.max(d / SHOW_REF, SHOW_MIN_PX * mppAt([x, 0, z]));
+};
 // True when the water column sits between the eye and this point. A point beside
 // the slice, or on the near side of it, is not hidden. The test is the box the
 // slice occupies, not a camera-angle cutoff.

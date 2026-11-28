@@ -6,15 +6,16 @@
 // the foam never see it (foam delta 0). Sim time drives it: Pause freezes the rings.
 const G = 9.81, MAX = 16;
 const P = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
-// v30.27: 2 cm sat inside the wind sea at every zoom. 0.22 m at size 250, growing with
-// wavelength so the steepness stays put, capped so a close zoom is a splash and not a wall.
+// v30.27: 2 cm sat inside the wind sea at every zoom. 0.22 m, 3 m carrier.
+// v33 real scale (#21): no longer grown with Size (the camera no longer backs up), so a
+// splash on a 1000 m sea is the same 0.22 m / 3 m packet. ripA / ripL / ripCap still override.
 const A_BASE = Number(P.get("ripA") ?? 0.22);
 const A_CAP = Number(P.get("ripCap") ?? 0.62);
-const LAM = Number(P.get("ripL") ?? 3.0);           // carrier wavelength at size 250 (m); scaled with size
+const LAM = Number(P.get("ripL") ?? 3.0);           // carrier wavelength (m), every Size
 const TAU = 6.0;                                    // e-fold life (s)
 const src = [];
 let lam = LAM, k0 = 2 * Math.PI / LAM, ampK = 1;
-export function setRippleScale(size) { ampK = Math.max(1, size / 250); lam = LAM * ampK; k0 = 2 * Math.PI / lam; }
+export function setRippleScale() { ampK = 1; lam = LAM; k0 = 2 * Math.PI / lam; }
 export function addRipple(x, z, t, amp = 1) {
   const a = Math.min(A_CAP, Math.min(1, Math.max(0, amp)) * A_BASE * ampK);
   src.push({ x, z, t0: t, a }); if (src.length > MAX) src.shift();

@@ -63,7 +63,7 @@ export const ui = {
   toPlane(sx, sy, level = 0) { // screen px -> the point on the plane y = level
     if (!ui.VI) return null; const nx = (sx / ui.V.cw) * 2 - 1, ny = 1 - (sy / ui.V.ch) * 2, m = ui.VI;
     const un = (z) => { const x = m[0] * nx + m[4] * ny + m[8] * z + m[12], y = m[1] * nx + m[5] * ny + m[9] * z + m[13], zz = m[2] * nx + m[6] * ny + m[10] * z + m[14], w = m[3] * nx + m[7] * ny + m[11] * z + m[15]; return [x / w, y / w, zz / w]; };
-    const a = un(-1), b = un(1), dy = b[1] - a[1]; if (Math.abs(dy) < 1e-9) return null; const t = (level - a[1]) / dy; if (t < 0) return null;
+    const rz = ui.V.revz, a = un(rz ? 1 : -1), b = un(rz ? 0 : 1), dy = b[1] - a[1]; // v33: near, far (reversed-Z: 1, 0) if (Math.abs(dy) < 1e-9) return null; const t = (level - a[1]) / dy; if (t < 0) return null;
     return [a[0] + (b[0] - a[0]) * t, level, a[2] + (b[2] - a[2]) * t];
   },
   // block corners (Michael's camera looks from +x,+z): N near, A left, R right, F back; y = 0 top or -D bottom
@@ -177,6 +177,8 @@ function hitAny(x, y) {
 sea.addEventListener("pointerdown", (e) => {
   if (!ui.V || UI_OFF) return; if (e.pointerType === "touch" && !e.isPrimary) return;
   cancelAll();
+  // v33: right and middle presses pan the camera; the handles only take the left button.
+  if (e.button !== 0) { down = null; return; }
   const [x, y] = pos(e); const hit = hitAny(x, y);
   if (!hit) { down = { kind: "click", x, y, t: performance.now() }; return; } // the camera keeps the event
   ui.drag = { ...hit, x0: x, y0: y, moved: false }; down = { kind: "obj" };
@@ -196,7 +198,7 @@ const up = (e) => {
   if (!down) return; const d = down; down = null; const [x, y] = pos(e);
   if (d.kind === "obj" && ui.drag) { const g = ui.drag; ui.drag = null; if (!g.moved && g.obj.click) g.obj.click(g.h, x, y, e); g.obj.up && g.obj.up(g.h, x, y, e); e.stopImmediatePropagation(); return; }
   if (Math.hypot(x - d.x, y - d.y) >= 4) return;
-  if (vis.ripple > 0.5) { const p = onWater(d.x, d.y); if (p) { addRipple(p[0], p[2], ui.simT(), 1); ui.lastRipple = p; ui.rippleFlash = ui.now; } }
+  if (vis.ripple > 0.5) { const p = onWater(d.x, d.y); if (p) { addRipple(p[0], p[2], ui.simT(), 1); ui.lastRipple = p; ui.rippleFlash = ui.now; e.__oceanUsed = true; } } // a ripple touch is not also a click-to-look
 };
 sea.addEventListener("pointerup", up, { capture: true });
 sea.addEventListener("pointerleave", () => { if (!down) ui.hover = null; });
