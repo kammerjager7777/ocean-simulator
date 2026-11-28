@@ -110,8 +110,16 @@ act(q("#hr-share"), async () => {
     ui.toast("Copy failed", false);
   }
 });
+// The island row and the type pick reload the page: the sea size and the requested depth ride
+// along as ?size= / ?depth= (main.js reads them once), so a switch never loses the request (#20).
+function carryDepth(u) {
+  const r = globalThis.__depthRequest, size = document.getElementById("size");
+  if (size) u.searchParams.set("size", size.value);
+  if (r) u.searchParams.set("depth", String(r.request));
+  return u;
+}
 act(q("#hr-island"), () => {
-  const u = new URL(location.href);
+  const u = carryDepth(new URL(location.href));
   if (u.searchParams.get("island") === "1") u.searchParams.delete("island");
   else u.searchParams.set("island", "1");
   location.assign(u.toString());
@@ -123,7 +131,7 @@ for (const el of hud.querySelectorAll("#hr-itype .ity")) {
   const pick = () => {
     const t = el.dataset.t === "beach" ? "beach" : "reef";
     if (t === islandTypeNow()) return;
-    const u = new URL(location.href);
+    const u = carryDepth(new URL(location.href));
     if (t === "beach") u.searchParams.set("islandtype", "beach");
     else u.searchParams.delete("islandtype");
     location.assign(u.toString());
@@ -162,10 +170,17 @@ setInterval(() => {
   if (!hud.classList.contains("nostats")) {
     put("#hs-fps", txt("st-fps")); const f = txt("st-foam"); put("#hs-foam", f === "--" ? "--" : `${f}%`); put("#hs-f", txt("st-sea"));
   }
-  // Island on and the depth at the most this sea size allows (main.js applyDepthCap): say so.
+  syncDepthHint();
+}, 500);
+// Island on and the depth at the most this sea size allows (main.js applyDepthCap): say so. Run on
+// every re-clamp and edit (the ocean:depthcap event) as well as on the 2 Hz tick, so it never
+// shows an old cap.
+function syncDepthHint() {
   const dc = globalThis.__depthCap, capOn = !!(dc && dc.atCap && new URLSearchParams(location.search).get("island") === "1");
   const hint = q("#hs-dcap"); if (hint && hint.hidden === capOn) hint.hidden = !capOn;
-  if (capOn) put("#hs-dcap-v", `${dc.cap} m`);
-}, 500);
+  const v = q("#hs-dcap-v"); if (capOn && v && v.textContent !== `${dc.cap} m`) v.textContent = `${dc.cap} m`;
+}
+globalThis.addEventListener("ocean:depthcap", syncDepthHint);
+syncDepthHint();
 syncPanel(); syncHud();
 if (new URLSearchParams(location.search).get("notext") === "1") document.documentElement.classList.add("notext");

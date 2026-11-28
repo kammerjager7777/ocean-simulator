@@ -15,7 +15,7 @@ import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
 const { snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, depthArrow, DEPTH_MIN, DEPTH_MAX, ARROW_HEADS_MIN } = await import("../src/ui/v23/depthDrag.js");
-const { islandAt, sandbarBed, islandFloorVisual } = await import("../src/physics/island.js");
+const { islandAt, sandbarBed, islandFloorVisual, depthRequest, maxShelfDepth, ISLAND_TYPES } = await import("../src/physics/island.js");
 const { bedY, bedRelief, visualBedY, VISUAL_CUT } = await import("../src/render/seabed.js");
 
 const fails = [];
@@ -96,6 +96,41 @@ for (const S of [100, 250, 500, 1000]) {
   }
 }
 if (depthMax(100, true, "reef") >= DEPTH_MAX) fail("a 100 m reef still allows 80 m");
+// #20: the request is kept, the live depth is min(request, cap) in 2..80, a cap that rises
+// brings it back up to the request, an edit is the new request, island off shows the request.
+{
+  const R = depthRequest(60);
+  const live = (S, t, on = true) => R.live(S, t, on);
+  const want = (tag, got, w) => { if (got !== w) fail(`request: ${tag}: live ${got}, want ${w}`); };
+  const cap = (S, t) => maxShelfDepth(S, t);
+  want("reef 250 asks 60", live(250, "reef"), Math.min(60, cap(250, "reef")));
+  if (cap(250, "reef") >= 60) fail("request: a 250 m reef no longer caps 60 m (the sequence below tests nothing)");
+  want("reef 100", live(100, "reef"), cap(100, "reef"));
+  want("reef back to 250", live(250, "reef"), cap(250, "reef"));
+  want("reef 1000", live(1000, "reef"), 60);
+  want("beach 1000", live(1000, "beach"), cap(1000, "beach"));
+  want("reef again", live(1000, "reef"), 60);
+  if (R.request !== 60) fail(`request: caps changed the request to ${R.request}`);
+  R.edit(20); want("edit 20 at 1000", live(1000, "reef"), 20);
+  want("edit 20, 100", live(100, "reef"), Math.min(20, cap(100, "reef")));
+  want("edit 20, back to 1000", live(1000, "reef"), 20);
+  R.edit(60);
+  for (const S of [100, 250, 1000]) want(`island off ${S}`, live(S, "reef", false), 60);
+  for (const [v, w] of [[95, 80], [0, 2], [1.4, 2], [33.6, 34]]) { R.edit(v); if (R.request !== w) fail(`request: edit(${v}) -> ${R.request}, want ${w}`); }
+  R.edit(NaN); if (R.request !== 34) fail("request: edit(NaN) changed the request");
+  // Every type and every size: live = clamp(min(request, cap)), never above the cap, back to
+  // the request once the cap allows it (so a new type such as rocky needs nothing of its own).
+  const types = Array.isArray(ISLAND_TYPES) ? ISLAND_TYPES : ["reef", "beach"];
+  for (const t of types) for (const r of [2, 10, 26, 45, 60, 80]) {
+    R.edit(r);
+    for (let S = 100; S <= 1000; S += 10) {
+      const c = cap(S, t), l = live(S, t);
+      if (l !== Math.max(2, Math.min(80, r, c))) fail(`request ${r} ${t} ${S} m: live ${l}, cap ${c}`);
+    }
+    for (let S = 1000; S >= 100; S -= 10) if (live(S, t) !== Math.max(2, Math.min(r, cap(S, t)))) fail(`request ${r} ${t} shrinking to ${S} m: live ${live(S, t)}`);
+    if (R.request !== r) fail(`request ${r} ${t}: the sweep changed it to ${R.request}`);
+  }
+}
 // A degenerate camera (corner off screen) still gives a usable, downward axis.
 const dead = depthAxis(() => null, 0, 0, 30, -11.4);
 if (!(dead.screen[1] === 1 && dead.mPerPx > 0)) fail("off-screen corner has no fallback axis");

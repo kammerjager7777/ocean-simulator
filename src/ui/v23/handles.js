@@ -369,6 +369,11 @@ function make(o) {
   const kb = ui.slider(o.aria, () => [o.get(), o.vt(o.get())], (e) => {
     const v = o.keys(e); if (v == null) return false; o.set(v); return true;
   });
+  // The aria value follows every change, not only this slider's own keys and drags: the depth
+  // on each re-clamp or edit (main.js applyDepthCap fires ocean:depthcap, after the size moved
+  // the cap too), the size on its input.
+  if (o.key === "depth") globalThis.addEventListener("ocean:depthcap", kb.upd);
+  else if (ui.inputs[o.key]) ui.inputs[o.key].addEventListener("input", kb.upd);
   const obj = ui.register({
     layer: "tools",
     key: o.key,
@@ -424,6 +429,7 @@ function make(o) {
         st.grabDepth = o.get();
         st.shown = st.grabDepth;
         st.target = st.grabDepth;
+        st.request = null; // set by a move: the depth pulled to, past the cap if need be (#20)
         st.vel = 0;
         st.grabX = x; st.grabY = y;
         st.settleAt = ui.now;
@@ -457,9 +463,12 @@ function make(o) {
         if (next !== st.target) st.settleAt = ui.now;
         st.target = next;
       } else if (o.key === "depth" && st.axis) {
-        const next = snapDepth(depthFromPixel(st.axis, st.grabDepth, st.grabX, st.grabY, x, y), DEPTH_STEP, depthCap());
-        if (next !== st.target) st.settleAt = ui.now;
+        const raw = depthFromPixel(st.axis, st.grabDepth, st.grabX, st.grabY, x, y);
+        const next = snapDepth(raw, DEPTH_STEP, depthCap());
+        const req = snapDepth(raw, DEPTH_STEP);
+        if (next !== st.target || req !== st.request) st.settleAt = ui.now;
         st.target = next;
+        st.request = req;
       }
       kb.upd();
     },
@@ -472,8 +481,8 @@ function make(o) {
         st.lastSet = applied;
       }
       if (o.key === "depth" && st.target != null && st.axis) {
-        const applied = snapDepth(st.target, DEPTH_STEP, depthCap());
-        if (applied !== num("depth")) ui.set("depth", applied);
+        if (st.request != null && st.request !== depthAsked()) askDepth(st.request);
+        const applied = num("depth");
         st.shown = applied;
         st.vel = 0;
       }
@@ -502,7 +511,7 @@ function make(o) {
         }
         paintDepth = st.shown;
         // The sim rebuilds only once the cursor has settled, or on pointerup.
-        if (ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.target !== num("depth")) ui.set("depth", st.target);
+        if (ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.request != null && st.request !== depthAsked()) askDepth(st.request);
       }
       const g = domainEdges();
       const live = st.dragging ? "drag" : (ui.hover && ui.hover.obj === obj) ? "hover" : "idle";
@@ -583,5 +592,8 @@ function make(o) {
 make({ key: "size", label: "Size", aria: "Ocean size", get: () => num("size"), vt: (v) => `${v} metres`, val: () => `${num("size")} m`, set: (v) => ui.set("size", Math.min(1000, Math.max(100, v))), keys: (e) => /Arrow(Left|Right)/.test(e.key) ? num("size") + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 100 : 10) : null });
 // The top of the depth range for the size and type now (maxShelfDepth with the island on).
 function depthCap() { return depthMax(num("size"), ui.P.get("island") === "1", currentIsland().type); }
+// #20: an edit sets the requested depth (main.js keeps it, and shows min(request, cap)).
+function depthAsked() { const r = globalThis.__depthRequest; return r ? r.request : num("depth"); }
+function askDepth(v) { const r = globalThis.__depthRequest; if (r) r.set(v); else ui.set("depth", snapDepth(v, DEPTH_STEP, depthCap())); }
 function depthText(v) { return depthLabel(v, num("size"), ui.P.get("island") === "1", currentIsland().type); }
-make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => { const t = depthText(v); return t === `${v} m` ? `${v} metres` : `${v} metres, the most this ocean size allows`; }, val: () => depthText(num("depth")), set: (v) => ui.set("depth", snapDepth(v, DEPTH_STEP, depthCap())), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? num("depth") + (e.key === "ArrowDown" ? 1 : -1) * (e.shiftKey ? 10 : 1) : null });
+make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => { const t = depthText(v); return t === `${v} m` ? `${v} metres` : `${v} metres, the most this ocean size allows`; }, val: () => depthText(num("depth")), set: (v) => askDepth(snapDepth(v, DEPTH_STEP)), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? num("depth") + (e.key === "ArrowDown" ? 1 : -1) * (e.shiftKey ? 10 : 1) : null });

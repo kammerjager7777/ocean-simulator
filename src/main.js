@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea } from "./physics/shoreWaves.js";
-import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, islandTypeFromSearch } from "./physics/island.js";
+import { useIsland, stockdonR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -35,6 +35,20 @@ if (shareBoot) {
   wind.direction = (shareBoot.dir * Math.PI) / 180;
   scenario.size = shareBoot.size;
   scenario.seaAge = shareBoot.age;
+}
+// ?size= and ?depth= carry the sea size and the requested depth across the reloads an island
+// on/off or type switch makes (hud.js), and a share link's depth (share.js). ?size= wins over
+// the share's. Both leave the address once read, so a later edit never meets a stale one.
+const SIZE_Q = Number(params.get("size")), DEPTH_Q = params.get("depth") !== null ? Number(params.get("depth")) : NaN;
+if (params.has("size") && Number.isFinite(SIZE_Q)) {
+  const el = document.querySelector("#size");
+  el.value = String(Math.min(1000, Math.max(100, SIZE_Q)));
+  scenario.size = Number(el.value);
+  const lv = document.querySelector("#size-val"); if (lv) lv.textContent = `${el.value} m`;
+}
+if (typeof history !== "undefined" && (params.has("size") || params.has("depth"))) {
+  const u = new URL(location.href); u.searchParams.delete("size"); u.searchParams.delete("depth");
+  try { history.replaceState(history.state, "", u.href); } catch { /* sandboxed */ }
 }
 // ?fixtest=1: developer fixture only. The first step is already flat (no wind-12 startup).
 const FIXTEST = typeof location !== "undefined" && new URLSearchParams(location.search).get("fixtest") === "1";
@@ -96,27 +110,53 @@ function swellNow(windDir) {
 
 // With the island on, the depth control is the open-shelf depth and starts at SHELF_DEFAULT
 // (60 m, island.js). The open ocean keeps its 40 m, so the island-off page does not change.
-let depth = scenario.depth;
-if (params.get("island") === "1") { depth = SHELF_DEFAULT; depthInput.value = String(SHELF_DEFAULT); }
-// With the island on, the deepest shelf is what the type's own outer slope (35 degrees on the
-// reef, 1:50 on the beach) can reach inside this sea (maxShelfDepth), so a small sea never gets
-// a forced near-vertical scarp. The range input's max carries it, and a deeper value drops to
-// it: at load (a type change reloads), on every depth set, and when the size changes.
-// __depthCap is what the HUD and the depth handle read to say the size set the limit.
+// The deepest shelf is what the type's own outer slope (35 degrees on the reef, 1:50 on the
+// beach) can reach inside this sea (maxShelfDepth), so a small sea never gets a forced
+// near-vertical scarp. The range input's max carries it.
+// #20: the depth asked for is kept (depthReq). The live depth, the one the physics, the slider,
+// the handle and the HUD use, is min(request, cap) in 2..80: a smaller sea drops it, a bigger
+// one (or a type with more room, after its reload) brings it back up to the request. Only an
+// edit (the slider, the handle's drag, keys and set, a ?depth= load) changes the request.
+// __depthCap is what the HUD and the depth handle read; __depthRequest is the handle's way in.
 const ISLAND_TYPE = islandTypeFromSearch(location.search);
+const ISLAND_PAGE = params.get("island") === "1";
+const depthReq = depthRequest(Number.isFinite(DEPTH_Q) ? DEPTH_Q : ISLAND_PAGE ? SHELF_DEFAULT : scenario.depth);
+let depth = depthReq.live(Number(sizeInput.value), ISLAND_TYPE, ISLAND_PAGE);
+depthInput.max = String(SHELF_MAX); depthInput.value = String(depth);
 function depthCapNow() {
-  return params.get("island") === "1" ? maxShelfDepth(Number(sizeInput.value), ISLAND_TYPE) : SHELF_MAX;
+  return ISLAND_PAGE ? maxShelfDepth(Number(sizeInput.value), ISLAND_TYPE) : SHELF_MAX;
 }
-function applyDepthCap() {
+let capping = false; // our own re-dispatch of #depth: not an edit, so the request stays
+function applyDepthCap(notify = false) {
   const cap = depthCapNow();
-  const was = depthInput.value; // before the max: a range input drops its value to a lower max itself
+  const was = depthInput.value;
+  const live = depthReq.live(Number(sizeInput.value), ISLAND_TYPE, ISLAND_PAGE);
+  // Raise the max before the value (a range input clamps its value to its max), lower it after.
+  if (Number(depthInput.max) < cap) depthInput.max = String(cap);
+  if (depthInput.value !== String(live)) depthInput.value = String(live);
   if (depthInput.max !== String(cap)) depthInput.max = String(cap);
-  if (Number(depthInput.value) > cap) depthInput.value = String(cap);
   depth = Number(depthInput.value);
   label("#depth-val", `${depthInput.value} m`);
-  globalThis.__depthCap = { cap, size: Number(sizeInput.value), type: ISLAND_TYPE, limited: cap < SHELF_MAX, atCap: cap < SHELF_MAX && depth >= cap };
-  return depthInput.value !== was;
+  globalThis.__depthCap = { cap, size: Number(sizeInput.value), type: ISLAND_TYPE, request: depthReq.request, live: depth, limited: cap < SHELF_MAX, atCap: cap < SHELF_MAX && depth >= cap };
+  const changed = depthInput.value !== was;
+  if (changed && notify) {
+    // Tell the depth input's other listeners (onsea.js, the panel) as a set would.
+    capping = true;
+    try {
+      depthInput.dispatchEvent(new Event("input", { bubbles: true }));
+      depthInput.dispatchEvent(new Event("change", { bubbles: true }));
+    } finally { capping = false; }
+  }
+  // Every re-clamp and edit lands here: the HUD hint and the handle's aria text follow it now,
+  // not on their next timer tick or keypress.
+  if (typeof globalThis.dispatchEvent === "function") globalThis.dispatchEvent(new Event("ocean:depthcap"));
+  return changed;
 }
+globalThis.__depthRequest = {
+  get request() { return depthReq.request; },
+  get live() { return depth; },
+  set(v) { depthReq.edit(v); applyDepthCap(true); return depth; },
+};
 let last = performance.now();
 // Sim time is the sum of the steps taken, not the wall clock, so pausing holds one
 // moment: the same sea, redrawn, while flags or the camera change.
@@ -141,6 +181,7 @@ gust.addEventListener("change", () => {
   wind.gust = gust.value;
 });
 depthInput.addEventListener("input", () => {
+  if (!capping) depthReq.edit(Number(depthInput.value)); // a slider move or ui.set: the new request
   depth = Number(depthInput.value);
   label("#depth-val", `${depthInput.value} m`);
   applyDepthCap();
@@ -193,12 +234,9 @@ if (curInput) curInput.addEventListener("input", () => { setCurrentAlong(Number(
 sizeInput.addEventListener("input", () => {
   scenario.size = Number(sizeInput.value);
   label("#size-val", `${sizeInput.value} m`);
-  // A smaller sea can lower the cap under the set depth: drop it there, and tell the
-  // depth input's other listeners (onsea.js, the panel) as a set would.
-  if (applyDepthCap()) {
-    depthInput.dispatchEvent(new Event("input", { bubbles: true }));
-    depthInput.dispatchEvent(new Event("change", { bubbles: true }));
-  }
+  // A smaller sea can lower the cap under the depth (it drops there), a bigger one raise it
+  // back toward the request (it springs back); either way the request is kept.
+  applyDepthCap(true);
 });
 
 function readout(state) {

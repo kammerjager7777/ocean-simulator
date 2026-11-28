@@ -75,6 +75,7 @@ export function shareSettingsFromPage() {
     clarity: Number(q("clarity").value),
     island: new URLSearchParams(location.search).get("island") === "1",
     islandType: new URLSearchParams(location.search).get("islandtype") === "beach" ? "beach" : "reef",
+    depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : Number(q("depth").value),
     preset: PRESET,
     waves: globalThis.__waves === "hybrid" ? "hybrid" : "spectral",
   };
@@ -88,6 +89,10 @@ export function shareUrl(settings, href) {
   // The island type rides beside s= as its own flag (reef, the default, is left out).
   if (settings.islandType === "beach") u.searchParams.set("islandtype", "beach");
   else if (settings.islandType === "reef") u.searchParams.delete("islandtype");
+  // The requested depth rides beside s= too (main.js reads ?depth=); s= carries the size.
+  u.searchParams.delete("size");
+  if (Number.isFinite(settings.depth)) u.searchParams.set("depth", String(settings.depth));
+  else u.searchParams.delete("depth");
   return u.href;
 }
 

@@ -132,6 +132,20 @@ export function clampShelfDepth(depth, size, type, islandOn = true) {
   const hi = islandOn ? maxShelfDepth(size, type) : SHELF_MAX;
   return Math.max(SHELF_MIN, Math.min(hi, Math.round(Number(depth) || 0)));
 }
+// The depth the user asked for, kept while the cap holds the live depth under it (#20). The live
+// depth is clampShelfDepth(request): min(request, cap) inside SHELF_MIN..SHELF_MAX, so a cap that
+// falls drops it and a cap that rises (a bigger sea, a type with more room) lets it come back up
+// to the request. Only an edit (edit()) changes the request; a cap never does. It goes through
+// maxShelfDepth, so any island type gets the same behaviour.
+export function depthRequest(initial = SHELF_DEFAULT) {
+  const whole = (v) => clampShelfDepth(v, 0, null, false);
+  let req = whole(initial);
+  return {
+    get request() { return req; },
+    edit(v) { if (Number.isFinite(Number(v))) req = whole(v); return req; },
+    live(size, type, islandOn = true) { return clampShelfDepth(req, size, type, islandOn); },
+  };
+}
 
 // islandAt without the wall pass: the profile only.
 function islandShape(size, depth, type, opts) {
