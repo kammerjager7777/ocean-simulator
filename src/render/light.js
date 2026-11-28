@@ -89,6 +89,8 @@ const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(l
 //   ?causold=1        the exact pre-#24 shaping (thin pow-6 net on a 0.9 floor), for a live A/B
 //   ?causdbg=1        the raw caustic multiplier as grey (value / 2) on the floor; 2 = after floorMul's fade;
 //                     3 = raw at value / 4 (reads up to 4 without clipping)
+//   ?causnorm=   0.8  issue #25: CAUS_NORM_SH, the shallow energy normalisation (#24 had 0.5)
+//   ?causgaptint=old  issue #25: the #24 gap tint (0.12, 0.64, 1.85), for A/B
 const causQ = (name, def, lo, hi) => {
   const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null;
   const v = q === null ? NaN : Number(q);
@@ -101,6 +103,7 @@ export const CAUS_KNOBS = Object.freeze({
   ripple: causQ("causripple", 1.0, 0, 3),
   old: typeof location !== "undefined" && /[?&]causold=1\b/.test(location.search),
   dbg: causQ("causdbg", 0, 0, 3),
+  norm: causQ("causnorm", 0.8, 0, 3),
 });
 export function causLiveGlsl() {
   return `
@@ -125,14 +128,17 @@ export function causLiveGlsl() {
 // Issue #24 shaping (see causShape). Knob defaults are in CAUS_KNOBS above (uCausK = gap, soft, warm, ripple).
 #define CAUS_SOFT0 0.2
 #define CAUS_KNEE 2.2
-#define CAUS_NORM_SH 0.5
+#define CAUS_NORM_SH ${CAUS_KNOBS.norm.toFixed(3)}
 #define CAUS_GAMMA 0.7
 #define CAUS_RIP_AMP 0.5
 #define CAUS_RIP_MEAN 0.42
 #define CAUS_CHROMA_NEW 0.35
 #define CAUS_CHROMA_NEW_SH 0.5
 #define CAUS_TINT_LIT vec3(1.1, 1.0, 0.88)
-#define CAUS_TINT_GAP vec3(0.12, 0.64, 1.85)
+// Issue #25: the gap tint keeps the water's teal and nearly its luma (0.92). The #24 tint (0.12, 0.64, 1.85)
+// had luma 0.62 and lifted blue over green 2.9x, so over the shallow ring the gaps went navy (36-41% of the
+// ring's pixels past hue 203) and were darkened a second time on top of the energy normalisation.
+#define CAUS_TINT_GAP ${typeof location !== "undefined" && new URLSearchParams(location.search).get("causgaptint") === "old" ? "vec3(0.12, 0.64, 1.85)" : "vec3(0.66, 0.97, 1.14)"}
 #define CAUS_LONG_FLOOR 0.55
 #define CAUS_PREBLUR_C 0.25
 #define CAUS_PREBLUR_F 1.8
