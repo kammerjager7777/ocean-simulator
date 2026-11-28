@@ -53,6 +53,7 @@ float lightSh(vec2 uv) {
 }
 uniform float uCausT;      // kept for the bindings; the caustics no longer scroll with time
 uniform float uCausRough; // v32 (C3): 0 at 6 m/s .. 1 at 20 m/s
+uniform vec2 uCausMss;    // issue #28: the chop patch's and the FFT grid's resolved mean square slope (roughness.js)
 uniform vec4 uCausK;       // issue #24 knobs: gap, soft, warm, ripple (CAUS_KNOBS)
 `;
 }
@@ -92,6 +93,9 @@ const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(l
 //                     3 = raw at value / 4 (reads up to 4 without clipping)
 //   ?causnorm=   0.8  issue #25: CAUS_NORM_SH, the shallow energy normalisation (#24 had 0.5)
 //   ?causgaptint=old  issue #25: the #24 gap tint (0.12, 0.64, 1.85), for A/B
+//   ?causchopk=  4.0  issue #28: the most the chop band's Hessian is raised to keep its mean square slope
+//   ?caussmear=  0.4  issue #28: cap on the roughness (uCausRough, 0 at 6 m/s .. 1 at 20) that smears the focus
+//   ?causrough=       override uCausRough (0..1), for A/B
 const causQ = (name, def, lo, hi) => {
   const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null;
   const v = q === null ? NaN : Number(q);
@@ -104,6 +108,9 @@ export const CAUS_KNOBS = Object.freeze({
   ripple: causQ("causripple", 1.0, 0, 3),
   old: typeof location !== "undefined" && /[?&]causold=1\b/.test(location.search),
   dbg: causQ("causdbg", 0, 0, 3),
+  rough: causQ("causrough", -1, -1, 1),
+  chopk: causQ("causchopk", 4.0, 1, 8),
+  smear: causQ("caussmear", 0.4, 0, 1),
   norm: causQ("causnorm", 0.8, 0, 3),
 });
 export function causLiveGlsl() {
@@ -143,6 +150,14 @@ export function causLiveGlsl() {
 #define CAUS_LONG_FLOOR 0.55
 #define CAUS_PREBLUR_C 0.25
 #define CAUS_PREBLUR_F 1.8
+// Issue #28: at high wind the model moves the short waves' slope out of the chop patch (its mean square
+// slope falls from 0.0031 at 6 m/s to 0.00016 at 25, roughness.js) into the sub-grid lobe, while the FFT's
+// rises 16x. The chop band's Hessian, which draws the fine net, is raised back to the slope it has at
+// 6-12 m/s (CAUS_CHOP_MSS_REF), at most CAUS_CHOP_COMP_MAX x; and the C3 smear stops growing past
+// rough CAUS_SMEAR (about 12 m/s), so a storm sea draws a busier net instead of blurring to blotches.
+#define CAUS_CHOP_COMP_MAX ${CAUS_KNOBS.chopk.toFixed(3)}
+#define CAUS_SMEAR ${CAUS_KNOBS.smear.toFixed(3)}
+#define CAUS_CHOP_MSS_REF 0.0025
 #if CAUS_CHOP
 // One patch's slope (dh/dx, dh/dz) at q, every wave's phase turned by psi (the surface's anti-tile turn).
 vec2 causPatch(sampler2D tex, float size, float scale, vec2 q, float lod, float psi) {
@@ -198,7 +213,8 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fpF, float fpC, out vec2 xzS, ou
   vec3 H = Hf;
 #if CAUS_CHOP
   // Its weight is 0 below 6 m: skip the 3 taps there (the open floor and the deep slope).
-  if (d < 6.0) H += chopOn * CAUS_CHOP_GAIN * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fpC);
+  float gC = uCausMss.x > 1e-6 ? clamp(sqrt(CAUS_CHOP_MSS_REF / uCausMss.x), 1.0, CAUS_CHOP_COMP_MAX) : 1.0;
+  if (d < 6.0) H += chopOn * CAUS_CHOP_GAIN * gC * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fpC);
 #endif
   return H;
 }
@@ -319,8 +335,8 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   float rough = clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d);
   // Softness: the sun-disk floor and the Hessian pre-blur (the normals blurred before the focusing, as
   // Real Caustics' Pre-Blur: a wider difference step at a coarser mip, no extra taps). A rough sea
-  // smears the focus too (C3).
-  float sk = causSoftK(d) * uCausK.y * (1.0 + 0.6 * rough);
+  // smears the focus too (C3), up to rough CAUS_SMEAR (issue #28).
+  float sk = causSoftK(d) * uCausK.y * (1.0 + 0.6 * min(rough, CAUS_SMEAR));
   vec2 xzS, xz0;
   vec3 Hf;
   vec3 H = causLiveHess(bedP, sunDir, max(fp, CAUS_PREBLUR_F * (sk - 1.0)), max(fp, CAUS_PREBLUR_C * sk), xzS, xz0, Hf);
@@ -349,11 +365,11 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   // Ripples (1 to ~3 m, gone by 6 m), at the point the refracted sun ray leaves the surface, carried twice
   // as far again by the live slope there, so they slide with the waves and the sun and never on their own.
   // A rough sea breaks the ripples' focus up as it does the long waves' (C3): they fade out with it.
-  float rw = uCausK.w * smoothstep(0.08, 0.35, d) * (1.0 - smoothstep(3.0, 6.0, d)) * (1.0 - 0.8 * clamp(uCausRough, 0.0, 1.0));
+  float rw = uCausK.w * smoothstep(0.08, 0.35, d) * (1.0 - smoothstep(3.0, 6.0, d)) * (1.0 - 0.8 * min(clamp(uCausRough, 0.0, 1.0), CAUS_SMEAR));
   if (d < 6.0 && rw > 0.001) g *= 1.0 + rw * (causRipple(xzS + 1.0 * (xzS - xz0), uCausT, fp) - 1.0);
 #endif
   // C3 (Dera, via Tessendorf): a rougher sea smears the focused light past the first few tens of cm.
-  g = 1.0 + (g - 1.0) * mix(1.0, 0.55, rough);
+  g = 1.0 + (g - 1.0) * mix(1.0, 0.55, min(rough, CAUS_SMEAR));
   // ?causgap=: 0 puts the light back on the old 0.9 floor, 1 lets the gaps pay for the bands.
   g = mix(vec3(0.9) + max(g - 1.0, 0.0), g, uCausK.x);
   // Colour: the bands carry the direct sun (warm white), the gaps see only the scattered skylight (blue).
@@ -746,7 +762,7 @@ void main() {
     sh: { mvp: gl.getUniformLocation(shProg, "uMVP") },
     reef: { mvp: gl.getUniformLocation(reefProg, "uMVP"), depth: gl.getUniformLocation(reefProg, "depth") },
   };
-  const info = { causMs: 0, shMs: 0, causGpu: 0, costFrames: 0, deep: 1, day: 1, sun: [0, 1, 0], vp: new Float32Array(16), seaL: 250, origin: [0, 0], tile: TILE, rough: 0 };
+  const info = { causMs: 0, shMs: 0, causGpu: 0, costFrames: 0, deep: 1, day: 1, sun: [0, 1, 0], vp: new Float32Array(16), seaL: 250, origin: [0, 0], tile: TILE, rough: 0, mss: [0, 0] };
   const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2");
   let pendingQuery = null;
 
@@ -780,6 +796,7 @@ void main() {
     info.seaL = L;
     info.t = o.t || 0;
     { const U = o.wind || 0, r = Math.min(1, Math.max(0, (U - 6) / 14)); info.rough = r * r * (3 - 2 * r); } // C3
+    info.mss = [o.chopMss || 0, o.gridMss || 0];
     info.vp = lightVP(lit.dir, L);
     // The map is the shallow bank, not the whole FFT tile. Half a bank
     // radius past the shelf still covers the water that is clear enough
@@ -875,8 +892,9 @@ void main() {
     gl.uniformMatrix4fv(u("uShVP"), false, info.vp);
     gl.uniform1f(u("uCausDay"), info.bisect > 0.5 && info.bisect < 1.5 ? 0.0 : info.day);
     gl.uniform1f(u("uCausT"), info.t || 0);
-    gl.uniform1f(u("uCausRough"), info.rough || 0);
+    gl.uniform1f(u("uCausRough"), CAUS_KNOBS.rough >= 0 ? CAUS_KNOBS.rough : info.rough || 0);
     gl.uniform4f(u("uCausK"), CAUS_KNOBS.gap, CAUS_KNOBS.soft, CAUS_KNOBS.warm, CAUS_KNOBS.ripple);
+    gl.uniform2f(u("uCausMss"), info.mss[0], info.mss[1]);
     gl.uniform1f(u("uBisect"), info.bisect || 0);
     gl.uniform1f(u("uCausDeep"), info.deep);
     gl.uniform1f(u("uSeaL"), info.seaL);

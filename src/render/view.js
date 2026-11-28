@@ -3187,6 +3187,7 @@ export function createView(canvas) {
     clusters.caustTile = gl.getUniformLocation(prog, "uCaustTile");
     clusters.causT = gl.getUniformLocation(prog, "uCausT");
     clusters.causRough = gl.getUniformLocation(prog, "uCausRough");
+    clusters.causMss = gl.getUniformLocation(prog, "uCausMss");
     clusters.causK = gl.getUniformLocation(prog, "uCausK");
     clusters.wave = Object.fromEntries(["fftR1", "fftR2", "fftL", "physN", "chopTex", "chopSize", "chopScale", "chopN", "chopOn", "fineTex", "fineSize", "fineScale", "fineN", "fineOn", "uCausPix", "uEye"].map((n) => [n, gl.getUniformLocation(prog, n)]));
     // unit dome: 10 segments x 3 rings + apex, base ring slightly flared, flattened top
@@ -3894,8 +3895,9 @@ export function createView(canvas) {
     gl.uniformMatrix4fv(clusters.shVP, false, I.vp);
     gl.uniform1f(clusters.causDay, I.day);
     if (clusters.causT) gl.uniform1f(clusters.causT, I.t || 0);
-    if (clusters.causRough) gl.uniform1f(clusters.causRough, I.rough || 0);
+    if (clusters.causRough) gl.uniform1f(clusters.causRough, CAUS_KNOBS.rough >= 0 ? CAUS_KNOBS.rough : I.rough || 0);
     if (clusters.causK) gl.uniform4f(clusters.causK, CAUS_KNOBS.gap, CAUS_KNOBS.soft, CAUS_KNOBS.warm, CAUS_KNOBS.ripple);
+    if (clusters.causMss) gl.uniform2f(clusters.causMss, I.mss[0], I.mss[1]);
     gl.uniform1f(clusters.causDeep, I.deep);
     gl.uniform1f(clusters.seaL, I.seaL);
     if (clusters.caustO) gl.uniform2f(clusters.caustO, I.origin[0], I.origin[1]);
@@ -4300,6 +4302,8 @@ export function createView(canvas) {
             bisect: fftParams.get("bisect") === "off" ? 1 : fftParams.get("bisect") === "read1" ? 2 : fftParams.get("bisect") === "noshadow" ? 3 : 0,
             t: state.fx ? state.fx.t : 0,
             wind: state.fx ? state.fx.speed : 0,
+            chopMss: state.chopPatch && state.roughness ? state.roughness.coarse : 0,
+            gridMss: state.roughness ? state.roughness.grid || 0 : 0,
           });
           lightMaps.clar = (state.clarity ?? 22.3) > 1 ? 22.3 / (state.clarity ?? 22.3) : 4;
           globalThis.__lightMaps = lightMaps;
