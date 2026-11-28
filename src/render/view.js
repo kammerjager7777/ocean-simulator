@@ -4,6 +4,7 @@ import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUnifo
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
 // for the page), so the reef and the beach pay nothing for them.
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
+const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
@@ -964,7 +965,7 @@ const PHYS_SEA = String.raw`
     // grazing see-through ray (tb up to H / 0.08) landing off the beach or off-screen on the cool
     // SAND_ALBEDO, broken into dashes and milky blotches by full Fresnel sky on ankle-deep facets.
     float shoreK = 0.0;
-#ifdef ISLAND_ON
+${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
     {
       // Shallow water over the bank only. Outside the bank, H is the open
       // sea, so the colour away from the island does not change.
@@ -974,7 +975,10 @@ const PHYS_SEA = String.raw`
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
       shoreK = toe * (1.0 - smoothstep(0.7, 1.3, H)) * step(0.5, uIsland);
-    }
+${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 0.25 m), 0 on the beach face and its
+      // swash (shallower than 5 cm). Below, the flat's thin water keeps more of its own look.
+      reefFlatK = toe * smoothstep(0.05, 0.25, -bedA) * step(0.5, uIsland);
+` : ""}    }
     // The foam coverage is the open sea's: its whitecaps are the breaking of waves that have not
     // felt the bed, and the field knows nothing of the island. Read over the bank (and, turned to
     // the shore, from deeper and choppier water) it stamped them on the reef flat and in the
@@ -1179,8 +1183,27 @@ ${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bu
     // reflections aimed below the horizon see the next wave's face (the water body), not black
     // Shore (C): ankle-deep water is the body seen through, not a grey sky mirror on every grazing
     // facet (that was the dashes and the milky film). A hint of sheen is kept; full Fresnel by ~3 m.
-    float FrS = Fr * mix(1.0, 0.15, shoreK);
-    vec3 lin = (1.0 - FrS) * body + FrS * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
+${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of water behind it, and with the sheen cut to
+    // 0.15 and the sand lift below at 70% that thin water read as dry sand: a sandy flat behind the
+    // bore and a hard colour step at its face (0.44 m of water in front, sand-lifted 40%). There it
+    // keeps a third of its sky sheen.
+    // Its body is clear water over sand: the sand seen through it, its red taken a little more than its
+    // green and blue the deeper it is, toward the lagoon's own turquoise by ~1.2 m. (The body the
+    // shallows had here is the sand albedo through the exposure and the shoulder: a grey, which with the
+    // sheen above read milky.) Set as a display colour and taken back through the tone curve below
+    // (gamma, shoulder, exposure), so the sheen and the glint go on top of it as on any water. Weighted
+    // by shoreK, so it is gone where the shallows' own body takes over (1.3 m), and smooth in the live
+    // depth H: no step at a bore's face.
+    {
+      vec3 sandW = (albShore / SAND_K) * vec3(0.86, 0.82, 0.76) * mix(0.7, 1.0, shB);
+      vec3 turqD = mix(sandW * vec3(0.62, 1.12, 1.24), vec3(0.27, 0.58, 0.58), smoothstep(0.1, 1.2, H));
+      vec3 yT = pow(clamp(turqD, 0.0, 0.95), vec3(2.2));
+      vec3 bodyT = yT / max(1.0 - 0.35 * yT, 0.05) / PHYS_EXPO;
+      body = mix(body, bodyT, 0.85 * reefFlatK * shoreK);
+    }
+    float FrS = Fr * mix(1.0, mix(0.15, 0.35, reefFlatK), shoreK);
+` : `    float FrS = Fr * mix(1.0, 0.15, shoreK);
+`}    vec3 lin = (1.0 - FrS) * body + FrS * mix(body * 1.4 + vec3(0.004, 0.012, 0.02), skyLin, seen);
     // Faint in-water shafts (shaftScatter), seen through the surface like the body, marched down the
     // refracted ray to the floor (issue #14). Full in the shallows and over the bank. Over the open deep
     // column 1.7x: the march there averages a long path and the mean is small. Off in the surf's first
@@ -1226,7 +1249,7 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
       float warmK = 1.0;
 #ifdef ISLAND_ON
       // Rocky: the dark rock under the first metre would pull this into a brown halo at the cliff foot.
-${ROCKY_PAGE ? "      warmK = 0.3;\n" : ""}#endif
+${ROCKY_PAGE ? "      warmK = 0.3;\n" : ""}${REEF_PAGE ? "      // Issue #6: the reef flat's thin water is clear water over sand (its body, above), not lifted toward\n      // dry sand: a little of the lift is kept so the flat still meets the beach face without a seam.\n      warmK = 1.0 - 0.85 * reefFlatK;\n" : ""}#endif
       float warmW = 0.7 * shoreK * (1.0 - smoothstep(0.1, 0.9, H)) * warmK;
       vec3 sandD = (albShore / SAND_K) * vec3(0.86, 0.82, 0.76) * mix(0.7, 1.0, shB);
       water = mix(water, sandD, warmW);
@@ -2660,13 +2683,42 @@ ${ISLAND_PAGE_TYPE === "beach" ? `    // Beach page: the toe runs out to the wal
     // clean ring. Heights: the beach face drops ~0.08 m per metre.
     float grit = sfNoise(rest * 11.0);
     float grit2 = sfNoise(rest * 3.4 + 4.0);
-    float bedN = bedS + (grit - 0.5) * 0.06 + (grit2 - 0.5) * 0.1;
+${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline and no wet-sand terms.)
+    float etaW = vEta;
+    float onFace = 0.0, filmF = 0.0, wetF = 0.0;
+` : `    // Issue #6: the solver's water and wetness at this pixel (sweSmooth), on the beach face only (above
+    // the still waterline, below the dry crest). On the face the vertex stage's waterline (vEta) is the
+    // film, and it too was a ramp over the mesh's triangles: here it is the same film, capped at the
+    // run-up limit as the vertex caps it, read smoothly at this pixel. Below the still line vEta stays.
+    float onFace = smoothstep(-0.05, 0.05, bedS);
+    vec2 sweF = vec2(0.0);
+    // The solver's run-up fronts are long and straight (a bore runs up the face as one line), and the
+    // grid's cells still show as a faint stair along a diagonal front. A real swash mark is lobed. The
+    // read is moved by a smooth world-space warp (value noise at ~3 m and ~1 m, up to ~1 m): the fronts
+    // bend into lobes and cusps, fixed to the sand, and nothing is added or taken away.
+    vec2 wq = vec2(sfNoise(rest * 0.33 + 3.1), sfNoise(rest * 0.33 + 17.3)) - 0.5
+            + 0.5 * (vec2(sfNoise(rest * 1.05 + 5.7), sfNoise(rest * 1.05 + 29.1)) - 0.5);
+    if (onFace > 0.0 && bedS < cap + 0.55) sweF = sweSmooth(rest + 1.4 * wq);
+    float filmF = bedS > cap ? 0.0 : min(sweF.x, max(cap - bedS, 0.0));
+    float etaW = mix(vEta, filmF, onFace);
+    float wetF = sweF.y;
+`}    // Issue #6: the live water depth over the smooth bed: the film on the beach face (etaW is the
+    // film there), surface minus bed in the sea. Below the still waterline the grain only roughens the
+    // contour where the bed is bare or nearly so: under a few centimetres of water it is gone. With it, the thin water a
+    // reef bore leaves behind it (2 to 15 cm) was cut by the ramp below into patches of dry sand
+    // (a ~0.08 m grain against ~0.1 m of water), a blotchy flat behind a hard sandy step.
+    float wD = max(etaW - min(bedS, 0.0), 0.0);
+    // (The fine grain, ~9 cm, fades out once a pixel covers more than a few centimetres of sand: under-
+    // sampled it cut the still waterline into a stair of single pixels, a hard jagged line where the
+    // dark wet sand meets the light swash water.)
+    float fpG = length(fwidth(rest));
+    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) + (grit2 - 0.5) * 0.1) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
     // Bed height above the live waterline. vEta is the free surface measured
     // from still water with the dry bed taken out (see the vertex shader): the
     // SWE η in the water, the film thickness on the beach face, 0 on dry sand
     // and on a still sea. So at 0 m/s rel is bedN, the still-water shore, and
     // with waves the painted waterline rises and falls with them.
-    float rel = bedN - vEta;
+    float rel = bedN - etaW;
     // Dry sand covers from just under the waterline up the face, with no
     // edge. The sea under it is the clear shallows. v32: the ramp used to run
     // to 0.7 m above still water, so up to there the sand was still part sea
@@ -2677,8 +2729,12 @@ ${ISLAND_PAGE_TYPE === "beach" ? `    // Beach page: the toe runs out to the wal
     // no water there: the shallows' refraction (rocks, the floor) and sheen showed through dry
     // sand as grey translucent shapes. The ramp is kept where the swash has a film (vEta over a
     // few cm; a thinner film is damp sand, which the damp term below already darkens).
-    float dryK = smoothstep(0.0, 0.08, bedN) * (1.0 - smoothstep(0.02, 0.08, vEta));
+    float dryK = smoothstep(0.0, 0.08, bedN) * (1.0 - smoothstep(0.02, 0.08, etaW));
     float cover = max(max(smoothstep(-0.1, 0.32, rel), inland), dryK);
+    // Issue #6: the swash sheet on the face, now (the solver's film over 4 mm to 3 cm). The sand stays
+    // drawn under it (cover above): a sheet a few centimetres deep is sand seen through water, drawn
+    // wet below, so its landward edge is the moving waterline.
+    float filmNow = onFace * smoothstep(0.004, 0.03, filmF);
     // The rocky cliff face (vBedG.x, fftView): rock wherever a triangle reaches up to the cliff top.
 ${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // ... and anything drawn inside the cliff foot (uIsA.y) more than ~0.2 m up is the face itself: thin
@@ -2693,8 +2749,27 @@ ${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // metres wide just above the waterline, between the dry sand and the
     // clear shallows. It never replaces the sea colour.
     float damp = smoothstep(0.0, 0.2, rel) * (1.0 - smoothstep(0.34, 0.6, rel));
+    // Issue #6: the wet sand follows the water. The only wet look left on the default page (the painted
+    // damp band above is off without ?smudge=1) was the sand's own wet tint, a function of bed height:
+    // a still contour whatever the swash did. This is where the swash is or was a moment ago: the
+    // solver's wetness memory (rises within ~0.7 s under water, then drains with a 3 s time constant,
+    // 1.5 s above the run-up limit; islandGpu.js), read smoothly at this pixel (wetF, sweSmooth). The
+    // sand darkens as the up-rush reaches it and pales again a few seconds after the back-wash leaves.
+    // Its upper edge is the memory's own fall-off (spread over ~1 m by the filter), moved up and down
+    // the face by up to a quarter by two octaves of world-space noise (~0.6 m and ~0.35 m lobes): a
+    // lobed, scalloped swash mark that stays put on the sand as the camera moves. Dry sand (no memory)
+    // stays dry whatever the noise. The darkening is a wide smooth ramp of the memory, no threshold:
+    // darkest where the sand was wetted a moment ago, fading over a few seconds as it drains.
+    float lobe = 0.7 * sfNoise(rest * 1.7 + 11.0) + 0.3 * sfNoise(rest * 2.9 + 23.0);
+    float wetE = wetF * (0.75 + 0.5 * lobe);
+    float wetMask = onFace * (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
+    // Sand high on the face holds less water and drains first, so the wet band is darkest near the
+    // water and pales up the face (to 60% at the run-up limit).
+    float wetLive = smoothstep(0.02, 0.95, wetE) * wetMask * mix(1.0, 0.6, smoothstep(0.0, cap, bedS));
+    // Just wetted (the memory near 1): a little glossy (below, with the bed's normal).
+    float wetFresh = smoothstep(0.55, 1.0, wetE) * wetMask;
     damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
-${hazeOff("wet") ? "    damp = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide band around the *live* waterline, broken into rounded
+${hazeOff("wet") ? "    damp = 0.0; wetLive = 0.0; wetFresh = 0.0; filmNow = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide band around the *live* waterline, broken into rounded
     // blobs that drift. No film texel. Position follows incoming (refracted)
     // waves via rel; the fake time-varying still-water phase is gone.
     float swPh = foamT * 0.75 + dot(rest, vec2(0.09, 0.06)) + grit2 * 2.5;
@@ -2750,6 +2825,25 @@ ${ROCKY_PAGE ? `      {
 ` : ""}      color = mix(color, sand, clamp(cover, 0.0, 1.0));
       // Damp sand is darker and a little warmer (water in the pores), not a cool grey film.
       color = mix(color, color * vec3(0.76, 0.72, 0.66), damp * smoothstep(0.1, 0.6, cover) * 0.7);
+      // (wetLive and filmNow are only on the face, above the still waterline: the sea pixel that shows
+      // through gaps in the cover there is the same water over the same sand, and darkens with it.)
+      // Under the running sheet the sand is a touch less dark (the water over it is lit), so the
+      // darkest sand is just landward of the water, where it has only just drained. Warm: water in the
+      // pores darkens and saturates the sand, it does not grey it.
+      color = mix(color, color * vec3(0.74, 0.68, 0.59), wetLive * (1.0 - damp * 0.7) * (1.0 - 0.15 * filmNow) * 0.68);
+      // Issue #6: sand under the running sheet is a little cooler (seen through a few centimetres of
+      // water), so the sheet's landward edge, the moving waterline, shows against the wet sand it
+      // leaves behind.
+      color = mix(color, color * vec3(0.92, 0.97, 0.98), filmNow * (1.0 - inland) * 0.6);
+      // Freshly wet sand has a thin water skin: a soft sun highlight and a little sky sheen on the bed's
+      // smooth normal (the box taps above), fading as it drains.
+      if (wetFresh > 0.002) {
+        vec3 Vw = normalize(eye - vWorld);
+        vec3 Hw = normalize(Vw + normalize(lightDir));
+        float spw = pow(max(dot(nBed, Hw), 0.0), 48.0);
+        float frw = 0.02 + 0.98 * pow(1.0 - max(dot(nBed, Vw), 0.0), 5.0);
+        color += wetFresh * clamp(cover, 0.0, 1.0) * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86));
+      }
       // The milky aeration skirt belongs to the water: only on the part of the pixel that is still sea.
       vec3 milkyS = mix(color, vec3(0.60, 0.86, 0.85), 0.55);
       color = mix(color, milkyS, 0.4 * aerS * (1.0 - surfA) * (1.0 - clamp(cover, 0.0, 1.0)));
@@ -2803,6 +2897,63 @@ ${SHORE_DBG >= 0 ? "in vec2 vShoreDbg;\n" : ""}uniform float uSteep;
 // 0 normal, 1 beach=nodamp, 2 beach=nosurf.
 uniform float uBeach;
 uniform float uWindU; // state.fx.speed (m/s); the analytic shore surf is off at calm wind
+// Issue #6: the solver's state, read again here (the unit the vertex stage already samples, 15). The
+// wet sand used to come from the vertex stage (vWet, vEta), and the island mesh is coarse up the beach:
+// one vertex with fresh wetness and its neighbours metres away without drew the wetness as a flat ramp
+// over whole triangles, the hard-edged wedges and facets on the sand. Here it is read at the pixel's
+// own world position, with a smooth filter, so its contour has no relation to the mesh at all.
+uniform highp sampler2D coastState;
+uniform highp float uHm;
+uniform highp float uSweN;
+uniform highp vec2 uSweOrigin;
+uniform highp float uSweSpan;
+// The solver's water depth (x) and wetness memory (y) at a world point: a cubic B-spline over the
+// 4 x 4 cells around it (texelFetch: the atlas is nearest on a Mac without float-linear). The B-spline
+// is smooth in its value, slope and curvature everywhere, so a cell's step is spread over about two
+// cells (0.7 m) with no kinks or facets. A cell off the grid reads as dry, as the vertex stage reads it.
+vec4 bspl3(float t) {
+  float u = 1.0 - t, t2 = t * t, t3 = t2 * t;
+  return vec4(u * u * u, 3.0 * t3 - 6.0 * t2 + 4.0, -3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0, t3) / 6.0;
+}
+uniform float uSweLin; // 1 when the atlas is linear-filtered (OES_texture_float_linear, islandGpu.js)
+uniform highp float uAtlasW;
+uniform highp float uAtlasH;
+vec2 sweSmooth(vec2 world) {
+  vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN - 0.5;
+  vec2 c = floor(g);
+  vec4 wx = bspl3(g.x - c.x), wy = bspl3(g.y - c.y);
+  ivec2 c0 = ivec2(c) - 1;
+  int nM = int(uSweN) - 1, row = int(uHm);
+  vec2 acc = vec2(0.0);
+  // With hardware filtering the same B-spline is four bilinear taps (each pair of weights folded into
+  // one tap placed between its two cells), a quarter of the fetches. Not on the grid's last two cells
+  // (a tap there would blend in the atlas rows next to the solver's).
+  if (uSweLin > 0.5 && c0.x >= 0 && c0.y >= 0 && c0.x + 3 <= nM && c0.y + 3 <= nM) {
+    vec2 g0 = vec2(wx.x + wx.y, wy.x + wy.y), g1 = vec2(wx.z + wx.w, wy.z + wy.w);
+    vec2 h0 = c - 1.0 + vec2(wx.y, wy.y) / max(g0, 1e-6), h1 = c + 1.0 + vec2(wx.w, wy.w) / max(g1, 1e-6);
+    vec2 sz = vec2(max(uAtlasW, 1.0), max(uAtlasH, 1.0));
+    vec2 oT = vec2(0.0, uHm);
+    vec4 t00 = textureLod(coastState, (oT + vec2(h0.x, h0.y) + 0.5) / sz, 0.0);
+    vec4 t10 = textureLod(coastState, (oT + vec2(h1.x, h0.y) + 0.5) / sz, 0.0);
+    vec4 t01 = textureLod(coastState, (oT + vec2(h0.x, h1.y) + 0.5) / sz, 0.0);
+    vec4 t11 = textureLod(coastState, (oT + vec2(h1.x, h1.y) + 0.5) / sz, 0.0);
+    vec4 m = g0.y * (g0.x * t00 + g1.x * t10) + g1.y * (g0.x * t01 + g1.x * t11);
+    // Finite (a NaN fails the test and reads as dry), as below.
+    return vec2(m.r > 0.0 ? (m.r < 1.0e3 ? m.r : 1.0e3) : 0.0, m.a > 0.0 ? (m.a < 1.0 ? m.a : 1.0) : 0.0);
+  }
+  for (int j = 0; j < 4; j++) {
+    for (int i = 0; i < 4; i++) {
+      ivec2 q = c0 + ivec2(i, j);
+      if (q.x < 0 || q.y < 0 || q.x > nM || q.y > nM) continue;
+      vec4 s = texelFetch(coastState, ivec2(q.x, row + q.y), 0);
+      // Finite, whatever the solver holds (as sweCell in the vertex stage).
+      float h = s.r > 0.0 ? (s.r < 1.0e3 ? s.r : 1.0e3) : 0.0;
+      float wt = s.a > 0.0 ? (s.a < 1.0 ? s.a : 1.0) : 0.0;
+      acc += wx[i] * wy[j] * vec2(h, wt);
+    }
+  }
+  return acc;
+}
 ` : ""}
 void main() {
   if (vKind > 0.5) {
@@ -4121,6 +4272,7 @@ export function createView(canvas) {
         gl.uniform1f(gl.getUniformLocation(program, "uSweN"), C.sweN || 256);
         gl.uniform2f(gl.getUniformLocation(program, "uSweOrigin"), C.sweOx || -90, C.sweOz || -90);
         gl.uniform1f(gl.getUniformLocation(program, "uSweSpan"), C.sweSpan || 180);
+        { const ll = gl.getUniformLocation(program, "uSweLin"); if (ll) gl.uniform1f(ll, gl.getExtension("OES_texture_float_linear") ? 1 : 0); }
         gl.uniform1f(gl.getUniformLocation(program, "uHs"), C.hs > 0 ? C.hs : 0.2);
         {
           // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
