@@ -469,7 +469,11 @@ ${ROCKY_PAGE ? `vec3 sfRock(vec2 sp, vec3 c, float y) {
 }
 vec3 sfSandDetail(vec2 sp) {
   if (uIsland < 0.5) return sfSandTex(sp, sfRealBed(sp));
-  return sfSandShore(sp, islandBed(sp) + (sfNoise(sp * 3.4 + 4.0) - 0.5) * 0.1, sfRealBed(sp));
+  // sfRealBed(sp) with the island bed taken once: it is the same point, and the bed is most of the cost.
+  float bI = islandBed(sp);
+  float bR = -depth + bedRelief(sp, depth);
+  if (uHasIsland > 0.5) bR = max(bR, bI);
+  return sfSandShore(sp, bI + (sfNoise(sp * 3.4 + 4.0) - 0.5) * 0.1, bR);
 }
 #endif
 ${lightSampleGlsl()}
@@ -1479,14 +1483,21 @@ function swellFoamSea(src) {
           float lQ = 0.39 * dSw;
           vec3 bW = vec3(1.3 * vWsB.xy, vWsB.z), bC = vec3(1.3 * vWcB.xy, vWcB.z);
           // On the beach the swell runs on in past the bake's end to the swash, over the last
-          // few metres of the face (the bed there is Dean's, d = A ((x + x0)^2/3 - x0^2/3), x
-          // metres out from the waterline; island.js), losing height with the depth: every
-          // crest that gets there is a bore.
-          float inQ = uIsC.x, tau = 0.0;
+          // few metres of the face, losing height with the depth: every crest that gets there is
+          // a bore. The face there is the straight 1:8 swash face (island.js, beachFaceBed; it
+          // runs to 0.38 m and more), d = faceSlope x, x metres out from the waterline, so a
+          // shallow-water wave takes 2 (sqrt(0.31) - sqrt(d)) / (faceSlope sqrt(g)) to come in
+          // from 0.31 m. (Without a swash face, the Dean curve d = A ((x + x0)^2/3 - x0^2/3).)
+          // (Built in on the beach page only: elsewhere inQ is the constant 0 and the block folds away.)
+          float inQ = ${ISLAND_PAGE_TYPE === "beach" ? "uIsC.x" : "0.0"}, tau = 0.0;
           if (inQ > 0.5 && dSw < 0.31) {
-            float x23 = pow(uIsC.z, 2.0 / 3.0), dIn = max(dSw, 0.02);
-            float xR = pow(0.31 / uIsC.y + x23, 1.5), xI = pow(dIn / uIsC.y + x23, 1.5);
-            tau = 2.0 * (xR - xI) / (3.1321 * (0.5568 + sqrt(dIn)));
+            float dIn = max(dSw, 0.02);
+            if (uIsG.y > 0.0) tau = 2.0 * (0.5568 - sqrt(dIn)) / (uIsB.z * 3.1321);
+            else {
+              float x23 = pow(uIsC.z, 2.0 / 3.0);
+              float xR = pow(0.31 / uIsC.y + x23, 1.5), xI = pow(dIn / uIsC.y + x23, 1.5);
+              tau = 2.0 * (xR - xI) / (3.1321 * (0.5568 + sqrt(dIn)));
+            }
           }
           float eQ = length(vSwB.xy) * (tau > 0.0 ? sqrt(max(dSw, 0.0) / 0.31) : 1.0), eW = length(bW.xy), eC = length(bC.xy);
           vec4 tQ = surfTrain(vSwB, uSwellT, dSw, wBk, tau, inQ), tW = surfTrain(bW, uWindT, dSw, wBk, 0.0, 0.0), tC = surfTrain(bC, uChopT, dSw, wBk, 0.0, 0.0);

@@ -5,9 +5,10 @@
 //   reef:  beach face, a reef flat at about -1.7 m, a reef edge with a short
 //          rounded shoulder, then a fore-reef at a mean 35 degrees down to the
 //          shelf, and the flat shelf past its foot.
-//   beach: a steeper sand face through the waterline, then a gentle Dean
-//          shoreface h = A x^(2/3) (A 0.1 m^1/3, x from the shoreline) down to the
-//          closure depth, then a toe no steeper than the beach cap (0.02) to the shelf.
+//   beach: a 1:8 swash face through the waterline (coarser sand, the same on every sea)
+//          down to about a metre, onto a gentle Dean shoreface h = A x^(2/3) (A 0.1 m^1/3,
+//          x from the shoreline) down to the closure depth, then a toe no steeper than the
+//          beach cap (0.02) to the shelf.
 //   rocky: a compact rock crown (no sand), a 70 degree cliff into the water, a narrow,
 //          nearly flat rock bench at about -1.2 m, then a 40 degree drop to the shelf
 //          with the same toe shoulders. The type for deep water close in.
@@ -77,6 +78,11 @@ export const ISLAND_DEFAULTS = Object.freeze({
   // 0.1 m, so this is A x^(2/3) from the shoreline: 4.5 m at 300 m, 10 m at 1 km).
   deanA: 0.1,
   beachFace: 0.15,
+  // The swash face itself (#19): 1:8 from the berm down to faceDepth (0.4 of the shelf, held to
+  // 0.45-1 m), not scaled with the sea, so a 1000 m beach has the same steep face as a 100 m one.
+  // beachFace above (scaled) now only sets where the Dean curve starts (its x0), so the shoreface
+  // past the face, Rt0 and the depth cap are as they were.
+  swashFace: 0.125,
   // Closure depth: where the Dean shoreface hands over to the toe (at most 0.8 of the shelf,
   // and no further out than 35% of the room from the waterline to Rland).
   shorefaceDepth: 8,
@@ -234,6 +240,9 @@ function islandShape(size, depth, type, opts) {
   let faceSlope, Rberm, Rt0, yT0, a0, m, B, deanX0 = 0, Rshelf, yShelf;
   let drop, Rdean = 0, zoneSlope = 0;
   let Rshore = 0, crownSlope = 0, crownRelief = 0, cliffDeg = null, rockyDeg = null, yTop = yBerm, yBench = yFace, RbeachR = Rbeach;
+  // Beach only (0 on the reef): the crown's exponent, the face's depth and where its straight part
+  // ends, the knee onto the terrace, and the depth over which the terrace hands over to the shoreface.
+  let crownK = 0, hFace = 0, RfaceS = 0, kneeW = 0, blendK = 0;
   // The shallowest lump-normalised radius of the wall, and where the toe must have landed.
   let Rwall = Infinity;
   for (let a = 0; a < 1440; a += 1) {
@@ -244,9 +253,15 @@ function islandShape(size, depth, type, opts) {
   const Rland = 0.96 * Rwall;
   let forced = false;
   if (kind === "beach") {
-    faceSlope = Math.max(0.02, Number(P.beachFace) || 0.15) * slopeK;
+    // The Dean curve keeps the old face's start (x0 from beachFace x slopeK), so the shoreface
+    // past the swash face and everything from Rt0 out are as they were.
+    const deanFace = Math.max(0.02, Number(P.beachFace) || 0.15) * slopeK;
+    deanX0 = Math.pow((2 * deanA) / (3 * deanFace), 3);
+    faceSlope = Math.max(0.02, Number(P.swashFace) || 0.125);
     Rberm = Rbeach - yBerm / faceSlope;
-    deanX0 = Math.pow((2 * deanA) / (3 * faceSlope), 3);
+    // The crown falls into the berm as peak - rise (r / Rberm)^k, k so the slope at the berm is the
+    // face's: flat on top and C1 into the face, without the dome a cubic overshoots into.
+    crownK = Math.max(1.5, (faceSlope * Rberm) / Math.max(peak - yBerm, 0.05));
     const hsf0 = Math.max(0.2, Math.min(Number(P.shorefaceDepth) || 8, 0.8 * D));
     const xsf0 = Math.pow(hsf0 / deanA + Math.pow(deanX0, 2 / 3), 1.5) - deanX0;
     // The room from the waterline to where the toe must have landed. The Dean shoreface keeps
@@ -287,6 +302,14 @@ function islandShape(size, depth, type, opts) {
     if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = true; }
     // A long, even turn from the Dean slope into the toe and out onto the shelf.
     B = 0.25;
+    // The swash face: straight at faceSlope to 0.85 hFace, then a knee (the slope eases to 0)
+    // onto a terrace at hFace. Where the shoreface (Dean, zone) is deeper than the terrace it takes
+    // over, blended over blendK of depth (sandbarBed). hFace stays above the toe start so the
+    // shoreface is the bed again, exactly, well before Rt0.
+    hFace = Math.min(Math.min(1, Math.max(0.45, 0.4 * D)), 0.75 * -yT0);
+    RfaceS = Rbeach + (0.85 * hFace) / faceSlope;
+    kneeW = (2 * 0.15 * hFace) / faceSlope;
+    blendK = Math.min(0.25, 0.5 * (-yT0 - hFace));
   } else if (kind === "rocky") {
     // The crown edge (Rberm), the cliff to its foot (Rshore), the bench to Rt0, then the drop.
     cliffDeg = Math.min(85, Math.max(30, Number(P.rockyCliffDeg) || 70));
@@ -369,6 +392,11 @@ function islandShape(size, depth, type, opts) {
     deanA: kind === "beach" ? deanA : Number(P.deanA) || 0.1,
     deanX0,
     beachFace: kind === "beach" ? faceSlope : Number(P.beachFace) || 0.15,
+    crownK,
+    hFace,
+    RfaceS,
+    kneeW,
+    blendK,
     shorefaceDepth: kind === "beach" ? -yT0 : Number(P.shorefaceDepth) || 8,
     // End of the Dean shoreface where a nearshore zone follows it (0: none), and the zone's slope.
     Rdean,
@@ -537,21 +565,30 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   } else if (r <= Rb) {
     // Flat crown into the berm. Slope is 0 at the centre and the face slope
     // where the beach starts, so the join is not a kink.
-    y = hermite(r / Math.max(Rb, 1), I.peak, I.yBerm, 0, -I.faceSlope * Rb);
+    if (I.crownK > 0) y = I.peak - (I.peak - I.yBerm) * Math.pow(r / Math.max(Rb, 1e-3), I.crownK);
+    else y = hermite(r / Math.max(Rb, 1), I.peak, I.yBerm, 0, -I.faceSlope * Rb);
   } else if (r >= I.Rt0) {
     // Out to the shelf: the fore-reef (or the beach toe) with soft shoulders, C1 at both ends.
     const span = Math.max(I.Rbank - I.Rt0, 1);
     y = I.yT0 - Math.max(I.yT0 - yFloor, 0) * islandToe((r - I.Rt0) / span, I.toeA0, I.toeM, I.toeShoulder);
   } else if (I.type === "beach") {
-    if (r <= I.Rbeach) y = I.yBerm - I.faceSlope * (r - Rb);
-    else if (!(I.Rdean > 0) || r <= I.Rdean) y = -I.deanA * (Math.pow(r - I.Rbeach + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
-    else {
-      // The nearshore zone: the slope eases from Dean's to zoneSlope over e, then holds it.
-      const xd = I.Rdean - I.Rbeach;
-      const yD = -I.deanA * (Math.pow(xd + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
-      const aD = (2 / 3) * I.deanA * Math.pow(xd + I.deanX0, -1 / 3);
-      const sZ = I.zoneSlope, t = r - I.Rdean, e = Math.min(6, 0.5 * (I.Rt0 - I.Rdean));
-      y = yD - (t < e ? aD * t + ((sZ - aD) * t * t) / (2 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+    y = beachFaceBed(r, I);
+    if (r > I.Rbeach) {
+      // The shoreface: Dean, then the nearshore zone (the slope eases from Dean's to zoneSlope over e).
+      let yo;
+      if (!(I.Rdean > 0) || r <= I.Rdean) yo = -I.deanA * (Math.pow(r - I.Rbeach + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+      else {
+        const xd = I.Rdean - I.Rbeach;
+        const yD = -I.deanA * (Math.pow(xd + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+        const aD = (2 / 3) * I.deanA * Math.pow(xd + I.deanX0, -1 / 3);
+        const sZ = I.zoneSlope, t = r - I.Rdean, e = Math.min(6, 0.5 * (I.Rt0 - I.Rdean));
+        yo = yD - (t < e ? aD * t + ((sZ - aD) * t * t) / (2 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+      }
+      // Where the shoreface is deeper than the face's bed it takes over, over blendK of depth:
+      // exactly the face where it is not deeper, exactly the shoreface blendK past it, C1, and
+      // never more than 1.15x the steeper of the two (beachHandOver).
+      const d = y - yo;
+      if (d > 0) y -= I.blendK * beachHandOver(d / I.blendK);
     }
   } else {
     const ease = I.ease > 0 ? I.ease : 8;
@@ -581,6 +618,24 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   const sp = Math.sin(Math.PI * uS);
   y += I.spur * Math.sin(7 * th + 0.8) * sp * sp;
   return Math.max(y, yFloor);
+}
+
+// The hand-over, in units of blendK: g(u) for u = (face bed - shoreface) / blendK, 0 with slope 0
+// at u = 0, and u itself from u = 1 on (slope 1). Its slope rises to 1.15 by u = 0.15 and eases back to 1,
+// so the bed is never more than 1.15x as steep as the shoreface it is catching up with.
+function beachHandOver(u) {
+  if (u >= 1) return u;
+  if (u <= 0.15) return (1.15 * u * u) / 0.3;
+  const v = u - 0.15;
+  return 0.08625 + 1.15 * v - (0.15 * v * v) / 1.7;
+}
+// The beach's swash face (#19) inside Rt0, before the shoreface takes over: straight from the berm
+// at faceSlope down to 0.85 hFace (RfaceS), a knee over kneeW where the slope eases to 0, then
+// a terrace at hFace. ISLAND_CORE_GLSL has the same lines.
+function beachFaceBed(r, I) {
+  if (r <= I.RfaceS) return I.yBerm - I.faceSlope * (r - I.Rberm);
+  const t = Math.min(r - I.RfaceS, I.kneeW);
+  return -0.85 * I.hFace - I.faceSlope * (t - (t * t) / (2 * I.kneeW));
 }
 
 // The visual sister. With the island off the block draws its open floor at
@@ -626,6 +681,13 @@ export function islandFloorVisual(x, z, depth, I, yOpenV) {
   return islandFloorSink(sandbarBedVisual(x, z, depth, I, yOpenV), islandDrawnShelf(yOpenV, I.visSquash));
 }
 
+function islandDeanK(I) {
+  if (I.type !== "beach") return [I.crownK || 0, 0, 0, 0];
+  const x23 = Math.pow(I.deanX0, 2 / 3);
+  if (!(I.Rdean > 0)) return [I.crownK || 0, x23, 0, 0];
+  const xd = I.Rdean - I.Rbeach;
+  return [I.crownK || 0, x23, -I.deanA * (Math.pow(xd + I.deanX0, 2 / 3) - x23), (2 / 3) * I.deanA * Math.pow(xd + I.deanX0, -1 / 3)];
+}
 // Uniform values for ISLAND_GLSL. Every program that draws the island sets these.
 export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
   return {
@@ -636,6 +698,11 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     uIsD: [I.Rt0, I.yT0, I.Rbank, I.toeA0],
     uIsE: [I.toeM, I.spur, I.visKeep, I.toeShoulder],
     uIsF: [Number.isFinite(I.visSquash) ? I.visSquash : 1, I.Rdean > 0 ? I.Rdean : 0, I.type === "rocky" ? I.crownRelief : I.zoneSlope || 0, I.type === "rocky" ? 1 : 0],
+    uIsG: [I.hFace || 0, I.RfaceS || 0, I.kneeW || 0, I.blendK || 0],
+    // The beach's crown exponent, then the Dean terms that depend on the island alone, worked out once
+    // here instead of in every bed call of every pixel: x0^(2/3), and the depth and slope where the Dean
+    // shoreface hands over to the nearshore zone (0 without a zone).
+    uIsK: islandDeanK(I),
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -679,19 +746,27 @@ ${GLSL_TOE}  } else {
   }
 `,
   beach: `  if (r <= Rb) {
-    y = iHermite(r / max(Rb, 1.0), peak, yB, 0.0, -face * Rb);
+    y = peak - (peak - yB) * pow(max(r / max(Rb, 0.001), 1e-6), uIsK.x);
 ${GLSL_TOE}  } else {
     float Rw = uIsC.w;
-    if (r <= Rw) y = yB - face * (r - Rb);
-    else if (uIsF.y <= 0.0 || r <= uIsF.y) y = -uIsC.y * (pow(r - Rw + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
+    if (r <= uIsG.y) y = yB - face * (r - Rb);
     else {
-      float xd = uIsF.y - Rw;
-      float yD = -uIsC.y * (pow(xd + uIsC.z, 2.0 / 3.0) - pow(uIsC.z, 2.0 / 3.0));
-      float aD = (2.0 / 3.0) * uIsC.y * pow(xd + uIsC.z, -1.0 / 3.0);
-      float sZ = uIsF.z;
-      float t = r - uIsF.y;
-      float e = min(6.0, 0.5 * (Rt0 - uIsF.y));
-      y = yD - (t < e ? aD * t + (sZ - aD) * t * t / (2.0 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+      float tk = min(r - uIsG.y, uIsG.z);
+      y = -0.85 * uIsG.x - face * (tk - tk * tk / (2.0 * uIsG.z));
+    }
+    if (r > Rw) {
+      float yo = 0.0;
+      if (uIsF.y <= 0.0 || r <= uIsF.y) yo = -uIsC.y * (pow(r - Rw + uIsC.z, 2.0 / 3.0) - uIsK.y);
+      else {
+        float yD = uIsK.z;
+        float aD = uIsK.w;
+        float sZ = uIsF.z;
+        float t = r - uIsF.y;
+        float e = min(6.0, 0.5 * (Rt0 - uIsF.y));
+        yo = yD - (t < e ? aD * t + (sZ - aD) * t * t / (2.0 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+      }
+      float dd = y - yo;
+      if (dd > 0.0) y -= uIsG.w * beachHandOver(dd / uIsG.w);
     }
   }
 `,
@@ -713,7 +788,13 @@ ${GLSL_TOE.replace("  } else if (r >= Rt0) {", "  } else {")}  }
 };
 const GLSL_HELPERS = {
   reef: "",
-  beach: "",
+  beach: `float beachHandOver(float u) {
+  if (u >= 1.0) return u;
+  if (u <= 0.15) return 1.15 * u * u / 0.3;
+  float v = u - 0.15;
+  return 0.08625 + 1.15 * v - 0.15 * v * v / 1.7;
+}
+`,
   rocky: `float rockRelief(float u, float v) {
   return 0.45 * sin(0.52 * u + 0.9) * sin(0.47 * v + 2.3) + 0.3 * sin(0.38 * u + 0.61 * v + 1.1) + 0.25 * sin(1.15 * u - 0.83 * v + 0.4);
 }
@@ -793,6 +874,8 @@ uniform vec4 uIsC; // type (0 reef, 1 beach), Dean A (rocky: the island scale, s
 uniform vec4 uIsD; // toe start radius, toe start height, Rbank, toe start slope (drop / span units)
 uniform vec4 uIsE; // toe mid slope (drop / span units), spur height, visual keep depth, toe shoulder
 uniform vec4 uIsF; // visual squash (1: drawn at the 38% cut, 0: real height), end of the Dean shoreface before the nearshore zone (0: none), zone slope (rocky: crown relief), rocky (1) or not (0)
+uniform vec4 uIsG; // beach swash face: terrace depth hFace, end of its straight part, knee length, shoreface blend depth
+uniform vec4 uIsK; // beach crown exponent (0: the reef's cubic crown or the rocky crown), Dean x0^(2/3), depth and slope at the end of the Dean shoreface (beach)
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;

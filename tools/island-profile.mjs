@@ -4,12 +4,13 @@
 //    they must agree to a millimetre. No NaN anywhere.
 // 2. Shape: C0 and C1 at every join, no cliff, the toe landing on the shelf at Rbank with ~0
 //    slope, the reef flat nearly flat, a fore-reef at a mean 30-45 degrees (steeper only where
-//    the box forces it), the beach shoreface on its Dean curve (A 0.1 from the shoreline),
-//    concave, a nearshore zone after a cut-short shoreface (monotone, at most its 1:10), and
-//    its toe no steeper than the beach cap unless the box forces it. Rocky: the cliff at a mean
-//    rockyCliffDeg (70) from the crown edge to the bench, rounded at both ends (no crease), the
-//    bench nearly flat at -1.2 m and rockyBenchWidth (8 m at 250 m) wide, then a drop at a mean
-//    rockySlopeDeg (40) to the shelf unless the box forces it; the only cliff is that face.
+//    the box forces it), the beach's 1:8 swash face (the same on every sea) down to its terrace,
+//    then the shoreface on its Dean curve (A 0.1 from the shoreline) and nearshore zone as
+//    before wherever it is deeper, monotone, and its toe no steeper than the beach cap unless
+//    the box forces it. Rocky: the cliff at a mean rockyCliffDeg (70) from the crown edge to the
+//    bench, rounded at both ends (no crease), the bench nearly flat at -1.2 m and
+//    rockyBenchWidth (8 m at 250 m) wide, then a drop at a mean rockySlopeDeg (40) to the shelf
+//    unless the box forces it; the only cliff is that face.
 // 3. The box: the toe lands at or inside Rland (inside the shallowest lumped wall radius), so
 //    every point of the wall and every corner is on the shelf.
 // 4. Visual sister: monotone, C1 at the keep depth, the shallows at real height (the waterline
@@ -48,11 +49,11 @@ const glslMath = {
 const coreJs = Object.fromEntries(["reef", "beach", "rocky"].map((t) => [t, glslToJs(islandCoreGlsl(t))]));
 // None of the other types' lines are in a type's text (the reef's shader pays for no rock or beach).
 {
-  const only = { reef: [], beach: [], rocky: ["rockRelief", "rockFace"] };
+  const only = { reef: [], beach: ["beachHandOver", "uIsK"], rocky: ["rockRelief", "rockFace"] };
   for (const t of Object.keys(only)) for (const o of Object.keys(only)) if (o !== t) for (const w of only[o])
     if (new RegExp(`\\b${w}\\b`).test(islandCoreGlsl(t))) fail(`islandCoreGlsl(${t}) carries ${o}'s ${w}`);
 }
-const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF"];
+const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF", "uIsG", "uIsK"];
 function glslFor(I) {
   const u = islandUniformVecs(I);
   // Uniforms go to the card as float32.
@@ -109,7 +110,7 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
 
   // 2. joins, C0 and C1, on several angles.
   const joins = [["Rberm", I.Rberm], ["Rt0", I.Rt0], ["Rbank", I.Rbank]];
-  if (type === "beach") joins.push(["Rbeach", I.Rbeach]);
+  if (type === "beach") joins.push(["Rbeach", I.Rbeach], ["face end", I.RfaceS], ["knee end", I.RfaceS + I.kneeW]);
   if (type === "beach" && I.Rdean > 0) joins.push(["Rdean", I.Rdean], ["zone ease", I.Rdean + Math.min(6, 0.5 * (I.Rt0 - I.Rdean))]);
   else if (type === "rocky") { const W = I.Rshore - I.Rberm; joins.push(["cliff top fillet", I.Rberm + 0.2 * W], ["cliff foot fillet", I.Rshore - 0.2 * W], ["Rshore", I.Rshore]); }
   else if (type !== "beach") joins.push(["join0", I.Rface - I.ease], ["join1", I.Rface + I.ease], ["Rshelf", I.Rshelf]);
@@ -185,30 +186,39 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
       if (I.toeForced && Math.abs(I.Rbank - I.Rland) > 1e-6) fail(`${tag}: forced rocky drop lands at ${I.Rbank.toFixed(2)}, not Rland ${I.Rland.toFixed(2)}`);
     }
   } else {
-    // Dean on the shoreface, within a millimetre (less the berm crest, the only decoration this close in).
-    let worst = 0;
-    const Rd = I.Rdean > 0 ? I.Rdean : I.Rt0;
-    for (let r = I.Rbeach + 0.5; r < Rd; r += Math.max(0.5, (Rd - I.Rbeach) / 2000)) {
+    // The shoreface past the swash face, as it was (Dean A 0.1 from the shoreline, then the
+    // nearshore zone): the bed is exactly on it wherever it is blendK or more under the face's
+    // terrace.
+    const old = (r) => {
       const x = r - I.Rbeach;
-      const want = -I.deanA * (Math.pow(x + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3)) + 0.16 * I.peak * Math.exp(-(((r - I.Rberm) / 4) ** 2));
-      worst = Math.max(worst, Math.abs(f(r) - want));
+      if (!(I.Rdean > 0) || r <= I.Rdean) return -I.deanA * (Math.pow(x + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+      const xd = I.Rdean - I.Rbeach;
+      const yD = -I.deanA * (Math.pow(xd + I.deanX0, 2 / 3) - Math.pow(I.deanX0, 2 / 3));
+      const aD = (2 / 3) * I.deanA * Math.pow(xd + I.deanX0, -1 / 3);
+      const sZ = I.zoneSlope, t = r - I.Rdean, e = Math.min(6, 0.5 * (I.Rt0 - I.Rdean));
+      return yD - (t < e ? aD * t + ((sZ - aD) * t * t) / (2 * e) : 0.5 * (aD + sZ) * e + sZ * (t - e));
+    };
+    const berm = (r) => 0.16 * I.peak * Math.exp(-(((r - I.Rberm) / 4) ** 2));
+    let worst = 0;
+    for (let r = I.Rbeach + 0.25; r < I.Rt0; r += Math.max(0.05, (I.Rt0 - I.Rbeach) / 2000)) {
+      const yo = old(r), yb = f(r) - berm(r);
+      if (yo <= -I.hFace - I.blendK - 1e-9) worst = Math.max(worst, Math.abs(yb - yo));
     }
-    if (worst > 1e-3) fail(`${tag}: shoreface off its Dean curve by ${worst.toFixed(4)} m`);
+    if (worst > 1e-3) fail(`${tag}: shoreface off its Dean / zone curve by ${worst.toFixed(4)} m`);
     if (Math.abs(I.deanA - ISLAND_DEFAULTS.deanA) > 1e-12) fail(`${tag}: Dean A is ${I.deanA}, not ${ISLAND_DEFAULTS.deanA}`);
-    // Concave from the waterline to the closure depth: the downslope never steepens.
-    let prev = Infinity;
-    for (let r = I.Rbeach; r < Rd - 0.05; r += Math.max(0.5, (Rd - I.Rbeach) / 2000)) {
-      const s = -slopeAt(f, r, 0.05);
-      if (s > prev + 2e-3) { fail(`${tag}: shoreface steepens offshore at r=${r.toFixed(1)} (${prev.toFixed(4)} -> ${s.toFixed(4)})`); break; }
-      prev = s;
+    // The swash face (#19): 1:8 (swashFace, not scaled with the sea) through the waterline down to
+    // 0.85 hFace, hFace 0.45-1 m (0.4 of the shelf), then easing onto the shoreface.
+    if (Math.abs(I.faceSlope - ISLAND_DEFAULTS.swashFace) > 1e-12) fail(`${tag}: face slope ${I.faceSlope}, not ${ISLAND_DEFAULTS.swashFace}`);
+    if (!(I.hFace > 0 && I.hFace <= 1 + 1e-9 && I.hFace <= 0.75 * -I.yT0 + 1e-9)) fail(`${tag}: face depth ${I.hFace}`);
+    for (let r = Math.max(I.Rberm + 6, I.Rbeach - 4); r < I.RfaceS - 0.05; r += 0.1) {
+      const sl = -slopeAt(f, r, 0.02);
+      if (Math.abs(sl - I.faceSlope) > 2e-3 + 0.32 * I.peak * Math.abs(r - I.Rberm) / 8 * Math.exp(-(((r - I.Rberm) / 4) ** 2))) { fail(`${tag}: face slope ${sl.toFixed(4)} at r=${r.toFixed(1)}, want ${I.faceSlope}`); break; }
     }
-    // The nearshore zone: monotone, never steeper than its slope, and no step at either end.
-    if (I.Rdean > 0) {
-      if (!(I.zoneSlope > 0 && I.Rt0 > I.Rdean)) fail(`${tag}: nearshore zone ${I.Rdean} -> ${I.Rt0} slope ${I.zoneSlope}`);
-      for (let r = I.Rdean; r < I.Rt0 - 0.02; r += 0.02) {
-        const s = -(f(r + 0.02) - f(r)) / 0.02;
-        if (s < -1e-6 || s > I.zoneSlope + 1e-3) { fail(`${tag}: nearshore zone slope ${s.toFixed(4)} at r=${r.toFixed(1)}`); break; }
-      }
+    // Monotone from the berm to the toe: the downslope never turns up, and is never much steeper
+    // than the face (the hand-over onto the 1:10 nearshore zone on a small sea runs to about 1:7).
+    for (let r = I.Rberm + 8; r < I.Rt0 - 0.02; r += 0.02) {
+      const s = -(f(r + 0.02) - f(r)) / 0.02;
+      if (s < -1e-6 || s > 1.15 * I.faceSlope) { fail(`${tag}: beach slope ${s.toFixed(4)} at r=${r.toFixed(1)} (face to toe)`); break; }
     }
     // The toe: rises once to its peak and falls to 0 on the shelf, never past 1.3x the beach cap.
     {
@@ -353,6 +363,18 @@ if (process.argv.includes("--report")) {
     if (type === "rocky") { out.push(`rocky 250 m, shelf ${SHELF_DEFAULT} m: crown to ${fmt(I.Rberm)} m, cliff ${fmt(I.Rberm)}-${fmt(I.Rshore, 2)} m (mean ${I.cliffDeg} deg), bench ${fmt(I.Rshore, 2)}-${fmt(I.Rt0, 2)} m at ${fmt(I.yFace, 2)}..${fmt(I.yT0, 2)} m; drop ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`); continue; }
     out.push(`${type} 250 m, shelf ${SHELF_DEFAULT} m: ${type === "reef" ? `reef flat ${fmt(I.Rface + I.ease)}-${fmt(I.Rt0)} m at ${fmt(I.yT0, 2)} m; fore-reef` : `Dean shoreface ${fmt(I.Rbeach)}-${fmt(I.Rdean > 0 ? I.Rdean : I.Rt0)} m (A ${I.deanA}, face ${I.faceSlope.toFixed(3)})${I.Rdean > 0 ? `, nearshore zone ${fmt(I.Rdean)}-${fmt(I.Rt0)} m at ${I.zoneSlope.toFixed(3)}` : ""} to ${fmt(-I.yT0, 1)} m; toe`} ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m, mean ${mean.toFixed(3)} (${deg(mean).toFixed(1)} deg), peak ${pk.toFixed(3)} (${deg(pk).toFixed(1)} deg)`);
   }
+  // The beach at its cap, along the bare angle: the swash face, where it ends, and the toe.
+  out.push("");
+  out.push("beach at the cap (bare angle): face slope (fit, waterline to 0.6 hFace) | hFace | terrace/shoreface hand-over | toe Rt0 -> Rbank, mean slope");
+  for (const L of [100, 250, 500, 750, 1000]) {
+    const D = maxShelfDepth(L, "beach"), I = islandAt(L, D, "beach"), f = prof(I, D, TH0);
+    const wl = waterline(I, D);
+    let n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let r = wl; f(r) >= -0.6 * I.hFace; r += 0.05) { n += 1; sx += r; sy += f(r); sxx += r * r; sxy += r * f(r); }
+    const sl = -(n * sxy - sx * sy) / (n * sxx - sx * sx);
+    const mean = (f(I.Rt0) - f(I.Rbank)) / (I.Rbank - I.Rt0);
+    out.push(`  ${String(L).padEnd(5)} cap ${String(D).padEnd(2)} | 1:${(1 / sl).toFixed(2)} | ${I.hFace.toFixed(2)} m, straight to r ${fmt(I.RfaceS)} | onto the shoreface by ${fmt(-I.hFace - I.blendK, 2)} m | ${fmt(I.Rt0)} -> ${fmt(I.Rbank)} m at ${fmt(I.yT0, 2)} -> ${-D} m, 1:${(1 / mean).toFixed(1)}${I.toeForced ? " (forced)" : ""}`);
+  }
   console.log(out.join("\n") + "\n");
 }
 
@@ -361,5 +383,5 @@ if (fails.length) {
   for (const m of fails.slice(0, 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (2-80 with the island off)");
+  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, beach 1:8 swash face onto the Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (2-80 with the island off)");
 }
