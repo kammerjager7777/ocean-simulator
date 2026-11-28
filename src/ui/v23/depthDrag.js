@@ -19,8 +19,10 @@ const MIN_PX_PER_M = 3;
 export const ARROW_HEADS_MIN = 6;
 
 // max: the top of the range for this sea (depthMax), DEPTH_MAX when not given.
+// v32-realism fix 3: half metres under 2 m (0.5, 1, 1.5), as clampShelfDepth.
 export function snapDepth(v, step = DEPTH_STEP, max = DEPTH_MAX) {
-  return Math.max(DEPTH_MIN, Math.min(max, DEPTH_MAX, Math.round(v / step) * step));
+  const q = v < 2 ? Math.round(v * 2) / 2 : Math.round(v / step) * step;
+  return Math.max(DEPTH_MIN, Math.min(max, DEPTH_MAX, q));
 }
 
 // The top of the depth range: with the island on, the deepest shelf the type's own outer

@@ -97,6 +97,8 @@ const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(l
 //   ?causchopk=  4.0  issue #28: the most the chop band's Hessian is raised to keep its mean square slope
 //   ?caussmear=  0.4  issue #28: cap on the roughness (uCausRough, 0 at 6 m/s .. 1 at 20) that smears the focus
 //   ?causrough=       override uCausRough (0..1), for A/B
+//   ?caustint=old     v32-realism fix 2: the #24 / #25 caustic tints (the field now multiplies the sand untinted)
+//   ?causknee=   3.5  v32-realism fix 3: the soft knee in the first 1.5 m (HDR peaks); ?causfocus=old: #24 focus and knee
 const causQ = (name, def, lo, hi) => {
   const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null;
   const v = q === null ? NaN : Number(q);
@@ -117,6 +119,8 @@ export const CAUS_KNOBS = Object.freeze({
 // v32-realism fix 1: ?shaftlook=net puts the #29 shafts back whole (the net fold, straight extrusion, no
 // peak lift, SHAFT_K 6.5, SHAFT_KNEE 0.6), for A/B. fftSea.js reads the same switch for the fold.
 export const SHAFT_LOOK29 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "net";
+// v32-realism fix 3: ?causfocus=old keeps the #24 focus-with-depth curve and the single knee (A/B).
+const CAUS_FOCUS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("causfocus") === "old";
 export function causLiveGlsl() {
   return `
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
@@ -140,6 +144,9 @@ export function causLiveGlsl() {
 // Issue #24 shaping (see causShape). Knob defaults are in CAUS_KNOBS above (uCausK = gap, soft, warm, ripple).
 #define CAUS_SOFT0 0.2
 #define CAUS_KNEE 2.2
+#define CAUS_KNEE_SH ${causQ("causknee", 3.5, 1, 10).toFixed(3)}
+#define CAUS_FOCUS_OLD ${CAUS_FOCUS_OLD ? 1 : 0}
+#define CAUS_SKY ${CAUS_FOCUS_OLD ? "0.0" : causQ("caussky", 0.2, 0, 0.6).toFixed(3)}
 #define CAUS_NORM_SH ${CAUS_KNOBS.norm.toFixed(3)}
 #define CAUS_GAMMA 0.7
 #define CAUS_RIP_AMP 0.5
@@ -303,16 +310,27 @@ float causShape(vec3 H, float a, float soft) {
   return sqrt((1.0 + soft * soft) / (det * det + soft * soft));   // 1 under a flat sea
 }
 // Contrast (gamma, from ?causgap=), then the soft knee, then the energy normalisation.
-vec3 causTone(vec3 g, float gam, float norm) {
+// v32-realism fix 3: the knee is raised to CAUS_KNEE_SH in the first 1.5 m (eased back to CAUS_KNEE by
+// 4 m), so a focused band there is HDR light, 2.5-4x the flat sea, that the sea's shoulder carries to a
+// near white; the energy norm still pays for it with the gaps, so the floor's mean does not rise.
+vec3 causTone(vec3 g, float gam, float norm, float knee) {
   g = pow(g, vec3(gam));
-  vec3 over = max(g - CAUS_KNEE, 0.0);
-  return (min(g, CAUS_KNEE) + over / (1.0 + over / CAUS_KNEE)) / norm;
+  vec3 over = max(g - knee, 0.0);
+  return (min(g, knee) + over / (1.0 + over / knee)) / norm;
 }
 // Softness with depth: the rays have not focused yet in the first metre and a half, and past ~5 m they
 // have crossed and the water scatters them, so the band is tightest at about 2-4 m and broader on both
 // sides. 1 at 2-4 m; it grows smoothly above and below (the same factor widens the Hessian pre-blur).
+// v32-realism fix 3: with 0.5 and 1 m on the depth control, the tightest band is at 0.5-1 m (real sand
+// caustics are sharpest ankle to knee deep), easing a little softer by 2-4 m (1.06 / 1.31) and broad past
+// ~10 m as before; only the first 15-50 cm (a film of water the rays have not focused in) stays soft.
+// ?causfocus=old: the #24 curve (sharpest at 2-4 m, 2.35x softer at 0.5 m) and knee.
 float causSoftK(float d) {
+#if CAUS_FOCUS_OLD
   return 1.0 + 1.4 * (1.0 - smoothstep(0.3, 1.8, d)) + 1.1 * smoothstep(4.0, 14.0, d);
+#else
+  return 1.0 + 0.6 * (1.0 - smoothstep(0.15, 0.5, d)) + 0.35 * smoothstep(1.0, 4.0, d) + 1.1 * smoothstep(4.0, 14.0, d);
+#endif
 }
 #if CAUS_RIPPLE
 // Shallow ripples: the centimetre-to-decimetre ripples the 256^2 FFT and the chop patch do not carry
@@ -390,7 +408,7 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   // focused side where the folds are dense (the chop band in the shallows). Measured with ?causdbg=3:
   // the mean is ~1.45-1.7 x in 1-3 m and ~1.0 past ~7 m, less when the softness is raised.
   float norm = 1.0 + CAUS_NORM_SH * (1.0 - smoothstep(3.0, 7.0, d)) / (sk * sk);
-  g = causTone(g, 1.0 + CAUS_GAMMA * clamp(uCausK.x, 0.0, 1.5), norm);
+  g = causTone(g, 1.0 + CAUS_GAMMA * clamp(uCausK.x, 0.0, 1.5), norm, ${CAUS_FOCUS_OLD ? "CAUS_KNEE" : "mix(CAUS_KNEE_SH, CAUS_KNEE, smoothstep(1.5, 4.0, d))"});
   // The long FFT troughs run for tens of metres along the swell; at full depth they drew long navy
   // streaks over the slope (the reason for the old 0.15 cap). Only their share is compressed: the FFT's
   // own spread 1 / detF, where it darkens, is lifted to a smooth floor of CAUS_LONG_FLOOR, and the chop-
@@ -422,9 +440,12 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   // water between the bed and the eye. A focused band is more of the direct sun, a slightly warm white
   // (CAUS_SUN_WARM, x ?causwarm=); a gap is less of it, the same sand colour darker, never tinted (the
   // old gap tint lifted blue over red 1.7x on top of the water's own, teal-on-teal).
+  // v32-realism fix 3: only the direct sun is focused. The skylight share of the light on the bed (CAUS_SKY,
+  // ~20% under a high sun in clear water) is not, so a gap keeps it and stays sand, never soot, and the
+  // HDR peaks are the sun's share times the focus. ?causfocus=old leaves it out (the #24 field as it was).
   float f = dot(g, vec3(0.2126, 0.7152, 0.0722));
   vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 1.2, f - 1.0));
-  return max(g * warm, 0.0);
+  return max(CAUS_SKY + (1.0 - CAUS_SKY) * g * warm, 0.0);
 #endif
 }
 #endif

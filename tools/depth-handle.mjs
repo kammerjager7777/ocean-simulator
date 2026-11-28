@@ -83,7 +83,7 @@ for (const [name, eye] of Object.entries(CAMS)) for (const S of [100, 250, 1000]
 }
 if (checked < 40) fail(`only ${checked} camera/corner cases on screen`);
 // Snap and clamp.
-for (const [v, want] of [[1.2, DEPTH_MIN], [2.4, 2], [39.5, 40], [40.49, 40], [95, DEPTH_MAX]]) if (snapDepth(v) !== want) fail(`snapDepth(${v}) = ${snapDepth(v)}, want ${want}`);
+for (const [v, want] of [[0.2, DEPTH_MIN], [1.2, 1], [0.8, 1], [1.4, 1.5], [2.4, 2], [39.5, 40], [40.49, 40], [95, DEPTH_MAX]]) if (snapDepth(v) !== want) fail(`snapDepth(${v}) = ${snapDepth(v)}, want ${want}`);
 // The cap: island off keeps 2-80 at every size; island on stops at maxShelfDepth and says why.
 for (const S of [100, 250, 500, 1000]) {
   if (depthMax(S, false, "reef") !== DEPTH_MAX) fail(`island off ${S} m: depthMax ${depthMax(S, false, "reef")}, want ${DEPTH_MAX}`);
@@ -116,7 +116,7 @@ if (depthMax(100, true, "reef") >= DEPTH_MAX) fail("a 100 m reef still allows 80
   want("edit 20, back to 1000", live(1000, "reef"), 20);
   R.edit(60);
   for (const S of [100, 250, 1000]) want(`island off ${S}`, live(S, "reef", false), 60);
-  for (const [v, w] of [[95, 80], [0, 2], [1.4, 2], [33.6, 34]]) { R.edit(v); if (R.request !== w) fail(`request: edit(${v}) -> ${R.request}, want ${w}`); }
+  for (const [v, w] of [[95, 80], [0, 0.5], [1.4, 1.5], [0.9, 1], [33.6, 34]]) { R.edit(v); if (R.request !== w) fail(`request: edit(${v}) -> ${R.request}, want ${w}`); }
   R.edit(NaN); if (R.request !== 34) fail("request: edit(NaN) changed the request");
   // Every type and every size: live = clamp(min(request, cap)), never above the cap, back to
   // the request once the cap allows it (so a new type such as rocky needs nothing of its own).

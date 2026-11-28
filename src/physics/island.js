@@ -166,7 +166,11 @@ export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) 
 }
 
 // The depth slider's range. With the island on, the top of it is maxShelfDepth below.
-export const SHELF_MIN = 2;
+// v32-realism fix 3: down to 0.5 m (ankle to waist deep, where real sand caustics are sharpest), in half
+// metres under SHELF_FINE and whole metres from there; the island caps stay whole metres from SHELF_FINE.
+export const SHELF_MIN = 0.5;
+export const SHELF_FINE = 2;
+const roundShelf = (v) => (v < SHELF_FINE ? Math.round(v * 2) / 2 : Math.round(v));
 export const SHELF_MAX = 80;
 
 // The deepest whole-metre shelf this sea and type can hold with the type's own outer slope
@@ -174,24 +178,25 @@ export const SHELF_MAX = 80;
 // the nearshore zone ends (Rt0, yT0) down to the shelf, lands inside Rland without the box
 // forcing a steeper scarp (toeForced). The inner profile moves a little with the depth on the
 // beach (the closure and zone depths are capped by it), so this asks islandShape itself, from
-// SHELF_MAX down, rather than solving D = m (Rland - Rt0) - yT0 once. Never under SHELF_MIN.
+// SHELF_MAX down, rather than solving D = m (Rland - Rt0) - yT0 once. Never under SHELF_FINE (2 m).
 const capCache = new Map();
 export function maxShelfDepth(size, type = "reef", opts = null) {
   const L = Math.max(40, Number(size) || BASE_SIZE);
   const kind = islandTypeOf(type);
   const key = opts ? null : `${L}|${kind}`;
   if (key && capCache.has(key)) return capCache.get(key);
-  let cap = SHELF_MIN;
-  for (let D = SHELF_MAX; D >= SHELF_MIN; D -= 1) {
+  let cap = SHELF_FINE;
+  for (let D = SHELF_MAX; D >= SHELF_FINE; D -= 1) {
     if (!islandShape(L, D, kind, opts || {}).toeForced) { cap = D; break; }
   }
   if (key) capCache.set(key, cap);
   return cap;
 }
-// A depth the slider may hold for this sea: whole metres, SHELF_MIN..cap (SHELF_MAX with the island off).
+// A depth the slider may hold for this sea: half metres under SHELF_FINE, whole metres above, SHELF_MIN..cap
+// (SHELF_MAX with the island off).
 export function clampShelfDepth(depth, size, type, islandOn = true) {
   const hi = islandOn ? maxShelfDepth(size, type) : SHELF_MAX;
-  return Math.max(SHELF_MIN, Math.min(hi, Math.round(Number(depth) || 0)));
+  return Math.max(SHELF_MIN, Math.min(hi, roundShelf(Number(depth) || 0)));
 }
 // The depth the user asked for, kept while the cap holds the live depth under it (#20). The live
 // depth is clampShelfDepth(request): min(request, cap) inside SHELF_MIN..SHELF_MAX, so a cap that
