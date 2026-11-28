@@ -1043,6 +1043,20 @@ float islandBedD(vec2 xz, float D) {
   return islandBedRel(rel.x, rel.y, D);
 }
 `;
+// The beach page's sea programs ask for the bed at their own point several times a vertex or pixel (the
+// sea fragment four times at vSea.xy: the shallows' column, the foam's shoal fade, the surf, the shore
+// box), and on the beach the bed runs out to the box wall, so nearly every one of them runs it whole.
+// islandBedOnce(src, sites) gives src islandBedAt(xz): the bed, kept for the last point it was asked
+// for, so the same point costs one bed. Each site (its exact text, once in src) is switched to it. The
+// value is islandBed's own, bit for bit. Built in on the beach page only (the reef's and rocky's text
+// is as it was).
+export function islandBedOnce(src, sites) {
+  const def = "float islandBed(vec2 xz) { return islandBedD(xz, depth); }\n";
+  const one = (a, b) => { if (src.split(a).length !== 2) throw new Error(`islandBedOnce: "${a}" is not once in the program`); src = src.replace(a, b); };
+  one(def, def + "vec2 gBedK = vec2(1e30);\nfloat gBedV = 0.0;\nfloat islandBedAt(vec2 xz) { if (xz != gBedK) { gBedK = xz; gBedV = islandBed(xz); } return gBedV; }\n");
+  for (const s of sites) one(s, s.replace("islandBed(", "islandBedAt("));
+  return src;
+}
 // The physics bed and its visual sister in a program with the depth uniform and
 // bedRelief (BED_GLSL): islandBed, islandBedVis (the drawn bank) and islandFloorV
 // (the floor grid and wall-bottom vertex height, over the drawn shelf).

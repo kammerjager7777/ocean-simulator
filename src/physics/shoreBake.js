@@ -7,7 +7,8 @@
 //          border; land (still depth under LAND_DEPTH) is an obstacle, and so is the cut line.
 //   A(x)   the amplitude relative to the open sea, Ks Kr. For the island, Kr comes from rays
 //          traced over the same bed and counted per cell (so a shadow is a shadow), less what
-//          the reef flat takes, plus a little diffraction into the shadows. Without rays (the
+//          the reef flat takes (and, for the beach's swell, what its breaking takes: BEACH_BREAK),
+//          plus a little diffraction into the shadows. Without rays (the
 //          straight-beach checks) it is the conservation of energy flux div(A^2 cg n) = 0 along
 //          the eikonal, with a little diffusion along the crest. Kr is capped at 2 either way.
 // Stored per cell as (psi, A, dpsi/dx, dpsi/dz) with psi = S - k0 d.x, the phase the bed adds to
@@ -43,8 +44,24 @@ export const REEF_DEPTH = 2;      // metres: shallower than this a ray is on the
 export const REEF_LOSS = 30;      // depths of travel on the flat for the wave's energy to fall by e
 // On the beach a sand bed takes no such toll until the swash: under this much water only. (With the
 // reef's 2 m the whole of a 2-3 m beach shelf was a reef flat, and the swell reached the sandbar
-// at three quarters of its height, too low to break on it.)
+// at three quarters of its height, too low to break on it.) What holds the beach's swell down in
+// 0.6 to 2 m of water is its breaking (BEACH_BREAK below), not the bed.
 export const BEACH_LOSS_DEPTH = 0.6;
+// The beach's swell breaks in the bake: depth-limited, with memory (Dally, Dean and Dalrymple 1985,
+// on the significant height). A ray's wave starts to break where its Hs passes BEACH_BREAK.on of the
+// still depth, and from there loses energy at BEACH_BREAK.k / d per metre toward a stable Hs of
+// BEACH_BREAK.stable d, where it stops breaking (it reforms: a wave that broke on the bar runs on
+// across the deeper trough lower, and breaks again only on the face). Hs never passes
+// BEACH_BREAK.cap d (Miche, 0.78), wherever the bed rises faster than the loss can follow. The open
+// sea round the island carries at most the stable height of its own depth: a 2.5 m swell is not
+// 2.5 m in a sea 2 m deep, it is what is left once it has broken down to what that depth holds. The bake needs the swell's height for this (it is in the bake key, on the beach).
+// The reef and the rocky island are baked as before. (Without it the bake's swell kept every bit of
+// its energy: on the 250 m sea's 2 m shelf it reached the 1 m bar crest at Hs 2.84 m, 2.8 times the
+// depth, and the surf drawn from it was saturated white.)
+// (k 0.10, inside the 0.1 to 0.2 the model is fitted with; at its laboratory 0.15 a 2.5 m swell that
+// starts to break 4.8 m deep on the 1000 m sea's shoreface was down to Hs 0.50 of the depth on the
+// outer bar's crest, a third of it under the surf's threshold; at 0.10, 0.56 and none.)
+export const BEACH_BREAK = Object.freeze({ on: 0.6, stable: 0.42, k: 0.10, cap: 0.78 });
 export const RAY_SMOOTH = 3;      // metres: blur of the counted ray energy (takes the count's grain off, no more)
 export const DIFFRACT_RANGE = 40;  // metres: the range the diffraction into a shadow is worked out for (the island's own scale)
 export const SHORE_CUT = 0.3;     // the cut line, radians past an arrival's own downwind line
@@ -58,7 +75,7 @@ function groupSpeed(omega, k, h) {
 // One field. bed(x, z) is the ground height (negative under water); cells sit at the centres
 // originX + (i + 0.5) span / n, the frame of the coast heightmap.
 // Returns Float32Array n*n*4 (psi, A, dpsi/dx, dpsi/dz) and, for tests, the raw phase S.
-export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0, holdBorder = false, lossDepth = REEF_DEPTH }) {
+export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth, period, dirX, dirZ, heights = null, keepS = false, crestSpread = CREST_SPREAD, wall = null, blur = 0, rays = null, diffract = 0, holdBorder = false, lossDepth = REEF_DEPTH, breaking = null, ampScale = 1 }) {
   const N = n * n;
   const cell = span / n;
   const omega = (2 * Math.PI) / period;
@@ -192,6 +209,7 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
       const half = Math.sqrt(Math.max(R * R - b * b, 0));
       let x = rays.x - half * dx + b * px, z = rays.z - half * dz + b * pz, th = th0;
       let left = unit; // what the ray still carries
+      let brk = false; // (breaking) the ray's wave is breaking
       for (let q = 0; q < maxSteps; q += 1) {
         const a = kAt(x, z);
         if (!a) break;
@@ -201,6 +219,18 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
         // it; one that skims round the island along the flat does not arrive.
         const hr = h[a[6]];
         if (hr < lossDepth) { left *= Math.exp(-ds / (REEF_LOSS * Math.max(hr, LAND_DEPTH))); if (left < 0.002 * unit) break; }
+        // Depth-limited breaking (BEACH_BREAK): e0 is what the ray carries when the wave's Hs here
+        // equals the depth (breaking.hs: its Hs where the ray set out; shoaled by Ks).
+        if (breaking) {
+          const hb = Math.max(hr, LAND_DEPTH), kr = hb / (breaking.hs * Math.sqrt(cg0 / Math.max(cg[a[6]], 1e-6)));
+          const e0 = unit * kr * kr;
+          if (!brk && left > BEACH_BREAK.on * BEACH_BREAK.on * e0) brk = true;
+          if (brk) {
+            const es = BEACH_BREAK.stable * BEACH_BREAK.stable * e0;
+            if (left > es) left = es + (left - es) * Math.exp((-BEACH_BREAK.k * ds) / hb); else brk = false;
+          }
+          left = Math.min(left, BEACH_BREAK.cap * BEACH_BREAK.cap * e0);
+        }
         rayE[c] += left * (1 - tx) * (1 - tz); rayE[c + 1] += left * tx * (1 - tz);
         rayE[c + n] += left * (1 - tx) * tz; rayE[c + n + 1] += left * tx * tz;
         // midpoint step
@@ -307,6 +337,8 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
     const F = blurE(A, 0.5 * Math.sqrt(((2 * Math.PI) / k0) * diffract));
     for (let c = 0; c < N; c += 1) if (ok(c)) A[c] = Math.max(A[c], 0.5 * F[c]);
   }
+  // (breaking) where rays converge their sum can still pass the cap: held to it
+  if (breaking) for (let c = 0; c < N; c += 1) if (ok(c)) A[c] = Math.min(A[c], (BEACH_BREAK.cap * Math.max(h[c], LAND_DEPTH)) / breaking.hs);
   // psi and its gradient; land cells take the mean of their wet neighbours, a few cells deep,
   // so a bilinear tap across the waterline reads something finite and close.
   const psi = new Float64Array(N), px = new Float64Array(N), pz = new Float64Array(N);
@@ -345,7 +377,8 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
     const wz = (dsm(ev / TAPER) / TAPER / span) * (v < 0.5 ? 1 : -1) * wu;
     const p = have[c] ? psi[c] : 0;
     out[c * 4] = w * p;
-    out[c * 4 + 1] = 1 + w * ((have[c] ? A[c] : 0) - 1);
+    // (ampScale: the open sea's share of the height the shader is handed; 1 but for the beach's swell)
+    out[c * 4 + 1] = ampScale + w * ((have[c] ? A[c] * ampScale : 0) - ampScale);
     out[c * 4 + 2] = w * px[c] + p * wx;
     out[c * 4 + 3] = w * pz[c] + p * wz;
   }
@@ -388,7 +421,11 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
     heights[j * n + i] = -sandbarBed(I.mapOriginX + (i + 0.5) * cell, I.mapOriginZ + (j + 0.5) * cell, D, I);
   }
   const tiles = new Float32Array(SHORE_TILE_BANDS * SHORE_ARRIVALS * n * n * 4);
-  const sw = swell && swell.period > 0 && Number.isFinite(swell.dir) ? { dir: swell.dir, period: swell.period } : null;
+  const sw = swell && swell.period > 0 && Number.isFinite(swell.dir) ? { dir: swell.dir, period: swell.period, height: Number(swell.height) > 0 ? Number(swell.height) : 0 } : null;
+  // The beach's swell breaks in the bake (BEACH_BREAK): it sets out from the open sea at its height
+  // there, at most BEACH_BREAK.stable of the depth (hsOpen), and the tiles hand the shader the height as a
+  // share of the swell's own (ampScale).
+  const hsOpen = sw && I.type === "beach" && sw.height > 0 ? Math.min(sw.height, BEACH_BREAK.stable * D) : 0;
   const bands = [];
   const sm = (t) => { const u = Math.min(1, Math.max(0, t)); return u * u * (3 - 2 * u); };
   for (let b = 0; b < SHORE_TILE_BANDS; b += 1) {
@@ -402,7 +439,8 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
       const heading = bDir + sg * bSpread;
       const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut) } : null;
       const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH, holdBorder: true,
-        rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE, lossDepth: I.type === "beach" ? BEACH_LOSS_DEPTH : REEF_DEPTH });
+        rays: { x: I.cx, z: I.cz, radius: Math.min(0.48 * I.mapSpan, 1.1 * I.Rbank + 8) }, diffract: DIFFRACT_RANGE, lossDepth: I.type === "beach" ? BEACH_LOSS_DEPTH : REEF_DEPTH,
+        breaking: b === SHORE_SWELL && hsOpen > 0 ? { hs: hsOpen } : null, ampScale: b === SHORE_SWELL && hsOpen > 0 ? hsOpen / sw.height : 1 });
       if (wall) {
         // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.
         const wx = Math.cos(wall.angle), wz = Math.sin(wall.angle);

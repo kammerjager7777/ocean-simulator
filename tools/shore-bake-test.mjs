@@ -4,7 +4,13 @@
 //     within 2 degrees, for the three band periods and two angles of arrival.
 //  3. Shoaling: on that beach, head-on, A follows Ks = sqrt(cg0 / cg) within 3%.
 //  4. The live island bakes, is finite everywhere, and is weaker behind the island than in front.
-import { bakeShoreField, bakeShore, shoreBandPeriods, SHORE_N } from "../src/physics/shoreBake.js";
+//  5. The swell band (off: zero tiles; on: finite, turned, lee weaker).
+//  6. The beach's swell breaks in the bake (BEACH_BREAK), at the depth caps of 100, 250 and 1000 m at
+//     20 m/s: Hs never past 0.78 of the depth, breaking on the sandbar crest (Hs over 0.6 of the
+//     depth there), reformed in the trough behind it (under 0.45), the open sea at most 0.42 of its
+//     depth. The reef's swell is the same baked with a height as without one.
+import { bakeShoreField, bakeShore, shoreBandPeriods, SHORE_N, BEACH_BREAK } from "../src/physics/shoreBake.js";
+import { islandAt, sandbarBed, maxShelfDepth } from "../src/physics/island.js";
 import { wavenumber } from "../src/physics/spectrum.js";
 
 const G = 9.81;
@@ -89,6 +95,36 @@ for (const type of ["reef", "beach", "rocky"]) {
   check("swell on: the wind sea's tiles are unchanged", same);
   check("swell on: bakes finite, lee weaker than front", finite && sw && sw.ringA.lee < sw.ringA.front, sw ? `T ${sw.period} s front ${sw.ringA.front} side ${sw.ringA.side} lee ${sw.ringA.lee} psiMax ${sw.psiMax}, ${on.ms.toFixed(0)} ms for 4 bands (${off.ms.toFixed(0)} ms for 3)` : "");
   check("swell on: the bed bends its wavevector", turned > 0.5 * sw.k0, `largest bend ${(turned / sw.k0).toFixed(2)} of its open-sea wavenumber`);
+}
+// 6. the beach's swell breaks
+{
+  const Hs = 2.5, swell = { dir: Math.PI / 4, period: 13, height: Hs };
+  for (const size of [100, 250, 1000]) {
+    const D = maxShelfDepth(size, "beach"), I = islandAt(size, D, "beach");
+    const r = bakeShore({ size, depth: D, type: "beach", dir: Math.PI / 2, periods: shoreBandPeriods(5.83), swell });
+    const nn = r.n, cellB = I.mapSpan / nn, per = nn * nn * 4;
+    let over = 0, open = 0;
+    for (let j = 0; j < nn; j += 1) for (let i = 0; i < nn; i += 1) {
+      const d = -sandbarBed(I.mapOriginX + (i + 0.5) * cellB, I.mapOriginZ + (j + 0.5) * cellB, D, I);
+      if (d < 0.35) continue;
+      for (const t of [6, 7]) { const hs = Hs * r.tiles[t * per + (j * nn + i) * 4 + 1]; over = Math.max(over, hs / d); if (d >= D - 1e-6) open = Math.max(open, hs / d); }
+    }
+    // Along the swell's own line into the island, from upwind: Hs / d on the inner bar's crest, and the
+    // least in the trough behind it.
+    const ux = -Math.cos(swell.dir), uz = -Math.sin(swell.dir);
+    const at = (rr) => { const x = I.cx + rr * ux, z = I.cz + rr * uz, gx = Math.floor((x - I.mapOriginX) / cellB), gz = Math.floor((z - I.mapOriginZ) / cellB);
+      const A = Math.sqrt(0.5 * (r.tiles[6 * per + (gz * nn + gx) * 4 + 1] ** 2 + r.tiles[7 * per + (gz * nn + gx) * 4 + 1] ** 2)); return { d: -sandbarBed(x, z, D, I), hs: Hs * A }; };
+    let crest = null, trough = Infinity;
+    for (let rr = I.RtrC; rr < I.Rc1 + 8; rr += 0.25) { const q = at(rr); if (q.d > 0.35 && (!crest || q.d < crest.d)) crest = { ...q, rr }; }
+    for (let rr = I.RtrC; rr < crest.rr; rr += 0.25) { const q = at(rr); if (q.d > crest.d + 0.3) trough = Math.min(trough, q.hs / q.d); }
+    check(`beach ${size} m: swell Hs never past ${BEACH_BREAK.cap} of the depth, the open sea at most ${BEACH_BREAK.stable}`, over <= BEACH_BREAK.cap + 1e-3 && open <= BEACH_BREAK.stable + 0.01, `max Hs/d ${over.toFixed(3)}, open sea ${open.toFixed(3)}`);
+    check(`beach ${size} m: breaking on the bar crest, reformed in the trough`, crest.hs / crest.d > BEACH_BREAK.on && trough < 0.45, `bar crest d ${crest.d.toFixed(2)} m Hs ${crest.hs.toFixed(2)} m (Hs/d ${(crest.hs / crest.d).toFixed(2)}), trough Hs/d ${trough.toFixed(2)}`);
+  }
+  const base = { size: 250, depth: 2, type: "reef", dir: Math.PI / 2, periods: shoreBandPeriods(5.83) };
+  const a = bakeShore({ ...base, swell: { dir: Math.PI / 4, period: 13 } }), b = bakeShore({ ...base, swell: { dir: Math.PI / 4, period: 13, height: Hs } });
+  let same = a.tiles.length === b.tiles.length;
+  for (let c = 0; same && c < a.tiles.length; c += 1) if (a.tiles[c] !== b.tiles[c]) same = false;
+  check("reef: the swell's height does not change its bake", same);
 }
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }
 console.log("shore bake ok");

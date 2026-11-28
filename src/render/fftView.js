@@ -152,9 +152,9 @@ vec3 seaNormalPix(vec2 p, float lod) {
 `;
 
 import { BED_GLSL } from "./seabed.js";
-import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE } from "../physics/island.js";
+import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
-import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0 } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
@@ -247,6 +247,8 @@ float coastShadow(vec2 p) {
 // foot vertex is not pushed back up the face. Built into the rocky page's shader only: on the other types
 // rockXZ is the constant 1 and nothing of this is in the program.
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
+// The beach page's surf reads the swell's depth-limited height (view.js, surfLine): its own varying.
+const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
 const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float rockXZ = 1.0;
   {
     vec2 rel = p - uIslandC;
@@ -511,7 +513,20 @@ float gWcA = 0.0;
 // second, where the first is in shadow), by amplitude. With the time put back it counts the waves
 // that have passed, so the surf can tell one wave from the next and break each in its own places.
 out vec3 vSwU;
-vec3 gSwU = vec3(0.0);
+vec3 gSwU = vec3(0.0);${BEACH_SURF ? `
+// (Beach.) The count takes in each component's own starting phase and the second arrival's lead
+// (shoreWaves.js, shorePhase0 and shoreArrivalPhase), so it follows the phase the surf reads off the
+// summed sea: without them the two parted by more than a third of a wave on a fifth of a sandbar
+// crest (a third of the 1000 m sea's), and no surf is drawn where they part (view.js, surfCount).
+const float SHORE_PH0[${SHORE_COMPS}] = float[${SHORE_COMPS}](${Array.from({ length: SHORE_COMPS }, (_, i) => shorePhase0(i >> 2, i & 3).toFixed(6)).join(", ")});
+// The swell's rms envelope here, m (the root of its components' summed squared amplitudes, before the
+// depth cap): the significant height over 2 sqrt 2. The beach's surf reads how far into breaking the
+// swell is from it (view.js, surfLine), the bake having broken it down to what the depth holds.
+out float vSwR;
+float gSwR = 0.0;
+// The FFT sea's weight here (shoreFade): over the shallows its slopes are drawn at this share, and the
+// glint's lobe takes the rest of their variance back (view.js, mss).
+out float vShW;` : ""}
 // How much the swell's height here lifts or lowers the wind sea riding on it, per metre of swell
 // (shoreWaves.js, swMod; 0 with no swell).
 uniform highp float uSwMod;
@@ -546,7 +561,7 @@ float shoreFade(vec2 p, out float hh) {
 }
 ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
-  gSwB = vec3(0.0); gSwA = 0.0; gWsB = vec3(0.0); gWsA = 0.0; gWcB = vec3(0.0); gWcA = 0.0; gSwU = vec3(0.0);
+  gSwB = vec3(0.0); gSwA = 0.0; gWsB = vec3(0.0); gWsA = 0.0; gWcB = vec3(0.0); gWcA = 0.0; gSwU = vec3(0.0);${BEACH_SURF ? " gSwR = 0.0;" : ""}
   vec3 uA = vec3(0.0), uB = vec3(0.0), aA = vec3(0.0), aB = vec3(0.0);
   float wF = shoreFade(p, hh);
   // The swell is not in the FFT sea: all of it is drawn here, at full weight wherever the map is,
@@ -573,7 +588,8 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
         float phX = a.y * dot(d, p) + a.w * B.x;
         float ph = phX + a.z + float(r) * (1.9 + 2.4 * float(j));
         { vec3 tr = amp * (b == 3 ? vec3(1.0, 0.0, 0.0) : b == 0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0));
-          if (r == 0) { uA += phX * tr; aA += tr; } else { uB += phX * tr; aB += tr; } }
+${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1.9 + 2.4 * float(j));
+          if (r == 0) { uA += phU * tr; aA += tr; } else { uB += phU * tr; aB += tr; } }` : "          if (r == 0) { uA += phX * tr; aA += tr; } else { uB += phX * tr; aB += tr; } }"}
         vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
         float s = sin(ph), c = cos(ph);
         float kl = max(length(kv), 1e-5);
@@ -584,14 +600,14 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
         } else {
           // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
           hQ += amp * s; shQ += amp * c * kv / kl; slQ += ${SWELL_SHADE.toFixed(3)} * amp * c * kv;
-          gSwB += amp * vec3(s, c, kl); gSwA += amp;
+          gSwB += amp * vec3(s, c, kl); gSwA += amp;${BEACH_SURF ? " gSwR += amp * amp;" : ""}
         }
       }
     }
   }
   // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
   // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
-  gSwB.z /= max(gSwA, 1e-5); gWsB.z /= max(gWsA, 1e-5); gWcB.z /= max(gWcA, 1e-5);
+  gSwB.z /= max(gSwA, 1e-5); gWsB.z /= max(gWsA, 1e-5); gWcB.z /= max(gWcA, 1e-5);${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
   gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;
   float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
   // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
@@ -612,8 +628,8 @@ out vec2 vShoreDbg;` : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
-const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; vWsB = gWsB; vWcB = gWcB; vSwU = gSwU; }\n" : "";
-export const VERT_FFT = `#version 300 es
+const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; vWsB = gWsB; vWcB = gWcB; vSwU = gSwU;" + (BEACH_SURF ? " vSwR = gSwR; vShW = wSh;" : "") + " }\n" : "";
+const VERT_FFT_SRC = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
 in vec2 xz;
@@ -882,9 +898,9 @@ ${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of pos
     vec2 dv = (oddT.x > 0.5 && oddT.y > 0.5) ? vec2(spacing, -spacing) : oddT * spacing;
     float h0, h1, h2, e0, e1, e2; vec2 a0, a1, a2, x0, x1, x2; vec3 n0, n1, n2, q0, q1, q2;
     vec4 L0, L1, L2, F0, F1, F2, G0, G1, G2;
-    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec3 sb0 = gSwB, wb0 = gWsB, cb0 = gWcB, ub0 = gSwU;" : ""}
-    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec3 sb1 = gSwB, wb1 = gWsB, cb1 = gWcB, ub1 = gSwU;" : ""}
-    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt); gWsB = mix(wb0, 0.5 * (wb1 + gWsB), mt); gWcB = mix(cb0, 0.5 * (cb1 + gWcB), mt); gSwU = mix(ub0, 0.5 * (ub1 + gSwU), mt);" : ""}
+    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec3 sb0 = gSwB, wb0 = gWsB, cb0 = gWcB, ub0 = gSwU;" : ""}${BEACH_SURF ? " float rb0 = gSwR;" : ""}
+    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec3 sb1 = gSwB, wb1 = gWsB, cb1 = gWcB, ub1 = gSwU;" : ""}${BEACH_SURF ? " float rb1 = gSwR;" : ""}
+    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt); gWsB = mix(wb0, 0.5 * (wb1 + gWsB), mt); gWcB = mix(cb0, 0.5 * (cb1 + gWcB), mt); gSwU = mix(ub0, 0.5 * (ub1 + gSwU), mt);" : ""}${BEACH_SURF ? " gSwR = mix(rb0, 0.5 * (rb1 + gSwR), mt);" : ""}
     h = mix(h0, 0.5 * (h1 + h2), mt); sh = mix(a0, 0.5 * (a1 + a2), mt);
     n = normalize(mix(n0, normalize(n1 + n2), mt));
     slx = mix(x0, 0.5 * (x1 + x2), mt); sqx = mix(q0, 0.5 * (q1 + q2), mt);
@@ -1037,6 +1053,10 @@ ${SHORE_PIXW}  // v29.1 fix2: edge vertices move with the full chop shift again,
   gl_Position = viewProj * vec4(vWorld, 1.0);
 }
 `;
+// Beach page: the vertex's own bed at p, asked for by shoreFade (twice: shoreMod and the pixel weight),
+// the far-tile thinning and the island block, is one (island.js, islandBedOnce).
+export const VERT_FFT = SHORE_ON && ISLAND_PAGE_TYPE === "beach" && VERT_FFT_SRC.includes("float islandBed(vec2 xz)")
+  ? islandBedOnce(VERT_FFT_SRC, ["hh = max(-islandBed(p), 0.0);", "{ float ySh = islandBed(p);", "float yBed = islandBed(p);"]) : VERT_FFT_SRC;
 
 // The mesh: positions (x, z) and meta (ring lod, morph dx, morph dz, tile flag).
 export function buildFftMesh(N, L, reach = FFT_RINGS_TO, farHalve = false) {

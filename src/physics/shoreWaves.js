@@ -94,7 +94,8 @@ export function swellFromSea(age, windSpeed, windDir) {
 // slope.
 export const SWELL_SHADE = 3;
 // Depth-limited breaking (Miche): a swell wave higher than this share of the still depth under it
-// breaks. The sea shader draws its surf there (view.js, the island's surf).
+// breaks. The sea shader draws its surf there (view.js, the island's surf). On the beach the bake
+// breaks the swell itself (shoreBake.js, BEACH_BREAK) and the surf follows the bake's breaking.
 export const SWELL_BREAK = 0.78;
 // The swell band's four components sit closer together than a wind-sea band's: in frequency
 // (+-6% against +-15%) and in heading (0.4 of the scatter).
@@ -125,6 +126,10 @@ const SCATTER = [
   [-0.86, 0.11, 0.22, 0.137], [-0.31, -0.06, 0.30, 0.618], [0.27, 0.04, 0.28, 0.381], [0.83, -0.13, 0.20, 0.854],
 ];
 
+// Component j of band b (the swell: SHORE_SWELL) starts at this phase, radians. The surf's wave count
+// (fftView.js, gSwU on the beach) takes it in too.
+export function shorePhase0(b, j) { return 2 * Math.PI * ((SCATTER[j][3] + 0.29 * b) % 1); }
+
 export function peakPeriodFor(windSpeed, age) {
   const w = peakAngularFrequency(Math.max(0, Number(windSpeed) || 0), GRAVITY) * peakScale(age);
   return Math.max(MIN_PEAK, (2 * Math.PI) / w);
@@ -142,7 +147,7 @@ function componentsFor(periods, depth, dir, spread = SHORE_SPREAD, swell = null)
       const w = wb * (1 + 0.15 * s[0]);
       const k = wavenumber(w, depth, GRAVITY);
       const flip = b === 1 ? -1 : 1;
-      out.push({ band: b, omega: w, k, ratio: k / kb, headings: [dir + spread[b] + flip * s[1], dir - spread[b] - flip * s[1]], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * b) % 1) });
+      out.push({ band: b, omega: w, k, ratio: k / kb, headings: [dir + spread[b] + flip * s[1], dir - spread[b] - flip * s[1]], share: s[2], phase: shorePhase0(b, j) });
     }
   }
   // the swell band (nothing while the bake has no swell: amplitude 0, never read)
@@ -153,7 +158,7 @@ function componentsFor(periods, depth, dir, spread = SHORE_SPREAD, swell = null)
     if (!swell) { out.push({ band: SHORE_SWELL, absent: true, omega: 0, k: 0, ratio: 0, headings: [0, 0], share: 0, phase: 0 }); continue; }
     const w = wb * (1 + SWELL_FREQ * s[0]);
     const k = wavenumber(w, depth, GRAVITY);
-    out.push({ band: SHORE_SWELL, omega: w, k, ratio: k / kb, headings: [swell.dir + SWELL_SPREAD + SWELL_HEAD * s[1], swell.dir - SWELL_SPREAD - SWELL_HEAD * s[1]], share: s[2], phase: 2 * Math.PI * ((s[3] + 0.29 * SHORE_SWELL) % 1) });
+    out.push({ band: SHORE_SWELL, omega: w, k, ratio: k / kb, headings: [swell.dir + SWELL_SPREAD + SWELL_HEAD * s[1], swell.dir - SWELL_SPREAD - SWELL_HEAD * s[1]], share: s[2], phase: shorePhase0(SHORE_SWELL, j) });
   }
   return out;
 }
@@ -216,9 +221,12 @@ export function createShoreWaves() {
     const periods = shoreBandPeriods(tp);
     if (FORCE_T) periods[1] = FORCE_T;
     const swOn = !!(swell && swell.on && swell.height > 0 && swell.period > 0);
-    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}` : ""}`;
+    // (On the beach the swell breaks in the bake (shoreBake.js, BEACH_BREAK), so its height is in the key
+    // there, to 5 cm; elsewhere it is only an amplitude.)
+    const swH = swOn && type === "beach" ? Math.round(swell.height * 20) / 20 : 0;
+    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, swell: swOn ? { dir: swell.dir, period: swell.period } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;
