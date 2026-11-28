@@ -151,6 +151,9 @@ export function causLiveGlsl() {
 // had luma 0.62 and lifted blue over green 2.9x, so over the shallow ring the gaps went navy (36-41% of the
 // ring's pixels past hue 203) and were darkened a second time on top of the energy normalisation.
 #define CAUS_TINT_GAP ${typeof location !== "undefined" && new URLSearchParams(location.search).get("causgaptint") === "old" ? "vec3(0.12, 0.64, 1.85)" : "vec3(0.66, 0.97, 1.14)"}
+// v32-realism fix 2: the colour model. ?caustint=old: the #24 / #25 tints (CAUS_TINT_LIT / CAUS_TINT_GAP).
+#define CAUS_TINT_OLD ${typeof location !== "undefined" && new URLSearchParams(location.search).get("caustint") === "old" ? 1 : 0}
+#define CAUS_SUN_WARM vec3(1.06, 1.0, 0.9)
 #define CAUS_LONG_FLOOR 0.55
 #define CAUS_PREBLUR_C 0.25
 #define CAUS_PREBLUR_F 1.8
@@ -407,11 +410,22 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   g = 1.0 + (g - 1.0) * mix(1.0, 0.55, min(rough, CAUS_SMEAR));
   // ?causgap=: 0 puts the light back on the old 0.9 floor, 1 lets the gaps pay for the bands.
   g = mix(vec3(0.9) + max(g - 1.0, 0.0), g, uCausK.x);
-  // Colour: the bands carry the direct sun (warm white), the gaps see only the scattered skylight (blue).
+#if CAUS_TINT_OLD
+  // Colour (#24 / #25, ?caustint=old): the bands warm white, the gaps tinted toward the water's blue.
   float f = dot(g, vec3(0.2126, 0.7152, 0.0722));
   float s = f < 1.0 ? -smoothstep(0.0, 0.6, 1.0 - f) : smoothstep(0.0, 1.2, f - 1.0);
   vec3 tint = s < 0.0 ? mix(vec3(1.0), CAUS_TINT_GAP, -s) : mix(vec3(1.0), CAUS_TINT_LIT, s);
   return max(g * mix(vec3(1.0), tint, uCausK.z), 0.0);
+#else
+  // v32-realism fix 2: the caustic is light, not paint. It multiplies the bed's albedo (the sand) before
+  // the water path's Beer-Lambert (the caller's T) and in-scatter, so the blue-green comes only from the
+  // water between the bed and the eye. A focused band is more of the direct sun, a slightly warm white
+  // (CAUS_SUN_WARM, x ?causwarm=); a gap is less of it, the same sand colour darker, never tinted (the
+  // old gap tint lifted blue over red 1.7x on top of the water's own, teal-on-teal).
+  float f = dot(g, vec3(0.2126, 0.7152, 0.0722));
+  vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 1.2, f - 1.0));
+  return max(g * warm, 0.0);
+#endif
 }
 #endif
 // The in-water light shafts (issue #14) read the same live FFT focusing from a field the sea step
