@@ -4568,9 +4568,24 @@ export function createView(canvas) {
     camera.yaw -= dx * 0.005;
     camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch + dy * 0.004));
   });
+  // #21 wheel: a plain mouse wheel zooms (as before); a pinch (ctrlKey, as browsers send it) zooms by its
+  // own amount; a two-finger trackpad scroll pans like a drag. A trackpad is told by a sideways delta or a
+  // small pixel delta (a mouse notch is 50+ px, or lines/pages), and a gesture stays a pan for 150 ms after.
+  let padT = -1e9;
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
-    camera.distance = clampDist(camera.distance * (event.deltaY > 0 ? 1.08 : 0.92));
+    const dx = event.deltaX, dy = event.deltaY, now = performance.now();
+    if (event.ctrlKey) {
+      camera.distance = clampDist(camera.distance * Math.exp(Math.max(-0.5, Math.min(0.5, dy * 0.01))));
+      return;
+    }
+    const pad = event.deltaMode === 0 && (Math.abs(dx) >= 0.5 || (dy !== 0 && Math.abs(dy) < 50) || now - padT < 150);
+    if (pad) {
+      padT = now;
+      if (!topView) panBy(-dx, -dy);
+      return;
+    }
+    camera.distance = clampDist(camera.distance * (dy > 0 ? 1.08 : 0.92));
   }, { passive: false });
   // Grab-the-sea pan: the point under the cursor follows it across the sea plane (camera right,
   // and camera forward foreshortened by the pitch), at the target's metres per pixel.
