@@ -32,12 +32,15 @@ const KEYS = [
     [["←", "→"], "Sea age box: younger / older, Shift ×5"],
     [["←", "→"], "Current box: 0.1 m/s, Shift 0.5"],
     [["↑", "↓"], "Water clarity: 1 m, Shift 5 m"],
+    [["←", "→"], "Detail distance: 0.1×, Shift 0.5"],
   ]],
 ];
 const KEYS_HTML = `<div class="hk-head"><span class="l1 plate">Keyboard controls</span><span class="n4 plate hk-esc">Esc</span></div>` +
   KEYS.map(([title, rows, note]) => `<div class="hk-sec"><div class="l2 plate hk-t">${title}</div>` +
     rows.map(([ks, d]) => `<div class="hk-row"><span class="hk-k">${ks.map((k) => `<kbd class="n4">${k}</kbd>`).join("")}</span><span class="l1 hk-d">${d}</span></div>`).join("") +
     (note ? `<p class="hk-note">${note}</p>` : "") + `</div>`).join("");
+// Swell-row slider shape (a16ee5e): a value at the right of the row, dragged left and right (v23.css .hrow.hsl)
+const slideRowHtml = (id, name, label) => `<div class="hrow hsl" id="${id}" role="slider" tabindex="0" aria-label="${label}"><span class="nm l1"><span class="plate">${name}</span></span><span class="n4 plate val" id="${id}-v"></span></div>`;
 const row = (id, name, right, extra = "") => `<div class="hrow" id="${id}" role="switch" tabindex="0" ${extra}><span class="nm l1"><span class="plate">${name}</span></span>${right}</div>`;
 hud.innerHTML = `
   <button class="hb" id="hb-set" type="button" aria-label="Settings" title="Settings" aria-expanded="true">${SVG_SET}</button>
@@ -52,6 +55,7 @@ hud.innerHTML = `
     <div class="hrow" id="hr-itype" role="radiogroup" aria-label="Island type"><span class="nm l1"><span class="plate">Island type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="reef">Reef</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="beach">Beach</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="rocky">Rocky</span></div>
     <div class="hrow" id="hr-waves" role="radiogroup" aria-label="Waves"><span class="nm l1">Waves</span><span class="n4" id="waves-read">Spectral</span></div>
     <div class="hrow waves-soon" id="hr-waves-hybrid" aria-disabled="true" title="Hybrid breakers are coming soon"><span class="nm l1">Hybrid</span><span class="n4">coming soon</span></div>
+    ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 3 times")}
     <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
     <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
     <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
@@ -187,6 +191,44 @@ for (const el of hud.querySelectorAll("#hr-itype .ity")) {
   el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
 }
+// ---------- Detail distance (#34): one multiplier on every camera-distance quality threshold ----------
+// The renderer reads globalThis.__detailDist every frame (view.js detailDist), so a drag shows on the next
+// frame. The address carries it as ?lod= (left out at 1, so a default link stays clean).
+const LOD_MIN = 0.5, LOD_MAX = 3;
+const lodFit = (v) => Math.min(LOD_MAX, Math.max(LOD_MIN, Math.round(v * 10) / 10));
+{
+  const raw = new URLSearchParams(location.search).get("lod"), v = raw === null || raw === "" ? NaN : Number(raw);
+  globalThis.__detailDist = Number.isFinite(v) ? lodFit(v) : 1;
+}
+function syncLod() {
+  const el = q("#hr-lod"), v = globalThis.__detailDist, t = `${v.toFixed(1)}×`;
+  const out = q("#hr-lod-v"); if (out.textContent !== t) out.textContent = t;
+  el.setAttribute("aria-valuemin", String(LOD_MIN)); el.setAttribute("aria-valuemax", String(LOD_MAX));
+  el.setAttribute("aria-valuenow", String(v)); el.setAttribute("aria-valuetext", `${v.toFixed(1)} times`);
+}
+function setLod(v) {
+  const n = lodFit(v);
+  if (n === globalThis.__detailDist) return;
+  globalThis.__detailDist = n;
+  const u = new URL(location.href);
+  if (n === 1) u.searchParams.delete("lod"); else u.searchParams.set("lod", String(n));
+  try { history.replaceState(history.state, "", u.toString()); } catch { /* a file: page */ }
+  syncLod();
+}
+function slideRow(id, get, set, { step, big, px }) {
+  const el = q(id); let drag = null;
+  el.addEventListener("pointerdown", (e) => { e.stopPropagation(); e.preventDefault(); el.focus({ preventScroll: true }); el.setPointerCapture(e.pointerId); drag = { x: e.clientX, v: get() }; });
+  el.addEventListener("pointermove", (e) => { if (!drag) return; e.stopPropagation(); set(drag.v + Math.round((e.clientX - drag.x) / px) * step); });
+  const up = (e) => { drag = null; if (e) e.stopPropagation(); };
+  el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up); el.addEventListener("lostpointercapture", up);
+  el.addEventListener("keydown", (e) => {
+    const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -1 : 0;
+    if (!d) return;
+    set(get() + d * (e.shiftKey ? big : step)); e.preventDefault(); e.stopPropagation();
+  });
+}
+slideRow("#hr-lod", () => globalThis.__detailDist, setLod, { step: 0.1, big: 0.5, px: 12 });
+syncLod();
 act(q("#hr-fit"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.fit(); });
 act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.reset(); });
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));

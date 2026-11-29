@@ -78,6 +78,7 @@ export function shareSettingsFromPage() {
     depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : Number(q("depth").value),
     preset: PRESET,
     waves: globalThis.__waves === "hybrid" ? "hybrid" : "spectral",
+    lod: Number.isFinite(globalThis.__detailDist) ? globalThis.__detailDist : 1,
   };
 }
 
@@ -93,6 +94,9 @@ export function shareUrl(settings, href) {
   u.searchParams.delete("size");
   if (Number.isFinite(settings.depth)) u.searchParams.set("depth", String(settings.depth));
   else u.searchParams.delete("depth");
+  // #34 Detail distance rides as ?lod= (hud.js); 1, the default, is left out.
+  if (Number.isFinite(settings.lod) && settings.lod !== 1) u.searchParams.set("lod", String(settings.lod));
+  else u.searchParams.delete("lod");
   return u.href;
 }
 

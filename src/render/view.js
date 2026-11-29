@@ -32,6 +32,9 @@ const CHUNK_DEFAULT = 1; // v28 chunk (Michael 09:23): only the one square tile 
 const ONE_COPY_DEFAULT = 0; // GAD 01:08: onecopy=0 (all three FFT copies at every distance)
 const TILE_THIN_DEFAULT = 1; // GAD 01:08: tile mesh at half density past ~100 m (?tilethin=0 off)
 const TILE_THIN_D1 = 75; // = fftView.js TILE_THIN_D1
+// #34 Detail distance: the options-menu slider's live value (hud.js), read every frame. Every camera-distance
+// detail threshold is multiplied by it (footprint lods divide by it); 1 leaves every number as it was.
+const detailDist = () => { const v = Number(globalThis.__detailDist); return Number.isFinite(v) && v > 0 ? Math.min(3, Math.max(0.5, v)) : 1; };
 
 function lookAt(eye, center, up) {
   let z0 = eye[0] - center[0];
@@ -1380,7 +1383,7 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
     {
       float eyeS = length(eye - vWorld);
       float deepF = mix(1.7, 1.0, 1.0 - smoothstep(6.0, 25.0, H)) * smoothstep(0.3, 0.9, H)
-                  * (1.0 - smoothstep(80.0, 200.0, eyeS)) * (1.0 - FrS);
+                  * (1.0 - smoothstep(80.0 * lodScale, 200.0 * lodScale, eyeS)) * (1.0 - FrS);
       // v32-bundle3 rays round 3: over deep water (6-10 m and more) the beams seen down through the surface
       // are lifted (TOP_BOOST, VOL_BOOST): they were hard to see at 11:17. Both terms keep their phase, so
       // they still fade looking straight down with the sun behind. 4 m and shallower are unchanged.
@@ -1513,7 +1516,7 @@ ${SHORE_OLD ? "" : `      // v32-realism3 #35: the lifted sand is still seen thr
 #ifdef ISLAND_ON
     FmF *= foamSh;
 #endif
-    float farW = max(smoothstep(0.35, 1.0, fpM), smoothstep(120.0, 180.0, eyeD));
+    float farW = max(smoothstep(0.35, 1.0, fpM), smoothstep(120.0 * lodScale, 180.0 * lodScale, eyeD));
     float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
     float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
     // Lighting: wrap-Lambert on the wave normal plus the foam height bump (B channel), sun and sky.
@@ -2089,7 +2092,7 @@ const REFLECT_DEFS = `#define SKY_ZENITH ${SKY_ZENITH_C.join(", ")}\n` + V30_DEF
 // at full strength out to 30-40 m its ripples drove the sun glint into frame-to-frame
 // sparkle there (sub-pixel normals, and glint is too nonlinear for mips to average);
 // fading over 20-40 m leaves the water from 30 m out moving exactly as without it.
-const FINE_DEFS = "#define FINE_FADE_NEAR 20.0\n#define FINE_FADE_FAR 40.0\n";
+const FINE_DEFS = "#define FINE_FADE_NEAR (20.0 * lodScale)\n#define FINE_FADE_FAR (40.0 * lodScale)\n";
 // Sun lighting, kept together. These are light levels, not roughness (roughness comes
 // only from roughness.js). SUN_IRRADIANCE is the display exposure of the sun's glint.
 // Physically the sun is about 18 times the sky's radiance (about 11.5 in these units);
@@ -2098,7 +2101,7 @@ const FINE_DEFS = "#define FINE_FADE_NEAR 20.0\n#define FINE_FADE_FAR 40.0\n";
 // falls as the slope spread widens. Water luminance rolls off softly from WATER_KNEE (110)
 // toward WATER_MAX (135), so aged foam (about 140-165) and fresh foam (195) stay brighter.
 // Beyond about 60 m the shoulder starts at WATER_KNEE_FAR (100) instead (see the glint display).
-const LIGHT_DEFS = `#define UPWELL ${UPWELL.toFixed(4)}\n#define SKY_HORIZON_C ${SKY_HORIZON.join(", ")}\n#define SUN_IRRADIANCE ${STORM ? "0.0" : "0.25"}\n` + "#define WATER_KNEE 0.4314\n#define WATER_MAX 0.5294\n#define WATER_KNEE_FAR 0.3922\n#define SHOULDER_BLEND_NEAR 50.0\n#define SHOULDER_BLEND_FAR 70.0\n#define SHOULDER_FAR_N 3.0\n#define LUMA 0.2126, 0.7152, 0.0722\n#define GLINT_FADE_REF 0.03\n#define GLINT_FADE_NEAR 15.0\n#define GLINT_FADE_FAR 30.0\n";
+const LIGHT_DEFS = `#define UPWELL ${UPWELL.toFixed(4)}\n#define SKY_HORIZON_C ${SKY_HORIZON.join(", ")}\n#define SUN_IRRADIANCE ${STORM ? "0.0" : "0.25"}\n` + "#define WATER_KNEE 0.4314\n#define WATER_MAX 0.5294\n#define WATER_KNEE_FAR 0.3922\n#define SHOULDER_BLEND_NEAR (50.0 * lodScale)\n#define SHOULDER_BLEND_FAR (70.0 * lodScale)\n#define SHOULDER_FAR_N 3.0\n#define LUMA 0.2126, 0.7152, 0.0722\n#define GLINT_FADE_REF 0.03\n#define GLINT_FADE_NEAR (15.0 * lodScale)\n#define GLINT_FADE_FAR (30.0 * lodScale)\n";
 // Translucency (subsurface light through thin crests), kept together. vThin is the
 // physics' transmission through the crest (surface.js, TRANSLUCENCY): 0 on flat or thick
 // water. Light reaching the eye through it: the sun (TRANSL_SCATTER x irradiance x a
@@ -2135,6 +2138,7 @@ varying vec3 vNormal;
 varying vec3 vWorld;
 uniform vec3 lightDir;
 uniform vec3 eye;
+uniform float lodScale; // #34 Detail distance (1 = as before): the camera-distance fades are multiplied by it
 uniform float depth;
 uniform vec3 uSkyHorM; uniform vec3 uSkyZenM; uniform vec3 uGlitM; // v30.23 sky keys (1 at 11:00)
 uniform vec3 uSunC; uniform vec4 uWarm; uniform float uClarK; // v30.24: sun light colour / noon, warm horizon / noon + weight; clarity Kd scale for the seabed LUT
@@ -2291,7 +2295,7 @@ void main() {
   // so slopes add). It fades out with distance, after the texture's own mip levels
   // have already averaged away what a pixel cannot hold.
   float distEye = length(eye - vWorld);
-  float chopFade = chopOn * (1.0 - smoothstep(160.0, 320.0, distEye));
+  float chopFade = chopOn * (1.0 - smoothstep(160.0 * lodScale, 320.0 * lodScale, distEye));
   vec2 fs = fineSlope(vWorld.xz) * chopFade;
   // The finer patch adds its slopes to the normal only (per pixel). Its mips average
   // away waves a pixel cannot hold, and it is faded out completely by FINE_FADE_FAR
@@ -4471,6 +4475,8 @@ export function createView(canvas) {
     program = fft ? fftProgram : fromTextures ? gpuProgram : cpuProgram;
     locs = fft ? fftLocs : fromTextures ? gpuLocs : cpuLocs;
     gl.useProgram(program);
+    const lodS = detailDist();
+    { const lu = gl.getUniformLocation(program, "lodScale"); if (lu) gl.uniform1f(lu, lodS); }
     {
       const iu = gl.getUniformLocation(program, "uIsland");
       if (iu) {
@@ -4776,8 +4782,8 @@ export function createView(canvas) {
       gl.uniform1f(locs.fftL, fft.L);
       gl.uniform1f(locs.choppiness, fft.choppiness);
       gl.uniform1f(locs.pixAngle, (Math.PI / 4) / canvas.height);
-      if (locs.uCausPix) gl.uniform1f(locs.uCausPix, (Math.PI / 4) / canvas.height);
-      gl.uniform1f(locs.lodBias, lodBias);
+      if (locs.uCausPix) gl.uniform1f(locs.uCausPix, (Math.PI / 4) / canvas.height / lodS);
+      gl.uniform1f(locs.lodBias, lodBias / lodS);
       gl.uniform1f(locs.minLod, minLod);
       gl.uniform1f(locs.farHalve, farHalve);
       gl.uniform1f(locs.tileThin, tileThin);
@@ -4792,7 +4798,7 @@ export function createView(canvas) {
       }
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, fftMesh.index);
       // v28 perf: only the chunks that can reach the screen (?nocull=1 draws all, for checks)
-      const ranges = noCull ? [[0, fftMesh.count]] : visibleRanges(fftMesh.chunks, vpMat, 60, tileThin > 0.5 || frontToBack ? eye : null, tileThin > 0.5 ? TILE_THIN_D1 + 1 : Infinity, frontToBack);
+      const ranges = noCull ? [[0, fftMesh.count]] : visibleRanges(fftMesh.chunks, vpMat, 60, tileThin > 0.5 || frontToBack ? eye : null, tileThin > 0.5 ? TILE_THIN_D1 * lodS + 1 : Infinity, frontToBack);
       fftMesh.drawn = ranges.reduce((a, r) => a + r[1], 0);
       if (typeof window !== "undefined") window.__fftDrawn = [fftMesh.drawn / 3, fftMesh.count / 3];
       gl.uniform1f(locs.block, blockOn ? 1 : 0);
@@ -4819,7 +4825,7 @@ export function createView(canvas) {
           gl.uniform1f(W.fineSize, state.finePatch ? state.finePatch.size : 1); gl.uniform1f(W.fineScale, FINE_SCALE);
           gl.uniform1f(W.fineN, gpuFine ? state.finePatch.n : fineTex.n);
           gl.uniform1f(W.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
-          gl.uniform1f(W.uCausPix, (Math.PI / 4) / canvas.height); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
+          gl.uniform1f(W.uCausPix, (Math.PI / 4) / canvas.height / lodS); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
         };
         if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, state.depth, state.island && state.island.on);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);

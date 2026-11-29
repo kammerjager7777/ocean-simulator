@@ -130,7 +130,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
   float ang = TAUF * (0.45 * q.x + 0.31 * q.y) + 2.0 * sin(TAUF * (0.19 * q.x - 0.37 * q.y) + 0.7);
   vec3 w = max(vec3(cos(ang), cos(ang - TAUF / 3.0), cos(ang + TAUF / 3.0)), 0.0) + 1e-3;
   w = mix(vec3(1.0, 0.0, 0.0), w, ramp); w /= length(w);
-  float one = oneCopyFar * smoothstep(550.0, 650.0, length(eye - vWorld));
+  float one = oneCopyFar * smoothstep(550.0 * lodScale, 650.0 * lodScale, length(eye - vWorld)); // #34: Detail distance scales both
   if (one > 0.0) { w = mix(w, vec3(1.0, 0.0, 0.0), one); w /= length(w); if (one >= 1.0) w = vec3(1.0, 0.0, 0.0); }
   vec3 drift = TAUF * vec3(ramp * dot(q, vec2(0.26, -0.24)), dot(q, vec2(0.23, 0.27)), dot(q, vec2(-0.27, 0.21)));
   vec2 offs[3] = vec2[3](vec2(0.0), vec2(0.37, 0.71), vec2(0.83, 0.19));
@@ -406,7 +406,7 @@ ${ISLAND_PAGE_TYPE === "reef" ? `      // Issue #6: soften a reef-flat bore's fa
         // would show over 3.
         float fN = -dot(vec2(gx, gz), dS) / (2.0 * eS);
         float fW = ((sweNear(xz - 3.0 * dS) - 3.0 * bs) - t1) / 3.0;
-        float fF = mix(fN, fW, tileThin * smoothstep(TILE_THIN_D0, TILE_THIN_D1, length(eye.xz - p)));
+        float fF = mix(fN, fW, tileThin * smoothstep(TILE_THIN_D0 * lodScale, TILE_THIN_D1 * lodScale, length(eye.xz - p)));
         vSwS = clamp(nS * okN, 0.0, 1.0) * vec3(fF, tr, 1.0); }
 ` : ""}    }
     // Smooth onto the bed normal through the waterline. A hard yBed test
@@ -689,6 +689,7 @@ uniform float ringLodAdd; // v28-lod: 1 = the half-density rings sample a level 
 uniform float tileThin; // v28-lod (GAD 01:08): 1 = tile mesh at half density past TILE_THIN_D1 from the camera
 const float TILE_THIN_D0 = 60.0;  // odd tile vertices start to morph (horizontal metres from the camera)
 const float TILE_THIN_D1 = 75.0; // fully morphed; chunks wholly past this draw at half density
+uniform float lodScale; // #34 Detail distance: every camera-distance detail threshold is multiplied by it (1 = as before)
 uniform float minLod;    // shading detail never finer than this level (near-Nyquist waves blink on the mesh)   // footprint multiplier (> 1 fades sooner)
 uniform float antiTile;  // 1: mixed copies away from the tile; 0: plain repeat (review only)
 uniform float block;     // v29: 1 = the cut-away block (tile only, physics fields to the very edge, walls and floor)
@@ -842,7 +843,7 @@ void tileVert(vec2 p, out float h, out vec2 sh, out vec3 n, out vec4 L, out vec4
   float foot = lodBias * d * pixAngle / (spacing * sqrt(graze));
   float c = max(abs(p.x), abs(p.y)) / half_;
   float ringLod = log2(max(c, 1.0)) + 2.0 * clamp((c - 0.1) / 2.9, 0.0, 1.0);
-  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0) / 2.0, 0.0, 1.0));
+  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0 * lodScale) / (2.0 * lodScale), 0.0, 1.0));
   float lod = clamp(max(max(ringLod, log2(max(foot, 1.0))), minLod), 0.0, fftLevels - 1.0);
   float lodPix = clamp(max(log2(max(foot, 1.0)), minLod), 0.0, fftLevels - 1.0);
   edgeW = block > 0.5 ? 0.0 : clamp((max(abs(p.x), abs(p.y)) - 10.0) / (half_ - 10.0 - spacing), 0.0, 1.0);
@@ -891,7 +892,7 @@ ${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of pos
   float ringLod = log2(max(c, 1.0)) + 2.0 * clamp((c - 0.1) / 2.9, 0.0, 1.0);
   // v28-lod: rings at half density (a quarter past 840 m with farHalve): the vertex samples a
   // level coarser again, ramped over the first part of the ring so the lod stays continuous.
-  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0) / 2.0, 0.0, 1.0));
+  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0 * lodScale) / (2.0 * lodScale), 0.0, 1.0));
   float lod = clamp(max(max(ringLod, log2(max(foot, 1.0))), minLod), 0.0, fftLevels - 1.0);
   // v29 block: no rings to hand over to, so the physics fields run to the very edge (the far edge
   // row wraps to cell 0: the physics is periodic) and the walls read exactly the same vertices.
@@ -916,7 +917,7 @@ ${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of pos
   float lost = max(levelVar(0.0) - levelVar(PIXN ? lodPix : lod), 0.0);
   bool thinDone = false;
   vec4 tL = vec4(0.0), tF = vec4(0.0), tG = vec4(0.0);
-  float mt = tileThin * smoothstep(TILE_THIN_D0, TILE_THIN_D1, length(eye.xz - p));
+  float mt = tileThin * smoothstep(TILE_THIN_D0 * lodScale, TILE_THIN_D1 * lodScale, length(eye.xz - p));
   // The far reef was halved into flat facets. Those read as stair-stepped
   // streaks once the view grazes the shallows. Keep the full mesh there.
   ${FFT_ISLAND ? `{ float ySh = islandBed(p); if (ySh > -6.0) mt *= smoothstep(-2.0, -6.0, ySh); }` : ""}
