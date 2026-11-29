@@ -200,6 +200,16 @@ const STORM_DECL = "#ifndef U_STORM\n#define U_STORM\nuniform float uStorm;\n#en
 const UPWELL_GLSL = `mix(1.0, ${(1 - 0.75 * Math.pow(8 / 8, 3.4)).toFixed(4)}, uStorm)`;
 // The storm sky colours (#70747F horizon, #5C5E69 zenith) live in sky.js (STORM_SKY): the dome and the reflection keys.
 const v3 = (a) => `vec3(${a.map((x) => Number(x).toFixed(6)).join(", ")})`;
+// Issue #43: under the storm sky the water body was still the clear-sky tropical teal. With uStorm the water's
+// own colour (the sea's graded body, the side wall's water, the floor LUT's in-scatter) is pulled to a slate
+// green-grey (#4E5E5A, display) at STORM_WATER_DIM of its luma, matching the overcast light. mix(.., uStorm):
+// 0 is exactly the old colour, so leaving Storm restores it. Colour only, no new samplers.
+const STORM_SLATE = [0.83, 1.0, 0.957];                                   // display-encoded hue of #4E5E5A
+const STORM_SLATE_LIN = STORM_SLATE.map((x) => Math.pow(x, 2.2));         // the same, linear
+const STORM_WATER_DIM = 0.78;
+const lumOf = (a) => (0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]).toFixed(6);
+// STORM_SLATE_L(c): linear colour c rebuilt as slate at STORM_WATER_DIM of its luma, by uStorm.
+const STORM_SLATE_GLSL = `#define STORM_SLATE_L(c) mix(c, ${v3(STORM_SLATE_LIN)} * (${STORM_WATER_DIM.toFixed(4)} * dot(c, vec3(0.2126, 0.7152, 0.0722)) / ${lumOf(STORM_SLATE_LIN)}), uStorm)\n`;
 const SEAFLOOR_FS = `
 varying float vKind;
 varying vec4 vSea; // (declared here so the wall shading can read it; dropped from FRAG_FFT_NORMAL below)
@@ -224,7 +234,7 @@ const vec3 SF_CORAL = ${v3(SEAFLOOR.coral)};
 const vec3 SF_ROCK = ${v3(SEAFLOOR.rock)};
 const vec3 SF_FACE = ${v3(SEAFLOOR.face)};
 const vec3 SF_MENISCUS = ${v3(SEAFLOOR.meniscus)};
-${STORM_DECL}#define SF_SKY mix(${v3(SEAFLOOR.sky)}, ${v3(SEAFLOOR.skyStorm)}, uStorm)
+${STORM_DECL}${STORM_SLATE_GLSL}#define SF_SKY mix(${v3(SEAFLOOR.sky)}, ${v3(SEAFLOOR.skyStorm)}, uStorm)
 const float SF_RIPPLE_LEN = ${SEAFLOOR.rippleLen.toFixed(4)};
 const float SF_RIPPLE_AMP = ${SEAFLOOR.rippleAmp.toFixed(4)};
 const float SF_SLICE = ${SEAFLOOR.sliceBand.toFixed(4)};
@@ -411,7 +421,7 @@ ${hazeOff("rip") ? "    shadeB = mix(1.0, shadeB, smoothstep(2.0, 2.6, h)); // ?
 // GAD 2.2 hard cap on sand (floor and the wall's floor slice): no channel above sRGB 194, luma <= 150
 vec3 sfCap(vec3 o) { o = min(o, vec3(194.0 / 255.0)); float l = dot(o, vec3(0.2126, 0.7152, 0.0722)); return l > 150.0 / 255.0 ? o * (150.0 / 255.0) / l : o; }
 // floor: the baked spectral lookup, A(z) + GAIN rho T(z) (exact for the sand spectrum)
-vec3 sfFloor(float z, vec3 rho) { return sbRow(z, 0.0) + SF_GAIN * rho * sbRow(z, 1.0); }
+vec3 sfFloor(float z, vec3 rho) { return STORM_SLATE_L(sbRow(z, 0.0)) + SF_GAIN * rho * sbRow(z, 1.0); }
 // Water in front of the drawn floor: the real depth in the shallows, sqrt(0.38) of it once deep.
 float sfFloorZ(float dReal) { return min(dReal, max(3.0, 0.6164 * dReal)); }
 uniform float sfRaw;
@@ -966,6 +976,7 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
   // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
   linW = mix(linW, SF_SKY * vec3(0.45, 0.85, 0.85), min(F, 0.04));
+  linW = STORM_SLATE_L(linW); // #43 storm: slate green-grey wall water
   vec3 linE = linW * PHYS_EXPO;
   linE = linE / (1.0 + 0.35 * linE);
   vec3 outc = pow(max(linE, 0.0), vec3(1.0 / 2.2));
@@ -1572,6 +1583,7 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     // v30.24: the glitter takes the sun's colour (warm path at sunset). v32 (A4, Atlas): foam is
     // rough, so there is no mirror glint on it (the foam itself is drawn below).
     lin += vec3(glintRadiance) * PHYS_GLINT * uGlitM * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+    lin = STORM_SLATE_L(lin); // #43: under the storm sky the water (body, scatter, sheen) goes slate green-grey and darker (0 = unchanged)
     lin *= PHYS_EXPO${SHORE3 ? ` * mix(1.0, ${S3.expo}, bankK)` : ""};
     lin = lin / (1.0 + 0.35 * lin);                   // gentle shoulder
     vec3 water = pow(max(lin, 0.0), vec3(1.0 / 2.2));
@@ -3030,6 +3042,8 @@ void main() {
     float sat = clamp(min(GRADE_SAT, satMax), 0.0, 1.0);
     vec3 hc = vec3(1.0 - sat, 1.0 - sat + sat * hf, 1.0);
     color = hc * (yOut / dot(hc, vec3(LUMA)));
+    // #43: under the storm sky the graded body is rebuilt as slate green-grey, darker (0 = unchanged).
+    color = mix(color, ${v3(STORM_SLATE)} * (${STORM_WATER_DIM.toFixed(4)} * yOut / ${lumOf(STORM_SLATE)}), uStorm);
   }
   // GAD 10:26 glint clamp (v29): the specular under foam is scaled by (1 - foam alpha) before the
   // foam is laid over it, so sun glitter cannot shine through lace past the foam cap.
@@ -3553,7 +3567,7 @@ float valueNoise(vec2 p) {
 ${causLiveGlsl()}
 const vec3 SF_KD = ${v3(SEAFLOOR.kd)};
 const float SF_GAIN = ${Number(SEAFLOOR.gain).toFixed(6)};
-${STORM_DECL}
+${STORM_DECL}${STORM_SLATE_GLSL}
 const vec3 SF_RINF = ${v3(SEAFLOOR.rInf)};
 vec3 sfEncode(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 void main() {
@@ -3593,7 +3607,7 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
   }
   if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), clamp((vW.y + depth) / 4.0, 0.0, 1.0)); return; } // v30.5 scene pass
   float gain = SF_GAIN * mix(1.65, 1.35, rock);
-  fragColor = vec4(sfEncode(${UPWELL_GLSL} * (texture(seabedLut, uA).rgb + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
+  fragColor = vec4(sfEncode(${UPWELL_GLSL} * (STORM_SLATE_L(texture(seabedLut, uA).rgb) + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
 
 export function createView(canvas) {
