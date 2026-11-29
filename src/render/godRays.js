@@ -38,7 +38,7 @@
 // Switches: ?rays=old is the 5e7e54f look whole (painted wall rays, streaks, veil, shaftVol), ?rays=0
 // no rays. ?shaftvol=0 keeps its meaning: no rays seen down through the top surface (the walls keep
 // theirs). Knobs: ?raysk= gain (1), ?raysg= HG g (0.8), ?raysteps= samples (16), ?raysres= buffer scale
-// of the canvas (0.5, at most 640 texels wide), ?rayswall= (6) / ?raystop= (2.5) the two faces' gains,
+// of the canvas (0.5, at most 640 texels wide), ?rayswall= (5) / ?raystop= (2.5) the two faces' gains,
 // ?raysfocus= focal-length scale, ?rayssoft= softness, ?rayschop= the chop band's share, ?raysfft= the
 // FFT Hessian gain (4), ?raysthr= how far over the flat-sea level a beam starts (0.3), ?rayskeep= how
 // much of a beam carries on below its focus (0.75), ?raysc= view extinction per Kd (3),
@@ -56,7 +56,7 @@ export const RAYS_KNOBS = Object.freeze({
   g: num("raysg", 0.8, 0, 0.95),
   steps: Math.round(num("raysteps", 16, 4, 48)),
   res: num("raysres", 0.5, 0.1, 1),
-  wall: num("rayswall", 6.0, 0, 20),
+  wall: num("rayswall", 5.0, 0, 20),
   top: num("raystop", 2.5, 0, 20),
   focus: num("raysfocus", 1.0, 0.1, 10),
   soft: num("rayssoft", 1.0, 0.2, 5),
@@ -65,7 +65,7 @@ export const RAYS_KNOBS = Object.freeze({
   thr: num("raysthr", 0.3, 0, 2),
   keep: num("rayskeep", 0.75, 0, 1),
   fft: num("raysfft", 4.0, 0, 20),
-  tint: (() => { const v = (Q().get("raystint") || "").split(",").map(Number); return v.length === 3 && v.every(Number.isFinite) ? v : [0.3, 0.82, 1.0]; })(),
+  tint: (() => { const v = (Q().get("raystint") || "").split(",").map(Number); return v.length === 3 && v.every(Number.isFinite) ? v : [0.24, 0.8, 1.0]; })(),
   dbg: Q().get("raysdbg") === "1",
 });
 // Where the buffer sits in the light atlas: right of the 1024 texels lightCau reads, with a gap.
