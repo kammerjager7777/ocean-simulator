@@ -842,7 +842,12 @@ vec4 seafloorShade() {
     // v32-realism3 (#36 review): the beige held to ~1.4 m (it ended at 0.7-1.2 m, and 1 m sand read grey-green under
     // the new shallow absorption); ?shorecol=old keeps the old range.
     float eSat = mix(1.0, SAND_SAT, 1.0 - ${typeof location !== "undefined" && new URLSearchParams(location.search).get("shorecol") === "old" ? "smoothstep(0.7, 1.2, hSat)" : "smoothstep(1.0, 1.8, hSat)"});
-    al = eSat > 1.001 ? pow(max(al, 0.0), vec3(eSat)) * (dot(al, vec3(0.2126, 0.7152, 0.0722)) / max(dot(pow(max(al, 0.0), vec3(eSat)), vec3(0.2126, 0.7152, 0.0722)), 1e-4)) : al;
+${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(location.search).get("shorecol") || "") ? `#ifdef ISLAND_ON
+    // v32-realism3 shore round 2: with the island on, the beige is held only under the first ~0.9 m. Sand bars at 1-1.8 m
+    // kept it and, with the shallows' red taken by the water, showed as khaki rings around the island seen from above.
+    if (uHasIsland > 0.5) eSat = mix(1.0, SAND_SAT, 1.0 - smoothstep(${Number(new URLSearchParams(location.search).get("s2hold0") ?? 0.3).toFixed(3)}, ${Number(new URLSearchParams(location.search).get("s2hold1") ?? 0.9).toFixed(3)}, hSat));
+#endif
+` : ""}    al = eSat > 1.001 ? pow(max(al, 0.0), vec3(eSat)) * (dot(al, vec3(0.2126, 0.7152, 0.0722)) / max(dot(pow(max(al, 0.0), vec3(eSat)), vec3(0.2126, 0.7152, 0.0722)), 1e-4)) : al;
     return vec4(sfEncode(clamp(al, 0.0, 1.0)), 0.0);
   }
   if (vKind > 1.5) {
@@ -1077,6 +1082,21 @@ const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
 // ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
 const SHORE_WL = SHORE_OLD ? 0 : Number(PQ("shorewl", 0.75)), SHORE_WL_DARK = Number(PQ("shorewldark", 0.08));
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
+// v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
+// water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
+// ?s2caus= the caustic's contrast kept.
+const SHORE_R3 = PHYS_Q.get("shorecol") === "r3";
+const SHORE2 = !SHORE_OLD && !SHORE_R3;
+// ?s2sand= the sand under the shallows' brightness; ?s2wet= the wet tint of the lifted sand (r, g, b scale toward 1).
+const S2 = { ar: PQ("s2ar", 1.4), ag: PQ("s2ag", 0.0), caus: PQ("s2caus", 0.6), sand: PQ("s2sand", 1.5), wet: PQ("s2wet", 0.5),
+  // ?s2liftg= the gamma the lifted sand's water filter is taken to (2.2: display terms, 1: linear, stronger); ?s2lifth= the
+  // depth by which the lift is cut (0.6 in round 1).
+  liftg: PQ("s2liftg", 1.4), lifth: PQ("s2lifth", 0.4),
+  // ?s2mb= the sediment backscatter (1/m) and ?s2mab= the blue absorption (1/m) added in murky water (clarity 5: all of it).
+  mb: PQ("s2mb", 0.06), mab: PQ("s2mab", 0.3),
+  // ?s2beam= the bed image's extra loss along the view leg past 2 m, in units of Kd(green) (0: off); ?s2frflat= the weight
+  // of the flat-surface Schlick floor under the Fresnel (0: off).
+  beam: PQ("s2beam", 3.0), frflat: PQ("s2frflat", 1.0) };
 // v30c: water clarity is a hidden URL parameter (?clarity=1 clear tropical, default; 0 = turbid coastal)
 // v30.23 clarity (modern-ui-spec Addendum A): Secchi depth Zsd (m) -> the water model. Green Kd = 1.7 / Zsd.
 // 18.5..22.3 m runs the v30.8 turbidity t = (Kd - 0.076225) / 0.0785 up to t = 0.2 (22.30 m, t = 0, is the default K).
@@ -1132,7 +1152,7 @@ const PHYS_SEA = String.raw`
     // (where the turquoise was already right) and off the bank (open sea, walls and deep water never see it). The grey band between the beach and the turquoise was a
     // grazing see-through ray (tb up to H / 0.08) landing off the beach or off-screen on the cool
     // SAND_ALBEDO, broken into dashes and milky blotches by full Fresnel sky on ankle-deep facets.
-    float shoreK = 0.0;
+    float shoreK = 0.0, bankK = 0.0; // bankK: 1 with the island on (its water), 0 on the open-ocean page
 ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
     {
       // Shallow water over the bank only. Outside the bank, H is the open
@@ -1143,6 +1163,7 @@ ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
       shoreK = toe * (1.0 - smoothstep(0.7, 1.3, H)) * step(0.5, uIsland);
+      bankK = step(0.5, uIsland); // the whole island scene's water (a toe-weighted bank drew a hard disc on the open water)
 ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 0.25 m), 0 on the beach face and its
       // swash (shallower than 5 cm). Below, the flat's thin water keeps more of its own look.
       reefFlatK = toe * smoothstep(0.05, 0.25, -bedA) * step(0.5, uIsland);
@@ -1157,8 +1178,27 @@ ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 
     float foamSh = mix(1.0, smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy)), step(0.5, uIsland));
     dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
 #endif
-    vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
-    // Ankle-deep water stays clear over the sand. Past the drop-off the
+    vec3 KdW = Kd, aWW = aW;
+${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red band is absorbed faster (a camera's red channel spans
+    // ~590-700 nm, where pure water takes 0.2-0.6 /m, and the sunlit bank is seen down and back up a slanted path), so
+    // sand under 0.3-1 m of water turns aqua, not a grey of sand and pale water. The open-ocean page (no island) is untouched.
+    // Murkier than the default water (murk 0 at clarity >= ~22 m, 1 by 5 m) the extra is suspended sediment and
+    // dissolved matter: a fairly flat, slightly yellow backscatter that sends red back before the water takes it, and
+    // some blue absorbed, so murky shallows go green and dull, not a brighter cyan.
+    float murk = clamp((Kd.g - 0.0773) / (0.34 - 0.0773), 0.0, 1.0);
+    // (The clarity's own absorption scale already takes red fast in murky water; the bank's extra red eases off there.)
+    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk), ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab}));
+    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
+    KdW = 1.15 * aWW + bbW;
+    vec3 Rinf = 0.33 * bbW / (1.15 * aWW + bbW);         // deep-water irradiance reflectance
+    // Shore round 2 (Michael t655u, "I can look really deep into the ocean" from an oblique view): Kd is the diffuse
+    // light's attenuation. The bed's image, seen down the slanted refracted view leg, is lost to the beam attenuation
+    // c = a + b, about 4 Kd at these Secchi depths (Zsd ~ 8.7 / (c + Kd), Kd = 1.7 / Zsd). Past the first 2 m of view
+    // path (the shallows seen from above keep their sand), the bed fades at ${S2.beam} Kd into the water's own colour,
+    // so a 10-25 m floor and the drop-off no longer show through the oblique ring.
+    #define s2View(pv) exp(-${S2.beam} * bankK * KdW.g * max((pv) - 2.0, 0.0))
+` : `    vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
+`}    // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
     // v32-realism3 #35: no veil. It held T at 1 (no absorption at all) under ~1.7 m of water, whatever the depth or the
     // clarity: the shallows were drawn as clear glass, so the shore could not be told from the sand.
@@ -1174,7 +1214,8 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
     float tb = H / max(-dr.y, 0.08);
     vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
     vec3 causC = floorMul(vWorld + dr * tb); // the live caustic at the refracted floor hit, once
-    // Issue #24: rock and coral hits (already lit by the same caustic in their own pass) take its light
+${SHORE2 ? `    causC = mix(vec3(1.0), causC, mix(1.0, ${S2.caus}, bankK)); // round 2: a subtler web on the bank's shallows
+` : ""}    // Issue #24: rock and coral hits (already lit by the same caustic in their own pass) take its light
     // and shade but only a trace of the sand's warm-band / blue-gap tint, so a stone is not painted navy.
     vec3 causRock = ${CAUS_KNOBS.old ? "causC" : "mix(vec3(dot(causC, vec3(0.2126, 0.7152, 0.0722))), causC, 0.3)"};
     float shB = shadowVis(vWorld + dr * tb);  // and its sun shadow, once (each call was inlined three times)
@@ -1185,7 +1226,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
     // SAND_ALBEDO miss in the shallows; rock and coral hits keep their own colour.
     vec3 albShore = SAND_ALBEDO;
 #ifdef ISLAND_ON
-    if (shoreK > 0.001) albShore = clamp(sfSandDetail(vSea.xy + dr.xz * min(tb, 2.0 * H)), 0.0, 1.0) * SAND_K;
+    if (shoreK > 0.001) albShore = clamp(sfSandDetail(vSea.xy + dr.xz * min(tb, 2.0 * H)), 0.0, 1.0) * SAND_K${SHORE2 ? ` * ${S2.sand}` : ""};
 #endif
 #ifdef ISLAND_ON
     {
@@ -1221,7 +1262,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         float hr = sc.a * 4.0;
         float down = max(H - hr, 0.0), path = tb * (down / max(H, 1e-3));
         path = mix(path, min(path, 2.0 * down), sandK); // shore: a short optical path, on the order of the column
-        vec3 T = exp(-Kd * (down + path));
+        vec3 T = exp(-KdW * (down + path))${SHORE2 ? " * s2View(path)" : ""};
         T = mix(vec3(1.0), T, veil);
         // Rock and coral (scene alpha > 0) are already shaded with their own
         // shadow in the cluster pass. The bed point under them would put the
@@ -1230,7 +1271,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         Rw = Rcol * (1.0 - T) + alb * T * floorLight(sc.a > 0.001 ? causRock : causC, H, shF);
       }
       if (cov < 0.999) {
-        vec3 T = exp(-Kd * (H + mix(tb, min(tb, 2.0 * H), shoreK)));
+        vec3 T = exp(-KdW * (H + mix(tb, min(tb, 2.0 * H), shoreK)))${SHORE2 ? " * s2View(mix(tb, min(tb, 2.0 * H), shoreK))" : ""};
         T = mix(vec3(1.0), T, veil);
         // The sand's own texture only where the bed still shows through (deep, T is a few
         // thousandths and the flat albedo is the same to the eye): it costs a sand read a pixel.
@@ -1257,7 +1298,7 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         float hr = sc.a * 4.0;
         float down = max(H - hr, 0.0), path = tb * (down / max(H, 1e-3));
         path = mix(path, min(path, 2.0 * down), sandK); // shore: a short optical path, on the order of the column
-        vec3 T = exp(-Kd * (down + path));
+        vec3 T = exp(-KdW * (down + path))${SHORE2 ? " * s2View(path)" : ""};
         T = mix(vec3(1.0), T, veil);
         // Rock and coral (scene alpha > 0) are already shaded with their own
         // shadow in the cluster pass. The bed point under them would put the
@@ -1265,13 +1306,13 @@ ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear 
         float shF = sc.a > 0.001 ? 1.0 : shB;
         Rw = Rcol * (1.0 - T) + alb * T * floorLight(sc.a > 0.001 ? causRock : causC, H, shF);
       } else {
-        vec3 T = exp(-2.0 * Kd * H);
+        vec3 T = exp(-2.0 * KdW * H);
         T = mix(vec3(1.0), T, veil);
         float shF = shB;
         Rw = Rcol * (1.0 - T) + mix(SAND_ALBEDO, albShore, shoreK) * T * floorLight(causC, H, shF);
       }
     } else {
-      vec3 T = exp(-2.0 * Kd * H);
+      vec3 T = exp(-2.0 * KdW * H);
       T = mix(vec3(1.0), T, veil);
       float shF = shB;
       Rw = Rcol * (1.0 - T) + mix(SAND_ALBEDO, albShore, shoreK) * T * floorLight(causC, H, shF);
@@ -1293,7 +1334,10 @@ ${hazeOff("aer") ? "      aer *= smoothstep(2.5, 3.5, H); // ?hazedbg=aer: no bu
     }
     float cosV = clamp(dot(n, V), 0.0, 1.0); float cosV0 = cosV;
     float Fr = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
-    vec3 Rr = reflect(-V, n);
+${SHORE2 ? `    // Shore round 2: Schlick (n = 1.33) on the mean (flat) surface as a floor. The wave normal tilted toward the eye took
+    // the reflection out at oblique views; a rough sea's average reflectance only rises toward grazing.
+    Fr = max(Fr, bankK * ${S2.frflat} * (0.02 + 0.98 * pow(1.0 - clamp(V.y, 0.0, 1.0), 5.0)));
+` : ""}    vec3 Rr = reflect(-V, n);
     vec3 skyLin = mix(vec3(0.36, 0.70, 0.68) * uSkyHorM, vec3(0.05, 0.35, 0.37) * uSkyZenM, sqrt(clamp(Rr.y, 0.0, 1.0))); // v30.24: sky-keyed (was fixed teal: no sunset colour)
     // v31.9: uWarm.rgb is the live horizon divided by the noon horizon, so this is the
     // actual low sky in linear light. uWarm.w is 0 at 11:00 and at night, and the noon
@@ -1450,12 +1494,12 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
       // Rocky: the dark rock under the first metre would pull this into a brown halo at the cliff foot.
 ${ROCKY_PAGE ? "      warmK = 0.3;\n" : ""}${REEF_PAGE ? "      // Issue #6: the reef flat's thin water is clear water over sand (its body, above), not lifted toward\n      // dry sand: a little of the lift is kept so the flat still meets the beach face without a seam.\n      warmK = 1.0 - 0.85 * reefFlatK;\n" : ""}#endif
       float warmW = 0.7 * shoreK * (1.0 - smoothstep(0.1, 0.9, H)) * warmK;
-      vec3 sandD = (albShore / SAND_K) * vec3(0.86, 0.82, 0.76) * mix(0.7, 1.0, shB);
+      vec3 sandD = (albShore / SAND_K) * ${SHORE2 ? `mix(vec3(0.86, 0.82, 0.76), vec3(1.0), ${S2.wet} * bankK)` : "vec3(0.86, 0.82, 0.76)"} * mix(0.7, 1.0, shB);
 ${SHORE_OLD ? "" : `      // v32-realism3 #35: the lifted sand is still seen through the water over it: down and back up the live
       // column (Beer-Lambert per channel on ~2.2 H of path), in display terms (^1/2.2), so a hand-deep film
       // is sand and half a metre already loses red toward turquoise; murky water greens it sooner.
-      sandD *= pow(exp(-Kd * (${SHORE_K.path.toFixed(3)} * H)), vec3(1.0 / 2.2));
-      warmW *= 1.0 - smoothstep(0.03, 0.6, H) * ${SHORE_K.liftCut.toFixed(3)};
+      sandD *= pow(exp(-KdW * (${SHORE_K.path.toFixed(3)} * H)), vec3(1.0 / ${SHORE2 ? `mix(2.2, ${S2.liftg}, bankK)` : "2.2"}));
+      warmW *= 1.0 - smoothstep(0.03, ${SHORE2 ? `mix(0.6, ${S2.lifth}, bankK)` : "0.6"}, H) * ${SHORE_K.liftCut.toFixed(3)};
 `}      water = mix(water, sandD, warmW);
     }
     // --- foam (v32: one soft mask, revealed through the lace; Sea of Thieves / Tessendorf 2020) ---
