@@ -1046,9 +1046,12 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     const depthMoved = Math.abs(d - bedDepth) >= 0.05;
     const sizeMoved = next.size !== profile.size;
     const typeMoved = next.type !== profile.type;
-    if (!depthMoved && !sizeMoved && !typeMoved) return;
+    // #42: a new tide is a new bed under the same still water; the film is put back to still
+    // water over it (as for a size or type), or the old columns would stand on the moved bed.
+    const tideMoved = (next.tide || 0) !== (profile.tide || 0);
+    if (!depthMoved && !sizeMoved && !typeMoved && !tideMoved) return;
     bedDepth = d;
-    const reset = sizeMoved || typeMoved;
+    const reset = sizeMoved || typeMoved || tideMoved;
     profile = next;
     if (sizeMoved) {
       const grew = next.nx !== nx || next.ny !== ny;

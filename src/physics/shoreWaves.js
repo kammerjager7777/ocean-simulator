@@ -85,8 +85,15 @@ export function swellFromSea(age, windSpeed, windDir) {
   const amount = t * t * (3 - 2 * t);
   const period = Math.round((SWELL_PERIODS[0] + (SWELL_PERIODS[1] - SWELL_PERIODS[0]) * amount) * 4) / 4;
   const height = amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
-  return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount };
+  return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount, spread: SWELL_SPREAD };
 }
+// #42 Spread, Clean (0) to Mixed (1): the half-angle between the swell's two arrivals, from a lined-up
+// 2.3 degrees to a crossed 26 degrees each side. Left alone it is SWELL_SPREAD (0.12 rad, 7 degrees),
+// SWELL_SPREAD_DEFAULT on the control. The scatter of the band's four components in heading and
+// frequency grows with it too (componentsFor), so Mixed is lumpier as well as wider.
+export const SWELL_SPREAD_RANGE = Object.freeze([0.04, 0.45]);
+export const swellSpreadRad = (u) => SWELL_SPREAD_RANGE[0] + (SWELL_SPREAD_RANGE[1] - SWELL_SPREAD_RANGE[0]) * Math.min(1, Math.max(0, Number(u) || 0));
+export const SWELL_SPREAD_DEFAULT = (SWELL_SPREAD - SWELL_SPREAD_RANGE[0]) / (SWELL_SPREAD_RANGE[1] - SWELL_SPREAD_RANGE[0]);
 // #39: the user can take any of the three over (the Swell box sets height and period, the compass's
 // cyan arrow the direction; ?swellH=, ?swellT=, ?swelldir= carry them, ?swell=0 is off). A field the
 // user has not touched is null and keeps following swellFromSea. The direction override is an
@@ -97,7 +104,8 @@ export const SWELL_ON_HEIGHT = 1.4;
 export function swellUserFromSearch(search) {
   const q = new URLSearchParams(search || "");
   const num = (name, lo, hi) => { const v = q.get(name); const x = Number(v); return v !== null && v !== "" && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : null; };
-  const user = { height: num("swellH", SWELL_LIMITS.height[0], SWELL_LIMITS.height[1]), period: num("swellT", SWELL_LIMITS.period[0], SWELL_LIMITS.period[1]), dir: null };
+  // spread (#42): 0 Clean .. 1 Mixed (?swellspread=), null follows (SWELL_SPREAD)
+  const user = { height: num("swellH", SWELL_LIMITS.height[0], SWELL_LIMITS.height[1]), period: num("swellT", SWELL_LIMITS.period[0], SWELL_LIMITS.period[1]), dir: null, spread: num("swellspread", 0, 1) };
   const d = num("swelldir", -3600, 3600);
   if (d !== null) user.dir = ((Math.round(d) % 360) + 360) % 360;
   const flag = q.get("swell");
@@ -107,11 +115,17 @@ export function swellUserFromSearch(search) {
 }
 // The user's fields over the sea's. With nothing set it returns the derived swell as it is.
 export function resolveSwell(derived, user) {
-  if (!user || (user.height === null && user.period === null && user.dir === null)) return derived;
-  const height = user.height !== null ? user.height : derived.height;
-  const period = user.period !== null ? user.period : derived.period;
-  const dir = user.dir !== null ? (user.dir * Math.PI) / 180 : derived.dir;
-  return { ...derived, on: height > 0.005, height, period, dir };
+  const own = (k) => user && user[k] !== null && user[k] !== undefined;
+  if (!own("height") && !own("period") && !own("dir") && !own("spread")) return derived;
+  const height = own("height") ? user.height : derived.height;
+  const period = own("period") ? user.period : derived.period;
+  const dir = own("dir") ? (user.dir * Math.PI) / 180 : derived.dir;
+  const spread = own("spread") ? swellSpreadRad(user.spread) : derived.spread;
+  return { ...derived, on: height > 0.005, height, period, dir, spread };
+}
+// #42 the lock: the swell follows the wind sea (swellFromSea) while the user owns none of its fields.
+export function swellLocked(user) {
+  return !user || ["height", "period", "dir", "spread"].every((k) => user[k] === null || user[k] === undefined);
 }
 // The page's one copy, read at load and changed in place by the HUD (swell.js, arrow.js).
 export const swellUser = swellUserFromSearch(typeof location !== "undefined" ? location.search : "");
@@ -182,12 +196,16 @@ function componentsFor(periods, depth, dir, spread = SHORE_SPREAD, swell = null)
   // the swell band (nothing while the bake has no swell: amplitude 0, never read)
   const wb = swell ? (2 * Math.PI) / swell.period : 0;
   const kb = swell ? wavenumber(wb, depth, GRAVITY) : 1;
+  // #42 the spread (SWELL_SPREAD unless set): the arrivals' half-angle, and the components' scatter in
+  // heading and frequency grown with it (exactly SWELL_HEAD and SWELL_FREQ at the default).
+  const sp = swell && Number(swell.spread) > 0 ? Number(swell.spread) : SWELL_SPREAD, ratio = sp / SWELL_SPREAD;
+  const head = SWELL_HEAD * ratio, freq = SWELL_FREQ * (0.5 + 0.5 * ratio);
   for (let j = 0; j < 4; j += 1) {
     const s = SCATTER[j];
     if (!swell) { out.push({ band: SHORE_SWELL, absent: true, omega: 0, k: 0, ratio: 0, headings: [0, 0], share: 0, phase: 0 }); continue; }
-    const w = wb * (1 + SWELL_FREQ * s[0]);
+    const w = wb * (1 + freq * s[0]);
     const k = wavenumber(w, depth, GRAVITY);
-    out.push({ band: SHORE_SWELL, omega: w, k, ratio: k / kb, headings: [swell.dir + SWELL_SPREAD + SWELL_HEAD * s[1], swell.dir - SWELL_SPREAD - SWELL_HEAD * s[1]], share: s[2], phase: shorePhase0(SHORE_SWELL, j) });
+    out.push({ band: SHORE_SWELL, omega: w, k, ratio: k / kb, headings: [swell.dir + sp + head * s[1], swell.dir - sp - head * s[1]], share: s[2], phase: shorePhase0(SHORE_SWELL, j) });
   }
   return out;
 }
@@ -218,7 +236,7 @@ export function createShoreWaves() {
     busy = false;
     if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
     upload(r.tiles, r.n);
-    bake = { key: r.key, tiles: r.tiles, n: r.n, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
+    bake = { key: r.key, tiles: r.tiles, n: r.n, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, tide: r.tide || 0, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
     stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
     stats.roundTripMs = performance.now() - stats.askedAt;
     if (mixAt === 0) mixAt = performance.now();
@@ -244,7 +262,7 @@ export function createShoreWaves() {
   // Once a frame. upload(tiles, n) puts a finished bake in the atlas. Returns what the sea
   // shader needs this frame, or null while there is nothing to draw.
   // swell: { on, dir (radians, toward), period (s), height (m, significant) } or null.
-  function update({ size, depth, type, dir, windSpeed, age, bands, ampScale, simTime, upload, swell = null }) {
+  function update({ size, depth, type, dir, windSpeed, age, bands, ampScale, simTime, upload, swell = null, tide = 0 }) {
     if (!SHORE_ON) return null;
     const tp = peakPeriodFor(windSpeed, age);
     const periods = shoreBandPeriods(tp);
@@ -253,9 +271,12 @@ export function createShoreWaves() {
     // (On the beach the swell breaks in the bake (shoreBake.js, BEACH_BREAK), so its height is in the key
     // there, to 5 cm; elsewhere it is only an amplitude.)
     const swH = swOn && type === "beach" ? Math.round(swell.height * 20) / 20 : 0;
-    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}` : ""}`;
+    // #42: the spread and the tide join the key only when they are not the default.
+    const swSp = swOn && Number(swell.spread) > 0 && Math.abs(swell.spread - SWELL_SPREAD) > 1e-6 ? Number(swell.spread) : 0;
+    const tideM = Number(tide) || 0;
+    const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}${swSp ? `,sp${swSp.toFixed(3)}` : ""}` : ""}${tideM ? `|tide ${tideM.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;
@@ -313,11 +334,11 @@ export function createShoreWaves() {
     const kLong = wavenumber(TAU / bake.periods[SHORE_BANDS - 1], bake.depth, GRAVITY);
     const fadeDepth = Math.max(0.5, Math.min(bake.depth, Math.PI / kLong) * 0.9999);
     const dbgT = SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.period : 13) : SHORE_DBG >= 0 ? bake.periods[SHORE_DBG] : 1;
-    const dbgH = (SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.dir : 0) : bake.dir) + (SHORE_DBG_ARRIVAL ? -1 : 1) * (SHORE_DBG === SHORE_SWELL ? SWELL_SPREAD : bake.spread[Math.max(0, SHORE_DBG)]);
+    const dbgH = (SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.dir : 0) : bake.dir) + (SHORE_DBG_ARRIVAL ? -1 : 1) * (SHORE_DBG === SHORE_SWELL ? (bake.swell ? bake.swell.spread : SWELL_SPREAD) : bake.spread[Math.max(0, SHORE_DBG)]);
     const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / dbgT, bake.depth, GRAVITY), Math.cos(dbgH), Math.sin(dbgH), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
     // The wind's heading: the axis the turn of the fine chop and the foam is laid out on.
     const turn = { wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
-    stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth; stats.swell = swellW > 0 ? { weight: swellW, height: swellH, dir: bake.swell.dir, period: bake.swell.period } : null;
+    stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth; stats.swell = swellW > 0 ? { weight: swellW, height: swellH, dir: bake.swell.dir, period: bake.swell.period, spread: bake.swell.spread } : null; stats.tide = bake.tide || 0;
     // How much the wind sea is lifted on a swell crest and lowered in its trough, per metre of
     // the swell's height there (shoreMod, mQ): half as much again at the swell's significant
     // amplitude once the swell is 0.6 m high, less for a lower one, nothing under 0.1 m.

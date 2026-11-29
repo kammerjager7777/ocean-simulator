@@ -12,4 +12,6 @@ import "./buoy.js";
 import "./solar.js";
 import "./meters.js";
 import "./swell.js";
+// #42: the sea-state stack (presets, sea state, water), before the column that places it
+import "./seastate.js";
 import "./stack.js";

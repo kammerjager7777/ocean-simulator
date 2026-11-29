@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea, swellUser, resolveSwell } from "./physics/shoreWaves.js";
-import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch } from "./physics/island.js";
+import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -98,6 +98,9 @@ if (clarityIn && params.get("clarity") !== null && Number.isFinite(Number(params
 const clarityVal = document.querySelector("#clarity-val");
 const clarityLabel = () => { if (clarityVal) { const c = Number(clarityIn.value); clarityVal.textContent = c >= 30 ? "clear tropical" : c >= 15 ? "open ocean" : c >= 6 ? "coastal" : "murky"; } };
 if (clarityIn) { clarityIn.addEventListener("input", clarityLabel); clarityLabel(); }
+// #42 the tide (Water card): metres above still water, island only (island.js islandTideBed). ?tide= sets its start.
+const tideIn = document.querySelector("#tide");
+if (tideIn && params.get("tide") !== null && Number.isFinite(Number(params.get("tide")))) tideIn.value = String(clampTide(params.get("tide")));
 const boat = createBoat();
 document.querySelector("#gravity").textContent = GRAVITY_NOTE;
 // The swell (shoreWaves.js): a long-period sea beside the wind sea, island only. The sea age (the
@@ -280,6 +283,8 @@ function frame(now) {
   // 1e24 m columns (drawn on the reef since A0 as spikes into the sky).
   const dt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, (now - last) / 1000));
   applySteepness();
+  // Before any reader asks for the island this frame (island.js useIsland rebuilds it on a new tide).
+  if (islandOn) setIslandTide(tideIn ? Number(tideIn.value) : 0);
   const waitCard = surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG;
   if (!waitCard) last = now;
   const t0 = performance.now();
@@ -345,7 +350,7 @@ function frame(now) {
       size: islandGpu.profile.size, depth: islandGpu.depth, type: islandGpu.profile.type, dir: state.fx ? state.fx.dir : Math.PI / 2,
       windSpeed: wind.speed, age: scenario.seaAge, bands: state.bands,
       ampScale: state.gpu && state.gpu.fft && state.gpu.fft.ampScale > 0 ? state.gpu.fft.ampScale : 1,
-      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(state.fx ? state.fx.dir : Math.PI / 2),
+      simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(state.fx ? state.fx.dir : Math.PI / 2), tide: islandGpu.profile.tide || 0,
     }) : null;
     islandGpu.setShoreWaves(shoreU);
     // the chop card's swell line shows the swell that is drawn (metres, significant)

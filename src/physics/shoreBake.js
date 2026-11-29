@@ -411,9 +411,11 @@ export function shoreBandPeriods(peakPeriod) {
 // swell = { dir, period } (the direction it travels toward, radians, and its period, s) bakes the
 // swell band too, with its own two arrivals SWELL_SPREAD either side of its own direction; null
 // leaves its two tiles zero.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null }) {
+// swell.spread (#42, radians, default SWELL_SPREAD) sets the half-angle between its two arrivals: the
+// Spread control, Clean (lined up) to Mixed (crossed). tide (#42, m) bakes over the bed at that tide.
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0 }) {
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-  const I = islandAt(size, depth, type);
+  const I = islandAt(size, depth, type, { tide });
   const D = Math.max(0.5, Number(depth) || 40);
   const cell = I.mapSpan / n;
   const heights = new Float32Array(n * n);
@@ -421,7 +423,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
     heights[j * n + i] = -sandbarBed(I.mapOriginX + (i + 0.5) * cell, I.mapOriginZ + (j + 0.5) * cell, D, I);
   }
   const tiles = new Float32Array(SHORE_TILE_BANDS * SHORE_ARRIVALS * n * n * 4);
-  const sw = swell && swell.period > 0 && Number.isFinite(swell.dir) ? { dir: swell.dir, period: swell.period, height: Number(swell.height) > 0 ? Number(swell.height) : 0 } : null;
+  const sw = swell && swell.period > 0 && Number.isFinite(swell.dir) ? { dir: swell.dir, period: swell.period, height: Number(swell.height) > 0 ? Number(swell.height) : 0, spread: Number(swell.spread) > 0 ? Number(swell.spread) : SWELL_SPREAD } : null;
   // The beach's swell breaks in the bake (BEACH_BREAK): it sets out from the open sea at its height
   // there, at most BEACH_BREAK.stable of the depth (hsOpen), and the tiles hand the shader the height as a
   // share of the swell's own (ampScale).
@@ -431,7 +433,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
   for (let b = 0; b < SHORE_TILE_BANDS; b += 1) {
     if (b === SHORE_SWELL && !sw) break;
     // the band's own direction, spread and period: the wind's for the wind sea, the swell's for the swell
-    const bDir = b === SHORE_SWELL ? sw.dir : dir, bSpread = b === SHORE_SWELL ? SWELL_SPREAD : spread[b], bPeriod = b === SHORE_SWELL ? sw.period : periods[b];
+    const bDir = b === SHORE_SWELL ? sw.dir : dir, bSpread = b === SHORE_SWELL ? sw.spread : spread[b], bPeriod = b === SHORE_SWELL ? sw.period : periods[b];
     const fields = [];
     const headings = [];
     for (let a = 0; a < SHORE_ARRIVALS; a += 1) {
@@ -474,5 +476,5 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
     bands.push({ period: bPeriod, k0: fields[0].k0, spread: bSpread, headings, rounds: Math.max(...fields.map((f) => f.rounds)), passes: fields[0].passes, psiMax: Math.round(psiMax * 100) / 100, ringA: { front: mean(ring.front), side: mean(ring.side), lee: mean(ring.lee) } });
   }
   const ms = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-  return { key, tiles, n, size: I.size, depth: D, type: I.type, dir, periods: periods.slice(), spread: spread.slice(), swell: sw, mapSpan: I.mapSpan, bands, ms };
+  return { key, tiles, n, size: I.size, depth: D, type: I.type, dir, periods: periods.slice(), spread: spread.slice(), swell: sw, tide: I.tide || 0, mapSpan: I.mapSpan, bands, ms };
 }

@@ -1,4 +1,5 @@
-// The right-hand cards are one column, anchored at the bottom. A layer
+// The right-hand cards are one column, anchored at the bottom: the Sky & time dial, and over it
+// the sea-state stack (#42). A layer
 // toggle pops a card out, then the cards above it slide down into the gap.
 // Turning it back on opens the gap first, then the card pops in.
 import { ui } from "./core.js";
@@ -10,13 +11,9 @@ const POP_IN = 200;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
 const slots = [
-  { key: "solar", ids: ["solar-dial"], h: 156, gap: 8, layer: "tod" },
-  { key: "clar", ids: ["clar-inst"], h: 88, gap: 10, layer: null },
-  { key: "row", ids: ["age-inst", "cur-inst"], h: 88, gap: 6, layer: null },
-  { key: "chop", ids: ["chop-inst"], h: 88, gap: 10, layer: null },
-  { key: "wind", ids: ["wind-inst"], h: 112, gap: 10, layer: "wind" },
-  // #39: the Swell box, island only (swell.js makes it only then), above the wind card
-  { key: "swell", ids: ["swell-inst"], h: 88, gap: 0, layer: null },
+  { key: "solar", ids: ["solar-dial"], h: 156, gap: 12, layer: "tod" },
+  // #42: the sea-state stack (seastate.js) is one column above the dial; its height is its own
+  { key: "sea", ids: ["sea-stack"], h: 0, gap: 0, layer: null },
 ].map((s) => ({
   ...s,
   els: s.ids.map((id) => document.getElementById(id)).filter(Boolean),
@@ -27,7 +24,7 @@ const slots = [
   settled: true,
   gen: 0,
   timer: 0,
-})).filter((s) => s.key !== "swell" || s.els.length);
+})).filter((s) => s.els.length);
 
 for (const s of slots) for (const el of s.els) el.classList.add("slot");
 

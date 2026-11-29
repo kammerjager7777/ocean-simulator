@@ -153,7 +153,10 @@ function rockyInner(r, I, dx, dz) {
 // The slopes below the reef flat or the Dean shoreface are not scaled: they are the
 // type's own (35 degrees, 0.02), so a small beach island stays shallow near its sand.
 export function islandAt(size, depth = SHELF_DEFAULT, type = "reef", opts = {}) {
-  const I = islandShape(size, depth, type, opts);
+  const { tide = 0, ...shapeOpts } = opts || {};
+  const I = islandShape(size, depth, type, shapeOpts);
+  // #42: the tide, metres of water above the chart's still water (z = 0). See islandTideBed.
+  I.tide = clampTide(tide);
   // The bed at the wall (the shelf, all round, now that the toe lands inside it).
   // visSquash stays 0: the island is drawn at its real height all the way down, so the
   // floor is at the slider depth and the walls, the buoy and the section agree with it.
@@ -541,6 +544,31 @@ export function stockdonR2(hs, tp, slope) {
   return 1.1 * (setup + swash);
 }
 
+// #42 Tide. Still water stays at z = 0 for every reader (the sea surface, the FFT, the shore bake,
+// the swash solver, the floor and the caustics all measure depth from it), so a tide of +t metres is
+// the island's bed let down by t: the shoreline climbs the beach, less reef stands dry, the waves
+// break further in, and every one of those readers agrees because they all read this one bed
+// (sandbarBed here, islandBedRel in ISLAND_GLSL, the heightmap baked from sandbarBed). The open
+// floor is not moved: the shift eases in over the TIDE_EASE metres above the shelf (C1), so the
+// open sea round the island and the island-off page are unchanged, and at tide 0 the bed is the
+// same number bit for bit.
+export const TIDE_RANGE = Object.freeze([-0.8, 0.8]);
+export const TIDE_EASE = 8;
+export function clampTide(t) {
+  const v = Number(t);
+  return Number.isFinite(v) ? Math.min(TIDE_RANGE[1], Math.max(TIDE_RANGE[0], v)) : 0;
+}
+export function islandTideBed(y, yFloor, tide) {
+  if (!tide) return y;
+  const R = Math.min(TIDE_EASE, Math.max(0.375, -0.75 * yFloor));
+  const u = Math.min(1, Math.max(0, (y - yFloor) / R));
+  return Math.max(y - tide * u * u * (3 - 2 * u), yFloor);
+}
+let liveTide = 0;
+// The page's tide (main.js sets it from #tide every frame; a change rebuilds the live island).
+export function setIslandTide(t) { liveTide = clampTide(t); return liveTide; }
+export function islandTide() { return liveTide; }
+
 // Frozen 250 m reef on the default shelf. Live drawing uses currentIsland(), which
 // follows the sea size, depth and type.
 export const ISLAND = Object.freeze(islandAt(BASE_SIZE, SHELF_DEFAULT, "reef"));
@@ -553,7 +581,7 @@ export function useIsland(size, depth, type) {
   const L = Math.max(40, Number(size) || live.size || BASE_SIZE);
   const D = Number(depth) > 0 ? Math.max(0.5, Number(depth)) : live.depth;
   const T = type ? islandTypeOf(type) : live.type;
-  if (live.size !== L || live.depth !== D || live.type !== T) live = islandAt(L, D, T);
+  if (live.size !== L || live.depth !== D || live.type !== T || (live.tide || 0) !== liveTide) live = islandAt(L, D, T, { tide: liveTide });
   return live;
 }
 
@@ -688,7 +716,7 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   const uS = Math.min(1, Math.max(0, (r - I.Rt0) / Math.max(I.Rbank - I.Rt0, 1)));
   const sp = Math.sin(Math.PI * uS);
   y += I.spur * Math.sin(7 * th + 0.8) * sp * sp;
-  return Math.max(y, yFloor);
+  return islandTideBed(Math.max(y, yFloor), yFloor, I.tide || 0);
 }
 
 // The hand-over, in units of blendK: g(u) for u = (face bed - shoreface) / blendK, 0 with slope 0
@@ -821,7 +849,8 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     uIsK: islandDeanK(I),
     uIsH: [I.nBars > 0 ? I.RtrC : 0, I.yTr || 0, I.Rc1 || 0, I.yC1 || 0],
     uIsI: [I.nBars > 1 ? I.Rtr2 : 0, I.yTr2 || 0, I.Rc2 || 0, I.yC2 || 0],
-    uIsJ: [I.barVar || 0, islandTapSlope(I), 0, 0],
+    // .z: the tide (#42, islandTideBed), m
+    uIsJ: [I.barVar || 0, islandTapSlope(I), I.tide || 0, 0],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -1004,7 +1033,11 @@ ${GLSL_HEAD_ANGLE[pw ? "powers" : "polar"]}  float yFloor = -max(D, 0.5);
 ${GLSL_BED[t]}${t === "rocky" ? "" : pw ? GLSL_CROWN_SAND_POWERS : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
   float sp = sin(3.14159265 * uS);
   y += uIsE.y * ${pw ? `(${trig("7", 0.8)})` : "sin(7.0 * th + 0.8)"} * sp * sp;
-  return max(y, yFloor);
+  y = max(y, yFloor);
+  // #42 the tide (uIsJ.z, islandTideBed): the bed let down by it, eased to nothing at the shelf
+  float tR = min(${TIDE_EASE.toFixed(1)}, max(0.375, -0.75 * yFloor));
+  float tU = clamp((y - yFloor) / tR, 0.0, 1.0);
+  return max(y - uIsJ.z * tU * tU * (3.0 - 2.0 * tU), yFloor);
 }
 float islandDrawnShelf(float T) {
   return T + (T / ${VISUAL_CUT.toFixed(4)} - T) * (1.0 - clamp(uIsF.x, 0.0, 1.0));
@@ -1041,7 +1074,7 @@ uniform vec4 uIsG; // beach swash face: terrace depth hFace, end of its straight
 uniform vec4 uIsK; // beach crown exponent (0: the reef's cubic crown or the rocky crown), Dean x0^(2/3), depth and slope at the end of the Dean shoreface (beach)
 uniform vec4 uIsH; // beach bar: trough foot radius (0: no bar), trough depth, crest radius, crest depth
 uniform vec4 uIsI; // beach outer bar: trough foot radius (0: none), its depth, crest radius, crest depth
-uniform vec4 uIsJ; // beach bar crests' alongshore rise and fall (share of the depth), the bed's slope bound (view.js), unused x2
+uniform vec4 uIsJ; // beach bar crests' alongshore rise and fall (share of the depth), the bed's slope bound (view.js), the tide (m, #42), unused
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;

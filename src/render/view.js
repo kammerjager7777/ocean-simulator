@@ -4075,7 +4075,7 @@ export function createView(canvas) {
       part.count = data.length / 12;
       headN += part.count;
     }
-    clusters.count = headN; clusters.grid = [x0, C, n]; clusters.key = `${L}/${N}/${depth}/${islandIn ? 1 : 0}/${VISUAL_CUT}`;
+    clusters.count = headN; clusters.grid = [x0, C, n]; clusters.key = `${L}/${N}/${depth}/${islandIn ? 1 : 0}/${VISUAL_CUT}${shore && shore.tide ? `/t${shore.tide}` : ""}`;
     let maxGap = -Infinity, above = 0, nan = 0;
     for (const a of audit) {
       if (!Number.isFinite(a.gap) || !Number.isFinite(a.base) || !Number.isFinite(a.bed)) nan += 1;
@@ -4934,7 +4934,9 @@ export function createView(canvas) {
         gl.vertexAttribPointer(locs.meta, 4, gl.FLOAT, false, 0, 0);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blockMesh.index);
         // Everything the seat depends on: size, grid, depth, island, and the visual cut.
-        const reefKey = `${fft.L}/${fft.N}/${state.depth}/${state.island && state.island.on ? 1 : 0}/${VISUAL_CUT}`;
+        // #42: a tide moves the bed the heads sit on (left out at 0, so the key is as it was)
+        const reefTide = state.island && state.island.on ? currentIsland().tide || 0 : 0;
+        const reefKey = `${fft.L}/${fft.N}/${state.depth}/${state.island && state.island.on ? 1 : 0}/${VISUAL_CUT}${reefTide ? `/t${reefTide}` : ""}`;
         // The reef's caustics read the same live surface as the sand: the FFT slopes (units 10, 11) and
         // the chop and fine patches (units 0, 1), all already bound for the sea draw.
         const bindClusterWaves = () => {

@@ -402,3 +402,129 @@
 #hud-keys .hk-d { font: 500 12px/16px var(--sans); letter-spacing: 0.02em; text-transform: none; }
 #hud-keys .hk-note { margin: 6px 0 0; font: 400 11px/15px var(--sans); letter-spacing: 0.01em; color: rgba(220, 224, 230, 0.78); }
 @media (max-width: 599px) { #hud-keys { left: 12px; right: 12px; width: auto; top: 76px; } }
+/* #42 the sea-state stack (seastate.js): PRESETS, SEA STATE, WATER, Later. 200 px cards, #000, the
+   hairline and 18 px corners of the other instruments; orange the wind sea, cyan the swell. */
+#sea-stack { position: absolute; right: 28px; bottom: 226px; width: 200px; z-index: 9; display: flex; flex-direction: column; gap: 6px;
+  color: #F6F8FF; pointer-events: none; opacity: 0; touch-action: none; transform-origin: 100% 100%; transition: opacity 140ms var(--ease);
+  --ss-wind: #E8943A; --ss-swell: #3EC6D4; --ss-face: #F6F8FF; --ss-muted: rgba(201, 211, 221, 0.82); --ss-soft: rgba(246, 248, 255, 0.14); }
+#sea-stack.on { opacity: 1; pointer-events: auto; }
+#sea-stack.slot { transition: bottom 250ms cubic-bezier(0.22, 0.7, 0.2, 1), opacity 140ms var(--ease); }
+#onsea-ui.clean #sea-stack { opacity: 0; pointer-events: none; }
+#sea-stack [hidden] { display: none !important; }
+#sea-stack .ss-card { background: #000; border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 18px; }
+#sea-stack button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
+#sea-stack [role=slider]:focus-visible, #sea-stack button:focus-visible { outline: 1px solid #F5F7FB; outline-offset: 2px; }
+#sea-stack .ss-ico { width: 12px; height: 12px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; color: var(--ss-muted); }
+#sea-stack .ss-ico.wind { color: var(--ss-wind); }
+#sea-stack .ss-ico.swell { color: var(--ss-swell); }
+/* presets */
+#sea-stack .ss-presets { padding: 8px 7px 7px; }
+#sea-stack .ss-phead { display: flex; align-items: baseline; justify-content: space-between; padding: 0 4px 6px; }
+#sea-stack .ss-kicker { font: 500 10px/12px var(--sans); letter-spacing: 1.8px; text-transform: uppercase; }
+#sea-stack .ss-custom { font: 500 9px/11px var(--sans); letter-spacing: 1.3px; text-transform: uppercase; color: rgba(201, 211, 221, 0.48); border: 1px solid transparent; border-radius: 5px; padding: 1px 5px 0; margin: -2px -5px -1px 0; }
+#sea-stack .ss-custom.on { color: var(--ss-face); border-color: rgba(246, 248, 255, 0.5); background: rgba(246, 248, 255, 0.10); }
+#sea-stack .ss-prow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+#sea-stack .ss-preset { height: 27px; border-radius: 8px; border: 1px solid var(--ss-soft); color: rgba(201, 211, 221, 0.72); display: flex; flex-direction: column; align-items: center; justify-content: center;
+  font: 500 8px/9px var(--sans); letter-spacing: 0.8px; text-transform: uppercase; padding: 0 1px; transition: border-color 120ms, background 120ms, color 120ms; }
+#sea-stack .ss-preset .sub { display: block; font: 500 7px/8px var(--sans); letter-spacing: 0.7px; opacity: 0.85; }
+#sea-stack .ss-preset:hover { border-color: rgba(246, 248, 255, 0.34); color: var(--ss-face); }
+#sea-stack .ss-preset.on { border-color: rgba(246, 248, 255, 0.5); background: rgba(246, 248, 255, 0.10); color: var(--ss-face); }
+/* cards' titles */
+#sea-stack .ss-sea { padding: 8px 10px 8px; }
+#sea-stack .ss-water { padding: 8px 10px 7px; }
+#sea-stack .ss-title { display: flex; align-items: center; justify-content: space-between; font: 500 11px/13px var(--sans); letter-spacing: 1.8px; text-transform: uppercase; margin: 0 2px 6px; }
+#sea-stack .ss-info { width: 13px; height: 13px; box-sizing: border-box; display: grid; place-items: center; border-radius: 50%; border: 1px solid rgba(246, 248, 255, 0.75); background: #000; color: #F6F8FF;
+  font: 600 9px/1 Barlow, sans-serif; letter-spacing: 0; text-transform: none; }
+#sea-stack .ss-info:hover, #sea-stack .ss-info.on { border-color: var(--ss-swell); color: var(--ss-swell); }
+/* sections */
+#sea-stack .ss-sec { margin: 0 -5px; padding: 2px 5px 1px; border-radius: 10px; transition: background 140ms, box-shadow 140ms; }
+#sea-stack #ss-wind.hl { background: rgba(232, 148, 58, 0.10); box-shadow: inset 0 0 0 1px rgba(232, 148, 58, 0.35); }
+#sea-stack #ss-swell.hl { background: rgba(62, 198, 212, 0.10); box-shadow: inset 0 0 0 1px rgba(62, 198, 212, 0.35); }
+#sea-stack .ss-shead { display: flex; align-items: center; gap: 6px; min-height: 15px; margin: 0 0 3px; }
+#sea-stack .ss-sp { flex: 1; }
+#sea-stack .ss-rule { width: 16px; height: 2px; border-radius: 1px; }
+#sea-stack .ss-rule.wind { background: var(--ss-wind); }
+#sea-stack .ss-rule.swell { background: var(--ss-swell); }
+#sea-stack .ss-name { font: 500 10px/12px var(--sans); letter-spacing: 1.6px; text-transform: uppercase; }
+#sea-stack .ss-name.wind { color: var(--ss-wind); }
+#sea-stack .ss-name.swell { color: var(--ss-swell); }
+/* wind: the drum (its F badge on its upper right), and where it comes from */
+#sea-stack .ss-windrow { display: grid; grid-template-columns: 88px 1fr; gap: 4px; align-items: center; margin-bottom: 3px; }
+#sea-stack .ss-wheel { position: relative; width: 88px; height: 46px; cursor: ns-resize; touch-action: none; border-radius: 6px; }
+#sea-stack .ss-wheel canvas { position: absolute; left: 0; top: 0; width: 88px; height: 46px; }
+#sea-stack .ss-bf { position: absolute; right: 0; top: 1px; font: 600 8px/10px var(--mono); letter-spacing: 0.3px; color: var(--ss-wind); border: 1px solid rgba(232, 148, 58, 0.6); border-radius: 3px; padding: 1px 3px 0; background: #000; pointer-events: none; }
+#sea-stack .ss-wmeta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+#sea-stack .ss-from { font: 400 11px/14px var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; border-radius: 3px; }
+#sea-stack .ss-bfname { font: 500 8px/10px var(--sans); letter-spacing: 1px; text-transform: uppercase; color: var(--ss-muted); }
+/* rows: icon, label, control, value */
+#sea-stack .ss-row { display: grid; grid-template-columns: 12px 46px 1fr 34px; align-items: center; gap: 5px; height: 19px; margin-bottom: 1px; }
+#sea-stack .ss-lab { font: 500 8px/10px var(--sans); letter-spacing: 1.1px; text-transform: uppercase; color: var(--ss-muted); white-space: nowrap; }
+#sea-stack .ss-val { font: 400 11px/13px var(--mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+#sea-stack .ss-track { position: relative; height: 13px; cursor: pointer; touch-action: none; }
+#sea-stack .ss-track::before { content: ""; position: absolute; left: 0; right: 0; top: 5px; height: 3px; border-radius: 2px; background: rgba(246, 248, 255, 0.14); }
+#sea-stack .ss-fill { position: absolute; top: 5px; height: 3px; border-radius: 2px; left: 0; width: 0; }
+#sea-stack .ss-thumb { position: absolute; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--ss-face); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4); }
+#sea-stack .ss-track.age .ss-fill { background: var(--ss-wind); }
+#sea-stack .ss-track.spr .ss-fill { background: var(--ss-swell); }
+#sea-stack .ss-track.tide .ss-fill { background: #7EB3C9; }
+#sea-stack .ss-track.cur .ss-fill { background: #8AA0B4; }
+#sea-stack .ss-track.cur::after { content: ""; position: absolute; left: 50%; top: 3px; width: 1px; height: 7px; background: rgba(246, 248, 255, 0.35); }
+/* chop: a worked-out bar with a grip */
+#sea-stack .ss-chopbar { position: relative; height: 14px; cursor: ew-resize; touch-action: none; --v: 50%; }
+#sea-stack .ss-chopbar::before { content: ""; position: absolute; left: 0; right: 0; top: 4px; height: 6px; border-radius: 2px; background: rgba(246, 248, 255, 0.10); }
+#sea-stack .ss-chopbar .ss-fill { top: 4px; height: 6px; width: var(--v); background: linear-gradient(90deg, rgba(232, 148, 58, 0.45), rgba(232, 148, 58, 0.9)); }
+#sea-stack .ss-chopbar.over .ss-fill { background: linear-gradient(90deg, rgba(246, 248, 255, 0.35), rgba(246, 248, 255, 0.8)); }
+#sea-stack .ss-grab { position: absolute; left: var(--v); top: 50%; width: 11px; height: 14px; margin: -7px 0 0 -6px; border-radius: 3px; background: var(--ss-face); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.5px; }
+#sea-stack .ss-grab i { display: block; width: 7px; height: 1px; background: rgba(12, 16, 24, 0.7); }
+#sea-stack .ss-choprow .ss-val { line-height: 11px; }
+#sea-stack .ss-auto { display: block; margin-left: auto; font: 500 7px/8px var(--sans) !important; letter-spacing: 0.8px; text-transform: uppercase; color: rgba(201, 211, 221, 0.5) !important; cursor: default !important; white-space: nowrap; }
+#sea-stack .ss-auto.over { color: var(--ss-wind) !important; cursor: pointer !important; }
+#sea-stack .ss-auto.over:hover { text-decoration: underline; }
+#sea-stack .ss-div { border-top: 1px solid var(--ss-soft); margin: 4px 0 4px; }
+/* swell */
+#sea-stack .ss-lock, #sea-stack .ss-relock { display: flex; align-items: center; gap: 4px; font: 500 8px/10px var(--sans); letter-spacing: 1px; text-transform: uppercase; color: var(--ss-swell); white-space: nowrap; }
+#sea-stack .ss-lock svg, #sea-stack .ss-relock svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+#sea-stack .ss-relock { border: 1px solid rgba(62, 198, 212, 0.65); background: rgba(62, 198, 212, 0.10); border-radius: 6px; padding: 2px 6px 1px 4px; margin: -2px 0; }
+#sea-stack .ss-relock:hover { background: rgba(62, 198, 212, 0.22); }
+#sea-stack .ss-drums { display: grid; grid-template-columns: 1fr 1fr; position: relative; }
+#sea-stack .ss-drums::after { content: ""; position: absolute; left: 50%; top: 10px; bottom: 4px; width: 1px; background: rgba(246, 248, 255, 0.28); }
+#sea-stack .ss-drum { display: flex; flex-direction: column; align-items: center; }
+#sea-stack .ss-dlab { font: 500 8px/10px var(--sans); letter-spacing: 1.2px; text-transform: uppercase; color: var(--ss-muted); }
+#sea-stack .ss-dwheel { position: relative; width: 82px; height: 38px; cursor: ns-resize; touch-action: none; border-radius: 6px; }
+#sea-stack .ss-dwheel canvas { position: absolute; left: 0; top: 0; width: 82px; height: 38px; }
+#sea-stack .ss-swdir { display: flex; align-items: center; justify-content: center; gap: 6px; font: 400 11px/13px var(--mono); font-variant-numeric: tabular-nums; margin: 3px 0 4px; white-space: nowrap; border-radius: 3px; }
+#sea-stack .ss-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ss-swell); box-shadow: 0 0 0 2px rgba(62, 198, 212, 0.18); }
+#sea-stack #ss-swell.off .ss-dot { opacity: 0.45; }
+#sea-stack .ss-spread { display: grid; grid-template-columns: 12px 30px 1fr 30px; gap: 5px; align-items: center; height: 15px; margin-bottom: 1px; }
+#sea-stack .ss-end { font: 500 7.5px/9px var(--sans); letter-spacing: 0.9px; text-transform: uppercase; color: var(--ss-muted); }
+#sea-stack .ss-end.r { text-align: right; }
+/* water rows */
+#sea-stack .ss-wrow { display: grid; grid-template-columns: 12px 46px 1fr 50px; align-items: center; gap: 5px; height: 20px; }
+#sea-stack .ss-wrow .ss-val { font-size: 10.5px; }
+#sea-stack .ss-tiderow { grid-template-columns: 12px 26px 1fr 42px; }
+#sea-stack .ss-tb { display: grid; grid-template-columns: 17px 1fr 20px; align-items: center; gap: 3px; }
+#sea-stack .ss-tb .ss-end { font-size: 7px; letter-spacing: 0.6px; }
+#sea-stack .ss-ret { justify-self: center; width: 18px; height: 18px; cursor: ns-resize; touch-action: none; border-radius: 3px; }
+#sea-stack .ss-ret svg { width: 18px; height: 18px; display: block; }
+/* later */
+#sea-stack .ss-later { display: flex; flex-direction: column; gap: 3px; }
+#sea-stack .ss-laterrow { height: 17px; border-radius: 9px; border: 1px solid rgba(246, 248, 255, 0.12); background: #000; color: rgba(201, 211, 221, 0.42); display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  font: 500 9px/11px var(--sans); letter-spacing: 1.1px; text-transform: uppercase; cursor: default; }
+#sea-stack .ss-laterrow .tag { margin-left: auto; font: 500 7px/9px var(--sans); letter-spacing: 1.2px; color: rgba(201, 211, 221, 0.32); }
+/* the (i) popover, #chop-note's look */
+#sea-note {
+  position: fixed; z-index: 10; width: 268px; max-width: min(268px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow: auto; box-sizing: border-box;
+  margin: 0; padding: 12px 14px 10px; pointer-events: auto; background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 14px; border-top: 1.5px solid #3EC6D4;
+  color: #F6F8FF; font: 400 12px/17px var(--sans); letter-spacing: 0.01em;
+}
+#sea-note[hidden] { display: none; }
+#sea-note p { margin: 0 0 8px; }
+#sea-note p:last-child { margin-bottom: 0; }
+#sea-note b { font-weight: 600; }
+#sea-note .k { font-weight: 600; }
+#sea-note .k.sea { color: #E8943A; }
+#sea-note .k.swell { color: #3EC6D4; }
+#sea-note .sn-sum { margin: 0 0 10px; padding: 0 0 8px; border-bottom: 1px solid rgba(246, 248, 255, 0.18); }
+#sea-note .sn-sum p { margin: 0; font: 400 11px/15px var(--mono); font-variant-numeric: tabular-nums; color: rgba(220, 226, 234, 0.9); }
+#sea-note .sn-sum p.comb { margin-top: 2px; font-size: 12px; color: #F6F8FF; }

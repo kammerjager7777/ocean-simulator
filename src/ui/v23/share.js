@@ -81,13 +81,16 @@ export function shareSettingsFromPage() {
     lod: Number.isFinite(globalThis.__detailDist) ? globalThis.__detailDist : 1,
     // #39: the swell fields the user has taken over (null: follows the sea age). Island only.
     swell: globalThis.__swellUser ? { ...globalThis.__swellUser } : null,
+    // #42: the tide (island only) and the named preset still in force (null: Custom)
+    tide: q("tide") ? Number(q("tide").value) : 0,
+    seaPreset: globalThis.__seaPreset || null,
   };
 }
 
 // The swell rides beside s= as ?swell=, ?swellH=, ?swellT=, ?swelldir= (shoreWaves.js,
 // swellUserFromSearch reads them). Only the fields the user has set are written.
 export function writeSwellParams(params, user) {
-  for (const k of ["swell", "swellH", "swellT", "swelldir"]) params.delete(k);
+  for (const k of ["swell", "swellH", "swellT", "swelldir", "swellspread"]) params.delete(k);
   if (!user) return;
   const r = (v, n) => String(Number(Number(v).toFixed(n)));
   if (user.height !== null && user.height !== undefined) {
@@ -96,6 +99,19 @@ export function writeSwellParams(params, user) {
   }
   if (user.period !== null && user.period !== undefined) params.set("swellT", r(user.period, 2));
   if (user.dir !== null && user.dir !== undefined) params.set("swelldir", String(Math.round(user.dir)));
+  // #42 Spread, 0 Clean .. 1 Mixed (left out while it follows the wind sea)
+  if (user.spread !== null && user.spread !== undefined) params.set("swellspread", r(user.spread, 2));
+}
+
+// #42: the tide (?tide=, metres, left out at 0) and the named preset (?preset=calm|trade|groundswell|storm,
+// left out once the sea has been edited away from it: Custom). Both beside s=.
+export const PRESET_NAMES = Object.freeze(["calm", "trade", "groundswell", "storm"]);
+export function writeSeaParams(params, { tide = 0, preset = null } = {}) {
+  params.delete("tide");
+  params.delete("preset");
+  const t = Math.round((Number(tide) || 0) * 10) / 10;
+  if (t !== 0) params.set("tide", t.toFixed(1));
+  if (preset && PRESET_NAMES.includes(preset)) params.set("preset", preset);
 }
 
 export function shareUrl(settings, href) {
@@ -114,6 +130,7 @@ export function shareUrl(settings, href) {
   if (Number.isFinite(settings.lod) && settings.lod !== 1) u.searchParams.set("lod", String(settings.lod));
   else u.searchParams.delete("lod");
   if (settings.swell !== undefined) writeSwellParams(u.searchParams, settings.island ? settings.swell : null);
+  if (settings.tide !== undefined || settings.seaPreset !== undefined) writeSeaParams(u.searchParams, { tide: settings.island ? settings.tide : 0, preset: settings.seaPreset });
   return u.href;
 }
 
