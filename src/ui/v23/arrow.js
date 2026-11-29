@@ -5,6 +5,8 @@ import { ui } from "./core.js";
 import { showM } from "./geometry.js";
 import { skyAt } from "./sky.js";
 import { sample, release, cancel, velocity } from "./coast.js";
+import { SHORE_ON } from "../../physics/shoreWaves.js";
+import { swellView, setSwellUser, SWELL_C } from "./swell.js";
 const LO = [0, .3, 1.6, 3.4, 5.5, 8, 10.8, 13.9, 17.2, 20.8, 24.5, 28.5, 32.7, 36.9];
 export const bfLevel = (u) => { let i = 0; while (i < 12 && u >= LO[i + 1] - .05) i++; return Math.min(12, i + Math.min(.999, (u - LO[i]) / (LO[i + 1] - LO[i]))); };
 const BF = ["Calm", "Light air", "Light breeze", "Gentle breeze", "Moderate breeze", "Fresh breeze", "Strong breeze", "Near gale", "Gale", "Strong gale", "Storm", "Violent storm", "Hurricane"];
@@ -122,6 +124,9 @@ el.addEventListener("wheel", (e) => {
 }, { passive: false });
 ui.slider("Wind speed", () => [U(), `${U()} metres per second`], (e) => { if (!/Arrow(Up|Down)/.test(e.key)) return false; ui.set("spd", Math.max(0, Math.min(25, U() + (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 5 : .5)))); return true; });
 ui.slider("Wind direction", () => [D(), `${D()} degrees`], (e) => { if (!/Arrow(Left|Right)/.test(e.key)) return false; ui.set("dir", wrap(D() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 15 : 1))); return true; });
+// #39: the swell's heading (toward), the cyan arrow on the ring. Island only.
+const SW = () => swellView().dirDeg;
+if (SHORE_ON) ui.slider("Swell direction", () => [SW(), `swell toward ${SW()} degrees`], (e) => { if (!/Arrow(Left|Right)/.test(e.key)) return false; cancel("swelldir"); setSwellUser("dir", wrap(SW() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 15 : 1))); return true; });
 
 function drawCard() {
   if (!spdDrag && velocity("spd") === 0) {
@@ -211,7 +216,7 @@ function drawCard() {
   ui.debug.windInst = { deg, spd, spdLive, bf, fixed: true, directionOnCard: false, beaufort: true, coast: velocity("spd"), t: performance.now() };
 }
 
-const HUD = ["hud-rows", "hud-sheet", "hud-head", "hb-set", "hb-pause", "hud-pl", "hud-stats", "hud-ver", "wind-inst", "chop-inst", "age-inst", "cur-inst", "clar-inst", "solar-dial"];
+const HUD = ["hud-rows", "hud-sheet", "hud-head", "hb-set", "hb-pause", "hud-pl", "hud-stats", "hud-ver", "wind-inst", "swell-inst", "chop-inst", "age-inst", "cur-inst", "clar-inst", "solar-dial"];
 function covered(x, y) {
   for (const id of HUD) {
     const node = document.getElementById(id);
@@ -254,6 +259,71 @@ function outward(deg, radius = ringRadius()) {
   if (nx * sx + ny * sy < 0) { nx = -nx; ny = -ny; }
   return { at, ux: nx, uy: ny };
 }
+// The wind marker sits on the rail at the wind's bearing; the swell marker (#39) at the swell's.
+// Where the two meet on screen the swell's glyph stands out past the wind's tip, so both stay
+// in sight and each can be taken by its own glyph.
+const SW_LIFT = 16;
+function markers(radius = ringRadius()) {
+  const w = outward(D(), radius);
+  let s = null;
+  if (SHORE_ON) {
+    const o = outward(SW(), radius);
+    if (o) {
+      const d = w ? Math.hypot(o.at[0] - w.at[0], o.at[1] - w.at[1]) : Infinity;
+      s = { ...o, lift: clamp(1 - d / SW_LIFT, 0, 1) * SW_LIFT };
+    }
+  }
+  return { w, s };
+}
+// Which marker is under (x, y): the wind's within rw of its rail point (as before), the swell's
+// within rs of its glyph's middle. Over both, the nearer wins, the swell by a hair.
+function markAt(x, y, rw, rs) {
+  const { w, s } = markers();
+  const dw = w ? Math.hypot(w.at[0] - x, w.at[1] - y) : Infinity;
+  const ds = s ? Math.hypot(s.at[0] + s.ux * (s.lift + 7) - x, s.at[1] + s.uy * (s.lift + 7) - y) : Infinity;
+  const okW = dw <= rw, okS = ds <= rs;
+  if (okW && okS) return ds - 2 <= dw ? "swell" : "mark";
+  return okS ? "swell" : okW ? "mark" : null;
+}
+function glyph(ctx, m, lift, grown, half, fill, alpha = 1) {
+  const ux = m.ux, uy = m.uy, px = -uy, py = ux;
+  const bx = m.at[0] + ux * lift, by = m.at[1] + uy * lift;
+  const poly = [[bx + ux * grown, by + uy * grown], [bx + px * half, by + py * half], [bx - px * half, by - py * half]];
+  ctx.beginPath();
+  ctx.moveTo(poly[0][0], poly[0][1]);
+  for (const p of poly) ctx.lineTo(p[0], p[1]);
+  ctx.closePath();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = ringInk(1);
+  ctx.stroke();
+  return [bx + ux * grown, by + uy * grown];
+}
+// The hover name beside a marker: Barlow in the ring's own ink, just past the glyph's tip.
+// Its middle stands far enough past the tip that the box of the word clears the glyph; the
+// ring's own letters and numbers near it give way (drawRing).
+const LABEL_FONT = "600 13px Barlow, sans-serif";
+function labelSpot(ctx, m, tipD, text) {
+  ctx.font = LABEL_FONT;
+  const tw = ctx.measureText(text).width, th = 13;
+  const reach = Math.abs(m.ux) * tw / 2 + Math.abs(m.uy) * th / 2;
+  const d = tipD + 5 + reach;
+  return { x: m.at[0] + m.ux * d, y: m.at[1] + m.uy * d, tw };
+}
+function markLabel(ctx, spot, text) {
+  const { x, y } = spot;
+  ctx.font = LABEL_FONT;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = ringInk(1);
+  textGlow(ctx);
+  ctx.fillText(text, x, y);
+  ctx.shadowBlur = 0;
+  return [x, y];
+}
 function ringSamples() {
   const radius = ringRadius();
   const pts = [];
@@ -265,7 +335,7 @@ function ringSamples() {
   const minor = vis.length ? Math.min(maxX - minX, maxY - minY) : 0;
   return { pts, radius, major, minor };
 }
-function drawRing(pose) {
+function drawRing(pose, swPose = "idle", label = null) {
   const ctx = ui.ctx;
   const { pts, radius, major, minor } = ringSamples();
   ctx.save();
@@ -286,6 +356,12 @@ function drawRing(pose) {
   const numbers = labelOk && major >= 280;
   const kept = [];
   const nearKept = (p) => kept.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < 18);
+  const size = (p) => [p === "drag" ? 18 : p === "hover" ? 16 : 14, p === "idle" ? 5 : 5.6];
+  const { w: mark, s: swMark } = markers(radius);
+  // The hover name (#39) is placed first, so a ring label under it is the one left out.
+  const labelM = label === "Wind" ? mark : label === "Swell" ? swMark : null;
+  const spot = labelM ? labelSpot(ctx, labelM, (label === "Swell" ? swMark.lift : 0) + size(label === "Swell" ? swPose : pose)[0], label) : null;
+  if (spot) for (const k of [-0.5, 0, 0.5]) kept.push([spot.x + k * spot.tw, spot.y]);
   if (labelOk) {
     for (let deg = 0; deg < 360; deg += 10) {
       const o = outward(deg, radius);
@@ -318,29 +394,16 @@ function drawRing(pose) {
     if (mid) for (const [deg, text] of [[45, "NE"], [135, "SE"], [225, "SW"], [315, "NW"]]) place(deg, text, "500 12px Barlow, sans-serif", ringInk(0.9));
     if (numbers) for (const deg of [30, 60, 120, 150, 210, 240, 300, 330]) place(deg, String(deg), "400 11px Geist Mono, ui-monospace, monospace", ringInk(0.82));
   }
-  const grown = pose === "drag" ? 18 : pose === "hover" ? 16 : 14;
-  const mark = outward(D(), radius);
-  if (mark) {
-    const ux = mark.ux, uy = mark.uy, px = -uy, py = ux;
-    const half = pose === "idle" ? 5 : 5.6;
-    // Base midpoint is the rail sample. The glyph stays on the outer side of
-    // that one point while dragging, orbiting, and zooming.
-    const tip = [mark.at[0] + ux * grown, mark.at[1] + uy * grown];
-    const poly = [
-      tip,
-      [mark.at[0] + px * half, mark.at[1] + py * half],
-      [mark.at[0] - px * half, mark.at[1] - py * half],
-    ];
-    ctx.beginPath();
-    ctx.moveTo(poly[0][0], poly[0][1]);
-    for (const p of poly) ctx.lineTo(p[0], p[1]);
-    ctx.closePath();
-    ctx.fillStyle = pose === "drag" ? "#FFE08A" : pose === "hover" ? "#FFC14D" : "#E8941A";
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = ringInk(1);
-    ctx.stroke();
+  let tip = null, swTip = null, sw = null;
+  // Base midpoint is the rail sample. The glyph stays on the outer side of
+  // that one point while dragging, orbiting, and zooming.
+  if (mark) tip = glyph(ctx, mark, 0, ...size(pose), pose === "drag" ? "#FFE08A" : pose === "hover" ? "#FFC14D" : "#E8941A");
+  if (swMark) {
+    sw = swellView();
+    // At height 0 (off) the arrow stays, lighter, so the heading can be set before the height.
+    swTip = glyph(ctx, swMark, swMark.lift, ...size(swPose), swPose === "drag" ? "#C4F3F7" : swPose === "hover" ? "#82E0E9" : SWELL_C, sw.on || swPose !== "idle" ? 1 : 0.45);
   }
+  const labelAt = spot ? markLabel(ctx, spot, label) : null;
   ctx.restore();
   const screen = {};
   for (const [name, deg] of [["n", 0], ["e", 90], ["s", 180], ["w", 270]]) screen[name] = project(worldAt(deg));
@@ -348,6 +411,8 @@ function drawRing(pose) {
     deg: D(), spd: U(), radius, major, minor, labelOk, dayInk: dayInk(), ink: ringInk(1),
     world: { n: worldAt(0), e: worldAt(90) },
     screen, marker: mark && mark.at, axis: mark && [mark.ux, mark.uy], hiddenMark: !mark, pose, coast: velocity("dir"),
+    swell: swMark ? { deg: SW(), on: sw.on, marker: swMark.at, lift: swMark.lift, tip: swTip, axis: [swMark.ux, swMark.uy], pose: swPose, coast: velocity("swelldir") } : null,
+    label, labelAt,
   };
 }
 function nearestVisible(x, y, limit) {
@@ -361,52 +426,68 @@ function nearestVisible(x, y, limit) {
   return best <= limit ? at : null;
 }
 
-let ringDrag = false;
+let ringDrag = false, swDrag = false;
 const ring = ui.register({
   layer: "wind",
   hit(x, y) {
     const { minor } = ringSamples();
     if (minor < 18) return null;
-    const mark = project(worldAt(D()));
-    if (mark && Math.hypot(mark[0] - x, mark[1] - y) <= 18) return "mark";
+    const m = markAt(x, y, 18, 20);
+    if (m) return m;
     if (nearestVisible(x, y, 14)) return "ring";
     return null;
   },
   body(x, y) {
-    const mark = project(worldAt(D()));
-    if (!mark || ringSamples().minor < 18) return null;
-    return Math.hypot(mark[0] - x, mark[1] - y) <= 12 ? "mark" : null;
+    if (ringSamples().minor < 18) return null;
+    return markAt(x, y, 12, 13);
   },
-  down() {
+  down(h) {
+    if (h === "swell") {
+      cancel("swelldir");
+      swDrag = true;
+      ui.drag.key = "swell";
+      sample("swelldir", SW(), performance.now());
+      return;
+    }
     cancel("dir");
     ringDrag = true;
     ui.drag.key = "wind";
     sample("dir", D(), performance.now());
   },
   move(h, x, y, e) {
-    if (!ringDrag) return;
+    if (!ringDrag && !swDrag) return;
     const p = ui.toPlane(x, y, 0);
     if (!p) return;
     let deg = Math.atan2(p[2], p[0]) * 180 / Math.PI;
     if (e.shiftKey) deg = Math.round(deg / 15) * 15;
     const next = wrap(deg);
+    if (swDrag) {
+      setSwellUser("dir", next);
+      sample("swelldir", next, performance.now());
+      return;
+    }
     ui.set("dir", next);
     sample("dir", next, performance.now());
   },
   up() {
     if (ringDrag) release("dir", { wrap: 360, maxAbs: 220, ignore: 45, tau: 0.28, stop: 12, on: (v) => ui.set("dir", wrap(v)) });
+    if (swDrag) release("swelldir", { wrap: 360, maxAbs: 220, ignore: 45, tau: 0.28, stop: 12, on: (v) => setSwellUser("dir", wrap(v)) });
     ringDrag = false;
+    swDrag = false;
   },
   cursor: () => "grab",
   draw(a) {
     const live = a > 0.5 && !ui.clean;
     el.classList.toggle("on", !ui.clean);
-    if (!live) { spdDrag = null; ringDrag = false; cancel("dir"); cancel("spd"); return; }
+    if (!live) { spdDrag = null; ringDrag = false; swDrag = false; cancel("dir"); cancel("spd"); cancel("swelldir"); return; }
     drawCard();
-    const pose = ringDrag ? "drag" : (ui.hover && ui.hover.obj === ring) ? "hover" : "idle";
-    drawRing(pose);
+    const hov = ui.hover && ui.hover.obj === ring ? ui.hover.h : null;
+    const pose = ringDrag ? "drag" : hov && hov !== "swell" && !swDrag ? "hover" : "idle";
+    const swPose = swDrag ? "drag" : hov === "swell" && !ringDrag ? "hover" : "idle";
+    const label = swDrag || (!ringDrag && hov === "swell") ? "Swell" : ringDrag || hov === "mark" ? "Wind" : null;
+    drawRing(pose, swPose, label);
   },
-  hide() { spdDrag = null; ringDrag = false; cancel("dir"); cancel("spd"); },
+  hide() { spdDrag = null; ringDrag = false; swDrag = false; cancel("dir"); cancel("spd"); cancel("swelldir"); },
 });
 ui.debug.windHit = (x, y) => ring.hit(x, y);
 void ring;

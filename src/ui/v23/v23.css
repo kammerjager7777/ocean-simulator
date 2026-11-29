@@ -136,6 +136,12 @@
 #wind-inst { bottom: 512px; height: 112px; cursor: ns-resize; }
 #wind-inst canvas { height: 112px; }
 #onsea-ui.clean .sea-inst { opacity: 0; pointer-events: none; }
+/* #39: the Swell box (swell.js), island only: two drums, height left and period right */
+#swell-inst { height: 88px; }
+#swell-inst .sw-half { position: absolute; top: 0; bottom: 0; width: 50%; cursor: ns-resize; touch-action: none; outline: none; border-radius: 18px; }
+#swell-inst .sw-height { left: 0; }
+#swell-inst .sw-period { left: 50%; }
+#swell-inst .sw-half:focus-visible { box-shadow: inset 0 0 0 1px #F5F7FB; }
 #solar-dial { --solar-sky: #000; position: absolute; right: 28px; bottom: 58px; width: 200px; height: 156px; overflow: hidden; border-radius: 42px; border: 1px solid rgba(255,255,255,.22); background: #000; color: #F6F8FF; pointer-events: none; opacity: 0; cursor: ew-resize; touch-action: none; transition: opacity 140ms var(--ease); z-index: 8; }
 #solar-dial.on { opacity: 1; pointer-events: auto; }
 #solar-dial canvas { position: absolute; inset: 0; width: 200px; height: 156px; }

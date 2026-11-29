@@ -32,6 +32,9 @@ const KEYS = [
     [["←", "→"], "Sea age box: younger / older, Shift ×5"],
     [["←", "→"], "Current box: 0.1 m/s, Shift 0.5"],
     [["↑", "↓"], "Water clarity: 1 m, Shift 5 m"],
+    [["↑", "↓"], "Swell box height: 0.1 m, Shift 0.5"],
+    [["↑", "↓"], "Swell box period: 0.5 s, Shift 2"],
+    [["←", "→"], "Swell arrow (Tab to it): 1°, Shift 15°"],
   ]],
 ];
 const KEYS_HTML = `<div class="hk-head"><span class="l1 plate">Keyboard controls</span><span class="n4 plate hk-esc">Esc</span></div>` +

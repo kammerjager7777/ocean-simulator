@@ -78,7 +78,23 @@ export function shareSettingsFromPage() {
     depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : Number(q("depth").value),
     preset: PRESET,
     waves: globalThis.__waves === "hybrid" ? "hybrid" : "spectral",
+    // #39: the swell fields the user has taken over (null: follows the sea age). Island only.
+    swell: globalThis.__swellUser ? { ...globalThis.__swellUser } : null,
   };
+}
+
+// The swell rides beside s= as ?swell=, ?swellH=, ?swellT=, ?swelldir= (shoreWaves.js,
+// swellUserFromSearch reads them). Only the fields the user has set are written.
+export function writeSwellParams(params, user) {
+  for (const k of ["swell", "swellH", "swellT", "swelldir"]) params.delete(k);
+  if (!user) return;
+  const r = (v, n) => String(Number(Number(v).toFixed(n)));
+  if (user.height !== null && user.height !== undefined) {
+    if (user.height > 0) { params.set("swell", "1"); params.set("swellH", r(user.height, 2)); }
+    else params.set("swell", "0");
+  }
+  if (user.period !== null && user.period !== undefined) params.set("swellT", r(user.period, 2));
+  if (user.dir !== null && user.dir !== undefined) params.set("swelldir", String(Math.round(user.dir)));
 }
 
 export function shareUrl(settings, href) {
@@ -93,6 +109,7 @@ export function shareUrl(settings, href) {
   u.searchParams.delete("size");
   if (Number.isFinite(settings.depth)) u.searchParams.set("depth", String(settings.depth));
   else u.searchParams.delete("depth");
+  if (settings.swell !== undefined) writeSwellParams(u.searchParams, settings.island ? settings.swell : null);
   return u.href;
 }
 

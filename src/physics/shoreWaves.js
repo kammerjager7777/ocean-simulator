@@ -2,8 +2,8 @@
 // analytic wave components the sea's vertex shader adds in the shallows from that bake.
 //
 // The swell is a second, separate sea beside the wind sea: long waves (8 to 18 s) from a direction
-// of their own, set by the sea age and the wind (swellFromSea, below; it has no controls and no
-// flags). It is not in the FFT sea at all: it is drawn only by this layer, as one more
+// of their own, set by the sea age and the wind (swellFromSea, below) unless the Swell box and the
+// compass's swell arrow (#39) or ?swell=, ?swellH=, ?swellT=, ?swelldir= set it. It is not in the FFT sea at all: it is drawn only by this layer, as one more
 // baked band (shoreBake.js, SHORE_SWELL) at full weight over the whole island map, so the bed
 // turns it wherever it feels the bed. Off (the default), nothing of it is baked, fetched or added.
 //
@@ -63,7 +63,7 @@ export const SHORE_COMPS = 4 * SHORE_TILE_BANDS;
 // is band b, arrival a.
 export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 
-// The swell has no settings of its own. It follows the sea age of the chop card and the wind:
+// Left to itself (no user override, below) the swell follows the sea age of the chop card and the wind:
 //  - amount: none in a young sea (age 0.35 and under; the page starts at 0.28), all of it by
 //    age 0.85, eased between;
 //  - period: 8 s as it first appears, 13 s in the oldest sea, in steps of a quarter second (each
@@ -87,6 +87,35 @@ export function swellFromSea(age, windSpeed, windDir) {
   const height = amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
   return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount };
 }
+// #39: the user can take any of the three over (the Swell box sets height and period, the compass's
+// cyan arrow the direction; ?swellH=, ?swellT=, ?swelldir= carry them, ?swell=0 is off). A field the
+// user has not touched is null and keeps following swellFromSea. The direction override is an
+// absolute heading in degrees, counted like the wind control (toward), not an offset from the wind.
+export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, SWELL_HEIGHTS[1]] });
+// ?swell=1 with no ?swellH= turns it on at this height (as before 0030a81).
+export const SWELL_ON_HEIGHT = 1.4;
+export function swellUserFromSearch(search) {
+  const q = new URLSearchParams(search || "");
+  const num = (name, lo, hi) => { const v = q.get(name); const x = Number(v); return v !== null && v !== "" && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : null; };
+  const user = { height: num("swellH", SWELL_LIMITS.height[0], SWELL_LIMITS.height[1]), period: num("swellT", SWELL_LIMITS.period[0], SWELL_LIMITS.period[1]), dir: null };
+  const d = num("swelldir", -3600, 3600);
+  if (d !== null) user.dir = ((Math.round(d) % 360) + 360) % 360;
+  const flag = q.get("swell");
+  if (flag === "0") user.height = 0;
+  else if (flag === "1" && user.height === null) user.height = SWELL_ON_HEIGHT;
+  return user;
+}
+// The user's fields over the sea's. With nothing set it returns the derived swell as it is.
+export function resolveSwell(derived, user) {
+  if (!user || (user.height === null && user.period === null && user.dir === null)) return derived;
+  const height = user.height !== null ? user.height : derived.height;
+  const period = user.period !== null ? user.period : derived.period;
+  const dir = user.dir !== null ? (user.dir * Math.PI) / 180 : derived.dir;
+  return { ...derived, on: height > 0.005, height, period, dir };
+}
+// The page's one copy, read at load and changed in place by the HUD (swell.js, arrow.js).
+export const swellUser = swellUserFromSearch(typeof location !== "undefined" ? location.search : "");
+if (typeof globalThis !== "undefined") globalThis.__swellUser = swellUser;
 // How strongly the swell's own slope tilts the shading normal (fftView.js, shoreMod). A long low
 // swell (13 s, 0.8 m) has a slope of 0.02 to 0.05, a fifth of the wind chop's beside it, so drawn at its
 // true slope its crests are there but cannot be picked out from above. Its height, its shift, the
