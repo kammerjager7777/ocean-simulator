@@ -161,6 +161,8 @@ import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_G
 const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
 // A0: draw the existing SWE η on the reef (D < 2 m, blend 2–6 m). ?refract=0 restores the
 // film-only path. ?crestdir=1 colours the water by surface slope direction (bending debug).
+// ?circdbg=2 (v32-circle diagnosis): the vertex stage hands view.js the drawn solver's weights in vSwS.
+const CIRC_DBG = Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("circdbg")) || 0);
 const REFRACT_A0 = FFT_ISLAND && (typeof location === "undefined" || new URLSearchParams(location.search).get("refract") !== "0");
 export const CREST_DIR = typeof location !== "undefined" && new URLSearchParams(location.search).get("crestdir") === "1";
 // ?hazedbg=surf,aer,wet,rip,sheen,film,fog (or all): shoreline grey-band bisect. Each named layer is
@@ -333,7 +335,7 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     // swash and the inner flat keep the solver, the rim of the grid is the FFT sea again.
     float sweEdge = 1.0 - smoothstep(0.80, 0.96, length(xz - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0));
     float sweWgt = ${REFRACT_A0 ? "sweOk * sweEdge * (1.0 - tS * tS * (3.0 - 2.0 * tS))" : "0.0"};
-    float yReef = mix(ySea, yBed + sweH, sweWgt);
+${CIRC_DBG === 2 ? "    vSwS = vec3(sweEdge, sweWgt, 1.0 - tS * tS * (3.0 - 2.0 * tS)); // (?circdbg=2)\n" : ""}    float yReef = mix(ySea, yBed + sweH, sweWgt);
     // Through the waterline the capped sheet becomes the reef (SWE) / FFT blend. No step.
     float y = mix(ySheet, ${REFRACT_A0 ? "yReef" : "ySea"}, smoothstep(-0.06, 0.4, D));
     // (x, height, z). vec3(xz, y) is (x, z, height) and stood the sheet on end.
@@ -407,7 +409,7 @@ ${ISLAND_PAGE_TYPE === "reef" ? `      // Issue #6: soften a reef-flat bore's fa
         float fN = -dot(vec2(gx, gz), dS) / (2.0 * eS);
         float fW = ((sweNear(xz - 3.0 * dS) - 3.0 * bs) - t1) / 3.0;
         float fF = mix(fN, fW, tileThin * smoothstep(TILE_THIN_D0 * lodScale, TILE_THIN_D1 * lodScale, length(eye.xz - p)));
-        vSwS = clamp(nS * okN, 0.0, 1.0) * vec3(fF, tr, 1.0); }
+${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec3(fF, tr, 1.0); }"}
 ` : ""}    }
     // Smooth onto the bed normal through the waterline. A hard yBed test
     // switched the normal per vertex and drew the mesh along the join.

@@ -1757,6 +1757,16 @@ function shoreRotSea(src) {
 // 4: the sea as drawn but with none of the island's surf (what else paints white). 5: the water's own
 // whites: the foam's opacity (r), the sky mirrored at grazing facets (g, Fresnel x sky seen), the sun's
 // glint (b).
+// ?circdbg=1..7 (v32-circle diagnosis; compiled out otherwise): why the island's surf ends on a circle.
+// 1: the still depth, a colour ramp (0 m white-cyan, 2 m green, 6 m yellow, 20 m red, 60 m+ blue) with black
+// contours at 2 m (uDLo), 6 m (uDHi) and every 10 m. 2: the drawn solver's weight (fftView.js, sweEdge r,
+// sweWgt g, the depth weight 1 - tS b). 3: the baked trains' envelopes over this view's scale: swell (r,
+// |vSwB| / 3 m), the wind sea's longer bands (g, |vWsB| / 3 m), its chop (b, |vWcB| / 1.5 m). 4: the surf
+// gate (brk) by its two halves: depth-limited (r), steepness eSw k > 0.2 (g); the solver's bore gate (b).
+// 5: which train passes the steepness half alone: swell (r), wind sea (g), chop (b), each e k / 0.2 / 2.
+// 6: the gate's steepness inputs: the swell's mean k / 0.1 (r), eSw / 3 m (g), the wind sea's or chop's k (b).
+// 7: still depth at least 25.99 m (r: the 250 m sea's 26 m shelf), the chop's (g) and wind sea's (b) envelope x 10.
+const CIRC_DBG = SHORE_ON ? Math.max(0, Math.min(7, Math.round(Number(PHYS_Q.get("circdbg")) || 0))) : 0;
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
@@ -2002,7 +2012,7 @@ function swellFoamSea(src) {
     // The wind sea rides the swell (fftView.js, shoreMod): it stands higher and steeper on a swell
     // crest and whitecaps more there, and lies lower in a trough and whitecaps less.
     { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }
-    float swFresh = 0.0, swOld = 0.0, swRel = 0.0;${SURF_DBG ? " vec3 surfDbg = vec3(0.0);" : ""}${SEAM_DBG ? " vec2 seamBk = vec2(0.0); vec3 seamU = vec3(0.0), seamC = vec3(0.0), seamF = vec3(0.0);" : ""}
+    float swFresh = 0.0, swOld = 0.0, swRel = 0.0;${SURF_DBG ? " vec3 surfDbg = vec3(0.0);" : ""}${CIRC_DBG ? " vec3 circDbg = vec3(0.0);" : ""}${SEAM_DBG ? " vec2 seamBk = vec2(0.0); vec3 seamU = vec3(0.0), seamC = vec3(0.0), seamF = vec3(0.0);" : ""}
     {
       float dSw = -islandBed(vSea.xy);
       float eSw = max(length(vSwB.xy), max(length(vWsB.xy), length(vWcB.xy)));
@@ -2014,7 +2024,13 @@ function swellFoamSea(src) {
 ${BEACH_SURF ? "      // (On the beach also wherever the bake has the swell breaking, Hs over 0.43 of the depth: surfLine, bk.)\n" : ""}      bool brk = eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && (2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw || eSw * max(vSwB.z, max(vWsB.z, vWcB.z)) > 0.2${BEACH_SURF ? " || (uIsC.x > 0.5 && 2.8284 * vSwR > 0.43 * dSw)" : ""});
       // a bore's face here, or the foam of one further in (under these the solver has no surf)
       bool sol = wSol > 0.01 && (vSwS.y > 0.01 || vSwS.x > 0.05 * max(dSw, 0.25));
-      if (uIsland > 0.5 && (brk || sol)) {
+${CIRC_DBG === 1 ? `      { float dC = max(dSw, 0.0);
+        vec3 cR = dC < 2.0 ? mix(vec3(0.8, 1.0, 1.0), vec3(0.1, 0.8, 0.2), dC / 2.0) : dC < 6.0 ? mix(vec3(0.1, 0.8, 0.2), vec3(1.0, 0.9, 0.1), (dC - 2.0) / 4.0)
+          : dC < 20.0 ? mix(vec3(1.0, 0.9, 0.1), vec3(0.9, 0.15, 0.1), (dC - 6.0) / 14.0) : mix(vec3(0.9, 0.15, 0.1), vec3(0.1, 0.2, 0.9), clamp((dC - 20.0) / 40.0, 0.0, 1.0));
+        float fw = max(fwidth(dC), 1e-3);
+        float ln = max(max(1.0 - smoothstep(0.0, 1.5 * fw, abs(dC - 2.0)), 1.0 - smoothstep(0.0, 1.5 * fw, abs(dC - 6.0))), (1.0 - smoothstep(0.0, 1.5 * fw, abs(mod(dC + 5.0, 10.0) - 5.0))) * step(9.0, dC));
+        circDbg = dSw <= 0.0 ? vec3(0.35, 0.3, 0.25) : cR * (1.0 - ln); }
+` : ""}${CIRC_DBG === 3 ? "      circDbg = vec3(length(vSwB.xy) / 3.0, length(vWsB.xy) / 3.0, length(vWcB.xy) / 1.5);\n" : ""}${CIRC_DBG === 4 ? "      circDbg = vec3(eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && 2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw ? 1.0 : 0.0, eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && eSw * max(vSwB.z, max(vWsB.z, vWcB.z)) > 0.2 ? 1.0 : 0.0, sol ? 1.0 : 0.0);\n" : ""}${CIRC_DBG === 5 ? "      circDbg = vec3(length(vSwB.xy) * vSwB.z, 1.3 * length(vWsB.xy) * vWsB.z, 1.3 * length(vWcB.xy) * vWcB.z) / 0.4;\n" : ""}${CIRC_DBG === 2 ? "      circDbg = vSwS;\n" : ""}${CIRC_DBG === 7 ? "      circDbg = vec3(step(25.99, dSw), 10.0 * length(vWcB.xy), 10.0 * length(vWsB.xy));\n" : ""}${CIRC_DBG === 6 ? "      circDbg = vec3(vSwB.z / 0.1, eSw / 3.0, max(vWsB.z, vWcB.z) / 1.0);\n" : ""}      if (uIsland > 0.5 && (brk || sol)) {
         // Fixed to the sea floor: 9 m sections of a crest that go early or late, 2.5 m clumps, and
         // streaks a metre wide and three or four long that lie across the shore (foam left behind
         // a bore is drawn out along the way it ran), with 0.8 m flecks in them.
@@ -2140,6 +2156,7 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
   swap("    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + 0.08 * bh * o2;", "    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + swRel + 0.08 * bh * o2;");
   swap("    FmF *= foamSh;", "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
   if (SURF_DBG && SURF_DBG <= 3) swap("    if (FOAM_DEBUG) color = ", "    color = surfDbg;\n    if (FOAM_DEBUG) color = ");
+  if (CIRC_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = circDbg;\n    if (FOAM_DEBUG) color = ");
   if (SEAM_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = " + [
     "vec3(1.0 - farW, clamp(fpM, 0.0, 1.0), farW)",
     "vec3(vSeamDbg.x, vSeamDbg.y, mod(dot(floor((vSea.xy + 0.5 * fftL) / (fftL / 16.0)), vec2(1.0)), 2.0))",
