@@ -360,3 +360,29 @@
 #v23-hud.clean #hb-set, #v23-hud.clean #hb-pause, #v23-hud.clean #hud-head, #v23-hud.clean #hud-stats,
 #v23-hud.clean #hud-rows:not(.hidden-col):not(.rows-left), #v23-hud.clean #hud-sheet:not(.sheet-off),
 #v23-hud.clean #hud-toast.on, #v23-hud.clean #hud-keys { opacity: 0.76; }
+
+/* #33: the keyboard-controls list. The same plate as the settings column (dark fill, fine light edge,
+   18 px corners, the sky tick), opened just to the right of it. Keys are mono caps, words the row sans. */
+#hud-keys {
+  position: absolute; left: 256px; top: 88px; width: 304px; max-height: calc(100vh - 112px); overflow: auto;
+  box-sizing: border-box; padding: 18px 14px 12px; pointer-events: auto; outline: none;
+  background: rgba(8, 16, 28, 0.96); border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 18px;
+  color: var(--hud-face, #F6F8FF); text-shadow: var(--hud-glow, none);
+}
+#hud-keys[hidden] { display: none; }
+#hud-keys::before { content: ""; position: absolute; left: 14px; top: 10px; width: 22px; border-top: 1.5px solid var(--accent); }
+#hud-keys .hk-head { display: flex; align-items: baseline; justify-content: space-between; margin: 2px 0 8px; }
+#hud-keys .hk-head .l1 { font: 600 13px/18px var(--sans); letter-spacing: 0.02em; }
+#hud-keys .hk-esc { font: 400 10px/14px var(--mono); letter-spacing: 0.04em; color: rgba(220, 224, 230, 0.78); }
+#hud-keys .hk-sec + .hk-sec { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(246, 248, 255, 0.16); }
+#hud-keys .hk-t { margin: 0 0 4px; font: 500 10px/14px var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: rgba(220, 224, 230, 0.78); }
+#hud-keys .hk-row { display: grid; grid-template-columns: 58px 1fr; align-items: center; column-gap: 10px; min-height: 22px; }
+#hud-keys .hk-k { display: flex; gap: 4px; }
+#hud-keys kbd {
+  display: inline-block; min-width: 20px; box-sizing: border-box; padding: 1px 5px; text-align: center;
+  border: 1px solid rgba(246, 248, 255, 0.45); border-radius: 6px; background: rgba(255, 255, 255, 0.04);
+  font: 400 11px/16px var(--mono); letter-spacing: 0.02em; text-transform: none; color: var(--hud-face, #F6F8FF);
+}
+#hud-keys .hk-d { font: 500 12px/16px var(--sans); letter-spacing: 0.02em; text-transform: none; }
+#hud-keys .hk-note { margin: 6px 0 0; font: 400 11px/15px var(--sans); letter-spacing: 0.01em; color: rgba(220, 224, 230, 0.78); }
+@media (max-width: 599px) { #hud-keys { left: 12px; right: 12px; width: auto; top: 76px; } }

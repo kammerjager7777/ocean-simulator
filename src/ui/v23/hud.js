@@ -9,6 +9,35 @@ const SVG_SET = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden
 const SVG_PAUSE = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="bars" d="M-3.2 -5.2V5.2M3.2 -5.2V5.2"/><path class="play" d="M-3.6 -5.4L6 0L-3.6 5.4Z"/></svg>`;
 const CHEV = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true"><path d="M2 1.5L6 5L2 8.5"/></svg>`;
 const BACK = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true" style="margin:0 6px 0 0"><path d="M6 1.5L2 5L6 8.5"/></svg>`;
+// #33: the global keys, read from the live handlers (core.js, ui.js, solar.js), and the arrows a focused
+// instrument takes (solar.js, meters.js). onsea.js is not loaded, so none of its keys are here.
+const KEYS = [
+  ["Anywhere", [
+    [["Space"], "Pause or resume the sea"],
+    [["1"], "Wind layer on / off"],
+    [["2"], "Buoy layer on / off"],
+    [["3"], "Cross-section layer on / off"],
+    [["4"], "Ripple touch layer on / off"],
+    [["5"], "Sky & time layer on / off"],
+    [["6"], "Block handles layer on / off"],
+    [["U"], "Clean view on / off"],
+    [["H"], "Open or minimise settings"],
+    [["S"], "Show or hide the stats line"],
+    [["9"], "Sky & time back 30 min"],
+    [["0"], "Sky & time forward 30 min"],
+    [["Esc"], "Close this list, then the layers sheet"],
+  ], "A layer key in clean view leaves clean view first. Space is left to a focused button or switch."],
+  ["When a control is focused", [
+    [["←", "→"], "Sky & time dial: 10 min, Shift 60"],
+    [["←", "→"], "Sea age box: younger / older, Shift ×5"],
+    [["←", "→"], "Current box: 0.1 m/s, Shift 0.5"],
+    [["↑", "↓"], "Water clarity: 1 m, Shift 5 m"],
+  ]],
+];
+const KEYS_HTML = `<div class="hk-head"><span class="l1 plate">Keyboard controls</span><span class="n4 plate hk-esc">Esc</span></div>` +
+  KEYS.map(([title, rows, note]) => `<div class="hk-sec"><div class="l2 plate hk-t">${title}</div>` +
+    rows.map(([ks, d]) => `<div class="hk-row"><span class="hk-k">${ks.map((k) => `<kbd class="n4">${k}</kbd>`).join("")}</span><span class="l1 hk-d">${d}</span></div>`).join("") +
+    (note ? `<p class="hk-note">${note}</p>` : "") + `</div>`).join("");
 const row = (id, name, right, extra = "") => `<div class="hrow" id="${id}" role="switch" tabindex="0" ${extra}><span class="nm l1"><span class="plate">${name}</span></span>${right}</div>`;
 hud.innerHTML = `
   <button class="hb" id="hb-set" type="button" aria-label="Settings" title="Settings" aria-expanded="true">${SVG_SET}</button>
@@ -26,6 +55,7 @@ hud.innerHTML = `
     <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
     <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
     <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
+    <div class="hrow" id="hr-keys" role="button" tabindex="0" aria-haspopup="dialog" aria-controls="hud-keys" aria-expanded="false"><span class="nm l1"><span class="plate">Keyboard controls</span></span>${CHEV}</div>
     <div class="hrows-end"></div>
   </div>
   <div id="hud-sheet" class="sheet-off">
@@ -36,6 +66,7 @@ hud.innerHTML = `
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
   <div id="hud-stats" class="plate"><span class="l1 mu">FPS</span> <span class="n3" id="hs-fps">--</span><span class="sep">·</span><span class="l1 mu">Foam</span> <span class="n3" id="hs-foam">--</span><span class="sep">·</span><span class="n3 ac" id="hs-f">F-</span><span id="hs-dcap" hidden><span class="sep">·</span><span class="l1 mu">Depth</span> <span class="n3" id="hs-dcap-v">--</span> <span class="l1 mu">max · limited by ocean size</span></span></div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
+  <div id="hud-keys" hidden role="dialog" aria-label="Keyboard controls" tabindex="-1">${KEYS_HTML}</div>
   <div id="chop-note" hidden role="note">
     <p>Real seas mix two kinds of waves. <span class="k sea">Wind-sea</span> (orange) is short, steep chop from the wind right here. <span class="k swell">Swell</span> (cyan) is long, smooth waves from storms far away. Young seas are mostly wind-sea; old seas are mostly swell. The mix sets the chop number.</p>
     <p>Sea age and the current are the two boxes under the wave.</p>
@@ -51,12 +82,29 @@ function syncPanel() {
   q("#hud-rows").classList.toggle("hidden-col", panel === "min"); q("#hud-rows").classList.toggle("rows-left", panel !== "min" && sheet);
   q("#hud-sheet").classList.toggle("sheet-off", panel === "min" || !sheet); q("#hb-set").setAttribute("aria-expanded", String(panel !== "min"));
 }
-const setPanel = (p) => { panel = p; store.set("ocean.ui.panel", p); if (p === "min") sheet = false; syncPanel(); };
+const setPanel = (p) => { panel = p; store.set("ocean.ui.panel", p); if (p === "min") { sheet = false; setKeys(false); } syncPanel(); };
 q("#hb-set").addEventListener("click", () => setPanel(panel === "min" ? "open" : "min"));
 ui.hudH = () => setPanel(panel === "min" ? "open" : "min");
-ui.hudEsc = () => { if (sheet) { sheet = false; syncPanel(); return true; } return false; };
+ui.hudEsc = () => { if (keysOpen) { setKeys(false); return true; } if (sheet) { sheet = false; syncPanel(); return true; } return false; };
 const act = (el, fn) => { el.addEventListener("click", fn); el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { fn(); e.preventDefault(); e.stopPropagation(); } }); };
 act(q("#hr-layers"), () => { sheet = true; syncPanel(); });
+// ---------- keyboard controls list (#33): opens beside the settings column; Esc or a press outside closes it ----------
+let keysOpen = false;
+function setKeys(open) {
+  const box = q("#hud-keys"), btn = q("#hr-keys");
+  if (!box || keysOpen === open) return;
+  keysOpen = open; box.hidden = !open; btn.setAttribute("aria-expanded", String(open)); btn.classList.toggle("on", open);
+  if (open) box.focus({ preventScroll: true });
+  else if (box.contains(document.activeElement)) btn.focus({ preventScroll: true });
+}
+act(q("#hr-keys"), () => setKeys(!keysOpen));
+// Capture, so a drag that starts on the sea (core.js stops it there) still closes the list. The row itself
+// is left to its own click toggle, so a press on it never closes and reopens.
+document.addEventListener("pointerdown", (e) => {
+  if (!keysOpen) return;
+  if (q("#hud-keys").contains(e.target) || q("#hr-keys").contains(e.target)) return;
+  setKeys(false);
+}, true);
 act(q("#hs-back"), (e) => { sheet = false; syncPanel(); });
 q("#hs-hide").addEventListener("click", (e) => { e.stopPropagation(); ui.setClean(!ui.clean); });
 const flip = (inp) => { inp.checked = !inp.checked; inp.dispatchEvent(new Event("change", { bubbles: true })); syncHud(); };
