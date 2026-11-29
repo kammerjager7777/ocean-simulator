@@ -4853,6 +4853,10 @@ export function createView(canvas) {
             wind: state.fx ? state.fx.speed : 0,
             chopMss: state.chopPatch && state.roughness ? state.roughness.coarse : 0,
             gridMss: state.roughness ? state.roughness.grid || 0 : 0,
+            // v32-caustics-wave (#36): the fine patch the wave caustic's rays are refracted through.
+            fineTex: gpuFine ? gpuFine.slopeTex : fineTex.tex,
+            fine: [state.finePatch ? state.finePatch.size : 1, FINE_SCALE, gpuFine ? state.finePatch.n : fineTex.n, state.finePatch ? 1 : 0],
+            fineMss: state.finePatch && state.roughness ? state.roughness.fine || 0 : 0,
           });
           lightMaps.clar = (state.clarity ?? 22.3) > 1 ? 22.3 / (state.clarity ?? 22.3) : 4;
           globalThis.__lightMaps = lightMaps;
