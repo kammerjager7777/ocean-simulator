@@ -516,7 +516,9 @@ vec3 floorMul(vec3 bedP) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec3(1.0);
   float col = max(0.0, -bedP.y);
   float fp = max(uCausPix * length(eye - bedP), 0.002);
+  gCausCalm = true; // v32-realism3 #36: the floor's caustic is the calm one (light.js causCalm)
   vec3 ratio = (uBisect > 1.5 && uBisect < 2.5) ? vec3(1.0) : causLive(bedP, causSunDir(), fp);
+  gCausCalm = false;
   // Off the dry beach and the swash. Strongest from about 0.3 m to 3 m, then it fades.
   float ashore = smoothstep(0.08, 0.45, col);
   // Issue #24: the new shaping is energy-normalised (mean ~1, bands paid for by the gaps), so the
@@ -3258,7 +3260,9 @@ void main() {
     float col = max(0.05, -vW.y);
     // v32 side water: the same live-surface caustic as the sand (refracted through the real FFT normal,
     // focused by the live Hessian), on the coral's own depth.
+    gCausCalm = true; // v32-realism3 #36: the calm floor caustic on the rocks and coral too
     vec3 ratio = causLive(vW, uSun, max(uCausPix * length(uEye - vW), 0.002));
+    gCausCalm = false;
 ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.0722))), ratio, 0.3); // issue #24: a trace of the sand's tint\n"}    float clar = max(uClarK, 0.35);
     float near = exp(-col * clar / 2.6);
     float deep = uCausDeep * 0.08 * exp(-col * clar / 16.0);

@@ -35,6 +35,8 @@ export function lightSampleGlsl() {
   const yMax = ((cau - 12) / h).toFixed(6);
   const grad = (6 / w).toFixed(6);
   return `
+// v32-realism3 #36: set by a caller of causLive that wants the calm floor caustic (causCalm, in causLiveGlsl).
+bool gCausCalm = false;
 uniform sampler2D uLight;
 float cauEdge(vec2 uv) {
   return smoothstep(0.0, 0.22, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
@@ -127,6 +129,13 @@ export const SHAFT_LOOK_FIX1 = typeof location !== "undefined" && new URLSearchP
 export const SHAFT_LOOK_FIX2 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "fix2";
 // The round-3 look is on unless one of the older looks is asked for.
 export const SHAFT_LOOK_FIX3 = !(SHAFT_LOOK29 || SHAFT_LOOK_FIX1 || SHAFT_LOOK_FIX2);
+// v32-realism3 #36 (Michael: "our caustics are too extreme", hard white veins, dark gaps, odd colours in the first metre):
+// calm caustics. ?caus=old is the whole 5e7e54f caustic (lace on, no calming). Knobs (causCalm): ?causgapk= the share of a
+// gap's dip kept (0.18), ?causcon= of a broad patch's lift (0.15), ?causline= the extra lift of the sharp folds (1.0),
+// ?causpeak= the soft ceiling over flat-sea light (1.1), ?causlift= the energy put back on the whole bed (0.1),
+// ?causchroma= the share of the colour split kept (0.25); in causLive: ?caussmall= the shallow ripple cell scale (0.55),
+// ?causrip= the shallow ripples' amplitude (2.0x).
+export const CAUS_CALM = !(typeof location !== "undefined" && new URLSearchParams(location.search).get("caus") === "old");
 // v32-realism fix 3: ?causfocus=old keeps the #24 focus-with-depth curve and the single knee (A/B).
 const CAUS_FOCUS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("causfocus") === "old";
 export function causLiveGlsl() {
@@ -154,7 +163,17 @@ export function causLiveGlsl() {
 #define CAUS_KNEE 2.2
 #define CAUS_KNEE_SH ${causQ("causknee", 3.5, 1, 10).toFixed(3)}
 #define CAUS_FOCUS_OLD ${CAUS_FOCUS_OLD ? 1 : 0}
-#define CAUS_LACE ${CAUS_FOCUS_OLD ? "0.0" : causQ("causlace", 1.0, 0, 3).toFixed(3)}
+// v32-realism3 #36: the lace (19a1cd0) is off by default; ?causlace=1 (or ?caus=old) puts it back.
+#define CAUS_LACE ${CAUS_FOCUS_OLD ? "0.0" : causQ("causlace", CAUS_CALM ? 0.0 : 1.0, 0, 3).toFixed(3)}
+#define CAUS_CALM ${CAUS_CALM ? 1 : 0}
+#define CAUS_CALM_CON ${causQ("causcon", 0.15, 0, 1).toFixed(3)}
+#define CAUS_CALM_LINE ${causQ("causline", 1.0, 0, 2).toFixed(3)}
+#define CAUS_CALM_LIFT ${causQ("causlift", 0.1, 0, 0.5).toFixed(3)}
+#define CAUS_CALM_GAP ${causQ("causgapk", 0.18, 0, 1).toFixed(3)}
+#define CAUS_CALM_PEAK ${causQ("causpeak", 1.1, 0.1, 4).toFixed(3)}
+#define CAUS_CALM_RIP ${causQ("causrip", 2.0, 0, 4).toFixed(3)}
+#define CAUS_CALM_CHROMA ${causQ("causchroma", 0.25, 0, 1).toFixed(3)}
+#define CAUS_CALM_SMALL ${causQ("caussmall", 0.55, 0.2, 1).toFixed(3)}
 #define CAUS_LACE_HI 3.0
 #define CAUS_LACE_K 9.0
 #define CAUS_LACE_S 0.9
@@ -366,6 +385,40 @@ float causSoftK(float d) {
   return 1.0 + 0.6 * (1.0 - smoothstep(0.15, 0.5, d)) + 0.35 * smoothstep(1.0, 4.0, d)${SHAFT_LOOK_FIX1 ? "" : " * (1.0 - smoothstep(4.0, 6.0, d))"} + 1.1 * smoothstep(4.0, 14.0, d);
 #endif
 }
+// v32-realism3 #36: the floor's caustic, calmed. causLive applies it to the focusing field, before the fine ripple
+// shimmer goes on top, when its caller sets gCausCalm (the floor from above, the floor through a wall, the rock and
+// coral pass); the wall streaks' taps leave it off and read the field as it was. Real sand under clear shallow water is
+// lit sand with thin soft brighter lines: the gaps are about the plain sunlit sand, the lines a modest lift. So:
+//  - the contrast about the flat-sea level is cut to CAUS_CALM_CON (linear in the light, so the mean light on
+//    the floor, ~1 by causLive's energy norm, is unchanged: a band 3x becomes ~1.7x, a gap 0.5 becomes ~0.83);
+//  - a focused band then rolls off softly to at most 1 + CAUS_CALM_PEAK (no white-hot veins);
+//  - the colour split (the dispersion fringes and the warm band tint) keeps CAUS_CALM_CHROMA of its strength, so
+//    the first metre has no rainbow or grey-blue edges; the sand's own colour does the rest.
+// In the first ~0.3 m (where the rays have barely started to focus) it is calmer still, and it eases back toward
+// the full contrast past ~6 m, where the floor is far, dim and fogged (the walls' deep floors keep their net).
+vec3 causCalm(vec3 g, float d) {
+#if CAUS_CALM
+  float f = dot(g, vec3(0.2126, 0.7152, 0.0722));
+  vec3 tint = mix(vec3(1.0), g / max(f, 1e-3), CAUS_CALM_CHROMA);
+  // Tone curve on the light over a flat sea (e = f - 1). Gaps keep CAUS_CALM_GAP of their dip (plain sand, a
+  // touch darker); the broad half-focused patches (e up to ~1) keep CAUS_CALM_CON of their lift, so the metre-scale
+  // blotches go; only the sharp folds, which are thin (e past ~1), add CAUS_CALM_LINE more, rolled off softly
+  // to at most 1 + CAUS_CALM_PEAK: lit sand with thin, soft, brighter lines. In the first ~0.3 m it is calmer
+  // still; over 3.5-6.5 m it eases back to the field as it was (the deep floors seen through the walls keep their net).
+  float deepK = smoothstep(3.5, 6.5, d);
+  float shallowK = mix(0.6, 1.0, smoothstep(0.1, 0.45, d));
+  float e = f - 1.0;
+  float c = e < 0.0 ? CAUS_CALM_GAP * shallowK * e
+                    : shallowK * (CAUS_CALM_CON * e + CAUS_CALM_LINE * smoothstep(0.6, 2.2, e));
+  c = c > 0.0 ? c / (1.0 + c / CAUS_CALM_PEAK) : c;
+  // Energy: the light the cut peaks no longer carry lands between them (the floor's mean light is about the
+  // field's own, ~1), so the whole bed takes CAUS_CALM_LIFT back.
+  c += CAUS_CALM_LIFT;
+  return max(1.0 + mix(c, e, deepK), 0.0) * mix(tint, g / max(f, 1e-3), deepK);
+#else
+  return g;
+#endif
+}
 #if CAUS_RIPPLE
 // Shallow ripples: the centimetre-to-decimetre ripples the 256^2 FFT and the chop patch do not carry
 // make the fine shimmer on real sand in the first few metres. Two scales of cellular (Worley F1) light,
@@ -462,7 +515,8 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   // focused side where the folds are dense (the chop band in the shallows). Measured with ?causdbg=3:
   // the mean is ~1.45-1.7 x in 1-3 m and ~1.0 past ~7 m, less when the softness is raised.
   float norm = 1.0 + CAUS_NORM_SH * (1.0 - smoothstep(3.0, 7.0, d)) / (sk * sk);
-  g = causTone(g, 1.0 + CAUS_GAMMA * clamp(uCausK.x, 0.0, 1.5), norm, ${CAUS_FOCUS_OLD ? "CAUS_KNEE" : "mix(CAUS_KNEE_SH, CAUS_KNEE, smoothstep(1.5, 4.0, d))"});
+  float gamT = 1.0 + CAUS_GAMMA * clamp(uCausK.x, 0.0, 1.5), kneeT = ${CAUS_FOCUS_OLD ? "CAUS_KNEE" : "mix(CAUS_KNEE_SH, CAUS_KNEE, smoothstep(1.5, 4.0, d))"};
+  g = causTone(g, gamT, norm, kneeT);
   // The long FFT troughs run for tens of metres along the swell; at full depth they drew long navy
   // streaks over the slope (the reason for the old 0.15 cap). Only their share is compressed: the FFT's
   // own spread 1 / detF, where it darkens, is lifted to a smooth floor of CAUS_LONG_FLOOR, and the chop-
@@ -471,12 +525,31 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   float tF = 1.0 / max(detF, 1.0);
   float tC = 1.0 - (1.0 - CAUS_LONG_FLOOR) * (1.0 - exp(-(1.0 - tF) / (1.0 - CAUS_LONG_FLOOR)));
   g *= tC / tF;
+#if CAUS_CALM
+  if (gCausCalm) g = causCalm(g, d);
+#endif
 #if CAUS_RIPPLE
   // Ripples (1 to ~3 m, gone by 6 m), at the point the refracted sun ray leaves the surface, carried twice
   // as far again by the live slope there, so they slide with the waves and the sun and never on their own.
   // A rough sea breaks the ripples' focus up as it does the long waves' (C3): they fade out with it.
   float rw = uCausK.w * smoothstep(0.08, 0.35, d) * (1.0 - smoothstep(3.0, 6.0, d)) * (1.0 - 0.8 * min(clamp(uCausRough, 0.0, 1.0), CAUS_SMEAR));
+#if CAUS_CALM
+  // v32-realism3 #36: real sand caustics under ankle-to-knee water are small cells (a few cm to a couple of
+  // decimetres: the short ripples focus that close), so the ripple cells shrink to CAUS_CALM_SMALL of their
+  // size in the first half metre, back to full by 2 m.
+  float rsc = mix(CAUS_CALM_SMALL, 1.0, smoothstep(0.5, 2.0, d));
+  // On the calmed field the ripples are the fine lines, so they keep CAUS_CALM_RIP x their amplitude where they
+  // are small (back to 1 by 2 m; they are gone by 6 m, so the walls' 7 m caustic taps are untouched).
+  rw *= mix(CAUS_CALM_RIP, 1.0, smoothstep(1.0, 2.0, d));
+  // Only the cells' bright web is kept (the edges, above the field's mean): the cell centres were dark dots, a
+  // leopard pattern of blobs once the broad focusing under them was calmed. A small constant keeps the mean.
+  if (d < 6.0 && rw > 0.001) {
+    float rr = causRipple((xzS + 1.0 * (xzS - xz0)) / rsc, uCausT, fp / rsc) - 1.0;
+    g *= 1.0 + rw * (gCausCalm ? max(rr, 0.0) - 0.03 : rr);
+  }
+#else
   if (d < 6.0 && rw > 0.001) g *= 1.0 + rw * (causRipple(xzS + 1.0 * (xzS - xz0), uCausT, fp) - 1.0);
+#endif
   float lw = CAUS_LACE * smoothstep(0.08, 0.3, d) * (1.0 - smoothstep(1.0, 2.0, d)) * (1.0 - 0.8 * min(clamp(uCausRough, 0.0, 1.0), CAUS_SMEAR));
   if (lw > 0.001) {
     // Only where the long waves already focus: the gaps keep plain sand (a trace of lace, 0.12, survives).
