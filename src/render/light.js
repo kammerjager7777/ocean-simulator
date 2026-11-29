@@ -20,11 +20,29 @@ const SPAN = 1.12;
 // One map across the tank. A 64 m tile sat on the dry crown and the bank,
 // where the net has to read, only saw the wrapped edge.
 const TILE = 280;
-// One texture for both maps. The caustic block is unused (the net is
-// procedural). Shadow depth is packed into RGB under it, because an 8-bit
+// v32-caustics-wave (#36, made by Fable): the floor caustic is a light map, not a pattern. Every frame a grid of
+// sun rays is refracted through the live short-wave patch and splatted where each ray lands (createLightMaps,
+// "wave caustic" below); the floor shader reads that map (causWave in causLiveGlsl). ?caus=proc keeps the
+// fed8196 procedural web exactly (no pass, the same shader text); ?caus=old is still the 5e7e54f caustic.
+const causParam = typeof location !== "undefined" ? new URLSearchParams(location.search).get("caus") : null;
+export const CAUS_WAVE = !(causParam === "proc" || causParam === "old");
+// The map is one periodic tile (the short-wave patch repeats, so its caustic does too): CW_RES texels a side
+// with a CW_GUT texel wrapped gutter for the bilinear tap, and three half-size copies for minification. Level 0
+// fills the atlas' old caustic block; the smaller levels sit in a strip added right of the shadow block's
+// width, clear of the god rays' buffer (godRays.js: x 1032..1672 of rows 0..1008).
+const CW_RES = 1008, CW_GUT = 8;
+const CW_X1 = Math.max(CAUST, SHADOW) + 8;
+export const CW_LEVELS = [
+  { x: 0, y: 0, res: CW_RES },
+  { x: CW_X1, y: 0, res: CW_RES / 2 },
+  { x: CW_X1, y: CW_RES / 2 + 2 * CW_GUT + 8, res: CW_RES / 4 },
+  { x: CW_X1 + CW_RES / 4 + 2 * CW_GUT + 8, y: CW_RES / 2 + 2 * CW_GUT + 8, res: CW_RES / 8 },
+];
+// One texture for both maps. The caustic block holds the wave caustic's light map (unused with ?caus=proc,
+// where the net is procedural). Shadow depth is packed into RGB under it, because an 8-bit
 // red channel over a kilometre of range cannot see a boat two metres off
 // the sand. Two samplers would push the sea past the 16-unit Mac limit.
-export const LIGHT_ATLAS = { w: Math.max(CAUST, SHADOW), h: CAUST + SHADOW, cau: CAUST, sh: SHADOW };
+export const LIGHT_ATLAS = { w: Math.max(CAUST, SHADOW) + (CAUS_WAVE ? CW_RES / 2 + 2 * CW_GUT + 16 : 0), h: CAUST + SHADOW, cau: CAUST, sh: SHADOW };
 
 export function lightSampleGlsl() {
   const { w, h, cau, sh } = LIGHT_ATLAS;
@@ -42,7 +60,7 @@ float cauEdge(vec2 uv) {
   return smoothstep(0.0, 0.22, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
 }
 float lightCau(vec2 uv) {
-  vec2 f = clamp(uv, vec2(0.0), vec2(1.0));
+${CAUS_WAVE ? "  return 0.0; // the block now holds the wave caustic's light map (it was all zero before)\n" : ""}  vec2 f = clamp(uv, vec2(0.0), vec2(1.0));
   vec2 a = vec2(f.x * ${xScale}, f.y * ${yScale});
   a = clamp(a, vec2(${xInset}, ${yInset}), vec2(${((cau - 0.5) / w).toFixed(6)}, ${yMax}));
   vec2 gx = clamp(dFdx(a), vec2(-${grad}), vec2(${grad}));
@@ -166,6 +184,7 @@ export function causLiveGlsl() {
 // v32-realism3 #36: the lace (19a1cd0) is off by default; ?causlace=1 (or ?caus=old) puts it back.
 #define CAUS_LACE ${CAUS_FOCUS_OLD ? "0.0" : causQ("causlace", CAUS_CALM ? 0.0 : 1.0, 0, 3).toFixed(3)}
 #define CAUS_CALM ${CAUS_CALM ? 1 : 0}
+#define CAUS_WAVE ${CAUS_WAVE && !CAUS_KNOBS.old ? 1 : 0}
 #define CAUS_CALM_CON ${causQ("causcon", 0.15, 0, 1).toFixed(3)}
 #define CAUS_CALM_LINE ${causQ("causline", 1.0, 0, 2).toFixed(3)}
 #define CAUS_CALM_LIFT ${causQ("causlift", 0.0, 0, 0.5).toFixed(3)}
@@ -316,6 +335,93 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fpF, float fpC, out vec2 xzS, ou
 #endif
   return H;
 }
+#if CAUS_WAVE
+// v32-caustics-wave (#36): the floor's caustic read from the light map the ray pass makes each frame (see
+// "wave caustic" in createLightMaps). The map is the sunlight that lands on a flat bed under the live
+// short-wave patch, relative to a flat sea (mean 1), stored as sqrt(I / CW_MAX); one periodic tile.
+//  - Where: the tile is indexed by the point the bed's sun ray left the surface (xzS), found by refracting
+//    through the live FFT normal, so the long waves carry the net about as they pass.
+//  - Size: a wave half as long focuses at half the depth, and the patch stops at 0.25 m waves, which focus
+//    metres down. Shorter ripples are taken as the same live patch drawn smaller (their spectrum is close to
+//    self-similar), so the whole net scales with the water depth: the tile is CW_SCALE x depth^CW_DPOW metres
+//    wide. The scale moves in half-octave steps (a continuous scale would shear the net wherever the bed
+//    slopes) with a short cross-fade between two steps.
+//  - Softness: the tap's level follows the pixel footprint and a blur that grows with depth, murk (uClarK)
+//    and a rough sea; past the smallest level the net fades to the flat-sea light it averages to.
+//  - Long waves: the FFT and the chop band focus too, weakly at these depths and before any fold, so their
+//    share is the plain area ratio 1 / det(I + a H) at the true focal factor a = depth (1 - 1/n).
+//  - Tone: a gap keeps CW_GAP of its dip (plain sand a touch darker), a line CW_LINE of its lift up to a soft
+//    ceiling 1 + CW_PEAK; only the sun's share is focused (CAUS_SKY), and nothing is tinted but a slight
+//    warm white on the lines (CAUS_SUN_WARM).
+#define CW_MAX 8.0
+#define CW_SCALE ${causQ("causscale", 18.0, 0.5, 80).toFixed(3)}
+#define CW_DPOW ${causQ("causdpow", 0.85, 0, 1.5).toFixed(3)}
+#define CW_XF ${causQ("causxf", 0.3, 0.02, 1).toFixed(3)}
+#define CW_GAP ${causQ("causwgap", 0.12, 0, 1).toFixed(3)}
+#define CW_LINE ${causQ("causwline", 1.45, 0, 4).toFixed(3)}
+#define CW_PEAK ${causQ("causwpeak", 2.2, 0.1, 8).toFixed(3)}
+#define CW_DEEP ${causQ("causwdeep", 0.7, 0, 1).toFixed(3)}
+#define CW_LONG ${causQ("causwlong", 1.0, 0, 4).toFixed(3)}
+#define CW_SOFT ${causQ("causwsoft", 1.0, 0, 8).toFixed(3)}
+float cwLevel(vec2 U, int i) {
+  vec3 r = i == 0 ? vec3(${CW_LEVELS[0].x + CW_GUT}.0, ${CW_LEVELS[0].y + CW_GUT}.0, ${CW_LEVELS[0].res}.0)
+         : i == 1 ? vec3(${CW_LEVELS[1].x + CW_GUT}.0, ${CW_LEVELS[1].y + CW_GUT}.0, ${CW_LEVELS[1].res}.0)
+         : i == 2 ? vec3(${CW_LEVELS[2].x + CW_GUT}.0, ${CW_LEVELS[2].y + CW_GUT}.0, ${CW_LEVELS[2].res}.0)
+         : vec3(${CW_LEVELS[3].x + CW_GUT}.0, ${CW_LEVELS[3].y + CW_GUT}.0, ${CW_LEVELS[3].res}.0);
+  return textureLod(uLight, (r.xy + fract(U) * r.z) * vec2(${(1 / LIGHT_ATLAS.w).toFixed(9)}, ${(1 / LIGHT_ATLAS.h).toFixed(9)}), 0.0).r;
+}
+// The map at tile coordinate U, lod levels down (0 = full size), as light relative to a flat sea.
+float cwTap(vec2 U, float lod) {
+  float l = clamp(lod, 0.0, 3.0);
+  int i = int(l);
+  float f = l - float(i);
+  float v = cwLevel(U, i);
+  if (f > 0.02 && i < 3) v = mix(v, cwLevel(U, i + 1), f);
+  return mix(CW_MAX * v * v, 1.0, smoothstep(3.0, 4.5, lod));
+}
+vec3 causWave(vec3 bedP, vec3 sunDir, float fp) {
+  float d = max(-bedP.y, 0.0);
+  vec3 Ls = normalize(sunDir);
+  vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 xz0 = bedP.xz + d * Rf.xz / Rf.y;
+  vec2 s0 = causFftSlope(xz0, 1.0);
+  vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
+  if (Rn.y > -0.02) Rn = Rf;
+  vec2 xzS = bedP.xz + d * Rn.xz / Rn.y;
+  float rough = min(clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d), CAUS_SMEAR);
+  float murk = clamp((uClarK - 1.0) / 3.0, 0.0, 1.0);
+  // The long waves' own focusing (true focal factor, no fold at these depths: a soft floor on det only).
+  float a = 0.2521 * d;
+  vec3 H = causFftHess(xzS, max(fp, 0.12 * d));
+#if CAUS_CHOP
+  H += chopOn * causChopHess(xzS, max(fp, 0.08 * d));
+#endif
+  H *= CW_LONG;
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+  float gL = sqrt(1.09 / (det * det + 0.09));
+  // The tile's width here, in half-octave steps.
+  float e2 = 2.0 * log2(CW_SCALE * pow(max(d, 0.03), CW_DPOW));
+  float k = floor(e2), fk = e2 - k;
+  float wB = smoothstep(1.0 - CW_XF, 1.0, fk);
+  float Sa = exp2(0.5 * k), Sb = 1.41421356 * Sa;
+  // Blur in level-0 texels: with depth (the water scatters the focus), with murk and with a rough sea.
+  float blur = CW_SOFT * (2.5 * smoothstep(1.5, 9.0, d) + 4.0 * murk + 2.0 * rough);
+  float pa = fp * ${CW_RES}.0 / Sa, pb = fp * ${CW_RES}.0 / Sb;
+  float I = cwTap(xzS / Sa + fract(vec2(0.37, 0.71) * k), log2(max(sqrt(pa * pa + blur * blur), 1.0)));
+  if (wB > 0.002) I = mix(I, cwTap(xzS / Sb + fract(vec2(0.37, 0.71) * (k + 1.0)), log2(max(sqrt(pb * pb + blur * blur), 1.0))), wB);
+  float e = I * gL - 1.0;
+  // Past ~4 m the bed is far, dim and seen through a lot of water: the tone eases to the plain light (deeper
+  // gaps, fuller lift), as the calm floor did (the floors seen through the walls keep their net).
+  float deepK = smoothstep(3.0, 7.0, d);
+  // (In the first half metre the map is drawn magnified and its lines come out softer: a little more lift there.)
+  float c = e < 0.0 ? mix(CW_GAP, CW_DEEP, deepK) * e : mix(CW_LINE * mix(1.2, 1.0, smoothstep(0.5, 1.0, d)), max(CW_LINE, 1.6), deepK) * e;
+  c = c > 0.0 ? c / (1.0 + c / mix(CW_PEAK, 3.0, deepK)) : c;
+  c *= smoothstep(0.03, 0.25, d) * mix(1.0, 0.6, rough / max(CAUS_SMEAR, 1e-3) * 0.5) / (1.0 + 0.5 * murk);
+  vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 0.5, c));
+  return max(CAUS_SKY + (1.0 - CAUS_SKY) * (1.0 + c) * warm, 0.0);
+}
+#endif
 #if CAUS_OLD
 // ?causold=1: the pre-#24 shaping, exactly. Focus and fold ridge for one colour at focal factor a.
 float causFold(vec3 H, float a) {
@@ -529,6 +635,9 @@ float causRipple(vec2 p, float t, float fp) {
 vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   float d = max(-bedP.y, 0.0);
   if (d < 0.02) return vec3(1.0);
+#if CAUS_WAVE
+  if (gCausCalm) return causWave(bedP, sunDir, fp); // v32-caustics-wave (#36): the floor reads the light map
+#endif
   float rough = clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d);
   // Softness: the sun-disk floor and the Hessian pre-blur (the normals blurred before the focusing, as
   // Real Caustics' Pre-Blur: a wider difference step at a coarser mip, no extra taps). A rough sea
@@ -910,6 +1019,163 @@ function link(gl, vs, fs) {
   return p;
 }
 
+// v32-caustics-wave (#36, made by Fable): the wave caustic's ray pass.
+// A CW_RAYS^2 grid of sun rays over one tile of the short-wave patch (2 x 2 repeats of the fine patch, read
+// as three copies, each with its own slowly turning wave phase, blended by slow masks, as the surface draws
+// it, so the four repeats differ). Each ray is refracted by the live slope under it and followed down to the traced depth;
+// it is drawn there as a small round additive point. Where rays pile up the map is bright: that is the
+// caustic, folds and crossings included, and it conserves the light (the map's mean is the flat sea's).
+// The slope is read through a cubic B-spline (4 bilinear taps a copy), so the focusing is smooth across
+// the patch's texels (a bilinear slope has a constant curvature per texel, and draws the texel grid).
+// Rays start a margin outside the tile (the patch is periodic), so the tile's edges get their neighbours' light
+// and the map wraps without a seam.
+//   ?causwfocus= how far past their first focus the rays are traced: the rms of (traced depth x the gradient of the ray shift per metre), 1.0. The
+//                patch's curvature changes with the wind (at 6 m/s it focuses about three times sooner than at
+//                12), so the traced depth is set each frame from the curvature measured on the patch itself
+//                (pass 0): the net keeps the same state, thin crossing lines, at every wind.
+//   ?causblur=   the least splat sigma in map texels
+//   ?causevery=  the map is redrawn every this many frames (2: the ripples reform over about half a second,
+//                so 30 maps a second is as smooth as 60 and costs half)
+//   ?causspread= the weight of the ripples that run +-45 degrees off the wind
+const CW_RAYS = 900, CW_SLOPE = 450, CW_MARGIN = 0.045;
+export const CW_KNOBS = Object.freeze({
+  focus: causQ("causwfocus", 1.0, 0.05, 6),
+  blur: causQ("causblur", 0.65, 0.4, 3),
+  every: Math.round(causQ("causevery", 2, 1, 8)),
+  spread: causQ("causspread", 0.4, 0, 1.5),
+});
+// Pass 1: the ripples' slope into a CW_SLOPE^2 float target (two samples a patch texel; the rays' vertex
+// shader reads it, bilinear, for the ray and its two neighbours).
+// Short ripples run in a wide fan about the wind, not in one direction like the patch's longer waves, and it
+// is crossing ripples that close the light into a net: two of the three copies are read turned +-45 degrees
+// (and 1.41x smaller, which keeps the tile periodic), weighted by ?causspread= against the wind-aligned one.
+const CW_SLOPE_GLSL = `
+uniform highp sampler2D uFine;
+uniform vec4 uFineP;   // patch texels a side, slope per byte unit, -, spread
+vec4 fineAt(vec2 q) {   // cubic B-spline of the patch's bytes at q (patch tiles)
+  float n = uFineP.x;
+  vec2 t = q * n - 0.5, i = floor(t), f = t - i;
+  vec2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0, w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+  vec2 w2 = (1.0 + 3.0 * f + 3.0 * f * f - 3.0 * f * f * f) / 6.0, w3 = f * f * f / 6.0;
+  vec2 g0 = w0 + w1, g1 = w2 + w3;
+  vec2 h0 = (i - 0.5 + w1 / g0) / n, h1 = (i + 1.5 + w3 / g1) / n;
+  return (textureLod(uFine, vec2(h0.x, h0.y), 0.0) * g0.x + textureLod(uFine, vec2(h1.x, h0.y), 0.0) * g1.x) * g0.y
+       + (textureLod(uFine, vec2(h0.x, h1.y), 0.0) * g0.x + textureLod(uFine, vec2(h1.x, h1.y), 0.0) * g1.x) * g1.y;
+}
+vec2 turned(vec2 q, float psi) {
+  vec4 c = (fineAt(q) * 255.0 - 128.0) * uFineP.y;
+  float cs = cos(psi), sn = sin(psi);
+  return vec2(c.x * cs + c.y * sn, c.z * cs + c.w * sn);
+}
+float per(vec2 U, vec2 a, float b) { return 0.5 + 0.5 * sin(6.2831853 * dot(U, a) + b); }
+// The ripples' slope at tile coordinate U (the tile is 2 x 2 patch tiles).
+vec2 cwSlope(vec2 U) {
+  vec2 q = 2.0 * U;
+  float psiA = 6.2831853 * (per(U, vec2(1.0, 0.0), 0.3) + 0.6 * per(U, vec2(1.0, 2.0), 1.7));
+  float psiB = 6.2831853 * (per(U, vec2(0.0, 1.0), 2.1) + 0.6 * per(U, vec2(2.0, -1.0), 0.4));
+  float psiC = 6.2831853 * (per(U, vec2(1.0, 1.0), 4.0) + 0.6 * per(U, vec2(-1.0, 2.0), 5.2));
+  float wA = per(U, vec2(1.0, -1.0), 1.0) + 0.3;
+  float wB = uFineP.w * (per(U, vec2(1.0, 1.0), 3.1) + 0.3), wC = uFineP.w * (per(U, vec2(0.0, 1.0), 5.2) + 0.3);
+  vec2 sA = turned(q, psiA);
+  vec2 sB = turned(vec2(q.x - q.y, q.x + q.y) + vec2(0.383, 0.617), psiB);
+  vec2 sC = turned(vec2(q.x + q.y, q.y - q.x) + vec2(0.711, 0.229), psiC);
+  sB = vec2(sB.x + sB.y, sB.y - sB.x) * 0.70710678;
+  sC = vec2(sC.x - sC.y, sC.x + sC.y) * 0.70710678;
+  return (sqrt(wA) * sA + sqrt(wB) * sB + sqrt(wC) * sC) / sqrt(wA + wB + wC);
+}`;
+// Pass 0: how fast the rays' landing shift changes from ray to ray this frame (the mean square gradient of the
+// shift per metre of depth, per tile unit), sampled on a CW_STAT^2 grid; its mips average it, and the rays'
+// vertex shader reads the 1 x 1 level. It is measured through the real refraction under the real sun, so a
+// low sun, which shifts a ray further for the same slope, is traced to a shallower depth and not past focus.
+const CW_STAT = 128;
+const CW_STAT_FS = `#version 300 es
+precision highp float;
+${CW_SLOPE_GLSL}
+uniform vec3 uSun;
+out vec4 o;
+vec2 shiftAt(vec2 U, vec3 sun, vec3 flatRay) {
+  vec2 s = cwSlope(U);
+  vec3 ray = refract(-sun, normalize(vec3(-s.x, 1.0, -s.y)), 1.0 / 1.333);
+  if (ray.y > -0.05) ray = flatRay;
+  return ray.xz / -ray.y;
+}
+void main() {
+  vec2 U = gl_FragCoord.xy / ${CW_STAT}.0;
+  const float e = ${(1 / 1024).toFixed(8)};
+  vec3 sun = normalize(uSun);
+  vec3 flatRay = refract(-sun, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (flatRay.y > -0.02) flatRay = vec3(0.0, -1.0, 0.0);
+  vec2 s0 = shiftAt(U, sun, flatRay), a = (shiftAt(U + vec2(e, 0.0), sun, flatRay) - s0) / e, b = (shiftAt(U + vec2(0.0, e), sun, flatRay) - s0) / e;
+  o = vec4(a.x * a.x + b.y * b.y + 0.5 * (a.y + b.x) * (a.y + b.x), 0.0, 0.0, 1.0);
+}`;
+const CW_SLOPE_FS = `#version 300 es
+precision highp float;
+${CW_SLOPE_GLSL}
+out vec4 o;
+void main() {
+  o = vec4(cwSlope(gl_FragCoord.xy / ${CW_SLOPE}.0 * ${(1 + 2 * CW_MARGIN).toFixed(4)} - ${CW_MARGIN.toFixed(4)}), 0.0, 1.0);
+}`;
+// Pass 2: the rays. A ray's splat is as wide as its neighbours are far (where the light spreads the rays
+// thin out, and fixed-size points there would show the ray grid as grain), and carries the same light.
+const CW_VS = `#version 300 es
+precision highp float;
+uniform highp sampler2D uSlope;
+uniform vec3 uSun;
+uniform highp sampler2D uStat;
+uniform vec3 uRay;   // focus number, least sigma (texels), map texels a side
+out vec2 vK;
+float gQ;
+vec2 hitAt(ivec2 ij, vec3 sun, vec3 flatRay) {
+  ij = clamp(ij, ivec2(0), ivec2(${CW_RAYS - 1}));
+  vec2 s = textureLod(uSlope, (vec2(ij) + 0.5) / ${CW_RAYS}.0, 0.0).xy;
+  vec3 ray = refract(-sun, normalize(vec3(-s.x, 1.0, -s.y)), 1.0 / 1.333);
+  if (ray.y > -0.05) ray = flatRay;
+  vec2 U = (vec2(ij) + 0.5) / ${CW_RAYS}.0 * ${(1 + 2 * CW_MARGIN).toFixed(4)} - ${CW_MARGIN.toFixed(4)};
+  return U + gQ * (ray.xz / -ray.y - flatRay.xz / -flatRay.y);
+}
+void main() {
+  ivec2 ij = ivec2(gl_VertexID % ${CW_RAYS}, gl_VertexID / ${CW_RAYS});
+  vec3 sun = normalize(uSun);
+  vec3 flatRay = refract(-sun, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (flatRay.y > -0.02) flatRay = vec3(0.0, -1.0, 0.0);
+  // The traced depth (tile units): the focus number is the rms of (depth x the shift's gradient).
+  gQ = uRay.x / sqrt(max(texelFetch(uStat, ivec2(0), ${Math.round(Math.log2(CW_STAT))}).r, 1e-6));
+  vec2 h = hitAt(ij, sun, flatRay);
+  vec2 ex = (hitAt(ij + ivec2(1, 0), sun, flatRay) - h) * uRay.z, ey = (hitAt(ij + ivec2(0, 1), sun, flatRay) - h) * uRay.z;
+  float far = max(max(length(ex), length(ey)), 0.7071 * max(length(ex + ey), length(ex - ey)));
+  float sig = clamp(0.6 * far, uRay.y, 1.7);
+  float pt = 2.0 * ceil(2.6 * sig) + 1.0;
+  gl_Position = vec4(h * 2.0 - 1.0, 0.0, 1.0);
+  gl_PointSize = pt;
+  vK = vec2(pt, sig);
+}`;
+const CW_FS = `#version 300 es
+precision highp float;
+in vec2 vK;
+out vec4 o;
+void main() {
+  vec2 r = (gl_PointCoord - 0.5) * vK.x;
+  o = vec4(exp(-0.5 * dot(r, r) / (vK.y * vK.y)) / (6.2831853 * vK.y * vK.y));
+}`;
+const CW_TRI_VS = `#version 300 es
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+// The map into the atlas: one level's rectangle, gutter included (wrapped), as sqrt(light / 8).
+const CW_OUT_FS = `#version 300 es
+precision highp float;
+uniform highp sampler2D uAcc;
+uniform ivec4 uRect;   // x, y of the level's first tile texel in the atlas, its resolution, its mip level in uAcc
+uniform float uMean;
+out vec4 o;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) - uRect.xy;
+  p = ((p % uRect.z) + uRect.z) % uRect.z;
+  float I = texelFetch(uAcc, p, uRect.w).r / uMean;
+  o = vec4(vec3(sqrt(clamp(I / 8.0, 0.0, 1.0))), 1.0);
+}`;
+
 export function createLightMaps(gl) {
   const caustProg = link(gl, CAUST_VS, CAUST_FS);
   const shProg = link(gl, SH_VS, SH_FS);
@@ -1004,6 +1270,149 @@ void main() {
     sh: { mvp: gl.getUniformLocation(shProg, "uMVP") },
     reef: { mvp: gl.getUniformLocation(reefProg, "uMVP"), depth: gl.getUniformLocation(reefProg, "depth") },
   };
+  // v32-caustics-wave (#36): the ray pass's own float target (not sampled by any sea program) and programs.
+  const cw = { ok: false, neutral: false };
+  if (CAUS_WAVE) {
+    try {
+      const canFloat = gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+      cw.slope = link(gl, CW_TRI_VS, CW_SLOPE_FS);
+      cw.rays = link(gl, CW_VS, CW_FS);
+      cw.out = link(gl, CW_TRI_VS, CW_OUT_FS);
+      cw.stat = link(gl, CW_TRI_VS, CW_STAT_FS);
+      cw.S = Object.fromEntries(["uFine", "uFineP"].map((n) => [n, gl.getUniformLocation(cw.slope, n)]));
+      cw.T = Object.fromEntries(["uFine", "uFineP", "uSun"].map((n) => [n, gl.getUniformLocation(cw.stat, n)]));
+      cw.U = Object.fromEntries(["uSlope", "uStat", "uSun", "uRay"].map((n) => [n, gl.getUniformLocation(cw.rays, n)]));
+      cw.O = Object.fromEntries(["uAcc", "uRect", "uMean"].map((n) => [n, gl.getUniformLocation(cw.out, n)]));
+      gl.activeTexture(gl.TEXTURE23);
+      cw.stex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, cw.stex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG16F, CW_SLOPE, CW_SLOPE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      cw.sfb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, cw.sfb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cw.stex, 0);
+      const sOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      cw.ttex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, cw.ttex);
+      gl.texStorage2D(gl.TEXTURE_2D, Math.round(Math.log2(CW_STAT)) + 1, gl.R16F, CW_STAT, CW_STAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      cw.tfb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, cw.tfb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cw.ttex, 0);
+      cw.vao = gl.createVertexArray();
+      cw.tex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE23);
+      gl.bindTexture(gl.TEXTURE_2D, cw.tex);
+      cw.levels = Math.floor(Math.log2(CW_RES)) + 1;
+      gl.texStorage2D(gl.TEXTURE_2D, cw.levels, gl.R16F, CW_RES, CW_RES);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      cw.fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, cw.fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cw.tex, 0);
+      cw.ok = !!canFloat && sOk && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+    } catch (err) {
+      console.warn("wave caustic pass off:", err && err.message);
+      cw.ok = false;
+    }
+  }
+  // The map's blocks filled with the flat-sea light (1, stored as sqrt(1 / 8)): what the floor reads when the
+  // pass cannot run (no float target, no fine patch, night).
+  function cwNeutral() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.clearColor(0.35355, 0.35355, 0.35355, 1);
+    for (const L of CW_LEVELS) { gl.scissor(L.x, L.y, L.res + 2 * CW_GUT, L.res + 2 * CW_GUT); gl.clear(gl.COLOR_BUFFER_BIT); }
+    cw.neutral = true; cw.drawn = false;
+  }
+  // Leaves the framebuffer, viewport, scissor box, program and vertex array changed (update() puts them back,
+  // with the blend state it saved); blending, culling and the depth test are put back here.
+  function cwPass(o, sunDir) {
+    const fine = o.fine;
+    if (!cw.ok || !fine || !o.fineTex || !(fine[3] > 0) || !(fine[2] > 1)) { if (!cw.neutral) cwNeutral(); return; }
+    // Redrawn every CW_KNOBS.every frames, and at once when the sun has moved or the map was neutral.
+    cw.frame = (cw.frame || 0) + 1;
+    const sunKey = sunDir[0] + 7 * sunDir[1] + 13 * sunDir[2];
+    cw.last = { o: { fine, fineTex: o.fineTex }, sun: sunDir };
+    if (!cw.benchAll && !cw.neutral && cw.drawn && sunKey === cw.sunKey && cw.frame % CW_KNOBS.every !== 0) return;
+    cw.sunKey = sunKey; cw.drawn = true;
+    const cull = gl.isEnabled(gl.CULL_FACE), dtest = gl.isEnabled(gl.DEPTH_TEST), wasBlend = gl.isEnabled(gl.BLEND);
+    const bf = [gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA, gl.BLEND_DST_ALPHA].map((k) => gl.getParameter(k));
+    const be = [gl.BLEND_EQUATION_RGB, gl.BLEND_EQUATION_ALPHA].map((k) => gl.getParameter(k));
+    gl.disable(gl.CULL_FACE); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
+    gl.colorMask(true, true, true, true);
+    gl.bindVertexArray(cw.vao);
+    // 0: the patch's curvature; 1: the slope under each ray.
+    gl.disable(gl.BLEND);
+    gl.activeTexture(gl.TEXTURE23);
+    gl.bindTexture(gl.TEXTURE_2D, o.fineTex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cw.tfb);
+    gl.viewport(0, 0, CW_STAT, CW_STAT);
+    gl.useProgram(cw.stat);
+    gl.uniform1i(cw.T.uFine, 23);
+    gl.uniform4f(cw.T.uFineP, fine[2], fine[1] / 127, 0, CW_KNOBS.spread);
+    gl.uniform3f(cw.T.uSun, sunDir[0], sunDir[1], sunDir[2]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cw.sfb);
+    gl.viewport(0, 0, CW_SLOPE, CW_SLOPE);
+    gl.useProgram(cw.slope);
+    gl.uniform1i(cw.S.uFine, 23);
+    gl.uniform4f(cw.S.uFineP, fine[2], fine[1] / 127, 0, CW_KNOBS.spread);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, cw.ttex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    // 2: the rays, additive.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cw.fb);
+    gl.viewport(0, 0, CW_RES, CW_RES);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(cw.rays);
+    gl.uniform1i(cw.U.uStat, 23);
+    gl.activeTexture(gl.TEXTURE22);
+    gl.bindTexture(gl.TEXTURE_2D, cw.stex);
+    gl.uniform1i(cw.U.uSlope, 22);
+    gl.uniform3f(cw.U.uSun, sunDir[0], sunDir[1], sunDir[2]);
+    gl.uniform3f(cw.U.uRay, CW_KNOBS.focus, CW_KNOBS.blur, CW_RES);
+    gl.drawArrays(gl.POINTS, 0, CW_RAYS * CW_RAYS);
+    gl.disable(gl.BLEND);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE23);
+    // 3: its mips (2 x 2 box), then each level into its rectangle of the atlas.
+    gl.bindTexture(gl.TEXTURE_2D, cw.tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
+    gl.useProgram(cw.out);
+    gl.uniform1i(cw.O.uAcc, 23);
+    // Light is conserved: a flat sea would put this much in every texel (each splat sums to ~0.97).
+    const rpt = CW_RAYS / (CW_RES * (1 + 2 * CW_MARGIN));
+    gl.uniform1f(cw.O.uMean, rpt * rpt * 0.97);
+    gl.enable(gl.SCISSOR_TEST);
+    CW_LEVELS.forEach((L, i) => {
+      const side = L.res + 2 * CW_GUT;
+      gl.viewport(L.x, L.y, side, side);
+      gl.scissor(L.x, L.y, side, side);
+      gl.uniform4i(cw.O.uRect, L.x + CW_GUT, L.y + CW_GUT, L.res, i);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    });
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    cw.neutral = false;
+    gl.blendEquationSeparate(be[0], be[1]);
+    gl.blendFuncSeparate(bf[0], bf[1], bf[2], bf[3]);
+    if (wasBlend) gl.enable(gl.BLEND);
+    if (cull) gl.enable(gl.CULL_FACE);
+    if (dtest) gl.enable(gl.DEPTH_TEST);
+  }
   const info = { causMs: 0, shMs: 0, causGpu: 0, costFrames: 0, deep: 1, day: 1, sun: [0, 1, 0], vp: new Float32Array(16), seaL: 250, origin: [0, 0], tile: TILE, rough: 0, mss: [0, 0] };
   const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2");
   let pendingQuery = null;
@@ -1063,7 +1472,8 @@ void main() {
     if (timer && pendingQuery) {
       const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT);
       if (gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT_AVAILABLE) && !disjoint) {
-        info.causGpu = gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT) / 1e6;
+        const ms = gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT) / 1e6;
+        info.causGpu = CAUS_WAVE ? Math.max(ms, 0.9 * (info.causGpu || 0)) : ms; // the pass runs on some frames only: hold its peak
       }
       gl.deleteQuery(pendingQuery);
       pendingQuery = null;
@@ -1080,12 +1490,16 @@ void main() {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rf);
     }
     const t0 = performance.now();
-    // Procedural caustic: the pattern is computed in the floor shader.
-    // This pass does not draw a caustic grid and does not take a sampler.
+    // ?caus=proc: the pattern is computed in the floor shader; nothing is drawn here.
+    // Otherwise the wave caustic's ray pass (v32-caustics-wave, #36) fills the atlas' caustic block.
     info.causMs = 0;
-    info.causGpu = 0;
     info.costFrames = Math.min(2, info.costFrames + 1);
-    if (gpuQuery) { gl.endQuery(timer.TIME_ELAPSED_EXT); gl.deleteQuery(gpuQuery); }
+    if (CAUS_WAVE) {
+      if (lit.day > 0.01 && !(info.bisect > 0.5 && info.bisect < 2.5)) cwPass(o, lit.dir);
+      else if (!cw.neutral) cwNeutral();
+      if (measuring) gl.finish();
+    } else info.causGpu = 0;
+    if (gpuQuery) { gl.endQuery(timer.TIME_ELAPSED_EXT); if (CAUS_WAVE && !pendingQuery) pendingQuery = gpuQuery; else gl.deleteQuery(gpuQuery); }
     const t1 = performance.now();
     gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
     standardDepth(gl); // v33: the shadow map keeps standard depth (it encodes gl_FragCoord.z); the main view is reversed-Z
@@ -1127,7 +1541,7 @@ void main() {
     if (blend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
     if (scissor) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
     gl.activeTexture(gl.TEXTURE0);
-    globalThis.__lightCost = { causMs: info.causMs, shMs: info.shMs, causGpu: info.causGpu, deep: info.deep, day: info.day, grid: 0, span: 0, caust: 0, tris: 0, tile: 0, mode: "procedural" };
+    globalThis.__lightCost = { causMs: info.causMs, shMs: info.shMs, causGpu: info.causGpu, deep: info.deep, day: info.day, grid: CAUS_WAVE ? CW_RAYS : 0, span: 0, caust: CAUS_WAVE ? CW_RES : 0, tris: 0, tile: 0, fineMss: o.fineMss, fine: o.fine, mode: CAUS_WAVE ? (cw.neutral ? "wave (neutral)" : "wave") : "procedural" };
     return info;
   }
 
@@ -1150,5 +1564,26 @@ void main() {
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  return { update, bindSea, info, tex: atlas.tex, caust: atlas.tex, shadow: atlas.tex };
+  // Cost check (?gldebug tooling): the ray pass n times with the last inputs, then a 1-pixel readback so the
+  // GPU has finished; returns milliseconds a pass. State is put back as update() does.
+  function cwBench(n = 20) {
+    if (!cw.ok || !cw.last) return -1;
+    const fbo0 = gl.getParameter(gl.FRAMEBUFFER_BINDING), vp = gl.getParameter(gl.VIEWPORT), sc = gl.getParameter(gl.SCISSOR_BOX);
+    const prog0 = gl.getParameter(gl.CURRENT_PROGRAM), vao0 = gl.getParameter(gl.VERTEX_ARRAY_BINDING), scOn = gl.isEnabled(gl.SCISSOR_TEST);
+    const px = new Uint8Array(4);
+    const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb); gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
+    const every = cw.benchAll; cw.benchAll = true;
+    cwPass(cw.last.o, cw.last.sun); sync();
+    const t0 = performance.now();
+    for (let i = 0; i < n; i += 1) cwPass(cw.last.o, cw.last.sun);
+    sync();
+    const ms = (performance.now() - t0) / n;
+    cw.benchAll = every;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo0); gl.viewport(vp[0], vp[1], vp[2], vp[3]); gl.scissor(sc[0], sc[1], sc[2], sc[3]);
+    if (scOn) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
+    gl.bindVertexArray(vao0); gl.useProgram(prog0); gl.activeTexture(gl.TEXTURE0);
+    return ms;
+  }
+
+  return { update, bindSea, info, cwBench, tex: atlas.tex, caust: atlas.tex, shadow: atlas.tex };
 }
