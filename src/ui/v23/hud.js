@@ -34,7 +34,6 @@ hud.innerHTML = `
     <div class="hrows-end"></div>
   </div>
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
-  <div id="hud-pl"><span class="l1 plate" id="hud-pause-l">Pause</span><span class="n4 plate">Space</span></div>
   <div id="hud-stats" class="plate"><span class="l1 mu">FPS</span> <span class="n3" id="hs-fps">--</span><span class="sep">·</span><span class="l1 mu">Foam</span> <span class="n3" id="hs-foam">--</span><span class="sep">·</span><span class="n3 ac" id="hs-f">F-</span><span id="hs-dcap" hidden><span class="sep">·</span><span class="l1 mu">Depth</span> <span class="n3" id="hs-dcap-v">--</span> <span class="l1 mu">max · limited by ocean size</span></span></div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
   <div id="chop-note" hidden role="note">
@@ -154,8 +153,8 @@ function syncHud() {
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
   const n = LAYERS.filter(([k]) => ui.layers[k]).length, cnt = q("#hr-cnt"); cnt.textContent = ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`; // the count is always --hud-text (§9.3; accent "CLEAN" measured 4.09:1 at dusk)
   for (const [k] of LAYERS) setOn(q("#hl-" + k), ui.layers[k]);
-  const p = ui.inputs.pause.checked; hud.classList.toggle("paused", p); const pb = q("#hb-pause"); pb.setAttribute("aria-pressed", String(p)); pb.setAttribute("aria-label", p ? "Resume simulation" : "Pause simulation");
-  q("#hud-pause-l").textContent = p ? "Paused" : "Pause";
+  const p = ui.inputs.pause.checked; hud.classList.toggle("paused", p); const pb = q("#hb-pause"); pb.setAttribute("aria-pressed", String(p)); const pl = p ? "Resume simulation" : "Pause simulation";
+  pb.setAttribute("aria-label", pl); pb.title = pl; // #32: the button is the icon alone; the hover tip says what it does
 }
 ui.syncHud = syncHud; ui.inputs.pause.addEventListener("change", syncHud);
 new MutationObserver(syncHud).observe(document.body, { attributes: true, attributeFilter: ["class"] });
