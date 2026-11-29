@@ -433,6 +433,9 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
     // floor only when the whole wall is on the shelf, the real bed otherwise.
     // A slope that has not reached the shelf inside the box stays a slope.
     // Under the free surface at the waterline.
+    // (#41) The spur-and-groove fades out of the drawn floor as its 7.5 m spacing nears a pixel (about
+    // 0.36 m to 0.73 m a pixel, 350 m to 700 m away): a comb at the 1000 m sea's distance otherwise.
+    gSpurK = 1.0 - smoothstep(350.0, 700.0, length(eye - vec3(p.x, 0.0, p.y)));
     vWorld.y = islandFloorV(p);
     // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
     // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
@@ -441,6 +444,7 @@ ${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}    vCoast = vec4(y
   } else if (meta.w > 2.5 && meta.w < 3.5) {
     // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
     // floor's edge also lies on, so the cut shows the profile with no step.
+    gSpurK = 1.0 - smoothstep(350.0, 700.0, length(eye - vec3(vWorld.x, 0.0, vWorld.z)));
     vWorld.y = islandFloorV(vWorld.xz);
     vCoast = vec4(-depth, wI, 1.0, 0.0);
   } else {

@@ -1020,7 +1020,7 @@ float reefBedG(float r, float th, float yFloor, float R0) {
   float wS = smoothstep(R0 - 0.35 * (R0 - (Rf - ease)), R0, r) * (1.0 - smoothstep(R0 + 0.1 * spanT, R0 + 0.3 * spanT, r));
   if (wS > 0.0) {
     float aS = 0.9 * (0.6 + 0.4 * sin(3.0 * th + 2.1 + uIsR.x)) * (0.65 + 0.35 * sin(17.0 * th + 1.1)) * min(1.0, -uIsD.y / 2.5);
-    y += aS * wS * sin(uIsR.w * th + 1.3 * sin(2.0 * th + uIsR.x) + 0.9 * sin(9.0 * th + 0.7));
+    y += gSpurK * aS * wS * sin(uIsR.w * th + 1.3 * sin(2.0 * th + uIsR.x) + 0.9 * sin(9.0 * th + 0.7));
   }
   if (r > R0) {
     float dT = max(min(3.5 + 1.5 * sq, 0.5 * -yFloor), 1.0 - uIsD.y + 0.45 * uIsB.w * (uIsD.z - uIsD.x));
@@ -1184,7 +1184,12 @@ float islandToe(float u, float a0, float m, float b) {
   if (u > 1.0 - b) return 1.0 - m * (1.0 - u) * (1.0 - u) / (2.0 * b);
   return b * (a0 + m) * 0.5 + m * (u - b);
 }
-${GLSL_HELPERS[t]}${t === "reef" && !reefOld ? GLSL_REEF_IRR : ""}float islandBedRel(float rx, float rz, float D) {
+${GLSL_HELPERS[t]}// (#41) How much of the spur-and-groove relief the drawn bed shows: 1 (all of it, the physics bed, and
+// island.js reefBed's own) unless a drawing stage fades it out under a coarse pixel footprint, where its
+// 7.5 m spacing read as a comb. It never moves the physics: only the floor's drawn height and colour and
+// the sea's depth tint at range set it.
+float gSpurK = 1.0;
+${t === "reef" && !reefOld ? GLSL_REEF_IRR : ""}float islandBedRel(float rx, float rz, float D) {
 ${GLSL_HEAD_ANGLE[pw ? "powers" : "polar"]}  float yFloor = -max(D, 0.5);
   float Rbank = uIsD.z;
   if (r >= Rbank) return yFloor;

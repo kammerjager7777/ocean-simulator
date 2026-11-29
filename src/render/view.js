@@ -1173,6 +1173,9 @@ ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
       // Shallow water over the bank only. Outside the bank, H is the open
       // sea, so the colour away from the island does not change.
       float openH = max(depth + vWorld.y, 0.0);
+      // (#41) The spur-and-groove fades out of the depth tint (and the surf read from the same bed below)
+      // as its 7.5 m spacing nears a pixel: a comb at range otherwise. Nothing changes under 0.35 m a pixel.
+      { vec2 fpS = fwidth(vSea.xy); gSpurK = 1.0 - smoothstep(0.35, 0.75, max(fpS.x, fpS.y)); }
       float bedA = islandBed(vSea.xy);
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
@@ -2055,16 +2058,55 @@ function swellFoamSea(src) {
     // How near breaking the trains' envelopes are (their height over 0.78 of the depth), with the noise:
     // it falls off over the depth seaward of the break line, tens of metres on a gentle slope.
     float isOv = 2.0 * max(isEq, max(isEw, isEc)) / (${SWELL_BREAK.toFixed(3)} * max(isD, 0.3)) * (0.9 + 0.25 * smoothstep(0.3, 2.0, gSurfE)) * (0.75 + 0.5 * isN);
-    // The island's whitecaps: on the crests of the steepest train, in patches a few metres across, where
-    // the waves are steep (e k over 0.03 to 0.10) and carry energy, fading in from about a twelfth of the
-    // breaking height to the break line. isWF: fresh, isWO: what they leave.
+    // The island's whitecaps: where the steepest train is steep (e k over 0.03 to 0.10) and carries energy,
+    // fading in from about a twelfth of the breaking height to the break line. Broken streaks, not slabs:
+    // each wave throws its own (the pattern is drawn afresh per wave, from its count, surfCount), rising
+    // as the crest arrives and dying off over a third of a wave (isWF, fresh), leaving a fainter, wider
+    // residue that lasts into the next wave (isWO). The streaks run along the reef (round the island,
+    // where the bent crests run), 10 m by 2.5 m and a finer 4 m by 1.2 m, sparser and thinner seaward of
+    // the break line. As a pixel grows past half a metre the fine octave goes and then the streaks blur
+    // into a faint even tint, so the far sea is not salt and pepper.
     float isSt = max(isEq * vSwB.z, max(isEw * vWsB.z, isEc * vWcB.z));
     float isSeed = uIsland * smoothstep(0.03, 0.10, isSt) * smoothstep(0.25, 1.0, gSurfE) * smoothstep(0.08, 0.7, isOv) * smoothstep(0.3, 0.6, isD);
-    vec3 isBc = isEq * vSwB.z >= max(isEw * vWsB.z, isEc * vWcB.z) ? vSwB : isEw * vWsB.z >= isEc * vWcB.z ? vWsB : vWcB;
-    float isCr = smoothstep(0.25, 0.9, isBc.x / max(length(isBc.xy), 1e-3));
-    float isPt = smoothstep(0.4, 0.75, 0.65 * valueNoise(vSea.xy / 7.0 + 3.0) + 0.35 * valueNoise(vSea.xy / 3.2 + 9.0));
-    float isWF = isSeed * isCr * isPt * 0.85;
-    float isWO = isSeed * smoothstep(0.3, 0.7, 0.6 * valueNoise(vSea.xy / 9.0 + 27.0) + 0.4 * isPt) * 0.45;
+    float isWF = 0.0, isWO = 0.0;
+    if (isSeed > 0.001) {
+      vec3 isBc = vSwB; vec2 isTc = vec2(uSwellT, 0.8 - vSwU.x + uSurfN.x);
+      if (isEw * vWsB.z > isEq * vSwB.z || isEc * vWcB.z > isEq * vSwB.z) {
+        if (isEw * vWsB.z >= isEc * vWcB.z) { isBc = vWsB; isTc = vec2(uWindT, 0.8 - vSwU.y + uSurfN.y); }
+        else { isBc = vWcB; isTc = vec2(uChopT, 0.8 - vSwU.z + uSurfN.z); }
+      }
+      float isG = 1.0;
+      float isU = surfCount(0.8 - atan(isBc.x, isBc.y) / 6.2831853, isTc.y, isG) - 0.45; // the crest at .05 of a wave
+      float isNw = floor(isU), isS = isU - isNw;
+      float isRise = smoothstep(0.0, 0.06, isS);
+      float isFr = isRise * exp(-max(isS - 0.06, 0.0) / 0.16);
+      float isO1 = isRise * exp(-isS / 0.55), isO0 = exp(-(isS + 1.0) / 0.55);
+      vec2 isFw = fwidth(vSea.xy);
+      float isFp = max(isFw.x, isFw.y);
+      float isK1 = 1.0 - smoothstep(0.15, 0.5, isFp), isKF = smoothstep(0.45, 1.3, isFp);
+      vec2 isR = vSea.xy - uIslandC;
+      float isA = atan(isR.y, isR.x), isRr = length(isR), isC = 1.4 * uIsC.w;
+      // (the angle is cut at -x for one read and at +x for the other; on the half where they differ the
+      // two are blended, away from either cut, with their contrast kept)
+      float isB = isA < 0.0 ? isA + 6.2831853 : isA, isBw = isA < 0.0 ? smoothstep(0.15, 0.85, -isA / 3.1415927) : 0.0;
+      vec2 isQa = vec2(isA * isC, isRr), isQb = vec2(isB * isC, isRr);
+      float isN1 = 0.0, isN0 = 0.0;
+      for (int iw = 0; iw < 2; iw += 1) {
+        vec2 oW = 61.0 * fract((isNw - float(iw)) * vec2(0.618034, 0.414214));
+        float na = 0.7 * valueNoise(isQa / vec2(10.0, 2.5) + oW) + 0.3 * mix(0.5, valueNoise(isQa / vec2(4.0, 1.2) + oW.yx + 7.0), isK1);
+        float nb = na;
+        if (isBw > 0.0) nb = 0.7 * valueNoise(isQb / vec2(10.0, 2.5) + oW) + 0.3 * mix(0.5, valueNoise(isQb / vec2(4.0, 1.2) + oW.yx + 7.0), isK1);
+        float nz = 0.5 + (mix(na, nb, isBw) - 0.5) / sqrt(isBw * isBw + (1.0 - isBw) * (1.0 - isBw));
+        if (iw == 0) isN1 = nz; else isN0 = nz;
+      }
+      // sparser seaward: the threshold climbs as the waves fall away from breaking
+      float isTh = mix(0.74, 0.52, smoothstep(0.15, 0.9, isOv)), isWd = 0.2 + 0.3 * isKF;
+      float isP1 = smoothstep(isTh, isTh + isWd, isN1), isQ1 = smoothstep(isTh - 0.1, isTh + 0.2 + isWd, isN1), isQ0 = smoothstep(isTh - 0.1, isTh + 0.2 + isWd, isN0);
+      float isTint = 0.3 * smoothstep(0.15, 0.9, isOv);
+      isP1 = mix(isP1, isTint, isKF); isQ1 = mix(isQ1, isTint, isKF); isQ0 = mix(isQ0, isTint, isKF);
+      isWF = isSeed * isG * isFr * isP1 * 0.55;
+      isWO = isSeed * isG * max(isO1 * isQ1, isO0 * isQ0) * 0.28;
+    }
     // The open sea's whitecaps fade out on the same contour (where the island's surf takes over), with the
     // same noise, and over the shallows as before, but on a noisy depth.
     float foamSh = mix(1.0, min(smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, isD * (0.75 + 0.5 * isN)), 1.0 - smoothstep(0.55, 1.0, isOv)), step(0.5, uIsland));`);
@@ -3389,6 +3431,7 @@ void main() {
       // Scene pass (sfRaw) keeps seafloorShade, ripples and all, on the
       // whole floor. Only the direct mound uses the local water depth, and
       // only where the bed has actually risen. The open floor is untouched.
+      { vec2 fpS = fwidth(vWorld.xz); gSpurK = 1.0 - smoothstep(0.35, 0.75, max(fpS.x, fpS.y)); }
       float bedS = islandBed(vWorld.xz);
       float D = max(0.0, -bedS);
       float risen = smoothstep(0.45, 6.0, depth - D);
