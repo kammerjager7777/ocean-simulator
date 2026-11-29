@@ -415,6 +415,12 @@ uniform float sfRaw;
 // the sea seen from above (PHYS_SEA) and the cut-away wall show it; on the wall, dark green where the term is
 // skipped (faces turned away), and the sand strip stays sand.
 #define SHAFT_DBG ${typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftdbg") === "1" ? "true" : "false"}
+// Issue #38: the wall's sand strip (the bottom of the slice) follows the clarity. ?clarstrip=old is the 5e7e54f strip
+// (fixed colour); ?clarstripglow= the share of the water's glow that fills the lost sun light, ?clarstripmax= the cap on
+// the clear-water gain.
+#define CLAR_STRIP ${typeof location !== "undefined" && new URLSearchParams(location.search).get("clarstrip") === "old" ? "false" : "true"}
+#define CLAR_STRIP_GLOW ${(() => { const v = Number(typeof location !== "undefined" ? new URLSearchParams(location.search).get("clarstripglow") ?? 0.35 : 0.35); return (Number.isFinite(v) ? v : 0.35).toFixed(4); })()}
+#define CLAR_STRIP_MAX ${(() => { const v = Number(typeof location !== "undefined" ? new URLSearchParams(location.search).get("clarstripmax") ?? 1.6 : 1.6); return (Number.isFinite(v) ? v : 1.6).toFixed(4); })()}
 #ifdef ISLAND_ON
 uniform float uIsland;
 uniform float uR2;
@@ -988,6 +994,21 @@ vec4 seafloorShade() {
     float bury = clamp((stripTop - vWorld.y) / SF_SLICE, 0.0, 1.0);
     vec3 linS = sand * mix(0.86, 0.6, bury);
     linS = mix(linS, linS * vec3(0.78, 0.9, 1.0), smoothstep(2.0, 14.0, zCol) * 0.6);
+    if (CLAR_STRIP) {
+      // Issue #38 (Michael: changing the clarity sometimes left the bottom of the slice unchanged): the strip's
+      // sand was hard-coded and never saw the clarity, so on every wall the bed band stayed the same colour
+      // while the water above it changed. The strip is the bed cut open, lit by the sun's light left at its real
+      // depth, exp(-Kd z). The look above was tuned at the default water, so the strip takes the ratio of that
+      // light to the default water's (KD0: t = 0, sa = sb = 1): 1 at the default clarity, darker and greener in
+      // murky water, a little brighter in clear. As the direct light dies, the light the strip still gets is the
+      // glow of the lit water around it: the lost share is lit by the wall body's own colour (x CLAR_STRIP_GLOW x 4),
+      // so the sand goes dim and water-tinted but stays sand.
+      vec3 KD0 = 1.15 * vec3(0.35, 0.06, 0.02) + vec3(0.0005, 0.0011, 0.0024) + 0.0035 * vec3(0.75, 1.75, 0.9);
+      float zR = min(zCol / max(cutK, 0.2), 60.0);
+      vec3 rT = min(exp(-(Kd3 - KD0) * zR), vec3(CLAR_STRIP_MAX));
+      vec3 glow = pow(max(outc, 0.0), vec3(2.2)) * CLAR_STRIP_GLOW;
+      linS *= rT + max(1.0 - rT, 0.0) * min(4.0 * glow, vec3(1.0));
+    }
     vec3 sandC = sfCap(pow(max(linS, 0.0), vec3(1.0 / 2.2)));
     outc = mix(outc, sandC, sandW);
     wallA = mix(wallA, 1.0, sandW);
