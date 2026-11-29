@@ -740,7 +740,7 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
     float env = smoothstep(0.0, 1.5, dF) * exp(-SHAFT_FADE * xF * xF) * (1.0 - 0.85 * smoothstep(0.0, 1.0, dF / max(dBed, 1.0)));
     // Gone once the streaks are under ~5 pixels apart (the far walls keep the march's curtains), and weaker
     // under a low sun, whose long slant on the cut would otherwise comb the whole face.
-    env *= (1.0 - smoothstep(0.03, 0.08, fpS)) * mix(0.3, 1.0, smoothstep(0.4, 0.85, normalize(causSunDir()).y));
+    env *= smoothstep(2.5, 5.0, dBed) * (1.0 - smoothstep(0.03, 0.08, fpS)) * mix(0.3, 1.0, smoothstep(0.4, 0.85, normalize(causSunDir()).y));
     S += WALL_STREAK * line * (0.8 + 0.6 * clamp(gS, 0.0, 1.5)) * env * vec3(0.7, 1.0, 1.0);
   }
 #endif
@@ -783,6 +783,8 @@ vec3 underLight(vec3 rgb, vec3 w) {
   // to the power FLOOR_GAP, so a gap goes deeper and a band a little brighter, the mean about the same)
   // and the water's teal-cyan (FLOOR_TINT): it read as grey sand behind a grey-teal veil. The floor from
   // above is drawn by the water surface, not here, so the caustic views do not see this.
+  // Only past ~2.5-5 m of water: a shallower bed seen through a wall is the shallow caustic look, as before.
+  belowU *= smoothstep(2.5, 5.0, -bedR);
   cmU *= mix(1.0, pow(max(dot(cmU, vec3(0.2126, 0.7152, 0.0722)), 1e-3), FLOOR_GAP - 1.0), belowU);
 #endif
   rgb *= mix(vec3(1.0), cmU, sh);
@@ -882,8 +884,10 @@ vec4 seafloorShade() {
 #if SHAFT_FIX3
   // v32-bundle3 rays round 3: the wall's water a saturated teal-cyan (WALL_TINT, less red, a little more blue),
   // as in Michael's old shot; the beams on it are scaled by the same body, so they go cyan with it.
-  topC *= WALL_TINT;
-  deepC *= WALL_TINT;
+  // Eased in over 2.5-5 m of sea depth, so the shallow (0.5-4 m) views and their walls keep their look.
+  float r3K = smoothstep(2.5, 5.0, depth);
+  topC *= mix(vec3(1.0), WALL_TINT, r3K);
+  deepC *= mix(vec3(1.0), WALL_TINT, r3K);
   gWallN = nW.xz;
   gWallSurfY = vSurfY;
 #endif
@@ -1007,7 +1011,7 @@ vec4 seafloorShade() {
   // drawn column the face is at least WALL_VEIL opaque, easing to the path-based opacity below. ?wallveil=0 off.
   {
     float frac = clamp(max(vSurfY - vWorld.y, 0.0) / max(vSurfY - yVis, 0.05), 0.0, 1.0);
-    if (sandW < 0.999) wallA = max(wallA, WALL_VEIL * (1.0 - smoothstep(0.5 * WALL_VEIL_F, WALL_VEIL_F, frac)));
+    if (sandW < 0.999) wallA = max(wallA, WALL_VEIL * smoothstep(2.5, 5.0, depth) * (1.0 - smoothstep(0.5 * WALL_VEIL_F, WALL_VEIL_F, frac)));
   }
 #endif
   return vec4(max(outc, vec3(0.0)), wallA);
