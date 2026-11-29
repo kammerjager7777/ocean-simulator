@@ -64,6 +64,8 @@ export const RAYS_KNOBS = Object.freeze({
   c: num("raysc", 3.0, 0.5, 10),
   thr: num("raysthr", 0.3, 0, 2),
   keep: num("rayskeep", 0.75, 0, 1),
+  murk: num("raysmurk", 1.2, 0, 10),     // v32-realism3: coherent-beam loss per unit of extra (Kd - Kd40) sun path
+  murkW: num("raysmurkw", 3.0, 0, 20),   // and the widening of what is left
   fft: num("raysfft", 4.0, 0, 20),
   tint: (() => { const v = (Q().get("raystint") || "").split(",").map(Number); return v.length === 3 && v.every(Number.isFinite) ? v : [0.08, 0.78, 1.0]; })(),
   dbg: Q().get("raysdbg") === "1",
@@ -147,6 +149,8 @@ out vec4 o;
 #define RAYS_K ${(4.5 * K.k).toFixed(4)}
 #define RAYS_THR ${K.thr.toFixed(4)}
 #define RAYS_KEEP ${K.keep.toFixed(4)}
+#define RAYS_MURK ${K.murk.toFixed(4)}
+#define RAYS_MURK_W ${K.murkW.toFixed(4)}
 #define FOCUS_K ${K.focus.toFixed(4)}
 #define SOFT_K ${K.soft.toFixed(4)}
 #define CHOP_K ${K.chop.toFixed(4)}
@@ -270,6 +274,13 @@ void main() {
     vec2 xs = x0 - min(a, 4.0) * fftSlope(x0, 2.0);
     // Softness: the sun's half-degree disc and the water's own forward scatter widen a beam with its path.
     float soft = SOFT_K * (0.11 + 0.014 * s);
+    // v32-realism3 (Opus, after Bridge's review of the merge): in murky water the particles scatter the focused
+    // light out of a beam within a metre or two (many small forward scatters), so the beam's coherent share
+    // falls off with the extra scattering along the sun's path, exp(-RAYS_MURK (Kd - Kd40) s), and what is
+    // left widens with it: murky water reads as a short soft glow under the surface, not crisp full-depth
+    // curtains. Kd40 is the clearest setting (Secchi 40 m), where the look was tuned: unchanged there.
+    float murk = max(Kd - 0.0425, 0.0) * s;
+    soft *= 1.0 + RAYS_MURK_W * murk;
     float blur = max(fp, SOFT_K * 0.035 * s);
     vec3 H = FFT_GAIN * fftHess(xs, blur);
     // The short waves fold in the first few metres and are scattered out below.
@@ -288,7 +299,7 @@ void main() {
       ak *= 0.667; wk *= RAYS_KEEP;
     }
     ex = ex / (1.0 + ex / 4.0);
-    acc += ex * smoothstep(0.0, 0.6, d) * exp(-Kd * s);
+    acc += ex * smoothstep(0.0, 0.6, d) * exp(-Kd * s) * exp(-RAYS_MURK * murk);
   }
   // Each sample stands for eT / N of the view path's extinction: sum x eT / (kv N) is the integral of
   // ex * exp(-kv t) dt.
