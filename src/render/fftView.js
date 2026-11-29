@@ -163,6 +163,9 @@ const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(locati
 // film-only path. ?crestdir=1 colours the water by surface slope direction (bending debug).
 // ?circdbg=2 (v32-circle diagnosis): the vertex stage hands view.js the drawn solver's weights in vSwS.
 const CIRC_DBG = Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("circdbg")) || 0);
+// ?surfgate=old (#41): the wind bands switched on and off per vertex (wF < 0.9999, B.y < 0.004) and each
+// train's k its amplitude-weighted mean however little of it there was: the surf gate's stair-steps.
+export const SURFGATE_OLD = new URLSearchParams(globalThis.location?.search ?? "").get("surfgate") === "old";
 const REFRACT_A0 = FFT_ISLAND && (typeof location === "undefined" || new URLSearchParams(location.search).get("refract") !== "0");
 export const CREST_DIR = typeof location !== "undefined" && new URLSearchParams(location.search).get("crestdir") === "1";
 // ?hazedbg=surf,aer,wet,rip,sheen,film,fog (or all): shoreline grey-band bisect. Each named layer is
@@ -589,7 +592,7 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
   float wW = uShoreSw * gShoreEdge;
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return;
-  float wS = sqrt(max(0.0, 1.0 - wF * wF));
+  float wS = sqrt(max(0.0, 1.0 - wF * wF))${SURFGATE_OLD ? "" : " * (1.0 - smoothstep(0.995, 0.9999, wF))"};
   // (S: the wind sea's three bands. Q: the swell.)
   float hS = 0.0, hQ = 0.0, var = 0.0;
   vec2 shS = vec2(0.0), slS = vec2(0.0), shQ = vec2(0.0), slQ = vec2(0.0);
@@ -600,11 +603,14 @@ ${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 
     // directions, each bent by the bed on its own; behind the island they cross
     for (int r = 0; r < 2; r += 1) {
       vec4 B = shoreTile(2 * b + r, p);
-      if (B.y < 0.004) continue; // this arrival's shadow
-      for (int j = 0; j < 4; j += 1) {
+      if (B.y < ${SURFGATE_OLD ? "0.004" : "0.002"}) continue; // this arrival's shadow
+${SURFGATE_OLD ? "" : `      // (#41) faded out over 0.006 -> 0.002 of the open sea's amplitude, not switched off at 0.004: the
+      // bands come and go smoothly between two vertices, so the surf gate drawn from them has no steps.
+      float bS = smoothstep(0.002, 0.006, B.y);
+`}      for (int j = 0; j < 4; j += 1) {
         vec4 a = sw0[4 * b + j];
         vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
-        float amp = a.x * B.y * wB;
+        float amp = a.x * B.y * wB${SURFGATE_OLD ? "" : " * bS"};
         float phX = a.y * dot(d, p) + a.w * B.x;
         float ph = phX + a.z + float(r) * (1.9 + 2.4 * float(j));
         { vec3 tr = amp * (b == 3 ? vec3(1.0, 0.0, 0.0) : b == 0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0));
@@ -627,7 +633,10 @@ ${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1
   }
   // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
   // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
-  gSwB.z /= max(gSwA, 1e-5); gWsB.z /= max(gWsA, 1e-5); gWcB.z /= max(gWcA, 1e-5);${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
+  // Each train's k is its amplitude-weighted mean. (#41) Over at least 1 cm of amplitude: where a train
+  // fades out its k goes to 0 with it, so k (and e k, the gate's steepness) does not jump from 0 to the
+  // train's full k between two vertices.
+  { float aR = ${SURFGATE_OLD ? "1e-5" : "0.01"}; gSwB.z /= max(gSwA, aR); gWsB.z /= max(gWsA, aR); gWcB.z /= max(gWcA, aR); }${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
   gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;
 ${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
   // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
