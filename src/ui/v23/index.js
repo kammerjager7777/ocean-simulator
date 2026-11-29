@@ -11,4 +11,5 @@ import "./ripple.js";
 import "./buoy.js";
 import "./solar.js";
 import "./meters.js";
+import "./swell.js";
 import "./stack.js";

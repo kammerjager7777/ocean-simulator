@@ -14,7 +14,9 @@ const slots = [
   { key: "clar", ids: ["clar-inst"], h: 88, gap: 10, layer: null },
   { key: "row", ids: ["age-inst", "cur-inst"], h: 88, gap: 6, layer: null },
   { key: "chop", ids: ["chop-inst"], h: 88, gap: 10, layer: null },
-  { key: "wind", ids: ["wind-inst"], h: 112, gap: 0, layer: "wind" },
+  { key: "wind", ids: ["wind-inst"], h: 112, gap: 10, layer: "wind" },
+  // #39: the Swell box, island only (swell.js makes it only then), above the wind card
+  { key: "swell", ids: ["swell-inst"], h: 88, gap: 0, layer: null },
 ].map((s) => ({
   ...s,
   els: s.ids.map((id) => document.getElementById(id)).filter(Boolean),
@@ -25,7 +27,7 @@ const slots = [
   settled: true,
   gen: 0,
   timer: 0,
-}));
+})).filter((s) => s.key !== "swell" || s.els.length);
 
 for (const s of slots) for (const el of s.els) el.classList.add("slot");
 

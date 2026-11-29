@@ -4,7 +4,7 @@ import { createWind } from "./physics/wind.js";
 import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
-import { createShoreWaves, SHORE_ON, swellFromSea } from "./physics/shoreWaves.js";
+import { createShoreWaves, SHORE_ON, swellFromSea, swellUser, resolveSwell } from "./physics/shoreWaves.js";
 import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -100,12 +100,13 @@ const clarityLabel = () => { if (clarityVal) { const c = Number(clarityIn.value)
 if (clarityIn) { clarityIn.addEventListener("input", clarityLabel); clarityLabel(); }
 const boat = createBoat();
 document.querySelector("#gravity").textContent = GRAVITY_NOTE;
-// The swell (shoreWaves.js): a long-period sea beside the wind sea, island only. It has no controls
-// of its own: the sea age (the chop card) sets how much of it there is and how long it is, the
-// wind how high it can be, and it runs a little off the wind (swellFromSea).
+// The swell (shoreWaves.js): a long-period sea beside the wind sea, island only. The sea age (the
+// chop card) sets how much of it there is and how long it is, the wind how high it can be, and it
+// runs a little off the wind (swellFromSea), except for any field the Swell box or the compass's
+// swell arrow has taken over (swellUser, #39).
 function swellNow(windDir) {
   if (!SHORE_ON) return null;
-  return swellFromSea(scenario.seaAge, wind.speed, windDir);
+  return resolveSwell(swellFromSea(scenario.seaAge, wind.speed, windDir), swellUser);
 }
 
 // With the island on, the depth control is the open-shelf depth and starts at SHELF_DEFAULT

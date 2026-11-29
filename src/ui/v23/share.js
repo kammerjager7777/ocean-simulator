@@ -79,7 +79,23 @@ export function shareSettingsFromPage() {
     preset: PRESET,
     waves: globalThis.__waves === "hybrid" ? "hybrid" : "spectral",
     lod: Number.isFinite(globalThis.__detailDist) ? globalThis.__detailDist : 1,
+    // #39: the swell fields the user has taken over (null: follows the sea age). Island only.
+    swell: globalThis.__swellUser ? { ...globalThis.__swellUser } : null,
   };
+}
+
+// The swell rides beside s= as ?swell=, ?swellH=, ?swellT=, ?swelldir= (shoreWaves.js,
+// swellUserFromSearch reads them). Only the fields the user has set are written.
+export function writeSwellParams(params, user) {
+  for (const k of ["swell", "swellH", "swellT", "swelldir"]) params.delete(k);
+  if (!user) return;
+  const r = (v, n) => String(Number(Number(v).toFixed(n)));
+  if (user.height !== null && user.height !== undefined) {
+    if (user.height > 0) { params.set("swell", "1"); params.set("swellH", r(user.height, 2)); }
+    else params.set("swell", "0");
+  }
+  if (user.period !== null && user.period !== undefined) params.set("swellT", r(user.period, 2));
+  if (user.dir !== null && user.dir !== undefined) params.set("swelldir", String(Math.round(user.dir)));
 }
 
 export function shareUrl(settings, href) {
@@ -97,6 +113,7 @@ export function shareUrl(settings, href) {
   // #34 Detail distance rides as ?lod= (hud.js); 1, the default, is left out.
   if (Number.isFinite(settings.lod) && settings.lod !== 1) u.searchParams.set("lod", String(settings.lod));
   else u.searchParams.delete("lod");
+  if (settings.swell !== undefined) writeSwellParams(u.searchParams, settings.island ? settings.swell : null);
   return u.href;
 }
 
