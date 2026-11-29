@@ -1230,7 +1230,48 @@ ${SHORE3 && S3.deep.some(v => v !== 1) ? `    // Shore round 3: past the drop-of
     vec3 dr = refract(-V, n, 1.0 / 1.33);
     float tb = H / max(-dr.y, 0.08);
     vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
-    vec3 causC = floorMul(vWorld + dr * tb); // the live caustic at the refracted floor hit, once
+${SHORE_ON ? `#ifdef ISLAND_ON
+    // v32-caustics2 (#40, made by Fable): the shore waves over this bed point, for the floor caustic (light.js,
+    // causWave2). The three baked trains (the swell, the wind sea's longer waves, its chop: height now, a quarter
+    // cycle on, wavenumber) run in toward the island. A steep or nearly breaking crest is sharply curved and pulls
+    // the light under it into a bright band (gCausShH: -1 would be a fold), a trough spreads it; the net slides
+    // back and forth with the face (gCausShS, m); broken water (a bore's face, its foam, a crest past breaking)
+    // scatters it (gCausShT).
+    {
+      // Each train's heading is the gradient of its own phase (screen derivatives of the baked height pair, turned
+      // into world metres): the wind sea's waves do not all run straight at the beach.
+      vec2 gX = dFdx(vSea.xy), gY = dFdy(vSea.xy);
+      float gD = gX.x * gY.y - gX.y * gY.x;
+      vec3 bX0 = dFdx(vSwB), bY0 = dFdy(vSwB), bX1 = dFdx(vWsB), bY1 = dFdy(vWsB), bX2 = dFdx(vWcB), bY2 = dFdy(vWcB);
+      if (uIsland > 0.5 && abs(gD) > 1e-12) {
+        float dC = max(-islandBed(vSea.xy), 0.05);
+        vec2 rC = vSea.xy - uIslandC; rC /= max(length(rC), 1e-3);
+        vec3 pullM = vec3(0.0); vec2 slide = vec2(0.0); float over = 0.0;
+        for (int j = 0; j < 3; j += 1) {
+          vec3 B = j == 0 ? vSwB : j == 1 ? vWsB : vWcB;
+          vec3 bX = j == 0 ? bX0 : j == 1 ? bX1 : bX2, bY = j == 0 ? bY0 : j == 1 ? bY1 : bY2;
+          float A = length(B.xy);
+          if (A < 1e-4) continue;
+          float pX = B.y * bX.x - B.x * bX.y, pY = B.y * bY.x - B.x * bY.y;
+          vec2 kd = vec2(gY.y * pX - gX.y * pY, gX.x * pY - gY.x * pX) / gD;
+          kd = dot(kd, kd) > 1e-12 ? normalize(kd) : -rC;
+          float sn = B.x / A, cs = B.y / A, nu = clamp(2.0 * A / (0.78 * dC), 0.0, 1.0);
+          float st = clamp(max(A * B.z / 0.12, 1.6 * nu), 0.0, 1.0); // full by a steepness of 0.12, or 0.6 of the breaking height
+          float pk = max(sn, 0.0); pk *= pk * pk;
+          pullM -= st * sn * (0.3 + 0.7 * pk) * vec3(kd.x * kd.x, kd.y * kd.y, kd.x * kd.y);
+          slide += 0.3 * st * cs * min(1.0 / max(B.z, 1e-3), 0.3 + 1.5 * dC) * kd; // (the trough share only: it must not stretch the net into streaks)
+          over = max(over, smoothstep(0.85, 1.5, (2.0 * A + max(B.x, 0.0)) / (0.5 * dC)) * smoothstep(-0.2, 0.5, sn));
+        }
+        float shK = (1.0 - smoothstep(2.5, 5.0, dC)) * smoothstep(0.05, 0.3, dC);
+        float trP = pullM.x + pullM.y;
+        pullM *= 0.8 * shK * (trP < -1.0625 ? -1.0625 / trP : 1.0); // never past a fold on their own
+        gCausShH = pullM;
+        gCausShS = slide * shK;
+        gCausShT = max(over, vSwS.z * max(vSwS.y, smoothstep(0.05, 0.3, vSwS.x / max(dC, 0.25)))) * shK;
+      }
+    }
+#endif
+` : ""}    vec3 causC = floorMul(vWorld + dr * tb); // the live caustic at the refracted floor hit, once
 ${SHORE2 ? `    causC = mix(vec3(1.0), causC, mix(1.0, ${S2.caus}, bankK)); // round 2: a subtler web on the bank's shallows
 ` : ""}    // Issue #24: rock and coral hits (already lit by the same caustic in their own pass) take its light
     // and shade but only a trace of the sand's warm-band / blue-gap tint, so a stone is not painted navy.
@@ -4932,6 +4973,7 @@ export function createView(canvas) {
             bisect: fftParams.get("bisect") === "off" ? 1 : fftParams.get("bisect") === "read1" ? 2 : fftParams.get("bisect") === "noshadow" ? 3 : 0,
             t: state.fx ? state.fx.t : 0,
             wind: state.fx ? state.fx.speed : 0,
+            windDir: state.fx ? state.fx.dir : 0, // v32-caustics2 (#40): the caustic's ripple layer runs with the wind
             chopMss: state.chopPatch && state.roughness ? state.roughness.coarse : 0,
             gridMss: state.roughness ? state.roughness.grid || 0 : 0,
             // v32-caustics-wave (#36): the fine patch the wave caustic's rays are refracted through.

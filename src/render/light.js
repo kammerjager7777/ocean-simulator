@@ -25,7 +25,11 @@ const TILE = 280;
 // "wave caustic" below); the floor shader reads that map (causWave in causLiveGlsl). ?caus=proc keeps the
 // fed8196 procedural web exactly (no pass, the same shader text); ?caus=old is still the 5e7e54f caustic.
 const causParam = typeof location !== "undefined" ? new URLSearchParams(location.search).get("caus") : null;
-export const CAUS_WAVE = !(causParam === "proc" || causParam === "old");
+// v32-caustics2 (#40, made by Fable): ?caus=wave34 keeps that 34.13 ray-splat map exactly. The default is now the
+// "wave 2" caustic (CAUS_W2): the pass writes the live ripples' ray shift (not light) into the same atlas block, and
+// the floor shader works the focusing out per pixel from it, the FFT sea and the shore waves (causWave2).
+export const CAUS_WAVE = causParam === "wave34";
+export const CAUS_W2 = !(causParam === "proc" || causParam === "old" || causParam === "wave34");
 // The map is one periodic tile (the short-wave patch repeats, so its caustic does too): CW_RES texels a side
 // with a CW_GUT texel wrapped gutter for the bilinear tap, and three half-size copies for minification. Level 0
 // fills the atlas' old caustic block; the smaller levels sit in a strip added right of the shadow block's
@@ -42,7 +46,7 @@ export const CW_LEVELS = [
 // where the net is procedural). Shadow depth is packed into RGB under it, because an 8-bit
 // red channel over a kilometre of range cannot see a boat two metres off
 // the sand. Two samplers would push the sea past the 16-unit Mac limit.
-export const LIGHT_ATLAS = { w: Math.max(CAUST, SHADOW) + (CAUS_WAVE ? CW_RES / 2 + 2 * CW_GUT + 16 : 0), h: CAUST + SHADOW, cau: CAUST, sh: SHADOW };
+export const LIGHT_ATLAS = { w: Math.max(CAUST, SHADOW) + (CAUS_WAVE || CAUS_W2 ? CW_RES / 2 + 2 * CW_GUT + 16 : 0), h: CAUST + SHADOW, cau: CAUST, sh: SHADOW };
 
 export function lightSampleGlsl() {
   const { w, h, cau, sh } = LIGHT_ATLAS;
@@ -55,12 +59,18 @@ export function lightSampleGlsl() {
   return `
 // v32-realism3 #36: set by a caller of causLive that wants the calm floor caustic (causCalm, in causLiveGlsl).
 bool gCausCalm = false;
+// v32-caustics2 (#40): the shore waves over the bed point, set by the sea shader before it calls floorMul (view.js):
+// their curvature's pull on the light (a symmetric matrix xx, zz, xz, in units of "1 = a fold"), the shift of the
+// net they cause (m), and how broken the water is (0..1: foam, bores, a breaking crest).
+vec3 gCausShH = vec3(0.0);
+vec2 gCausShS = vec2(0.0);
+float gCausShT = 0.0;
 uniform sampler2D uLight;
 float cauEdge(vec2 uv) {
   return smoothstep(0.0, 0.22, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
 }
 float lightCau(vec2 uv) {
-${CAUS_WAVE ? "  return 0.0; // the block now holds the wave caustic's light map (it was all zero before)\n" : ""}  vec2 f = clamp(uv, vec2(0.0), vec2(1.0));
+${CAUS_WAVE || CAUS_W2 ? "  return 0.0; // the block now holds the wave caustic's light map (it was all zero before)\n" : ""}  vec2 f = clamp(uv, vec2(0.0), vec2(1.0));
   vec2 a = vec2(f.x * ${xScale}, f.y * ${yScale});
   a = clamp(a, vec2(${xInset}, ${yInset}), vec2(${((cau - 0.5) / w).toFixed(6)}, ${yMax}));
   vec2 gx = clamp(dFdx(a), vec2(-${grad}), vec2(${grad}));
@@ -185,6 +195,7 @@ export function causLiveGlsl() {
 #define CAUS_LACE ${CAUS_FOCUS_OLD ? "0.0" : causQ("causlace", CAUS_CALM ? 0.0 : 1.0, 0, 3).toFixed(3)}
 #define CAUS_CALM ${CAUS_CALM ? 1 : 0}
 #define CAUS_WAVE ${CAUS_WAVE && !CAUS_KNOBS.old ? 1 : 0}
+#define CAUS_W2 ${CAUS_W2 && !CAUS_KNOBS.old ? 1 : 0}
 #define CAUS_CALM_CON ${causQ("causcon", 0.15, 0, 1).toFixed(3)}
 #define CAUS_CALM_LINE ${causQ("causline", 1.0, 0, 2).toFixed(3)}
 #define CAUS_CALM_LIFT ${causQ("causlift", 0.0, 0, 0.5).toFixed(3)}
@@ -422,6 +433,158 @@ vec3 causWave(vec3 bedP, vec3 sunDir, float fp) {
   return max(CAUS_SKY + (1.0 - CAUS_SKY) * (1.0 + c) * warm, 0.0);
 }
 #endif
+#if CAUS_W2
+// v32-caustics2 (#40, made by Fable): the floor's caustic worked out per pixel, so a line is as sharp as the screen
+// and never as coarse as a map (Michael: the procedural web's edges were great, the 34.13 map read as a repeating
+// texture). Three live wave fields bend the sun's rays over a bed point:
+//  - the ripples: the pass (createLightMaps, "wave 2") writes the short-wave patch's ray shift, 16 bits a
+//    component, into the atlas' caustic block. Two copies of it are read, at two sizes a factor C2_RUNG apart and
+//    turned against each other, and their shifts are added (two wave trains crossing are still a sea; two
+//    light maps cross-faded are a double exposure). The sizes follow the depth (a ripple half as long focuses at
+//    half the depth), the weights slide from one rung to the next, so nothing steps where the bed slopes, and no
+//    size is a multiple of another, so the net has no period;
+//  - the FFT sea and the chop band, at their true focal factor;
+//  - the shore waves round the island (gCausShH / gCausShS: view.js sets them from the baked wave trains).
+// A bed point's light is 1 / |det(I + A)|, A the gradient of the summed ray shift at the point its ray left the
+// surface, found by stepping back along the shift once (which is what draws thin lines round wide cells: the
+// step squeezes the focusing crests and spreads the troughs). The sun is half a degree wide and the water
+// scatters, so |det| has a floor that grows with depth, murk and a rough sea: sharp in the shallows, a soft
+// shimmer by 5 m. Red, green and blue bend by different amounts (n 1.331 / 1.334 / 1.337, lifted C2_DISP times so
+// it reads): each has its own det, so a line's two flanks are fringed warm and cool, as the procedural one's were.
+#define C2_F ${causQ("c2focus", 1.0, 0.1, 4).toFixed(3)}
+#define C2_SCALE ${causQ("c2scale", 24.0, 0.5, 80).toFixed(3)}
+#define C2_DPOW ${causQ("c2dpow", 0.8, 0, 1.5).toFixed(3)}
+#define C2_RUNG ${causQ("c2rung", 1.73, 1.2, 3).toFixed(3)}
+#define C2_SOFT ${causQ("c2soft", 0.035, 0.02, 2).toFixed(3)}
+#define C2_SOFTD ${causQ("c2softd", 0.8, 0, 4).toFixed(3)}
+#define C2_DISP ${causQ("c2disp", 0.04, 0, 0.3).toFixed(4)}
+#define C2_CHROMA ${causQ("c2chroma", 0.7, 0, 2).toFixed(3)}
+#define C2_GAP ${causQ("c2gap", 0.12, 0, 1).toFixed(3)}
+#define C2_LINE ${causQ("c2line", 0.8, 0, 4).toFixed(3)}
+#define C2_PEAK ${causQ("c2peak", 3.5, 0.1, 8).toFixed(3)}
+#define C2_LONG ${causQ("c2long", 1.3, 0, 8).toFixed(3)}
+#define C2_SHORE ${causQ("c2shore", 1.0, 0, 4).toFixed(3)}
+#define C2_FOAM ${causQ("c2foam", 1.0, 0, 2).toFixed(3)}
+#define C2_STEP ${causQ("c2step", 1.0, 0, 2).toFixed(3)}
+#define C2_BLUR ${causQ("c2blur", 1.0, 0, 8).toFixed(3)}
+#define C2_PATCH ${causQ("c2patch", 0.35, 0, 1).toFixed(3)}
+#define C2_IN ${causQ("c2in", 2.0, 0.5, 8).toFixed(3)}
+#define C2_CORE ${causQ("c2core", 0.55, 0, 1).toFixed(3)}
+#define C2_DEEP ${causQ("c2deep", 0.9, 0, 2).toFixed(3)}
+#define C2_RANGE 0.05
+#define C2_DBG ${causQ("c2dbg", 0, 0, 2) | 0}
+vec2 c2Level(vec2 U, int i) {
+  vec3 r = i == 0 ? vec3(${CW_LEVELS[0].x + CW_GUT}.0, ${CW_LEVELS[0].y + CW_GUT}.0, ${CW_LEVELS[0].res}.0)
+         : i == 1 ? vec3(${CW_LEVELS[1].x + CW_GUT}.0, ${CW_LEVELS[1].y + CW_GUT}.0, ${CW_LEVELS[1].res}.0)
+         : i == 2 ? vec3(${CW_LEVELS[2].x + CW_GUT}.0, ${CW_LEVELS[2].y + CW_GUT}.0, ${CW_LEVELS[2].res}.0)
+         : vec3(${CW_LEVELS[3].x + CW_GUT}.0, ${CW_LEVELS[3].y + CW_GUT}.0, ${CW_LEVELS[3].res}.0);
+  vec4 t = textureLod(uLight, (r.xy + fract(U) * r.z) * vec2(${(1 / LIGHT_ATLAS.w).toFixed(9)}, ${(1 / LIGHT_ATLAS.h).toFixed(9)}), 0.0);
+  return (vec2(t.r * 65280.0 + t.g * 255.0, t.b * 65280.0 + t.a * 255.0) * ${(2 / 65535).toFixed(10)} - 1.0) * C2_RANGE;
+}
+// The ripples' ray shift at tile coordinate U (tile units, for a focus number of 1), lod levels down.
+vec2 c2Tap(vec2 U, int i, float f) {
+  vec2 v = c2Level(U, i);
+  if (f > 0.02 && i < 3) v = mix(v, c2Level(U, i + 1), f);
+  return v;
+}
+// One copy: its shift at U, and the shift's gradient there (columns: d / dU.x, d / dU.y), one texel wide.
+mat2 c2Grad(vec2 U, float lod, out vec2 v0) {
+  float l = clamp(lod, 0.0, 3.0);
+  int i = int(l);
+  float f = l - float(i);
+  float e = exp2(l) / ${CW_RES}.0;
+  v0 = c2Tap(U, i, f);
+  return mat2((c2Tap(U + vec2(e, 0.0), i, f) - v0) / e, (c2Tap(U + vec2(0.0, e), i, f) - v0) / e);
+}
+vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
+  float d = max(-bedP.y, 0.0);
+#if C2_DBG
+  // ?c2dbg=1: the shore waves' pull as light (a crest bright, a trough dark); 2: broken water bright.
+  { float pl = gCausShH.x + gCausShH.y; return vec3(C2_DBG == 1 ? max(1.0 - 1.5 * pl, 0.0) : 0.6 + 2.0 * gCausShT); }
+#endif
+  vec3 Ls = normalize(sunDir);
+  vec3 Rf = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
+  vec2 xz0 = bedP.xz + d * Rf.xz / Rf.y;
+  vec2 s0 = causFftSlope(xz0, 1.0);
+  vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
+  if (Rn.y > -0.02) Rn = Rf;
+  // Where the ray left the surface: through the live FFT normal, then back along the shore waves' shift.
+  vec2 xzS = bedP.xz + d * Rn.xz / Rn.y - C2_SHORE * gCausShS;
+  float rough = min(clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d), CAUS_SMEAR);
+  float murk = clamp((uClarK - 1.0) / 3.0, 0.0, 1.0);
+  float turb = clamp(C2_FOAM * gCausShT, 0.0, 1.0);
+  // The long waves' own pull (true focal factor), and the shore waves'.
+  float a = 0.2521 * d;
+  vec3 H = causFftHess(xzS, max(fp, 0.12 * d));
+#if CAUS_CHOP
+  H += chopOn * causChopHess(xzS, max(fp, 0.08 * d));
+#endif
+  H = a * C2_LONG * H + C2_SHORE * gCausShH;
+  // The ripples: two rungs of the size ladder, weighted by where the depth sits between them.
+  float e2 = log(C2_SCALE * pow(max(d, 0.03), C2_DPOW)) / log(C2_RUNG);
+  float k = floor(e2), fk = e2 - k;
+  float Sa = pow(C2_RUNG, k), Sb = C2_RUNG * Sa;
+  float wb = smoothstep(0.0, 1.0, fk), wa = sqrt(1.0 - wb * wb);
+  // Each rung is turned a little against the last (alternately), and has its own place in the tile.
+  float par = mod(k, 2.0);
+  float th = 0.33;
+  mat2 Ma = mat2(cos(th * par), -sin(th * par), sin(th * par), cos(th * par));
+  mat2 Mb = mat2(cos(th * (1.0 - par)), -sin(th * (1.0 - par)), sin(th * (1.0 - par)), cos(th * (1.0 - par)));
+  vec2 oa = fract(vec2(0.37, 0.71) * k), ob = fract(vec2(0.37, 0.71) * (k + 1.0));
+  // The map is read blurred by the pixel and, in map texels, by depth (the water scatters the focus), murk and a rough sea.
+  float blur = C2_BLUR * (3.0 * smoothstep(1.2, 8.0, d) + 4.0 * murk + 2.0 * rough + 3.0 * turb);
+  float pa = fp * ${CW_RES}.0 / Sa, pb = fp * ${CW_RES}.0 / Sb;
+  float lodA = log2(max(sqrt(pa * pa + blur * blur), 1.0)), lodB = log2(max(sqrt(pb * pb + blur * blur), 1.0));
+  // Past the smallest level the net is under a pixel: it fades to the flat light it averages to.
+  float visA = 1.0 - smoothstep(3.0, 4.5, lodA), visB = 1.0 - smoothstep(3.0, 4.5, lodB);
+  // The sea is not evenly ruffled: the focus number drifts over some metres (gusts, the long waves' backs), so the
+  // net is tighter here and looser there, never one even mesh over a whole flat bed.
+  float F = C2_F * (1.0 - 0.6 * turb) * (1.0 + C2_PATCH * (valueNoise(xzS / 6.3 + 17.0) + 0.6 * valueNoise(xzS / 2.1 + 5.0) - 0.8));
+  wa *= F * visA; wb *= F * visB;
+  // One step back along the ripples' own shift (level i's centre taps).
+  // (A rung with no weight, or a net under a pixel, is not read: most of a wide view's sea.)
+  bool onA = wa > 0.004, onB = wb > 0.004;
+  {
+    float la = clamp(lodA, 0.0, 3.0), lb = clamp(lodB, 0.0, 3.0);
+    vec2 sh = vec2(0.0);
+    if (onA) sh += wa * Sa * (c2Tap(Ma * xzS / Sa + oa, int(la), fract(la)) * Ma);
+    if (onB) sh += wb * Sb * (c2Tap(Mb * xzS / Sb + ob, int(lb), fract(lb)) * Mb);
+    xzS -= C2_STEP * sh;
+  }
+  vec2 va, vb;
+  mat2 A = mat2(H.x, H.z, H.z, H.y);
+  if (onA) A += wa * (transpose(Ma) * c2Grad(Ma * xzS / Sa + oa, lodA, va) * Ma);
+  if (onB) A += wb * (transpose(Mb) * c2Grad(Mb * xzS / Sb + ob, lodB, vb) * Mb);
+  float tr = A[0][0] + A[1][1], dA = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+  // The floor on |det|: the sun's disc, more with depth (scatter), murk, a rough sea, broken water, and the
+  // pixel (a line thinner than a pixel is drawn a pixel wide and that much dimmer, not aliased).
+  float cell = min(Sa, Sb) * 0.03;
+  float deepS = smoothstep(1.2, 5.0, d);
+  float soft = C2_SOFT * uCausK.y * (1.0 + C2_SOFTD * min(d, 4.0) + 2.5 * murk + 1.5 * rough + 3.0 * turb) + 0.12 * deepS + 0.6 * fp / max(cell, 1e-3);
+  // Dispersion: each colour's focal factor.
+  vec3 cf = vec3(1.0 - C2_DISP, 1.0, 1.0 + C2_DISP);
+  vec3 det = 1.0 + cf * tr + cf * cf * dA;
+  // Past a fold (det < 0) the light is spread over the rays that have crossed: that side falls off C2_IN times as
+  // fast, so a line is a line and not a ribbon filling the space between two folds.
+  det *= mix(vec3(1.0), vec3(C2_IN), step(det, vec3(0.0)));
+  // A line's cross-section, as the procedural web drew it: a thin bright core (the fold itself, as sharp as the
+  // sun's disc lets it be) on a soft halo four times as wide (the light the water scatters round it). With depth
+  // the core goes and only the halo is left: a soft shimmer with a round top.
+  float sH = mix(4.0, 2.5, deepS) * soft, coreW = C2_CORE * (1.0 - deepS);
+  vec3 g = mix(sqrt((1.0 + sH * sH) / (det * det + sH * sH)), sqrt((1.0 + soft * soft) / (det * det + soft * soft)), coreW);
+  // Tone, on the light over a flat sea: a gap keeps C2_GAP of its dip, a line C2_LINE of its lift up to a soft
+  // ceiling; the colour split rides on it.
+  float f = dot(g, vec3(0.2126, 0.7152, 0.0722));
+  float e = f - 1.0;
+  float c = e < 0.0 ? C2_GAP * e : C2_LINE * e;
+  c = c > 0.0 ? c / (1.0 + c / C2_PEAK) : c;
+  c *= smoothstep(0.03, 0.25, d) * mix(1.0, 0.6, rough / max(CAUS_SMEAR, 1e-3) * 0.5) / (1.0 + 0.5 * murk) * (1.0 - 0.5 * turb) * mix(1.0, C2_DEEP, deepS);
+  vec3 tint = mix(vec3(1.0), g / max(f, 1e-3), C2_CHROMA * smoothstep(0.0, 0.4, c));
+  vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 0.5, c));
+  return max(CAUS_SKY + (1.0 - CAUS_SKY) * (1.0 + c) * tint * warm, 0.0);
+}
+#endif
 #if CAUS_OLD
 // ?causold=1: the pre-#24 shaping, exactly. Focus and fold ridge for one colour at focal factor a.
 float causFold(vec3 H, float a) {
@@ -637,6 +800,9 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   if (d < 0.02) return vec3(1.0);
 #if CAUS_WAVE
   if (gCausCalm) return causWave(bedP, sunDir, fp); // v32-caustics-wave (#36): the floor reads the light map
+#endif
+#if CAUS_W2
+  if (gCausCalm) return causWave2(bedP, sunDir, fp); // v32-caustics2 (#40): per-pixel focusing of the live fields
 #endif
   float rough = clamp(uCausRough, 0.0, 1.0) * smoothstep(0.6, 4.0, d);
   // Softness: the sun-disk floor and the Hessian pre-blur (the normals blurred before the focusing, as
@@ -1175,6 +1341,109 @@ void main() {
   float I = texelFetch(uAcc, p, uRect.w).r / uMean;
   o = vec4(vec3(sqrt(clamp(I / 8.0, 0.0, 1.0))), 1.0);
 }`;
+// v32-caustics2 (#40, made by Fable): the "wave 2" pass. No rays are drawn: the floor shader does the focusing per
+// pixel (causWave2), and what it needs from here is the ripples' ray shift over one tile of the short-wave patch
+// (the same 2 x 2 patch tiles, phase-turned copies and cubic read as the 34.13 pass, CW_SLOPE_GLSL): how far a
+// sun ray refracted by the live slope lands from where a flat sea would put it, per metre of depth. It is drawn
+// at CW_RES^2 into a float target, mip-mapped, divided by the rms of its own gradient (pass 0, so the net is in
+// the same state of focus at every wind and sun height) and written into the atlas block's four levels as two
+// 16-bit numbers (RG and BA: bilinear filtering of the bytes is still linear in the number).
+//   ?c2every= the map is redrawn every this many frames (1)
+const C2_EVERY = Math.round(causQ("c2every", 1, 1, 8));
+// The tile is ONE tile of the fine patch (the sea's finest cascade: 13.5 m at 128 samples, waves down to 0.25 m),
+// read as the same three phase-turned copies, plus the ripple layer (t661u): the fine patch stops at 0.25 m, and
+// it is ripples of 8-25 cm that focus in the first metre. C2_RIPN wind-driven gravity-capillary wave trains, 8.5
+// to 24 cm long, in a fan about the wind, each moving at its own speed (w^2 = g k + 7.4e-5 k^3). Their slope
+// variance is the part of the sea's (Cox and Munk, 0.003 + 0.00512 U) that the grid and the two patches do not
+// resolve, so the surface the light sees has the slope a real one does. Only this pass reads them. Each has a
+// whole number of waves across the tile (it stays periodic); the floor reads the tile at two sizes that are no
+// multiple of each other and turned, so nothing repeats on the bed. ?causripple=0 leaves the layer out.
+//   ?c2ripk= how hard the ripples bend the light next to the fine patch: the rms of their ray-shift gradient over
+//            the patch's (0.45). Their slope is set from that each frame and is never more than the unresolved
+//            variance above (at that full amount the ripples alone set the net: a tight, regular 8 cm mesh).
+const C2_RIPN = 16;
+const C2_RIPK = causQ("c2ripk", 0.45, 0, 8);
+const C2_SLOPE_GLSL = CW_SLOPE_GLSL.split("// The ripples' slope at tile coordinate U")[0] + `
+uniform vec2 uRipK[${C2_RIPN}];   // waves across the tile, x and z
+uniform vec3 uRipA[${C2_RIPN}];   // slope amplitude x, z; phase
+uniform int uRipN;
+uniform highp sampler2D uStatP;   // pass 0's result (the patch alone), when the ripples are scaled by it
+uniform vec3 uRipG;               // share, the trains' own gradient rms at unit gain, the most gain allowed
+vec2 cwSlope(vec2 U) {
+  vec2 q = U;
+  float psiA = 6.2831853 * (per(U, vec2(1.0, 0.0), 0.3) + 0.6 * per(U, vec2(1.0, 2.0), 1.7));
+  float psiB = 6.2831853 * (per(U, vec2(0.0, 1.0), 2.1) + 0.6 * per(U, vec2(2.0, -1.0), 0.4));
+  float psiC = 6.2831853 * (per(U, vec2(1.0, 1.0), 4.0) + 0.6 * per(U, vec2(-1.0, 2.0), 5.2));
+  float wA = per(U, vec2(1.0, -1.0), 1.0) + 0.3;
+  float wB = uFineP.w * (per(U, vec2(1.0, 1.0), 3.1) + 0.3), wC = uFineP.w * (per(U, vec2(0.0, 1.0), 5.2) + 0.3);
+  vec2 sA = turned(q, psiA);
+  vec2 sB = turned(vec2(q.x - q.y, q.x + q.y) + vec2(0.383, 0.617), psiB);
+  vec2 sC = turned(vec2(q.x + q.y, q.y - q.x) + vec2(0.711, 0.229), psiC);
+  sB = vec2(sB.x + sB.y, sB.y - sB.x) * 0.70710678;
+  sC = vec2(sC.x - sC.y, sC.x + sC.y) * 0.70710678;
+  vec2 s = (sqrt(wA) * sA + sqrt(wB) * sB + sqrt(wC) * sC) / sqrt(wA + wB + wC);
+  if (uRipN > 0) {
+    float gain = min(uRipG.x * sqrt(max(texelFetch(uStatP, ivec2(0), ${Math.round(Math.log2(128))}).r, 1e-8)) / uRipG.y, uRipG.z);
+    vec2 r = vec2(0.0);
+    for (int j = 0; j < uRipN; j += 1) r += uRipA[j].xy * cos(6.2831853 * dot(uRipK[j], U) + uRipA[j].z);
+    s += gain * r;
+  }
+  return s;
+}`;
+const C2_STAT_FS = CW_STAT_FS.replace(CW_SLOPE_GLSL, C2_SLOPE_GLSL);
+// The ripple trains for this frame: tile L metres wide, wind speed U (m/s) toward angle dir, sim time t, mss the
+// slope variance they carry. Fixed pseudo-random wavelengths and headings (the same every load).
+function c2Ripples(L, U, dir, t, mss) {
+  const K = new Float32Array(C2_RIPN * 2), A = new Float32Array(C2_RIPN * 3);
+  const h = (i) => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+  // A train's slope amplitude goes as its wavelength (the short end of the band is the weakest), scaled so the
+  // trains together carry mss.
+  const lams = Array.from({ length: C2_RIPN }, (_, j) => 0.26 * Math.pow(0.12 / 0.26, (j + h(j)) / C2_RIPN));
+  const norm = Math.sqrt(2 / lams.reduce((a, l) => a + l * l, 0));   // unit slope variance; the shader's gain scales it
+  let grad = 0;
+  for (let j = 0; j < C2_RIPN; j += 1) {
+    const lam = lams[j], amp = norm * lam;
+    const u = 2 * h(j + 40) - 1, ang = dir + 1.15 * u * Math.sqrt(Math.abs(u)) + 0.3 * (2 * h(j + 80) - 1);
+    const nx = Math.round((L / lam) * Math.cos(ang)), nz = Math.round((L / lam) * Math.sin(ang));
+    const n = Math.hypot(nx, nz) || 1, k = (2 * Math.PI * n) / L;
+    const w = Math.sqrt(9.81 * k + 7.4e-5 * k * k * k);
+    K[2 * j] = nx; K[2 * j + 1] = nz;
+    const ax = (amp * nx) / n, az = (amp * nz) / n, kx = 6.2831853 * nx, kz = 6.2831853 * nz;
+    A[3 * j] = ax; A[3 * j + 1] = az; A[3 * j + 2] = (6.2831853 * h(j + 120) - w * t) % 6.2831853;
+    // the same measure as pass 0 (CW_STAT_FS), on the ray shift (~0.2521 x the slope under a high sun)
+    grad += 0.5 * 0.2521 * 0.2521 * (ax * ax * kx * kx + az * az * kz * kz + 0.5 * (az * kx + ax * kz) * (az * kx + ax * kz));
+  }
+  return { K, A, grad: Math.sqrt(grad), maxGain: Math.sqrt(Math.max(mss, 0)) };
+}
+const C2_SHIFT_FS = `#version 300 es
+precision highp float;
+${C2_SLOPE_GLSL}
+uniform vec3 uSun;
+out vec4 o;
+void main() {
+  vec3 sun = normalize(uSun);
+  vec3 flatRay = refract(-sun, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (flatRay.y > -0.02) flatRay = vec3(0.0, -1.0, 0.0);
+  vec2 s = cwSlope(gl_FragCoord.xy / ${CW_RES}.0);
+  vec3 ray = refract(-sun, normalize(vec3(-s.x, 1.0, -s.y)), 1.0 / 1.333);
+  if (ray.y > -0.05) ray = flatRay;
+  o = vec4(ray.xz / -ray.y - flatRay.xz / -flatRay.y, 0.0, 1.0);
+}`;
+const C2_OUT_FS = `#version 300 es
+precision highp float;
+uniform highp sampler2D uAcc;
+uniform highp sampler2D uStat;
+uniform ivec4 uRect;   // x, y of the level's first tile texel in the atlas, its resolution, its mip level in uAcc
+uniform float uShare;  // the ripples' gradient rms over the patch's (the two add in variance)
+out vec4 o;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) - uRect.xy;
+  p = ((p % uRect.z) + uRect.z) % uRect.z;
+  float q = 1.0 / sqrt(max(texelFetch(uStat, ivec2(0), ${Math.round(Math.log2(CW_STAT))}).r * (1.0 + uShare * uShare), 1e-6));
+  vec2 v = clamp(texelFetch(uAcc, p, uRect.w).rg * q / 0.05, -1.0, 1.0) * 0.5 + 0.5;   // 0.05: C2_RANGE
+  vec2 w = floor(v * 65535.0 + 0.5), hi = floor(w / 256.0);
+  o = vec4(hi.x, w.x - hi.x * 256.0, hi.y, w.y - hi.y * 256.0) / 255.0;
+}`;
 
 export function createLightMaps(gl) {
   const caustProg = link(gl, CAUST_VS, CAUST_FS);
@@ -1272,6 +1541,45 @@ void main() {
   };
   // v32-caustics-wave (#36): the ray pass's own float target (not sampled by any sea program) and programs.
   const cw = { ok: false, neutral: false };
+  if (CAUS_W2) {
+    try {
+      const canFloat = gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+      cw.shift = link(gl, CW_TRI_VS, C2_SHIFT_FS);
+      cw.out = link(gl, CW_TRI_VS, C2_OUT_FS);
+      cw.stat = link(gl, CW_TRI_VS, C2_STAT_FS);
+      cw.S = Object.fromEntries(["uFine", "uFineP", "uSun", "uRipK", "uRipA", "uRipN", "uRipG", "uStatP"].map((n) => [n, gl.getUniformLocation(cw.shift, n)]));
+      cw.T = Object.fromEntries(["uFine", "uFineP", "uSun", "uRipK", "uRipA", "uRipN"].map((n) => [n, gl.getUniformLocation(cw.stat, n)]));
+      cw.O = Object.fromEntries(["uAcc", "uStat", "uRect", "uShare"].map((n) => [n, gl.getUniformLocation(cw.out, n)]));
+      gl.activeTexture(gl.TEXTURE23);
+      cw.ttex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, cw.ttex);
+      gl.texStorage2D(gl.TEXTURE_2D, Math.round(Math.log2(CW_STAT)) + 1, gl.R16F, CW_STAT, CW_STAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      cw.tfb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, cw.tfb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cw.ttex, 0);
+      const tOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      cw.vao = gl.createVertexArray();
+      cw.tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, cw.tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 4, gl.RG16F, CW_RES, CW_RES);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      cw.fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, cw.fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cw.tex, 0);
+      cw.ok = !!canFloat && tOk && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+    } catch (err) {
+      console.warn("wave caustic pass off:", err && err.message);
+      cw.ok = false;
+    }
+  }
   if (CAUS_WAVE) {
     try {
       const canFloat = gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
@@ -1330,13 +1638,88 @@ void main() {
   function cwNeutral() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
     gl.enable(gl.SCISSOR_TEST);
-    gl.clearColor(0.35355, 0.35355, 0.35355, 1);
+    if (CAUS_W2) gl.clearColor(128 / 255, 0, 128 / 255, 0); // wave 2: no shift (0 as two 16-bit numbers)
+    else gl.clearColor(0.35355, 0.35355, 0.35355, 1);
     for (const L of CW_LEVELS) { gl.scissor(L.x, L.y, L.res + 2 * CW_GUT, L.res + 2 * CW_GUT); gl.clear(gl.COLOR_BUFFER_BIT); }
     cw.neutral = true; cw.drawn = false;
   }
   // Leaves the framebuffer, viewport, scissor box, program and vertex array changed (update() puts them back,
   // with the blend state it saved); blending, culling and the depth test are put back here.
+  // The wave 2 pass (v32-caustics2, #40): the ripples' ray shift into the atlas block. State as cwPass.
+  function c2Pass(o, sunDir) {
+    const fine = o.fine;
+    if (!cw.ok || !fine || !o.fineTex || !(fine[3] > 0) || !(fine[2] > 1)) { if (!cw.neutral) cwNeutral(); return; }
+    cw.frame = (cw.frame || 0) + 1;
+    const sunKey = sunDir[0] + 7 * sunDir[1] + 13 * sunDir[2];
+    cw.last = { o, sun: sunDir };
+    if (!cw.benchAll && !cw.neutral && cw.drawn && sunKey === cw.sunKey && cw.frame % C2_EVERY !== 0) return;
+    // The ripple layer's slope variance: what Cox and Munk's sea has and the model's waves do not resolve.
+    const U10 = o.wind || 0, coxMunk = 0.003 + 0.00512 * U10;
+    const ripMss = Math.max(coxMunk - (o.gridMss || 0) - (o.chopMss || 0) - (o.fineMss || 0), 0.25 * coxMunk);
+    const share = CAUS_KNOBS.ripple * C2_RIPK;
+    const rip = CAUS_KNOBS.ripple > 0 ? c2Ripples(fine[0], U10, o.windDir || 0, o.t || 0, ripMss) : null;
+    cw.rip = { mssMax: rip ? ripMss : 0, share: rip ? share : 0, coxMunk, resolved: (o.gridMss || 0) + (o.chopMss || 0) + (o.fineMss || 0) };
+    cw.sunKey = sunKey; cw.drawn = true;
+    const cull = gl.isEnabled(gl.CULL_FACE), dtest = gl.isEnabled(gl.DEPTH_TEST), wasBlend = gl.isEnabled(gl.BLEND);
+    gl.disable(gl.CULL_FACE); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND);
+    gl.colorMask(true, true, true, true);
+    gl.bindVertexArray(cw.vao);
+    gl.activeTexture(gl.TEXTURE23);
+    gl.bindTexture(gl.TEXTURE_2D, o.fineTex);
+    // 0: the patch's own shift gradient (no ripples); 1: the shift, ripples scaled against it.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cw.tfb);
+    gl.viewport(0, 0, CW_STAT, CW_STAT);
+    gl.useProgram(cw.stat);
+    gl.uniform1i(cw.T.uFine, 23);
+    gl.uniform4f(cw.T.uFineP, fine[2], fine[1] / 127, 0, CW_KNOBS.spread);
+    gl.uniform3f(cw.T.uSun, sunDir[0], sunDir[1], sunDir[2]);
+    gl.uniform1i(cw.T.uRipN, 0);
+    gl.uniform1i(cw.T.uStatP, 24);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE24);
+    gl.bindTexture(gl.TEXTURE_2D, cw.ttex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cw.fb);
+    gl.viewport(0, 0, CW_RES, CW_RES);
+    gl.useProgram(cw.shift);
+    gl.uniform1i(cw.S.uFine, 23);
+    gl.uniform1i(cw.S.uStatP, 24);
+    gl.uniform4f(cw.S.uFineP, fine[2], fine[1] / 127, 0, CW_KNOBS.spread);
+    gl.uniform3f(cw.S.uSun, sunDir[0], sunDir[1], sunDir[2]);
+    gl.uniform1i(cw.S.uRipN, rip ? C2_RIPN : 0);
+    if (rip) { gl.uniform2fv(cw.S.uRipK, rip.K); gl.uniform3fv(cw.S.uRipA, rip.A); gl.uniform3f(cw.S.uRipG, share, rip.grad, rip.maxGain); }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE23);
+    gl.bindTexture(gl.TEXTURE_2D, cw.ttex);
+    gl.activeTexture(gl.TEXTURE22);
+    gl.bindTexture(gl.TEXTURE_2D, cw.tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
+    gl.useProgram(cw.out);
+    gl.uniform1i(cw.O.uAcc, 22);
+    gl.uniform1i(cw.O.uStat, 23);
+    gl.uniform1f(cw.O.uShare, rip ? share : 0);
+    gl.enable(gl.SCISSOR_TEST);
+    CW_LEVELS.forEach((L, i) => {
+      const side = L.res + 2 * CW_GUT;
+      gl.viewport(L.x, L.y, side, side);
+      gl.scissor(L.x, L.y, side, side);
+      gl.uniform4i(cw.O.uRect, L.x + CW_GUT, L.y + CW_GUT, L.res, i);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    });
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE23);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE24);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    cw.neutral = false;
+    if (wasBlend) gl.enable(gl.BLEND);
+    if (cull) gl.enable(gl.CULL_FACE);
+    if (dtest) gl.enable(gl.DEPTH_TEST);
+  }
   function cwPass(o, sunDir) {
+    if (CAUS_W2) return c2Pass(o, sunDir);
     const fine = o.fine;
     if (!cw.ok || !fine || !o.fineTex || !(fine[3] > 0) || !(fine[2] > 1)) { if (!cw.neutral) cwNeutral(); return; }
     // Redrawn every CW_KNOBS.every frames, and at once when the sun has moved or the map was neutral.
@@ -1473,7 +1856,7 @@ void main() {
       const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT);
       if (gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT_AVAILABLE) && !disjoint) {
         const ms = gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT) / 1e6;
-        info.causGpu = CAUS_WAVE ? Math.max(ms, 0.9 * (info.causGpu || 0)) : ms; // the pass runs on some frames only: hold its peak
+        info.causGpu = CAUS_WAVE || (CAUS_W2 && C2_EVERY > 1) ? Math.max(ms, 0.9 * (info.causGpu || 0)) : ms; // the pass runs on some frames only: hold its peak
       }
       gl.deleteQuery(pendingQuery);
       pendingQuery = null;
@@ -1494,12 +1877,12 @@ void main() {
     // Otherwise the wave caustic's ray pass (v32-caustics-wave, #36) fills the atlas' caustic block.
     info.causMs = 0;
     info.costFrames = Math.min(2, info.costFrames + 1);
-    if (CAUS_WAVE) {
+    if (CAUS_WAVE || CAUS_W2) {
       if (lit.day > 0.01 && !(info.bisect > 0.5 && info.bisect < 2.5)) cwPass(o, lit.dir);
       else if (!cw.neutral) cwNeutral();
       if (measuring) gl.finish();
     } else info.causGpu = 0;
-    if (gpuQuery) { gl.endQuery(timer.TIME_ELAPSED_EXT); if (CAUS_WAVE && !pendingQuery) pendingQuery = gpuQuery; else gl.deleteQuery(gpuQuery); }
+    if (gpuQuery) { gl.endQuery(timer.TIME_ELAPSED_EXT); if ((CAUS_WAVE || CAUS_W2) && !pendingQuery) pendingQuery = gpuQuery; else gl.deleteQuery(gpuQuery); }
     const t1 = performance.now();
     gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb);
     standardDepth(gl); // v33: the shadow map keeps standard depth (it encodes gl_FragCoord.z); the main view is reversed-Z
@@ -1541,7 +1924,7 @@ void main() {
     if (blend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
     if (scissor) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
     gl.activeTexture(gl.TEXTURE0);
-    globalThis.__lightCost = { causMs: info.causMs, shMs: info.shMs, causGpu: info.causGpu, deep: info.deep, day: info.day, grid: CAUS_WAVE ? CW_RAYS : 0, span: 0, caust: CAUS_WAVE ? CW_RES : 0, tris: 0, tile: 0, fineMss: o.fineMss, fine: o.fine, mode: CAUS_WAVE ? (cw.neutral ? "wave (neutral)" : "wave") : "procedural" };
+    globalThis.__lightCost = { causMs: info.causMs, shMs: info.shMs, causGpu: info.causGpu, deep: info.deep, day: info.day, grid: CAUS_WAVE ? CW_RAYS : 0, span: 0, caust: CAUS_WAVE || CAUS_W2 ? CW_RES : 0, tris: 0, tile: 0, fineMss: o.fineMss, fine: o.fine, rip: cw.rip, fft: [physN, L], mode: CAUS_W2 ? (cw.neutral ? "wave 2 (neutral)" : "wave 2") : CAUS_WAVE ? (cw.neutral ? "wave (neutral)" : "wave") : "procedural" };
     return info;
   }
 
