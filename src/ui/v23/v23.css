@@ -361,3 +361,11 @@
 #v23-hud .hrow.hsl { cursor: ew-resize; touch-action: none; user-select: none; -webkit-user-select: none; }
 #v23-hud .hrow .val { margin-right: 10px; text-transform: none; }
 #v23-hud .hrow.hsl.off { opacity: 0.42; }
+
+/* #31: clean view leaves the chrome a touch lighter so the sea reads first, still easy to read.
+   Only the top-level HUD pieces fade (the version rides inside #hud-head), so nothing doubles up.
+   A closed or slid-off column keeps its own opacity 0. Turning clean view off restores 1. */
+#hb-set, #hb-pause, #hud-head, #hud-stats, #hud-keys { transition: opacity 200ms var(--ease); }
+#v23-hud.clean #hb-set, #v23-hud.clean #hb-pause, #v23-hud.clean #hud-head, #v23-hud.clean #hud-stats,
+#v23-hud.clean #hud-rows:not(.hidden-col):not(.rows-left), #v23-hud.clean #hud-sheet:not(.sheet-off),
+#v23-hud.clean #hud-toast.on, #v23-hud.clean #hud-keys { opacity: 0.76; }

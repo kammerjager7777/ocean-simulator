@@ -150,6 +150,7 @@ function syncHud() {
   setOn(q("#hr-boat"), ui.inputs.boat.checked); setOn(q("#hr-flags"), ui.inputs.flags.checked); setOn(q("#hr-clean"), ui.clean);
   setOn(q("#hr-island"), new URLSearchParams(location.search).get("island") === "1");
   { const t = islandTypeNow(); for (const el of hud.querySelectorAll("#hr-itype .ity")) { const on = el.dataset.t === t; el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); } }
+  hud.classList.toggle("clean", ui.clean); // #31: #v23-hud is not under #onsea-ui, so it carries its own clean class
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
   const n = LAYERS.filter(([k]) => ui.layers[k]).length, cnt = q("#hr-cnt"); cnt.textContent = ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`; // the count is always --hud-text (§9.3; accent "CLEAN" measured 4.09:1 at dusk)
   for (const [k] of LAYERS) setOn(q("#hl-" + k), ui.layers[k]);
