@@ -206,6 +206,21 @@ function syncHud() {
 }
 ui.syncHud = syncHud; ui.inputs.pause.addEventListener("change", syncHud);
 new MutationObserver(syncHud).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+// #31: the title and stats plates take no pointer (the sea under them stays draggable), so CSS :hover
+// can't reach them. In clean view, mark the one under the pointer with .lift and let CSS raise it.
+{
+  const lifts = [q("#hud-head"), q("#hud-stats")];
+  const lift = (x, y) => {
+    const on = hud.classList.contains("clean");
+    for (const el of lifts) {
+      if (!el) continue;
+      const b = on && el.getBoundingClientRect();
+      el.classList.toggle("lift", !!b && x >= b.left && x <= b.right && y >= b.top && y <= b.bottom);
+    }
+  };
+  document.addEventListener("pointermove", (e) => lift(e.clientX, e.clientY), { capture: true, passive: true });
+  document.documentElement.addEventListener("pointerleave", () => lift(-1, -1));
+}
 // ---------- toast (§6.5) ----------
 let tt = 0;
 ui.toast = (name, on) => {

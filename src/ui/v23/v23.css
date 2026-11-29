@@ -353,13 +353,23 @@
 #v23-hud .hrow .val { margin-right: 10px; text-transform: none; }
 #v23-hud .hrow.hsl.off { opacity: 0.42; }
 
-/* #31: clean view leaves the chrome a touch lighter so the sea reads first, still easy to read.
+/* #31: clean view leaves the chrome faint (0.35) so the sea reads first; hovering a piece lifts it to 0.6.
    Only the top-level HUD pieces fade (the version rides inside #hud-head), so nothing doubles up.
+   The settings column and the layers sheet lift as a whole; the buttons, title and stats lift one by one
+   (title and stats take no pointer, so hud.js gives them .lift while the pointer is over them).
+   Keyboard focus counts as hover, and an open keys list sits at 0.6 so it reads.
    A closed or slid-off column keeps its own opacity 0. Turning clean view off restores 1. */
 #hb-set, #hb-pause, #hud-head, #hud-stats, #hud-keys { transition: opacity 200ms var(--ease); }
+#v23-hud.clean #hud-rows, #v23-hud.clean #hud-sheet { transition: opacity 200ms var(--ease), transform 160ms linear; }
 #v23-hud.clean #hb-set, #v23-hud.clean #hb-pause, #v23-hud.clean #hud-head, #v23-hud.clean #hud-stats,
 #v23-hud.clean #hud-rows:not(.hidden-col):not(.rows-left), #v23-hud.clean #hud-sheet:not(.sheet-off),
-#v23-hud.clean #hud-toast.on, #v23-hud.clean #hud-keys { opacity: 0.76; }
+#v23-hud.clean #hud-toast.on { opacity: 0.35; }
+#v23-hud.clean #hb-set:hover, #v23-hud.clean #hb-set:focus-visible,
+#v23-hud.clean #hb-pause:hover, #v23-hud.clean #hb-pause:focus-visible,
+#v23-hud.clean #hud-head.lift, #v23-hud.clean #hud-stats.lift,
+#v23-hud.clean #hud-rows:not(.hidden-col):not(.rows-left):is(:hover, :has(:focus-visible)),
+#v23-hud.clean #hud-sheet:not(.sheet-off):is(:hover, :has(:focus-visible)),
+#v23-hud.clean #hud-keys { opacity: 0.6; }
 
 /* #33: the keyboard-controls list. The same plate as the settings column (dark fill, fine light edge,
    18 px corners, the sky tick), opened just to the right of it. Keys are mono caps, words the row sans. */
