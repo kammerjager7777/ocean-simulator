@@ -418,7 +418,7 @@ vec3 causWave(vec3 bedP, vec3 sunDir, float fp) {
   float c = e < 0.0 ? mix(CW_GAP, CW_DEEP, deepK) * e : mix(CW_LINE * mix(1.2, 1.0, smoothstep(0.5, 1.0, d)), max(CW_LINE, 1.6), deepK) * e;
   c = c > 0.0 ? c / (1.0 + c / mix(CW_PEAK, 3.0, deepK)) : c;
   c *= smoothstep(0.03, 0.25, d) * mix(1.0, 0.6, rough / max(CAUS_SMEAR, 1e-3) * 0.5) / (1.0 + 0.5 * murk);
-  vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 1.2, c));
+  vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 0.5, c));
   return max(CAUS_SKY + (1.0 - CAUS_SKY) * (1.0 + c) * warm, 0.0);
 }
 #endif
@@ -1029,7 +1029,7 @@ function link(gl, vs, fs) {
 // the patch's texels (a bilinear slope has a constant curvature per texel, and draws the texel grid).
 // Rays start a margin outside the tile (the patch is periodic), so the tile's edges get their neighbours' light
 // and the map wraps without a seam.
-//   ?causfocus=  how far past their first focus the rays are traced: the rms of (traced depth x the gradient of the ray shift per metre), 1.0. The
+//   ?causwfocus= how far past their first focus the rays are traced: the rms of (traced depth x the gradient of the ray shift per metre), 1.0. The
 //                patch's curvature changes with the wind (at 6 m/s it focuses about three times sooner than at
 //                12), so the traced depth is set each frame from the curvature measured on the patch itself
 //                (pass 0): the net keeps the same state, thin crossing lines, at every wind.
@@ -1039,10 +1039,10 @@ function link(gl, vs, fs) {
 //   ?causspread= the weight of the ripples that run +-45 degrees off the wind
 const CW_RAYS = 900, CW_SLOPE = 450, CW_MARGIN = 0.045;
 export const CW_KNOBS = Object.freeze({
-  focus: causQ("causfocus", 1.0, 0.05, 6),
+  focus: causQ("causwfocus", 1.0, 0.05, 6),
   blur: causQ("causblur", 0.65, 0.4, 3),
   every: Math.round(causQ("causevery", 2, 1, 8)),
-  spread: causQ("causspread", 0.8, 0, 1.5),
+  spread: causQ("causspread", 0.4, 0, 1.5),
 });
 // Pass 1: the ripples' slope into a CW_SLOPE^2 float target (two samples a patch texel; the rays' vertex
 // shader reads it, bilinear, for the ray and its two neighbours).
