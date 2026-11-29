@@ -719,29 +719,31 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
     vec2 leanS = leanP + 0.2 * (lean - leanP);
     float dF = max(gWallSurfY - p0.y, 0.0) / cutK;   // below the live surface: a crest's face streaks from its top
     float xF = xK * dF;
-    vec2 eS = p0.xz + dr.xz * min(0.6, L) + dF * leanS;
-    vec2 tF = vec2(-gWallN.y, gWallN.x);
     float fpS = max(fpA * 0.5 * eyeD, 0.002);
-    float gS = dot(causLive(vec3(eS - WALL_STREAK_D * lean, -WALL_STREAK_D), causSunDir(), fpS), vec3(0.2126, 0.7152, 0.0722)) - 1.0;
-    float u = dot(eS, tF) + 3.0 * dot(causFftSlope(eS, 2.0), tF);
-    float fine = 1.0 - smoothstep(0.012, 0.03, fpS);
-    // Round-3 review: soft, feathered streaks of uneven width and brightness that blend into each other,
-    // not evenly spaced hard-edged blinds. The across-face coordinate is warped by a slow noise (uneven
-    // spacing and width), three octaves (~0.5, ~0.25, ~0.1 m) are summed, and the profile is a wide
-    // smoothstep over most of the noise range, so a streak's edge is a long falloff. A slow brightness
-    // noise along the face makes some streaks strong and most faint.
-    float uw = u + 0.9 * sfNoise(vec2(u * 0.7 + 13.0, 0.06 * dF + 1.0));
-    float n = 0.5 * sfNoise(vec2(uw * 0.6 * STREAK_F, 0.08 * dF + 3.0)) + 0.3 * sfNoise(vec2(uw * 1.3 * STREAK_F + 5.0, 0.15 * dF))
-            + 0.2 * mix(0.5, sfNoise(vec2(uw * 3.1 * STREAK_F + 9.0, 0.3 * dF)), fine);
-    float line = smoothstep(0.3, 0.95, n);
-    line *= line * (0.2 + 0.8 * sfNoise(vec2(u * 0.45 + 21.0, 0.04 * dF)));
     // Feathered in over the first ~1.5 m under the surface and fading the whole way down (half gone by
     // mid-column), faded with depth as the beams are.
     float env = smoothstep(0.0, 1.5, dF) * exp(-SHAFT_FADE * xF * xF) * (1.0 - 0.85 * smoothstep(0.0, 1.0, dF / max(dBed, 1.0)));
     // Gone once the streaks are under ~5 pixels apart (the far walls keep the march's curtains), and weaker
     // under a low sun, whose long slant on the cut would otherwise comb the whole face.
     env *= smoothstep(2.5, 5.0, dBed) * (1.0 - smoothstep(0.03, 0.08, fpS)) * mix(0.3, 1.0, smoothstep(0.4, 0.85, normalize(causSunDir()).y));
-    S += WALL_STREAK * line * (0.8 + 0.6 * clamp(gS, 0.0, 1.5)) * env * vec3(0.7, 1.0, 1.0);
+    if (env > 1e-3) {   // the far walls (and the shallow ones) skip the caustic tap and the noise
+      vec2 eS = p0.xz + dr.xz * min(0.6, L) + dF * leanS;
+      vec2 tF = vec2(-gWallN.y, gWallN.x);
+      float gS = dot(causLive(vec3(eS - WALL_STREAK_D * lean, -WALL_STREAK_D), causSunDir(), fpS), vec3(0.2126, 0.7152, 0.0722)) - 1.0;
+      float u = dot(eS, tF) + 3.0 * dot(causFftSlope(eS, 2.0), tF);
+      float fine = 1.0 - smoothstep(0.012, 0.03, fpS);
+      // Round-3 review: soft, feathered streaks of uneven width and brightness that blend into each other,
+      // not evenly spaced hard-edged blinds. The across-face coordinate is warped by a slow noise (uneven
+      // spacing and width), three octaves (~0.5, ~0.25, ~0.1 m) are summed, and the profile is a wide
+      // smoothstep over most of the noise range, so a streak's edge is a long falloff. A slow brightness
+      // noise along the face makes some streaks strong and most faint.
+      float uw = u + 0.9 * sfNoise(vec2(u * 0.7 + 13.0, 0.06 * dF + 1.0));
+      float n = 0.5 * sfNoise(vec2(uw * 0.6 * STREAK_F, 0.08 * dF + 3.0)) + 0.3 * sfNoise(vec2(uw * 1.3 * STREAK_F + 5.0, 0.15 * dF))
+              + 0.2 * mix(0.5, sfNoise(vec2(uw * 3.1 * STREAK_F + 9.0, 0.3 * dF)), fine);
+      float line = smoothstep(0.3, 0.95, n);
+      line *= line * (0.2 + 0.8 * sfNoise(vec2(u * 0.45 + 21.0, 0.04 * dF)));
+      S += WALL_STREAK * line * (0.8 + 0.6 * clamp(gS, 0.0, 1.5)) * env * vec3(0.7, 1.0, 1.0);
+    }
   }
 #endif
   S += (wallNew ? SHAFT_WALL_PEAK : SHAFT_PEAK) * S * S;   // v32-realism fix 1: peaks only
