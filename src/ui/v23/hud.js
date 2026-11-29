@@ -9,6 +9,8 @@ const SVG_SET = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden
 const SVG_PAUSE = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="bars" d="M-3.2 -5.2V5.2M3.2 -5.2V5.2"/><path class="play" d="M-3.6 -5.4L6 0L-3.6 5.4Z"/></svg>`;
 const CHEV = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true"><path d="M2 1.5L6 5L2 8.5"/></svg>`;
 const BACK = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true" style="margin:0 6px 0 0"><path d="M6 1.5L2 5L6 8.5"/></svg>`;
+// #21 (b) the Camera row: Fit is an action (it frames the slice, then the camera is the orbit again)
+const CAMS = [["orbit", "Orbit"], ["fit", "Fit"], ["deck", "Boat deck"], ["chase", "Boat chase"], ["beach", "Beach"]];
 // #33: the global keys, read from the live handlers (core.js, ui.js, solar.js), and the arrows a focused
 // instrument takes (solar.js, meters.js). onsea.js is not loaded, so none of its keys are here.
 const KEYS = [
@@ -27,6 +29,10 @@ const KEYS = [
     [["0"], "Sky & time forward 30 min"],
     [["Esc"], "Close this list, then the layers sheet"],
   ], "A layer key in clean view leaves clean view first. Space is left to a focused button or switch."],
+  ["Camera", [
+    [["W", "A", "S", "D"], "Beach: walk (also the arrows), Shift runs"],
+    [["Esc"], "Boat deck, Boat chase, Beach: back to the orbit view"],
+  ], "Drag to look round. The wheel sets the chase distance. A two-finger trackpad scroll pans the orbit view."],
   ["When a control is focused", [
     [["←", "→"], "Sky & time dial: 10 min, Shift 60"],
     [["↑", "↓"], "Sea state, wind speed drum: 0.5 m/s, Shift 5"],
@@ -64,6 +70,7 @@ hud.innerHTML = `
     <div class="hrow" id="hr-waves" role="radiogroup" aria-label="Waves"><span class="nm l1">Waves</span><span class="n4" id="waves-read">Spectral</span></div>
     <div class="hrow waves-soon" id="hr-waves-hybrid" aria-disabled="true" title="Hybrid breakers are coming soon"><span class="nm l1">Hybrid</span><span class="n4">coming soon</span></div>
     ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 3 times")}
+    <div class="hrow hcam" id="hr-cam" role="radiogroup" aria-label="Camera"><span class="nm l1"><span class="plate">Camera</span></span><span class="cms">${CAMS.map(([m, n]) => `<span class="ity n4 plate" role="radio" tabindex="0" data-cam="${m}">${n}</span>`).join("")}</span></div>
     <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
     <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
     <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
@@ -237,6 +244,22 @@ function slideRow(id, get, set, { step, big, px }) {
 }
 slideRow("#hr-lod", () => globalThis.__detailDist, setLod, { step: 0.1, big: 0.5, px: 12 });
 syncLod();
+// #21 (b) the Camera row picks the camera (view.js __oceanViewCmd.mode); Beach is there with the island only.
+for (const el of hud.querySelectorAll("#hr-cam .ity")) {
+  const pick = () => { const cmd = globalThis.__oceanViewCmd; if (cmd && cmd.mode) cmd.mode(el.dataset.cam); syncCam(); };
+  el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
+}
+function syncCam() {
+  const m = globalThis.__oceanCamMode || "orbit", isl = new URLSearchParams(location.search).get("island") === "1";
+  for (const el of hud.querySelectorAll("#hr-cam .ity")) {
+    const c = el.dataset.cam, on = c === m || (c === "orbit" && m === "boat");
+    el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on));
+    if (c === "beach") { el.hidden = !isl; el.setAttribute("aria-disabled", String(!isl)); }
+  }
+}
+addEventListener("oceancam", syncCam);
+syncCam();
 act(q("#hr-fit"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.fit(); });
 act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.reset(); });
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));

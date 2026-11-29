@@ -4498,14 +4498,18 @@ export function createView(canvas) {
     boatCam = { y: null, sea: null, t: 0 };
   };
   globalThis.__oceanViewCmd = {
-    reset() { boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
-    boat(on = true, o) { boatCamOn(on, o); },
+    reset() { fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    boat(on = true, o) { if (on) fpExit(false); boatCamOn(on, o); camModeEmit(); },
+    // #21 (b): orbit | fit | boat | deck | chase | beach; returns the mode now in force
+    mode(m) { return m === undefined ? camModeName() : camMode(m); },
+    get fp() { return FP.mode ? { mode: FP.mode, yaw: FP.yaw, pitch: FP.pitch, chase: FP.chase } : null; },
+    look2(yaw, pitch) { if (Number.isFinite(yaw)) FP.yaw = yaw; if (Number.isFinite(pitch)) FP.pitch = pitch; },
     get boatOn() { return !!boatCam; },
     dist(v) { if (Number.isFinite(v)) camera.distance = clampDist(v); },
     look(x, y, z, dur) { lookTo([x, y || 0, z], dur); },
     target: () => camTarget.slice(),
     fit() {
-      boatCamOn(false);
+      fpExit(false); boatCamOn(false);
       // Fit centres the slice (target back to its home) and then zooms until the projected
       // footprint of the four top corners is 58% of the short viewport side.
       camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget);
@@ -4541,19 +4545,171 @@ export function createView(canvas) {
   // What the last frame drew, for picking a click: eye, camera basis, aspect, sea state.
   const lastPick = { eye: null, state: null };
   const PITCH_MIN = 0.15, PITCH_MAX = 1.2;
+  // #21 (b) first-person cameras: boat deck, boat chase and a walk on the beach (?cam=deck|chase|beach, the
+  // HUD's Camera row, __oceanViewCmd.mode()). Entering one keeps the orbit view (FP.saved); Orbit or Esc puts it
+  // back. The boat cameras follow its heave, and a share (FP_ATT) of its pitch and roll, through critically
+  // damped springs (FP_T s), so the eye rides the sea without the full lurch. A drag looks round (FP.yaw,
+  // FP.pitch); the wheel sets the chase distance. The beach eye is 1.6 m over the island's ground (tide
+  // included), walks on WASD or the arrows (1.4 m/s, Shift 4 m/s) and refuses a step into the water or off the slice.
+  const FP = { mode: null, yaw: 0, pitch: 0, chase: Math.hypot(22, 6), saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false };
+  const DECK_EYE = [-2.6, 2.6, 1.0]; // body frame: aft of the cabin, to starboard of the boom, 2 m over the deck
+  const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
+  const FP_PITCH = 1.2, CHASE_MIN = 8, CHASE_MAX = 80;
+  const camModeUrl = fftParams.get("cam");
+  // Game Programming Gems 4, 1.10: a critically damped spring toward g over about T seconds.
+  const smoothCD = (s, g, dt, T) => {
+    const w = 2 / T, x = w * dt, e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+    const ch = s.v - g, tmp = (s.d + w * ch) * dt;
+    s.d = (s.d - w * tmp) * e; s.v = g + (ch + tmp) * e;
+  };
+  const sp = (v) => ({ v, d: 0 });
+  const unwrapTo = (a, ref) => { while (a - ref > Math.PI) a -= 2 * Math.PI; while (a - ref < -Math.PI) a += 2 * Math.PI; return a; };
+  // the boat's body frame (boat.js world()): roll about x, pitch about z, then yaw about y
+  const bodyToWorld = (p, yaw, pitch, roll, o) => {
+    const cp = Math.cos(pitch), sp2 = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll), cy = Math.cos(yaw), sy = Math.sin(yaw);
+    let x = p[0], y = p[1] * cr - p[2] * sr; const z = p[1] * sr + p[2] * cr;
+    const x2 = x * cp - y * sp2; y = x * sp2 + y * cp; x = x2;
+    return [o[0] + x * cy + z * sy, o[1] + y, o[2] - x * sy + z * cy];
+  };
+  const dirOf = (yaw, pitch) => [Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch), -Math.cos(pitch) * Math.sin(yaw)];
+  const islandOnNow = () => { const st = lastPick.state; return st ? !!(st.island && st.island.on) : fftParams.get("island") === "1"; };
+  const camModeName = () => FP.mode || (boatCam ? "boat" : "orbit");
+  const camModeEmit = () => {
+    globalThis.__oceanCamMode = camModeName();
+    if (typeof dispatchEvent === "function") dispatchEvent(new CustomEvent("oceancam", { detail: globalThis.__oceanCamMode }));
+  };
+  function fpExit(restore) {
+    if (!FP.mode) return;
+    const s = FP.saved; FP.mode = null; FP.s = null; FP.walk = null; FP.keys.clear(); FP.saved = null;
+    globalThis.__oceanEyeXZ = null; globalThis.__oceanFp = null;
+    if (restore && s) {
+      camera.yaw = s.yaw; camera.pitch = s.pitch; camera.distance = s.distance;
+      for (let i = 0; i < 3; i++) camTarget[i] = s.target[i];
+      if (s.boat) boatCamOn(true, { dist: s.distance, pitch: s.pitch, yaw: s.yaw });
+    } else for (let i = 0; i < 3; i++) camTarget[i] = s ? s.target[i] : camTarget[i];
+    camModeEmit();
+  }
+  const ensureBoat = () => {
+    const inp = typeof document !== "undefined" && document.getElementById("boat");
+    if (inp && !inp.checked) { inp.checked = true; inp.dispatchEvent(new Event("change", { bubbles: true })); }
+  };
+  function camMode(m) {
+    if (m === "orbit") { fpExit(true); camModeEmit(); return "orbit"; }
+    if (m === "fit") { fpExit(true); globalThis.__oceanViewCmd.fit(); camModeEmit(); return "orbit"; }
+    if (m === "boat") { fpExit(false); boatCamOn(true); camModeEmit(); return "boat"; }
+    if (m !== "deck" && m !== "chase" && m !== "beach") return camModeName();
+    if (m === "beach" && !islandOnNow()) return camModeName();
+    if (m !== "beach") ensureBoat();
+    if (!FP.mode) FP.saved = { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, target: camTarget.slice(), boat: !!boatCam };
+    if (boatCam) { boatCam = null; globalThis.__oceanBoatCam = null; }
+    camEase = null;
+    FP.mode = m; FP.yaw = 0; FP.pitch = m === "chase" ? 0 : m === "beach" ? -0.14 : -0.05; FP.s = null; FP.walk = null; FP.keys.clear(); FP.t = 0;
+    camModeEmit();
+    return m;
+  }
+  // The beach spawn: along the bearing of the boat's mooring, 10 m inland of the waterline (bed 0.15 m over
+  // the still water), on ground at least 0.3 m up, facing out to sea.
+  function beachSpawn(st) {
+    const I = currentIsland(), h = (st.size || viewSize) / 2 - 2;
+    const bed = (x, z) => sandbarBed(x, z, st.depth, I);
+    for (const th0 of [Math.atan2(12, 76), 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, Math.PI]) {
+      const ux = Math.cos(th0), uz = Math.sin(th0);
+      if (bed(I.cx, I.cz) <= 0.6) continue;
+      let lo = 0, hi = h;
+      if (bed(I.cx + ux * hi, I.cz + uz * hi) > LAND_MIN) continue;
+      for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (bed(I.cx + ux * mid, I.cz + uz * mid) > LAND_MIN) lo = mid; else hi = mid; }
+      let r = Math.max(0, lo - 10);
+      while (r > 0 && bed(I.cx + ux * r, I.cz + uz * r) < 0.3) r -= 1;
+      const x = I.cx + ux * r, z = I.cz + uz * r;
+      if (Math.abs(x) <= h && Math.abs(z) <= h) return { x, z, yaw: -th0 };
+    }
+    return null;
+  }
+  // One frame of a first-person camera: { eye, look, up } or null (and back to orbit) when it cannot run.
+  function fpStep(state) {
+    const now = performance.now() / 1000, dt = FP.t ? Math.min(0.1, Math.max(0, now - FP.t)) : 0;
+    FP.t = now;
+    if (FP.mode === "beach") {
+      if (!(state.island && state.island.on)) { fpExit(true); return null; }
+      const I = currentIsland(), h = (state.size || viewSize) / 2 - 1.5;
+      const ground = (x, z) => sandbarBed(x, z, state.depth, I);
+      const land = (x, z) => Math.abs(x) <= h && Math.abs(z) <= h && ground(x, z) > LAND_MIN;
+      if (!FP.walk) {
+        const s = beachSpawn(state);
+        if (!s) { fpExit(true); return null; }
+        FP.walk = { x: s.x, z: s.z, gy: ground(s.x, s.z), refused: 0 }; FP.yaw = s.yaw;
+      }
+      const W = FP.walk, k = FP.keys;
+      const f = (k.has("f") ? 1 : 0) - (k.has("b") ? 1 : 0), r = (k.has("r") ? 1 : 0) - (k.has("l") ? 1 : 0);
+      if ((f || r) && dt > 0) {
+        const v = (FP.run ? 4 : 1.4) * dt / Math.hypot(f, r), cy = Math.cos(FP.yaw), sy = Math.sin(FP.yaw);
+        const mx = (cy * f + sy * r) * v, mz = (-sy * f + cy * r) * v;
+        if (land(W.x + mx, W.z + mz)) { W.x += mx; W.z += mz; }
+        else if (land(W.x + mx, W.z)) { W.x += mx; W.refused += 1; }
+        else if (land(W.x, W.z + mz)) { W.z += mz; W.refused += 1; }
+        else W.refused += 1;
+      }
+      const g = Math.max(0, ground(W.x, W.z));
+      W.gy = dt > 0 ? W.gy + (g - W.gy) * (1 - Math.exp(-dt / 0.08)) : g;
+      const eye = [W.x, W.gy + EYE_H, W.z], d = dirOf(FP.yaw, FP.pitch);
+      globalThis.__oceanFp = { mode: "beach", eye: eye.slice(), ground: g, refused: W.refused, yaw: FP.yaw, pitch: FP.pitch };
+      return { eye, look: [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10], up: [0, 1, 0] };
+    }
+    const b = state.boat;
+    if (!b) { fpExit(true); return null; }
+    if (!FP.s) FP.s = { y: sp(b.y), p: sp(b.pitch * FP_ATT), r: sp(b.roll * FP_ATT), h: sp(b.yaw), sea: null };
+    const S = FP.s;
+    smoothCD(S.y, b.y, dt, FP_T); smoothCD(S.p, b.pitch * FP_ATT, dt, FP_T); smoothCD(S.r, b.roll * FP_ATT, dt, FP_T);
+    smoothCD(S.h, unwrapTo(b.yaw, S.h.v), dt, 0.8);
+    // the drawn sea under the eye (probe slot 12, main.js), up fast and down slowly
+    const pd = state.probe && state.probe.data, hs = pd && pd.length > 48 ? pd[48] : NaN;
+    if (Number.isFinite(hs) && Math.abs(hs) < 60) S.sea = S.sea === null ? hs : S.sea + (hs - S.sea) * (1 - Math.exp(-dt / (hs > S.sea ? 0.12 : 0.9)));
+    let eye, look, up = [0, 1, 0];
+    if (FP.mode === "deck") {
+      eye = bodyToWorld(DECK_EYE, S.h.v, S.p.v, S.r.v, [b.x, S.y.v, b.z]);
+      const P = Math.max(-FP_PITCH, Math.min(FP_PITCH, S.p.v + FP.pitch)), d = dirOf(S.h.v + FP.yaw, P);
+      look = [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10];
+      const sr = Math.sin(S.r.v), cr = Math.cos(S.r.v);
+      up = [sr * Math.sin(S.h.v), cr, sr * Math.cos(S.h.v)];
+    } else {
+      const a = Math.max(0.02, Math.min(FP_PITCH, CHASE_UP + FP.pitch)), yaw = S.h.v + FP.yaw;
+      look = [b.x, S.y.v + 1.2, b.z];
+      eye = [look[0] - Math.cos(a) * Math.cos(yaw) * FP.chase, look[1] + Math.sin(a) * FP.chase, look[2] + Math.cos(a) * Math.sin(yaw) * FP.chase];
+      if (S.sea !== null && eye[1] < S.sea + 2) eye[1] = S.sea + 2;
+    }
+    globalThis.__oceanEyeXZ = [eye[0], eye[2]];
+    globalThis.__oceanFp = { mode: FP.mode, eye: eye.slice(), boatY: b.y, seaAtEye: S.sea, yaw: FP.yaw, pitch: FP.pitch, chase: FP.chase };
+    return { eye, look, up };
+  }
+  const WALK = { KeyW: "f", ArrowUp: "f", KeyS: "b", ArrowDown: "b", KeyA: "l", ArrowLeft: "l", KeyD: "r", ArrowRight: "r" };
+  if (typeof addEventListener === "function") {
+    // Capture, ahead of the page's own keys (S is the stats line): only while the beach camera runs and
+    // nothing has the focus (a focused HUD control keeps its own arrows), and never with a modifier.
+    const free = (t) => !t || t === document.body || t === document.documentElement || t === canvas;
+    addEventListener("keydown", (e) => {
+      if (!FP.mode) return;
+      FP.run = e.shiftKey;
+      if (e.key === "Escape" && free(e.target)) { camMode("orbit"); return; }
+      if (FP.mode !== "beach" || !free(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      const k = WALK[e.code]; if (!k) return;
+      FP.keys.add(k); e.preventDefault(); e.stopImmediatePropagation();
+    }, true);
+    addEventListener("keyup", (e) => { FP.run = e.shiftKey; const k = WALK[e.code]; if (k) FP.keys.delete(k); }, true);
+    addEventListener("blur", () => FP.keys.clear());
+  }
   let drag = null;
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
     // Left drag orbits (as before). Right drag, middle drag or Shift + left drag pans the target.
     // The on-sea UI (core.js) has already taken any press on a handle, the buoy or a slider.
-    const pan = event.button === 1 || event.button === 2 || (event.button === 0 && event.shiftKey);
+    const pan = !FP.mode && (event.button === 1 || event.button === 2 || (event.button === 0 && event.shiftKey));
     if (event.button === 1) event.preventDefault();
     drag = { pan, x0: event.clientX, y0: event.clientY, lastX: event.clientX, lastY: event.clientY, moved: false, button: event.button };
     canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener("pointerup", (event) => {
     const d = drag; drag = null;
-    if (!d || d.moved || d.pan || d.button !== 0 || event.__oceanUsed || topView) return;
+    if (!d || d.moved || d.pan || d.button !== 0 || event.__oceanUsed || topView || FP.mode) return;
     const p = pickAt(event.offsetX, event.offsetY);
     if (p) lookTo(p.p);
     globalThis.__oceanPick = p ? { kind: p.kind, p: p.p.map((v) => Math.round(v * 100) / 100), x: event.offsetX, y: event.offsetY } : { kind: "miss", x: event.offsetX, y: event.offsetY };
@@ -4565,6 +4721,11 @@ export function createView(canvas) {
     if (Math.hypot(event.clientX - drag.x0, event.clientY - drag.y0) >= 4) drag.moved = true;
     drag.lastX = event.clientX; drag.lastY = event.clientY;
     if (drag.pan) { if (drag.moved && !topView) panBy(dx, dy); return; }
+    if (FP.mode) { // #21 (b) look round: grab the view
+      FP.yaw += dx * 0.004;
+      FP.pitch = Math.max(-FP_PITCH, Math.min(FP_PITCH, FP.pitch + dy * 0.004));
+      return;
+    }
     camera.yaw -= dx * 0.005;
     camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch + dy * 0.004));
   });
@@ -4575,6 +4736,10 @@ export function createView(canvas) {
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
     const dx = event.deltaX, dy = event.deltaY, now = performance.now();
+    if (FP.mode) { // #21 (b): the wheel sets the chase distance; the deck and the beach eye stay put
+      if (FP.mode === "chase" && dy) FP.chase = Math.max(CHASE_MIN, Math.min(CHASE_MAX, FP.chase * Math.exp(Math.max(-0.3, Math.min(0.3, dy * (event.deltaMode ? 0.05 : 0.002))))));
+      return;
+    }
     if (event.ctrlKey) {
       camera.distance = clampDist(camera.distance * Math.exp(Math.max(-0.5, Math.min(0.5, dy * 0.01))));
       return;
@@ -4942,29 +5107,36 @@ export function createView(canvas) {
       }
       boatEyeY = boatCam.sea;
     }
-    if (!topView) {
+    if (FP.pending === null && /^(deck|chase|beach|orbit)$/.test(camModeUrl || "")) FP.pending = camModeUrl;
+    if (FP.pending && !topView) { const m = FP.pending; FP.pending = false; if (m !== "orbit") camMode(m); else camModeEmit(); }
+    const fpv = FP.mode && !topView ? fpStep(state) : null;
+    if (fpv) {
+      for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
+      camDist = Math.hypot(fpv.look[0] - fpv.eye[0], fpv.look[1] - fpv.eye[1], fpv.look[2] - fpv.eye[2]);
+    }
+    if (!topView && !fpv) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
       if (eyeY < EYE_MIN_Y && s > 1e-3) camDist = (EYE_MIN_Y - camTarget[1]) / s;
     }
     lastCamDist = camDist;
     globalThis.__oceanCamDist = camDist; // v30.22e: the curl size boost (curlx) follows the camera distance
-    const eye = topView ? [0, topHeight, 0] : [
+    const eye = fpv ? fpv.eye.slice() : topView ? [0, topHeight, 0] : [
       camTarget[0] + Math.cos(camera.pitch) * Math.sin(camera.yaw) * camDist,
       camTarget[1] + Math.sin(camera.pitch) * camDist,
       camTarget[2] + Math.cos(camera.pitch) * Math.cos(camera.yaw) * camDist,
     ];
     if (!topView && eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
     if (boatEyeY !== null && eye[1] < boatEyeY) eye[1] = boatEyeY;
-    globalThis.__oceanEyeXZ = boatCam ? [eye[0], eye[2]] : null; // main.js probes the sea here (slot 12)
+    if (!fpv) globalThis.__oceanEyeXZ = boatCam ? [eye[0], eye[2]] : null; // main.js probes the sea here (slot 12)
     globalThis.__oceanBoatCam = boatCam ? { eyeY: eye[1], target: camTarget.slice(), dist: camDist, pitch: camera.pitch, yaw: camera.yaw, seaAtEye: boatCam.sea === null ? null : boatCam.sea - BOAT_CAM.clear } : null;
     // v33: with a target on the island and a low pitch the eye could sit inside the land. Keep it
     // 0.7 m above the island's ground at its own x, z (sandbarBed is continuous, so the lift is smooth).
-    if (!topView && state.island && state.island.on) {
+    if (!topView && !fpv && state.island && state.island.on) {
       const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7;
       if (eye[1] < gY) eye[1] = gY;
     }
-    const view = lookAt(eye, topView ? [0, 0, 0] : camTarget, topView ? [0, 0, -1] : [0, 1, 0]);
+    const view = lookAt(eye, topView ? [0, 0, 0] : camTarget, topView ? [0, 0, -1] : fpv ? fpv.up : [0, 1, 0]);
     globalThis.__oceanCam = topView ? [0, 0] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
     // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);

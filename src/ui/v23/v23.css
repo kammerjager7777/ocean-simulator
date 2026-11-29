@@ -219,6 +219,11 @@
 #v23-hud .hrow .ity:hover { opacity: 0.9; }
 #v23-hud .hrow .ity.on { opacity: 1; color: var(--accent); border-bottom-color: var(--accent); }
 #v23-hud .hrow .ity:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+/* #21 (b) Camera row: the name on its own line, the five picks wrapped under it */
+#v23-hud .hrow.hcam { flex-wrap: wrap; height: auto; min-height: 32px; padding-top: 8px; padding-bottom: 6px; }
+#v23-hud .hrow.hcam .nm { flex: 1 0 100%; margin-bottom: 3px; }
+#v23-hud .hrow.hcam .cms { display: flex; flex-wrap: wrap; row-gap: 3px; }
+#v23-hud .hrow.hcam .ity[hidden] { display: none; }
 .hb {
   background: #000;
   border: 1px solid rgba(246, 248, 255, 0.85);

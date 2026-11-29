@@ -84,6 +84,8 @@ export function shareSettingsFromPage() {
     // #42: the tide (island only) and the named preset still in force (null: Custom)
     tide: q("tide") ? Number(q("tide").value) : 0,
     seaPreset: globalThis.__seaPreset || null,
+    // #21 (b) the camera mode (view.js): orbit is left out of the link, and so is the Storm preset's own boat camera
+    cam: globalThis.__oceanCamMode || "orbit",
   };
 }
 
@@ -131,6 +133,10 @@ export function shareUrl(settings, href) {
   else u.searchParams.delete("lod");
   if (settings.swell !== undefined) writeSwellParams(u.searchParams, settings.island ? settings.swell : null);
   if (settings.tide !== undefined || settings.seaPreset !== undefined) writeSeaParams(u.searchParams, { tide: settings.island ? settings.tide : 0, preset: settings.seaPreset });
+  if (settings.cam !== undefined) {
+    if (/^(boat|deck|chase|beach)$/.test(settings.cam) && (settings.cam !== "beach" || settings.island) && !(settings.cam === "boat" && settings.seaPreset === "storm")) u.searchParams.set("cam", settings.cam);
+    else u.searchParams.delete("cam");
+  }
   return u.href;
 }
 
