@@ -122,6 +122,11 @@ export const SHAFT_LOOK29 = typeof location !== "undefined" && new URLSearchPara
 // v32-bundle3 rays follow-up: ?shaftlook=fix1 puts back the fix-1 look as v32-realism shipped it (SHAFT_K 10,
 // SHAFT_PEAK 3, SHAFT_KNEE 1.6, no floor gain, and fix 3's +0.35 caustic softness left on below 4 m), for A/B.
 export const SHAFT_LOOK_FIX1 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "fix1";
+// v32-bundle3 rays round 3: ?shaftlook=fix2 puts back the first rays follow-up (875d7fe) as it shipped: the
+// wall's grey-teal body and floor, no near-face streaks, the views down through the surface at fix 1's gain.
+export const SHAFT_LOOK_FIX2 = typeof location !== "undefined" && new URLSearchParams(location.search).get("shaftlook") === "fix2";
+// The round-3 look is on unless one of the older looks is asked for.
+export const SHAFT_LOOK_FIX3 = !(SHAFT_LOOK29 || SHAFT_LOOK_FIX1 || SHAFT_LOOK_FIX2);
 // v32-realism fix 3: ?causfocus=old keeps the #24 focus-with-depth curve and the single knee (A/B).
 const CAUS_FOCUS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("causfocus") === "old";
 export function causLiveGlsl() {

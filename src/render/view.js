@@ -12,9 +12,12 @@ import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY } from "./
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
-import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1 } from "./light.js";
+import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
+// v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
+const R3Q = (name, def, lo, hi) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? NaN : Number(q); return (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def).toFixed(4); };
+const R3V = (name, def) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? [] : q.split(",").map(Number); return "vec3(" + (v.length === 3 && v.every(Number.isFinite) ? v : def).map(x => x.toFixed(4)).join(", ") + ")"; };
 // Beach bisect toggles: ?beach=nodamp drops the damp darkening, ?beach=nosurf the shore foam.
 const BEACH_MODE = (() => {
   const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("beach") : null;
@@ -495,6 +498,7 @@ vec3 shaftFieldMean();
 vec2 shaftExit(vec2 xz, float dR, vec3 sunDir, float dBedR); // v32-realism fix 1 (light.js)
 vec2 shaftExitS(vec2 xz, float dR, vec3 sunDir, float dBedR, vec2 s0);
 vec2 shaftSlope(vec2 xz, vec3 sunDir);
+vec2 causFftSlope(vec2 xz, float lod);
 // Issue #26: the sun the water refracts, for the floor caustic and the light shafts: the clock sun on
 // the sky dome and the dial (uShadeSun, sky.js sunVector; the moon at night), the same one the rock
 // clusters' caustic and the shadows use. lightDir, the surface's shading light, keeps the same azimuth
@@ -607,6 +611,24 @@ vec3 floorMul(vec3 bedP) {
 #define SHAFT_WALL_K 1.4
 #define SHAFT_WALL_PEAK 5.0
 #define SHAFT_WALL_KNEE 2.5
+// v32-bundle3 rays round 3 (?shaftlook=fix2 is the look before it), against Michael's old-rays.png at his
+// shallow wall camera: WALL_TINT takes the wall's water to a saturated teal-cyan (the grey came from red
+// left in the body), FLOOR_TINT / FLOOR_GAP do the same for the floor seen through a wall and darken its
+// caustic's gaps (cm^FLOOR_GAP on the floor drawn behind a wall only, never the floor from above), and
+// WALL_STREAK adds long slanted streaks just behind the face (see shaftScatter). TOP_BOOST / VOL_BOOST lift
+// the beams seen down through the surface over deep water (6-10 m and deeper only, so the 0.5-4 m caustic
+// views keep theirs). ?walltint=r,g,b, ?floortint=r,g,b, ?floorgap=, ?wallstreak=, ?topboost=, ?volboost=.
+#define SHAFT_FIX3 ${SHAFT_LOOK_FIX3 ? 1 : 0}
+#define WALL_TINT ${R3V("walltint", [0.5, 0.9, 1.06])}
+#define FLOOR_TINT ${R3V("floortint", [0.3, 0.85, 1.05])}
+#define FLOOR_GAP ${R3Q("floorgap", 1.15, 0.2, 4)}
+#define WALL_STREAK ${R3Q("wallstreak", 0.6, 0, 10)}
+#define STREAK_F ${R3Q("streakf", 3.5, 0.5, 20)}
+#define WALL_STREAK_D ${R3Q("wallstreakd", 7.0, 1, 30)}
+#define TOP_BOOST ${R3Q("topboost", 2.0, 0, 10)}
+#define VOL_BOOST ${R3Q("volboost", 2.5, 0, 20)}
+#define WALL_VEIL ${R3Q("wallveil", 0.95, 0, 1)}
+#define WALL_VEIL_F ${R3Q("wallveilf", 0.75, 0.05, 1)}
 #define SHAFT_FLOOR ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("shaftfloor") : null; const v = q === null ? NaN : Number(q); return Number.isFinite(v) && v >= 0 ? v.toFixed(4) : "1.0"; })()}
 // Two-lobe phase, relative to a side view (90 deg): (1 - iso) HG(c, g) + iso, over its value at c = 0.
 float shaftPhase(float c) {
@@ -615,6 +637,8 @@ float shaftPhase(float c) {
   float hg0 = (1.0 - g2) / pow(1.0 + g2, 1.5);
   return min(((1.0 - SHAFT_ISO) * hg + SHAFT_ISO) / ((1.0 - SHAFT_ISO) * hg0 + SHAFT_ISO), 4.0);
 }
+vec2 gWallN = vec2(0.0); // v32-bundle3 round 3: the wall face's outward normal (xz), set by seafloorShade before its march
+float gWallSurfY = 0.0;  // and the live surface height over that face point (vSurfY)
 vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, float cutK, float offB, float dBed, float cLos) {
   if (uCausDay < 0.01 || (uBisect > 0.5 && uBisect < 1.5)) return vec4(0.0);
   vec3 Rf = refract(-normalize(causSunDir()), vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
@@ -677,6 +701,39 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
   // seen toward it, and since each colour has its own weight, red and green went below zero first: near-black
   // purple bands with green fringes on the wall (07:45, (15,3,19) on (18,67,78) teal).
   S = max(S, vec3(0.0));
+#if SHAFT_FIX3
+  // v32-bundle3 rays round 3: long slanted streaks from the surface down, just behind the face. The level
+  // march above crosses many sheets and averages them into broad blobs, and the baked shaft field and the
+  // live caustic at 6-12 m are both metres across (a few broad bands on a 10 m wide wall); in Michael's
+  // old shot the upper column shows many thin streaks running down toward the sun. Each streak is a line
+  // on the face along the sun's lean (its part along the face, with a fifth of the part across it so a
+  // streak slowly changes on the way down): at 11:17 the true 17 deg in-water tilt reads ~21 deg on the
+  // cut (38% height). Across the face, fine bands (two value-noise octaves, ~0.45 and ~0.2 m) are swayed
+  // by the live FFT slope at the exit point, so they move with the waves, and bunched by the live caustic
+  // 7 m under that exit (WALL_STREAK_D: the focus the line carries), so they gather where the surface
+  // focuses. Bright side only, faded with depth as the beams are, eased off over the bed's last half (the
+  // floor caustic is the bright thing there), and the fine octave goes once it is under ~3 pixels away.
+  // ?wallstreak=0 is off.
+  if (wallNew && WALL_STREAK > 0.0 && dot(gWallN, gWallN) > 0.5) {
+    vec2 leanP = lean - gWallN * dot(lean, gWallN);
+    vec2 leanS = leanP + 0.2 * (lean - leanP);
+    float dF = max(gWallSurfY - p0.y, 0.0) / cutK;   // below the live surface: a crest's face streaks from its top
+    float xF = xK * dF;
+    vec2 eS = p0.xz + dr.xz * min(0.6, L) + dF * leanS;
+    vec2 tF = vec2(-gWallN.y, gWallN.x);
+    float fpS = max(fpA * 0.5 * eyeD, 0.002);
+    float gS = dot(causLive(vec3(eS - WALL_STREAK_D * lean, -WALL_STREAK_D), causSunDir(), fpS), vec3(0.2126, 0.7152, 0.0722)) - 1.0;
+    float u = dot(eS, tF) + 3.0 * dot(causFftSlope(eS, 2.0), tF);
+    float fine = 1.0 - smoothstep(0.012, 0.03, fpS);
+    float n = mix(sfNoise(vec2(u * STREAK_F, 0.12 * dF + 3.0)), 0.55 * sfNoise(vec2(u * STREAK_F, 0.12 * dF + 3.0)) + 0.45 * sfNoise(vec2(u * 2.4 * STREAK_F + 7.0, 0.25 * dF)), fine);
+    float line = smoothstep(0.38, 0.88, n) * (0.35 + 0.65 * sfNoise(vec2(u * 0.6 + 21.0, 0.05 * dF)));
+    float env = smoothstep(0.0, 0.6, dF) * exp(-SHAFT_FADE * xF * xF) * (1.0 - 0.75 * smoothstep(0.2, 0.9, dF / max(dBed, 1.0)));
+    // Gone once the streaks are under ~5 pixels apart (the far walls keep the march's curtains), and weaker
+    // under a low sun, whose long slant on the cut would otherwise comb the whole face.
+    env *= (1.0 - smoothstep(0.03, 0.08, fpS)) * mix(0.3, 1.0, smoothstep(0.4, 0.85, normalize(causSunDir()).y));
+    S += WALL_STREAK * line * (0.8 + 0.6 * clamp(gS, 0.0, 1.5)) * env * vec3(0.7, 1.0, 1.0);
+  }
+#endif
   S += (wallNew ? SHAFT_WALL_PEAK : SHAFT_PEAK) * S * S;   // v32-realism fix 1: peaks only
   // v32-bundle3 rays follow-up: at the wall's higher gain the colours' own weighted means drift apart where
   // few beams overlap (an olive smudge where blue lags, a blue patch where it leads). Red may still drop out
@@ -709,13 +766,25 @@ vec3 underLight(vec3 rgb, vec3 w) {
 #ifdef ISLAND_ON
   if (uHasIsland > 0.5) bedR = max(bedR, islandBed(w.xz));
 #endif
-  rgb *= mix(vec3(1.0), floorMul(vec3(w.x, min(bedR, -0.02), w.z)), sh);
+  vec3 cmU = floorMul(vec3(w.x, min(bedR, -0.02), w.z));
+  float belowU = smoothstep(0.4, -1.4, w.y);
+#if SHAFT_FIX3
+  // v32-bundle3 rays round 3: under water the floor seen through a wall gets darker caustic gaps (its luma
+  // to the power FLOOR_GAP, so a gap goes deeper and a band a little brighter, the mean about the same)
+  // and the water's teal-cyan (FLOOR_TINT): it read as grey sand behind a grey-teal veil. The floor from
+  // above is drawn by the water surface, not here, so the caustic views do not see this.
+  cmU *= mix(1.0, pow(max(dot(cmU, vec3(0.2126, 0.7152, 0.0722)), 1e-3), FLOOR_GAP - 1.0), belowU);
+#endif
+  rgb *= mix(vec3(1.0), cmU, sh);
   // The first metre stays sand. Darkening ramps with depth, and the sun shadow
   // is a soft shape on top of that, not a black ring at the waterline.
   float below = smoothstep(0.4, -1.4, w.y);
   float col0 = max(0.05, -w.y);
   float dunk = mix(0.96, 0.55, smoothstep(1.5, 12.0, col0));
   rgb *= mix(1.0, mix(dunk * mix(0.48, 1.0, sh), 1.0, sh), below);
+#if SHAFT_FIX3
+  rgb *= mix(vec3(1.0), FLOOR_TINT, belowU);
+#endif
   return rgb;
 }
 vec4 seafloorShade() {
@@ -800,6 +869,14 @@ vec4 seafloorShade() {
   // still reads as the surface water and it only darkens with depth below that.
   vec3 topC = body3 * WALL_SIDE * vec3(3.2, 3.0, 1.9);
   vec3 deepC = body3 * vec3(0.40, 0.70, 0.82) * 0.40;
+#if SHAFT_FIX3
+  // v32-bundle3 rays round 3: the wall's water a saturated teal-cyan (WALL_TINT, less red, a little more blue),
+  // as in Michael's old shot; the beams on it are scaled by the same body, so they go cyan with it.
+  topC *= WALL_TINT;
+  deepC *= WALL_TINT;
+  gWallN = nW.xz;
+  gWallSurfY = vSurfY;
+#endif
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * (1.6 * z));
   // The cut is a slice of the same water, so its shafts are the same term as the sea's (shaftScatter),
   // integrated through the volume behind the face along the refracted view ray, as far as the drawn bed
@@ -914,6 +991,15 @@ vec4 seafloorShade() {
     vec3 dbgC = !dbgIn ? vec3(0.0, 0.25, 0.0) : vec3(max(shaftW.a, 0.0), max(-shaftW.a, 0.0) * 0.6, max(shaftW.a, 0.0));
     return vec4(mix(dbgC, max(outc, vec3(0.0)), sandW), 1.0); // the sand strip stays sand
   }
+#if SHAFT_FIX3
+  // v32-bundle3 rays round 3: the upper column holds as a body of water (in Michael's old shot the floor's
+  // net shows only in the lower half, under a flat teal veil with streaks): over the top WALL_VEIL_F of the
+  // drawn column the face is at least WALL_VEIL opaque, easing to the path-based opacity below. ?wallveil=0 off.
+  {
+    float frac = clamp(max(vSurfY - vWorld.y, 0.0) / max(vSurfY - yVis, 0.05), 0.0, 1.0);
+    if (sandW < 0.999) wallA = max(wallA, WALL_VEIL * (1.0 - smoothstep(0.5 * WALL_VEIL_F, WALL_VEIL_F, frac)));
+  }
+#endif
   return vec4(max(outc, vec3(0.0)), wallA);
 }
 // Share of the surface pixel that lets the floor through: (1 - Fresnel) x the floor's own luma
@@ -1234,15 +1320,26 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
       float eyeS = length(eye - vWorld);
       float deepF = mix(1.7, 1.0, 1.0 - smoothstep(6.0, 25.0, H)) * smoothstep(0.3, 0.9, H)
                   * (1.0 - smoothstep(80.0, 200.0, eyeS)) * (1.0 - FrS);
+      // v32-bundle3 rays round 3: over deep water (6-10 m and more) the beams seen down through the surface
+      // are lifted (TOP_BOOST, VOL_BOOST): they were hard to see at 11:17. Both terms keep their phase, so
+      // they still fade looking straight down with the sun behind. 4 m and shallower are unchanged.
+#if SHAFT_FIX3
+      // Under a low sun the boost eases off (to none by ~25 deg): the slanted march's per-pixel jitter shows as a fine
+      // hatch there when it is lifted, and the beams are fainter then anyway.
+      float deepB = smoothstep(6.0, 10.0, H) * smoothstep(0.45, 0.8, normalize(causSunDir()).y);
+      float TOP_BOOSTK = mix(1.0, TOP_BOOST, deepB), VOL_BOOSTK = mix(1.0, VOL_BOOST, deepB);
+#else
+      const float TOP_BOOSTK = 1.0, VOL_BOOSTK = 1.0;
+#endif
       if (deepF * exp(-6.0 * Kd.g) > 0.01 || SHAFT_DBG) {
         float bedF = dot(causC, vec3(0.2126, 0.7152, 0.0722)) - 1.0;
         shaftW = shaftScatter(vWorld, dr, tb, Kd, uCausPix * 2.0, bedF, 1.0, 0.0, H, SHAFT_C_TOP);
-        lin += (1.0 - FrS) * body * shaftW.rgb * SHAFT_TOP * deepF * mix(vec3(1.0), uSunC, 0.5) * mix(0.3, 1.0, shSurf)
+        lin += (1.0 - FrS) * body * shaftW.rgb * SHAFT_TOP * deepF * TOP_BOOSTK * mix(vec3(1.0), uSunC, 0.5) * mix(0.3, 1.0, shSurf)
              * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
       }
 #if SHAFT_VOL
       // v32-realism fix 4: the shafts as single scatter in the volume (shaftVol.js), toward the sun most.
-      if (deepF > 0.01) lin += (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+      if (deepF > 0.01) lin += (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
 #endif
     }
 ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?hazedbg=sheen: no Fresnel sky under ~3 m\n" : ""}    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
