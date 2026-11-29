@@ -361,7 +361,7 @@ for (const type of TYPES) for (const size of [100, 250, 1000]) for (const D of [
 // ---- the depth cap (maxShelfDepth) ----------------------------------------------------------
 // With the island on the slider stops at the deepest whole-metre shelf the type's own outer slope
 // reaches inside the box: there the toe is not forced (unless the cap is already SHELF_FINE, 2 m), one
-// metre deeper it would be (unless the cap is SHELF_MAX). Never falls as the sea grows. Island off: 0.5-80, half metres under 2 m.
+// metre deeper it would be (unless the cap is SHELF_MAX). Never falls as the sea grows. Island off: 0.5-4000 (whole metres to 80, then DEEP_STOPS), half metres under 2 m.
 for (const type of TYPES) {
   let prev = SHELF_FINE;
   for (let L = 100; L <= 1000; L += 10) {
@@ -380,7 +380,10 @@ for (const type of TYPES) {
   }
 }
 for (const L of [100, 250, 1000]) {
-  if (clampShelfDepth(80, L, "reef", false) !== 80 || clampShelfDepth(1, L, "reef", false) !== 1 || clampShelfDepth(0.2, L, "reef", false) !== SHELF_MIN || clampShelfDepth(0.7, L, "reef", false) !== 0.5 || clampShelfDepth(2.4, L, "reef", false) !== 2 || clampShelfDepth(95, L, "beach", false) !== 80) fail(`island off ${L} m: the range is not 0.5-80 (half metres under 2)`);
+  // #11 deep floor: island off the floor goes on past 80 m to 4000 m on the DEEP_STOPS (snapOpenDepth, nearer stop in log).
+  if (clampShelfDepth(80, L, "reef", false) !== 80 || clampShelfDepth(1, L, "reef", false) !== 1 || clampShelfDepth(0.2, L, "reef", false) !== SHELF_MIN || clampShelfDepth(0.7, L, "reef", false) !== 0.5 || clampShelfDepth(2.4, L, "reef", false) !== 2
+    || clampShelfDepth(95, L, "beach", false) !== 100 || clampShelfDepth(120, L, "reef", false) !== 100 || clampShelfDepth(700, L, "reef", false) !== 500 || clampShelfDepth(4000, L, "reef", false) !== 4000 || clampShelfDepth(9000, L, "beach", false) !== 4000)
+    fail(`island off ${L} m: the range is not 0.5-4000 (half metres under 2, whole metres to 80, then the deep stops)`);
 }
 
 // ---- the bar at the cap, against the approved design (design-report.json, beachProposed) --------
@@ -437,5 +440,5 @@ if (fails.length) {
   for (const m of fails.slice(0, 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, beach 1:8 swash face, trough and bar(s) as designed at the caps, onto the Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (0.5-80 with the island off)");
+  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, beach 1:8 swash face, trough and bar(s) as designed at the caps, onto the Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (0.5-4000 on the deep stops with the island off)");
 }
