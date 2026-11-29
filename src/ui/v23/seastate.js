@@ -34,6 +34,16 @@ const windFrom = () => wrap(num("dir") + 180);
 // (steepness.js peakScale: the peak frequency is 1 + 0.7 (1 - age) times Pierson-Moskowitz's) and
 // JONSWAP's duration-limited growth (SPM 1984: g Tp / U = 0.286 X^(1/3), t = 68.8 X^(2/3) U / g,
 // X = g F / U^2). An old sea at 9 m/s is about 11 h of wind, a young one about 4 h. Null without wind.
+// #11: past 1 (fully developed) the age only makes the swell older and longer (spectrum.js), so the hours stay
+// at their fully developed value. seaFetchKm is the fetch the same growth law needs for this peak:
+// X = g F / U^2 = (g Tp / U / 0.286)^3 (about 1000 km at 25 m/s, fully developed).
+export const AGE_MAX = 1.3;
+export function seaFetchKm(age, U) {
+  if (!(U >= 0.5)) return null;
+  const gTpU = 7.16 / (1 + 0.7 * (1 - clamp(age, 0, 1)));
+  return ((gTpU / 0.286) ** 3 * U * U) / GRAVITY / 1000;
+}
+const kmText = (km) => (km === null ? "–" : km < 10 ? `${km.toFixed(1)} km` : `${Math.round(km / (km < 100 ? 1 : 10)) * (km < 100 ? 1 : 10)} km`);
 export function seaAgeHours(age, U) {
   if (!(U >= 0.5)) return null;
   const gTpU = 7.16 / (1 + 0.7 * (1 - clamp(age, 0, 1))); // PM: g Tp / U = 2 pi / 0.877
@@ -52,7 +62,11 @@ export const PRESETS = {
   calm: { name: "Calm", spd: 3, from: 90, age: 0.9, tide: 0.3, swell: { height: 0.4, period: 14, from: 150, spread: 0.1 } },
   trade: { name: "Trade winds", spd: 9, from: 90, age: 0.42, tide: 0.4, swell: { height: 1.5, period: 11, from: 150, spread: 0.3 } },
   groundswell: { name: "Groundswell", spd: 4.5, from: 60, age: 0.85, tide: 0, swell: { height: 2, period: 16, from: 200, spread: 0.05 } },
-  storm: { name: "Storm", spd: 18, from: 135, age: 0.12, tide: 0.7, swell: { height: 2.5, period: 13, from: 160, spread: 0.85 } },
+  // #11 a real storm: 25 m/s over a fully developed sea (Hs ~13 m, an 18 s / 520 m peak), on the 1000 m sea so
+  // the peak wave fits, over the abyss (1000 m) with the island off, seen from the boat. scene: the size, the
+  // depth (both island off only; the island keeps its own size and shelf) and the camera. A preset without one puts back what
+  // was there before the Storm (applyPreset).
+  storm: { name: "Storm", spd: 25, from: 135, age: 1, tide: 0.7, swell: { height: 2.5, period: 16, from: 160, spread: 0.45 }, scene: { size: 1000, depth: 1000, cam: "boat" } },
 };
 
 // ---------- DOM ----------
@@ -92,7 +106,7 @@ stack.innerHTML = `
         <div class="ss-bfname" id="ss-bfname">Fresh breeze</div>
       </div>
     </div>
-    <div class="ss-row" title="Sea age: how long this wind has been blowing. Young is short steep chop, old is long and smooth.">${I.clock}<span class="ss-lab">Sea age</span>${track("ss-age", "Sea age, young to old", "age")}<span class="ss-val" id="ss-age-v">6 h</span></div>
+    <div class="ss-row" id="ss-agerow" title="Sea age: how long this wind has been blowing. Young is short steep chop, old is long and smooth. The tick is fully developed; past it the swell gets older and longer.">${I.clock}<span class="ss-lab">Sea age</span>${track("ss-age", "Sea age, young to old", "age")}<span class="ss-val" id="ss-age-v">6 h</span></div>
     <div class="ss-row ss-choprow" title="Choppiness, worked out from the wind, the age and the current. Drag the grip to set your own; AUTO hands it back.">${I.chop}<span class="ss-lab">Chop</span>
       <div class="ss-chopbar" id="ss-chop" role="slider" tabindex="0" aria-label="Choppiness. Worked out from the sea; drag or use the arrow keys to override, Delete for auto."><div class="ss-fill"></div><div class="ss-grab"><i></i><i></i><i></i></div></div>
       <span class="ss-val"><span id="ss-chop-v">1.4</span><button type="button" class="ss-auto" id="ss-auto" tabindex="-1">auto</button></span></div>
@@ -172,6 +186,7 @@ function summary() {
   const f = (v) => (v === null ? "–" : v.toFixed(1));
   const lines = [`<p>Sea ${f(hs)} m from ${pointOf(windFrom())}</p>`];
   if (SHORE_ON) lines.push(sw.on ? `<p>Swell ${f(swH)} m / ${Math.round(sw.period)} s from ${pointOf(sw.fromDeg)}</p>` : "<p>Swell off</p>");
+  { const a = num("age"), U = num("spd"), h = seaAgeHours(a, U); lines.push(`<p>${ageWord(a)[0].toUpperCase()}${ageWord(a).slice(1)}: ${hoursText(h)} of wind over ${kmText(seaFetchKm(a, U))}</p>`); }
   lines.push(`<p class="comb">Combined ${hs === null ? "–" : Math.hypot(hs, swH).toFixed(1)} m</p>`);
   const html = lines.join("");
   const el = note.querySelector("#sn-sum");
@@ -337,7 +352,8 @@ function slider(id, o) {
     },
   };
 }
-const ageS = slider("ss-age", { lo: 0, hi: 1, step: 0.02, big: 0.1, get: () => num("age"), set: (v) => ui.set("age", String(v)), text: (v) => `sea age ${v >= 0.72 ? "old" : v < 0.4 ? "young" : "building"}, ${hoursText(seaAgeHours(v, num("spd")))} of wind` });
+const ageWord = (v) => (v > 1.001 ? "old swell" : v >= 0.995 ? "fully developed" : v >= 0.72 ? "old" : v < 0.4 ? "young" : "building");
+const ageS = slider("ss-age", { lo: 0, hi: AGE_MAX, step: 0.02, big: 0.1, get: () => num("age"), set: (v) => ui.set("age", String(v)), text: (v) => `sea age ${ageWord(v)}, ${hoursText(seaAgeHours(v, num("spd")))} of wind over ${kmText(seaFetchKm(v, num("spd")))}` });
 const sprS = SHORE_ON ? slider("ss-spr", { lo: 0, hi: 1, step: 0.05, big: 0.2, get: () => swellView().spread, set: (v) => setSwellUser("spread", v), text: (v) => `${v < 0.34 ? "clean" : v > 0.66 ? "mixed" : "some spread"}, ${Math.round((swellView().spreadRad * 180) / Math.PI)} degrees each side` }) : null;
 const tideS = ISLAND ? slider("ss-tide", { lo: -0.8, hi: 0.8, step: 0.1, big: 0.4, get: () => tideNow(), set: (v) => ui.set("tide", v.toFixed(1)), text: (v) => `${tideText(v)} above still water` }) : null;
 const curS = slider("ss-cur", { lo: -3, hi: 3, step: 0.1, big: 0.5, zero: 0, get: () => num("cur"), set: (v) => ui.set("cur", String(Math.round(v * 10) / 10)), text: (v) => curWords(v) });
@@ -413,7 +429,7 @@ $s("#ss-relock").addEventListener("click", (e) => { e.stopPropagation(); for (co
 function snapshot() {
   return JSON.stringify([num("spd"), num("dir"), num("age"), !!(globalThis.__steep && globalThis.__steep.override), swellUser.height, swellUser.period, swellUser.dir, swellUser.spread, ISLAND ? tideNow() : 0]);
 }
-const sea = { preset: null, snap: null, custom: false };
+const sea = { preset: null, snap: null, custom: false, before: null };
 function writeAddress() {
   try {
     const u = new URL(location.href);
@@ -422,7 +438,38 @@ function writeAddress() {
     history.replaceState(history.state, "", u.toString());
   } catch { /* a file: page */ }
 }
-export function applyPreset(name) {
+// #11 the scene a preset can carry (Storm): the sea size, the depth (island off) and the camera. The size,
+// the depth request and the camera's mode before it are kept (sea.before) and put back by a preset without
+// one (the overview camera: Reset view). At load an address ?size=, ?depth= or camera wins over the preset.
+function sceneNow() { return { size: num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth") }; }
+function setCam(mode, tries = 0) {
+  const V = globalThis.__oceanViewCmd;
+  if (!V) { if (tries < 120) requestAnimationFrame(() => setCam(mode, tries + 1)); return; }
+  if (mode === "boat") {
+    // Behind the boat on the way the waves go, looking up into them a little off the wind (dir is where the
+    // wind blows to: the travel heading (cos, sin) in x, z).
+    const d = (num("dir") * Math.PI) / 180;
+    V.boat(true, { yaw: Math.atan2(Math.cos(d), Math.sin(d)) + 0.5 });
+  } else { V.boat(false); V.reset(); }
+}
+function applyScene(sc, load) {
+  const P = ui.P, keepSize = load && P.has("size"), keepDepth = load && P.has("depth");
+  const keepCam = load && ["cam", "camdist", "campitch", "camyaw", "camtarget"].some((k) => P.has(k));
+  if (sc) {
+    if (!sea.before) sea.before = sceneNow();
+    // The island page keeps its own size (a 1000 m sea is a four times bigger island) and its shelf.
+    if (sc.size && !ISLAND && !keepSize) ui.set("size", String(sc.size));
+    if (sc.depth && !ISLAND && !keepDepth && globalThis.__depthRequest) globalThis.__depthRequest.set(sc.depth);
+    if (sc.cam && !keepCam) setCam(sc.cam);
+  } else if (sea.before) {
+    const b = sea.before;
+    sea.before = null;
+    ui.set("size", String(b.size));
+    if (globalThis.__depthRequest) globalThis.__depthRequest.set(b.depth);
+    setCam("overview");
+  }
+}
+export function applyPreset(name, load = false) {
   const p = PRESETS[name];
   if (!p) return false;
   for (const k of ["spd", "dir", "sw-height", "sw-period", "swelldir"]) cancel(k);
@@ -432,6 +479,7 @@ export function applyPreset(name) {
   ui.set("age", String(p.age));
   if (ISLAND && tideEl) ui.set("tide", p.tide.toFixed(1));
   if (SHORE_ON) setSwellUserMany({ height: p.swell.height, period: p.swell.period, dir: wrap(p.swell.from + 180), spread: p.swell.spread }, false);
+  applyScene(p.scene || null, load);
   sea.preset = name;
   sea.custom = false;
   globalThis.__seaPreset = name;
@@ -442,7 +490,7 @@ export function applyPreset(name) {
 for (const b of stack.querySelectorAll(".ss-preset")) b.addEventListener("click", (e) => { e.stopPropagation(); applyPreset(b.dataset.p); });
 { // ?preset= at load (after main.js has read the rest of the address)
   const want = (ui.P.get("preset") || "").toLowerCase();
-  if (PRESET_NAMES.includes(want)) applyPreset(want);
+  if (PRESET_NAMES.includes(want)) applyPreset(want, true);
   else sea.snap = snapshot();
 }
 // The tide and the spread ride in the address as they change (the swell's own fields already do).
@@ -496,7 +544,7 @@ ui.register({
     $s("#ss-wdir").setAttribute("aria-valuenow", String(windFrom()));
     $s("#ss-wdir").setAttribute("aria-valuetext", `from ${pointOf(windFrom())}, ${windFrom()} degrees`);
     ageS.draw();
-    txt("#ss-age-v", hoursText(seaAgeHours(num("age"), spd)));
+    { const a = num("age"); txt("#ss-age-v", a > 1.001 ? "old" : hoursText(seaAgeHours(a, spd))); }
     const chop = num("chop"), over = !!(globalThis.__steep && globalThis.__steep.override);
     txt("#ss-chop-v", chop.toFixed(1));
     const cp = `${(clamp(chop / 2.5, 0, 1) * 100).toFixed(1)}%`;

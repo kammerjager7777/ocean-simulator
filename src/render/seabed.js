@@ -45,6 +45,15 @@ export const bedY = (x, z, S, D) => -D + bedRelief(x, z, S, D);
 // cut), so the side is not a 40 m slab. Physics, the buoy and the depth gauge stay on the real bed.
 export const VISUAL_CUT = 0.38;
 export const visualBedY = (x, z, S, D) => VISUAL_CUT * bedY(x, z, S, D);
+// #11 deep floor (island off only; the island caps the depth at 80 m): the block is drawn at most
+// DRAW_DEPTH_MAX deep (its 38% cut, ~30 m), however deep the real floor. abyssOf is 0 up to that and 1 by
+// 300 m: the view hides the floor, its caustics and the wall's sand strip and darkens the column instead.
+export const DRAW_DEPTH_MAX = 80;
+export const drawDepth = (D) => Math.min(Number(D) || 0, DRAW_DEPTH_MAX);
+export function abyssOf(D) {
+  const t = Math.max(0, Math.min(1, ((Number(D) || 0) - DRAW_DEPTH_MAX) / (300 - DRAW_DEPTH_MAX)));
+  return t * t * (3 - 2 * t);
+}
 // GLSL: float bedRelief(vec2 xz) with uniforms uBedS (block size) and depth (already declared by callers).
 export const MEGA_GLSL = `
 float bedMega(vec2 xz, vec2 d) {

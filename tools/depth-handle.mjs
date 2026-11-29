@@ -83,19 +83,19 @@ for (const [name, eye] of Object.entries(CAMS)) for (const S of [100, 250, 1000]
 }
 if (checked < 40) fail(`only ${checked} camera/corner cases on screen`);
 // Snap and clamp.
-for (const [v, want] of [[0.2, DEPTH_MIN], [1.2, 1], [0.8, 1], [1.4, 1.5], [2.4, 2], [39.5, 40], [40.49, 40], [95, DEPTH_MAX]]) if (snapDepth(v) !== want) fail(`snapDepth(${v}) = ${snapDepth(v)}, want ${want}`);
-// The cap: island off keeps 2-80 at every size; island on stops at maxShelfDepth and says why.
+for (const [v, want] of [[0.2, DEPTH_MIN], [1.2, 1], [0.8, 1], [1.4, 1.5], [2.4, 2], [39.5, 40], [40.49, 40], [95, 100], [120, 100], [700, 500], [3000, DEPTH_MAX], [9000, DEPTH_MAX]]) if (snapDepth(v) !== want) fail(`snapDepth(${v}) = ${snapDepth(v)}, want ${want}`);
+// The cap: island off goes to the abyss (#11: DEPTH_MAX, 4000 m) at every size; island on stops at maxShelfDepth (at most 80 m) and says why.
 for (const S of [100, 250, 500, 1000]) {
   if (depthMax(S, false, "reef") !== DEPTH_MAX) fail(`island off ${S} m: depthMax ${depthMax(S, false, "reef")}, want ${DEPTH_MAX}`);
-  if (snapDepth(95, 1, depthMax(S, false, "beach")) !== DEPTH_MAX || snapDepth(0, 1, depthMax(S, false, "beach")) !== DEPTH_MIN) fail(`island off ${S} m: snap range is not ${DEPTH_MIN}-${DEPTH_MAX}`);
+  if (snapDepth(9000, 1, depthMax(S, false, "beach")) !== DEPTH_MAX || snapDepth(0, 1, depthMax(S, false, "beach")) !== DEPTH_MIN) fail(`island off ${S} m: snap range is not ${DEPTH_MIN}-${DEPTH_MAX}`);
   if (depthLabel(80, S, false, "reef") !== "80 m") fail(`island off ${S} m: label "${depthLabel(80, S, false, "reef")}"`);
   for (const type of ["reef", "beach", "rocky"]) {
     const cap = depthMax(S, true, type);
     if (snapDepth(95, 1, cap) !== cap) fail(`${type} ${S} m: snap 95 -> ${snapDepth(95, 1, cap)}, want the cap ${cap}`);
-    if (cap < DEPTH_MAX && !/max · \d+ m ocean$/.test(depthLabel(cap, S, true, type))) fail(`${type} ${S} m: no cap hint in "${depthLabel(cap, S, true, type)}"`);
+    if (cap < 80 && !/max · \d+ m ocean$/.test(depthLabel(cap, S, true, type))) fail(`${type} ${S} m: no cap hint in "${depthLabel(cap, S, true, type)}"`);
   }
 }
-if (depthMax(100, true, "reef") >= DEPTH_MAX) fail("a 100 m reef still allows 80 m");
+if (depthMax(100, true, "reef") >= 80) fail("a 100 m reef still allows 80 m");
 // #20: the request is kept, the live depth is min(request, cap) in 2..80, a cap that rises
 // brings it back up to the request, an edit is the new request, island off shows the request.
 {
@@ -116,7 +116,7 @@ if (depthMax(100, true, "reef") >= DEPTH_MAX) fail("a 100 m reef still allows 80
   want("edit 20, back to 1000", live(1000, "reef"), 20);
   R.edit(60);
   for (const S of [100, 250, 1000]) want(`island off ${S}`, live(S, "reef", false), 60);
-  for (const [v, w] of [[95, 80], [0, 0.5], [1.4, 1.5], [0.9, 1], [33.6, 34]]) { R.edit(v); if (R.request !== w) fail(`request: edit(${v}) -> ${R.request}, want ${w}`); }
+  for (const [v, w] of [[95, 100], [5000, 4000], [0, 0.5], [1.4, 1.5], [0.9, 1], [33.6, 34]]) { R.edit(v); if (R.request !== w) fail(`request: edit(${v}) -> ${R.request}, want ${w}`); }
   R.edit(NaN); if (R.request !== 34) fail("request: edit(NaN) changed the request");
   // Every type and every size: live = clamp(min(request, cap)), never above the cap, back to
   // the request once the cap allows it (so a new type such as rocky needs nothing of its own).

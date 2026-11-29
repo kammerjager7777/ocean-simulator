@@ -4,7 +4,7 @@ import { ui } from "./core.js";
 import { arrange } from "./controls.js";
 import { textRow, inside, seaHides, showM, mppAt } from "./geometry.js";
 import { cancel } from "./coast.js";
-import { useIsland, currentIsland } from "../../physics/island.js";
+import { useIsland, currentIsland, stepOpenDepth } from "../../physics/island.js";
 import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, ARROW_HEADS_MIN, snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, cornerBed, depthArrow } from "./depthDrag.js";
 import { rippleHeight } from "../../physics/ripples.js";
 const num = (k) => Number(ui.inputs[k].value), clamp = (v) => Math.min(1, Math.max(0, v)), T = ui.theme;
@@ -149,7 +149,7 @@ function diskParts(r, y) {
 
 // v31.8: the size and depth grooves are gone. The four top edges of the domain are the
 // size affordance (a corner sets the one square size, 100..1000 m). The four vertical
-// corners are the depth affordance (2..80 m). Both follow the displaced surface.
+// corners are the depth affordance (0.5..80 m; #11: to 4000 m with the island off). Both follow the displaced surface.
 const EDGE_N = 32;
 const PROBE_EDGE = 84;
 let edgeCache = null, edgeFrame = -1;
@@ -604,4 +604,4 @@ function depthCap() { return depthMax(num("size"), ui.P.get("island") === "1", c
 function depthAsked() { const r = globalThis.__depthRequest; return r ? r.request : num("depth"); }
 function askDepth(v) { const r = globalThis.__depthRequest; if (r) r.set(v); else ui.set("depth", snapDepth(v, DEPTH_STEP, depthCap())); }
 function depthText(v) { return depthLabel(v, num("size"), ui.P.get("island") === "1", currentIsland().type); }
-make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => { const t = depthText(v); return t === `${v} m` ? `${v} metres` : `${v} metres, the most this ocean size allows`; }, val: () => depthText(num("depth")), set: (v) => askDepth(snapDepth(v, DEPTH_STEP)), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? num("depth") + (e.key === "ArrowDown" ? 1 : -1) * (e.shiftKey ? 10 : 1) : null });
+make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => { const t = depthText(v); return t === `${v} m` ? `${v} metres` : `${v} metres, the most this ocean size allows`; }, val: () => depthText(num("depth")), set: (v) => askDepth(snapDepth(v, DEPTH_STEP)), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? stepOpenDepth(num("depth"), e.key === "ArrowDown" ? 1 : -1, e.shiftKey ? 10 : 1) : null });

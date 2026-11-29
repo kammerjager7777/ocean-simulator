@@ -116,10 +116,18 @@ function swellEnergy(spec, age) {
   return g * g;
 }
 
+// #11 older swell: a sea age past 1 (fully developed, up to 1.3) leaves the wind sea at Pierson-Moskowitz and
+// only moves the swell band's peak lower (x 1 / (1 + 0.6 (age - 1)): 18 s -> ~21 s at 25 m/s, age 1.3) at the
+// same energy (PM m0 goes as omega_p^-4, so the density is scaled by s^-4): a longer, older swell, not a bigger sea.
+export function swellAgeStretch(spec, age) {
+  if (!spec || spec.id !== "swell" || !(age > 1)) return 1;
+  return 1 + 0.6 * (Math.min(age, 1.3) - 1);
+}
 export function spectrumFor(spec, windSpeed, gravity, age) {
   // Age omitted: the historical fully developed peak (self-checks).
-  const omegaPeak = peakAngularFrequency(windSpeed, gravity) * peakScale(age);
-  const swell = swellEnergy(spec, age);
+  const st = swellAgeStretch(spec, age);
+  const omegaPeak = (peakAngularFrequency(windSpeed, gravity) * peakScale(age)) / st;
+  const swell = swellEnergy(spec, age) / st ** 4;
   if (spec.spectrum !== "elfouhaily") {
     return { model: "pm", omegaPeak, longScale: swell, density: (w) => swell * piersonMoskowitz(w, omegaPeak, gravity) };
   }

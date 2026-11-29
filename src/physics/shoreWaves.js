@@ -84,7 +84,9 @@ export const SWELL_HEIGHTS = Object.freeze([0.3, 2.5]);
 export function swellFromSea(age, windSpeed, windDir) {
   const t = Math.min(1, Math.max(0, ((Number(age) || 0) - 0.35) / 0.5));
   const amount = t * t * (3 - 2 * t);
-  const period = Math.round((SWELL_PERIODS[0] + (SWELL_PERIODS[1] - SWELL_PERIODS[0]) * amount) * 4) / 4;
+  // #11: a sea age past 1 (older swell) lengthens it by up to 3 s (age 1.3), inside SWELL_LIMITS.period.
+  const older = 10 * Math.min(0.3, Math.max(0, (Number(age) || 0) - 1));
+  const period = Math.round(Math.min(18, SWELL_PERIODS[0] + (SWELL_PERIODS[1] - SWELL_PERIODS[0]) * amount + older) * 4) / 4;
   const height = amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
   return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount, spread: SWELL_SPREAD };
 }

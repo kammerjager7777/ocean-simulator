@@ -5,7 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea, swellUser, resolveSwell } from "./physics/shoreWaves.js";
-import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
+import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, OPEN_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
 import { seaSteepness, whySteepness } from "./physics/steepness.js";
@@ -126,9 +126,9 @@ const ISLAND_TYPE = islandTypeFromSearch(location.search);
 const ISLAND_PAGE = params.get("island") === "1";
 const depthReq = depthRequest(Number.isFinite(DEPTH_Q) ? DEPTH_Q : ISLAND_PAGE ? SHELF_DEFAULT : scenario.depth);
 let depth = depthReq.live(Number(sizeInput.value), ISLAND_TYPE, ISLAND_PAGE);
-depthInput.max = String(SHELF_MAX); depthInput.value = String(depth);
+depthInput.max = String(ISLAND_PAGE ? SHELF_MAX : OPEN_MAX); depthInput.value = String(depth);
 function depthCapNow() {
-  return ISLAND_PAGE ? maxShelfDepth(Number(sizeInput.value), ISLAND_TYPE) : SHELF_MAX;
+  return ISLAND_PAGE ? maxShelfDepth(Number(sizeInput.value), ISLAND_TYPE) : OPEN_MAX; // #11: the abyss with the island off
 }
 let capping = false; // our own re-dispatch of #depth: not an edit, so the request stays
 function applyDepthCap(notify = false) {
@@ -330,7 +330,10 @@ function frame(now) {
     if (islandOn) useIsland(scenario.size, depth);
     boat.place(scenario.size, depth, islandOn);
     pts0 = on ? boat.probePoints() : null;
-    surface.setProbe(on ? boat.probePoints() : null);
+    // #11 boat camera: slot 12 (unused by the hull's 12 points) probes the drawn sea under the eye.
+    const eyeXZ = globalThis.__oceanEyeXZ;
+    if (pts0 && eyeXZ) { pts0[24] = eyeXZ[0]; pts0[25] = eyeXZ[1]; }
+    surface.setProbe(pts0);
     state.boat = on ? boat : null;
     state.clarity = clarityIn ? Number(clarityIn.value) : 22.3024; // Secchi depth, m
   }

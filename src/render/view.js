@@ -8,7 +8,7 @@ const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
-import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY } from "./seabed.js";
+import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf } from "./seabed.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
@@ -203,6 +203,7 @@ varying float vKind;
 varying vec4 vSea; // (declared here so the wall shading can read it; dropped from FRAG_FFT_NORMAL below)
 varying float vSurfY;
 uniform float block;
+uniform float uAbyss; // #11 deep floor: 0 on the shelf (and always with the island on), 1 in the abyss (past ~300 m)
 uniform sampler2D clusterTex;
 uniform vec3 clusterGrid;
 uniform sampler2D seabedLut;
@@ -913,6 +914,9 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
   gWallSurfY = vSurfY;
 #endif
   vec3 linW = deepC + (topC - deepC) * exp(-Kd3 * (1.6 * z));
+  // #11 deep floor: the cut stands for a bottomless column, so it goes on darkening to a deep navy toward its
+  // drawn foot instead of ending on a lit sand strip (the strip and the floor behind it are off, below).
+  linW *= mix(1.0, mix(1.0, 0.32, smoothstep(3.0, 30.0, z)), uAbyss);
   // The cut is a slice of the same water, so its shafts are the same term as the sea's (shaftScatter),
   // integrated through the volume behind the face along the refracted view ray, as far as the drawn bed
   // (issue #23: every face that shows water, the march in the drawn volume and each sample's light at its
@@ -1031,9 +1035,11 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
       linS *= rT + max(1.0 - rT, 0.0) * min(4.0 * glow, vec3(1.0));
     }
     vec3 sandC = sfCap(pow(max(linS, 0.0), vec3(1.0 / 2.2)));
+    sandW *= 1.0 - uAbyss; // #11: no bed at the foot of an abyss cut
     outc = mix(outc, sandC, sandW);
     wallA = mix(wallA, 1.0, sandW);
   }
+  wallA = mix(wallA, 1.0, uAbyss); // #11: and no floor showing through it
   float ce = max(abs(pW.x), abs(pW.y)) - min(abs(pW.x), abs(pW.y));
   float edgeW = max(length(vec2(dFdx(ce), dFdy(ce))), 1e-4);
   float corner = 1.0 - smoothstep(0.15 * edgeW, 0.7 * edgeW, ce);
@@ -1068,7 +1074,7 @@ float seafloorSeeThrough() {
   float cosV = clamp(abs(normalize(eye - vWorld).y), 0.0, 1.0);
   float fresnel = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
   vec3 vis = exp(-2.0 * SF_KD * max(depth + vWorld.y, 0.0));
-  return (1.0 - fresnel) * dot(vis, vec3(0.2126, 0.7152, 0.0722));
+  return (1.0 - fresnel) * dot(vis, vec3(0.2126, 0.7152, 0.0722)) * (1.0 - uAbyss); // #11: no floor under the abyss
 }
 `;
 
@@ -1163,6 +1169,7 @@ const PHYS_SEA = String.raw`
     vec3 bb = (vec3(0.0005, 0.0011, 0.0024) + (0.0035 + 0.012 * WATER_TURB) * vec3(0.75, 1.75, 0.9)) * WATER_SB; // backscatter 1/m
     vec3 Kd = 1.15 * aW + bb;                         // diffuse attenuation (mean cosine ~0.87)
     float H = block > 0.5 || depth < 200.0 ? max(depth + vWorld.y, 0.0) : 1e4;
+    H += 1e4 * uAbyss; // #11: the drawn floor stands at 80 m; the real one is out of reach of the light
     // v32 shore: a tight waterline band, 1 in the first ~0.7 m of water on the island bank, 0 by 1.3 m
     // (where the turquoise was already right) and off the bank (open sea, walls and deep water never see it). The grey band between the beach and the turquoise was a
     // grazing see-through ray (tb up to H / 0.08) landing off the beach or off-screen on the cool
@@ -4417,6 +4424,7 @@ export function createView(canvas) {
     clampTarget(camTarget);
   };
   const lookTo = (p, dur = EASE_S) => {
+    boatCamOn(false);
     const to = clampTarget([p[0], p[1], p[2]]);
     camEase = { from: camTarget.slice(), to, t0: performance.now(), dur: Math.max(1e-3, dur) * 1000 };
     globalThis.__oceanLook = { to: to.slice(), at: performance.now() };
@@ -4427,12 +4435,29 @@ export function createView(canvas) {
     for (let i = 0; i < 3; i++) camTarget[i] = camEase.from[i] + (camEase.to[i] - camEase.from[i]) * e;
     if (t >= 1) camEase = null;
   };
+  // #11 boat camera (the Storm preset, ?cam=boat, __oceanViewCmd.boat()): the look target rides with the
+  // boat (its heave eased over ~1.5 s) and the eye sits a few metres above the sea where it is (main.js
+  // probes the drawn surface there, slot 12 of the boat's probe), so a 13 m sea never swallows it. The
+  // orbit, zoom and pitch stay the user's; a pan, a click-to-look, Reset or Fit hands the camera back.
+  const BOAT_CAM = { dist: 55, pitch: 0.06, clear: 2.5, lift: 1.4 };
+  let boatCam = null;
+  const boatCamOn = (on, o = {}) => {
+    if (!on) { if (boatCam) camTarget[1] = homeTarget[1]; boatCam = null; globalThis.__oceanBoatCam = null; globalThis.__oceanEyeXZ = null; return; }
+    camEase = null;
+    camera.distance = Number.isFinite(o.dist) ? o.dist : BOAT_CAM.dist;
+    camera.pitch = Number.isFinite(o.pitch) ? o.pitch : BOAT_CAM.pitch;
+    if (Number.isFinite(o.yaw)) camera.yaw = o.yaw;
+    boatCam = { y: null, sea: null, t: 0 };
+  };
   globalThis.__oceanViewCmd = {
-    reset() { camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    reset() { boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    boat(on = true, o) { boatCamOn(on, o); },
+    get boatOn() { return !!boatCam; },
     dist(v) { if (Number.isFinite(v)) camera.distance = clampDist(v); },
     look(x, y, z, dur) { lookTo([x, y || 0, z], dur); },
     target: () => camTarget.slice(),
     fit() {
+      boatCamOn(false);
       // Fit centres the slice (target back to its home) and then zooms until the projected
       // footprint of the four top corners is 58% of the short viewport side.
       camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget);
@@ -4463,6 +4488,7 @@ export function createView(canvas) {
   if (camFixed) camera.distance = Number(fftParams.get("camdist"));
   if (fftParams.has("campitch")) camera.pitch = Number(fftParams.get("campitch"));
   if (fftParams.has("camyaw")) camera.yaw = Number(fftParams.get("camyaw"));
+  if (fftParams.get("cam") === "boat") boatCamOn(true, { dist: camFixed ? camera.distance : undefined, pitch: fftParams.has("campitch") ? camera.pitch : undefined });
   globalThis.__oceanCamCtl = { camTarget, camera }; // v30.22c review shots (aim at a curl)
   // What the last frame drew, for picking a click: eye, camera basis, aspect, sea state.
   const lastPick = { eye: null, state: null };
@@ -4501,6 +4527,7 @@ export function createView(canvas) {
   // Grab-the-sea pan: the point under the cursor follows it across the sea plane (camera right,
   // and camera forward foreshortened by the pitch), at the target's metres per pixel.
   function panBy(dx, dy) {
+    boatCamOn(false);
     camEase = null;
     const ch = canvas.clientHeight || 800;
     const mpp = lastCamDist * 2 * Math.tan(Math.PI / 8) / ch;
@@ -4837,6 +4864,21 @@ export function createView(canvas) {
     // v33: camera.distance is metres (no v30.20 size / 250 display scale).
     const EYE_MIN_Y = 0.5;
     let camDist = camera.distance;
+    let boatEyeY = null;
+    if (boatCam && !topView && state.boat) {
+      const now = performance.now() / 1000, dtc = boatCam.t ? Math.min(0.25, Math.max(0, now - boatCam.t)) : 0;
+      boatCam.t = now;
+      const b = state.boat, by = b.y + BOAT_CAM.lift;
+      boatCam.y = boatCam.y === null ? by : boatCam.y + (by - boatCam.y) * (1 - Math.exp(-dtc / 1.5));
+      camTarget[0] = b.x; camTarget[1] = boatCam.y; camTarget[2] = b.z;
+      // The drawn sea under the eye (probe slot 12), a frame or two old: up fast, down slowly.
+      const pd = state.probe && state.probe.data, h = pd && pd.length > 48 ? pd[48] : NaN;
+      if (Number.isFinite(h) && Math.abs(h) < 60) {
+        const want = h + BOAT_CAM.clear;
+        boatCam.sea = boatCam.sea === null ? want : boatCam.sea + (want - boatCam.sea) * (1 - Math.exp(-dtc / (want > boatCam.sea ? 0.12 : 0.9)));
+      }
+      boatEyeY = boatCam.sea;
+    }
     if (!topView) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
@@ -4850,6 +4892,9 @@ export function createView(canvas) {
       camTarget[2] + Math.cos(camera.pitch) * Math.cos(camera.yaw) * camDist,
     ];
     if (!topView && eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
+    if (boatEyeY !== null && eye[1] < boatEyeY) eye[1] = boatEyeY;
+    globalThis.__oceanEyeXZ = boatCam ? [eye[0], eye[2]] : null; // main.js probes the sea here (slot 12)
+    globalThis.__oceanBoatCam = boatCam ? { eyeY: eye[1], target: camTarget.slice(), dist: camDist, pitch: camera.pitch, yaw: camera.yaw, seaAtEye: boatCam.sea === null ? null : boatCam.sea - BOAT_CAM.clear } : null;
     // v33: with a target on the island and a low pitch the eye could sit inside the land. Keep it
     // 0.7 m above the island's ground at its own x, z (sandbarBed is continuous, so the lift is smooth).
     if (!topView && state.island && state.island.on) {
@@ -4880,7 +4925,12 @@ export function createView(canvas) {
     }
     globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), revz: !!revz, near, far };
     gl.uniform3f(locs.eye, eye[0], eye[1], eye[2]);
-    gl.uniform1f(locs.depth, state.depth);
+    // #11 deep floor (island off): the block is drawn at most DRAW_DEPTH_MAX deep and the abyss is shaded
+    // (uAbyss); the physics, the buoy and the HUD keep the real depth. Island on: always the real depth.
+    const islandView = !!(state.island && state.island.on);
+    const rDepth = islandView ? state.depth : drawDepth(state.depth);
+    gl.uniform1f(locs.depth, rDepth);
+    { const ab = gl.getUniformLocation(program, "uAbyss"); if (ab) gl.uniform1f(ab, islandView ? 0 : abyssOf(state.depth)); }
     if (locs.sceneOn) gl.uniform1f(locs.sceneOn, 0);
     gl.uniform1f(locs.showFlags, showFlags ? 1 : 0);
     { const af = gl.getUniformLocation(program, "uAirOn"); if (af) gl.uniform1f(af, globalThis.__airVis === 0 ? 0 : 1); }
@@ -5061,7 +5111,7 @@ export function createView(canvas) {
         // Everything the seat depends on: size, grid, depth, island, and the visual cut.
         // #42: a tide moves the bed the heads sit on (left out at 0, so the key is as it was)
         const reefTide = state.island && state.island.on ? currentIsland().tide || 0 : 0;
-        const reefKey = `${fft.L}/${fft.N}/${state.depth}/${state.island && state.island.on ? 1 : 0}/${VISUAL_CUT}${reefTide ? `/t${reefTide}` : ""}`;
+        const reefKey = `${fft.L}/${fft.N}/${rDepth}/${state.island && state.island.on ? 1 : 0}/${VISUAL_CUT}${reefTide ? `/t${reefTide}` : ""}`;
         // The reef's caustics read the same live surface as the sand: the FFT slopes (units 10, 11) and
         // the chop and fine patches (units 0, 1), all already bound for the sea draw.
         const bindClusterWaves = () => {
@@ -5076,7 +5126,7 @@ export function createView(canvas) {
           gl.uniform1f(W.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
           gl.uniform1f(W.uCausPix, (Math.PI / 4) / canvas.height / lodS); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
         };
-        if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, state.depth, state.island && state.island.on);
+        if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, rDepth, state.island && state.island.on);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
         gl.uniform1i(locs.clusterTex, 14);
         gl.activeTexture(gl.TEXTURE21); gl.bindTexture(gl.TEXTURE_2D, seabedTex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.seabedLut, 21);
@@ -5087,7 +5137,7 @@ export function createView(canvas) {
           if (globalThis.__oceanBuoy && !buoyView) buoyView = createBuoyView(gl);
           const tLight = performance.now();
           lightMaps.update({
-            physA: state.gpu.A, physB: state.gpu.B, physN: fft.N, L: fft.L, depth: state.depth,
+            physA: state.gpu.A, physB: state.gpu.B, physN: fft.N, L: fft.L, depth: rDepth,
             sun: sunU, boatView, buoyView, boat: state.boat, buoy: globalThis.__oceanBuoy,
             clusters: clusters.program ? clusters : null,
             island: state.island && state.island.on ? useIsland(state.size || fft.L, state.depth) : null,
@@ -5122,7 +5172,7 @@ export function createView(canvas) {
             const sq = isl && Number.isFinite(isl.visSquash) ? Math.min(1, Math.max(0, isl.visSquash)) : 1;
             const sd = globalThis.__oceanShadeSun;
             godRays.render({
-              vp: vpMat, eye, cw: canvas.width, ch: canvas.height, L: fft.L, N: fft.N, depth: state.depth,
+              vp: vpMat, eye, cw: canvas.width, ch: canvas.height, L: fft.L, N: fft.N, depth: rDepth,
               cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : VISUAL_CUT,
               sun: sd && sd[1] > 0.02 ? sd : sunU, day: lightMaps.info.bisect > 0.5 && lightMaps.info.bisect < 1.5 ? 0 : lightMaps.info.day,
               kd: 1.15 * (0.06 + 0.05 * wz.t) * wz.sa + bbG, bb: bbG,
@@ -5191,7 +5241,7 @@ export function createView(canvas) {
           gl.disable(gl.POLYGON_OFFSET_FILL);
           if (clusters.program && clusters.count > 0) {
             gl.useProgram(clusters.program);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, state.depth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniform1i(clusters.lutLoc, 15); gl.uniform1f(clusters.raw, 1);
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.uniform1f(clusters.raw, 0);
@@ -5218,7 +5268,7 @@ export function createView(canvas) {
           timed("render:clusters", () => {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, state.depth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }

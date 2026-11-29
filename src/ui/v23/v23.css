@@ -468,6 +468,7 @@
 #sea-stack .ss-track.spr .ss-fill { background: var(--ss-swell); }
 #sea-stack .ss-track.tide .ss-fill { background: #7EB3C9; }
 #sea-stack .ss-track.cur .ss-fill { background: #8AA0B4; }
+#sea-stack .ss-track.age::after { content: ""; position: absolute; left: 76.92%; top: 3px; width: 1px; height: 7px; background: rgba(246, 248, 255, 0.45); } /* #11 fully developed (age 1 of 1.3) */
 #sea-stack .ss-track.cur::after { content: ""; position: absolute; left: 50%; top: 3px; width: 1px; height: 7px; background: rgba(246, 248, 255, 0.35); }
 /* chop: a worked-out bar with a grip */
 #sea-stack .ss-chopbar { position: relative; height: 14px; cursor: ew-resize; touch-action: none; --v: 50%; }
