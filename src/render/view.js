@@ -1097,6 +1097,8 @@ const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
 // v32-realism3 #35: ?shorecol=old is the 5e7e54f shallow water (the veil that held the shallows clear: no absorption under
 // ~1.7 m whatever the depth or the clarity). The new water is plain Beer-Lambert over the real optical path.
 const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
+// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look).
+const CRESTFOAM_OLD = PHYS_Q.get("crestfoam") === "old";
 // ?shorepath= the optical path through the shallow column as a multiple of its depth (down for the sun, back up for
 // the eye, slanted); ?shorelift= how much of the old dry-sand lift is taken out in 0.03-0.6 m of water (1: all of it).
 // ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
@@ -1650,10 +1652,19 @@ ${SHORE_OLD ? "" : `      // v32-realism3 #35: the lifted sand is still seen thr
     // A1: opacity through the mask. The edge is wider on old foam and where the halo is thin
     // (the rim of a patch, a lone fleck), so no patch has a hard cut-out outline.
     float Fn = pow(Fm, 0.8);
-    float mT = 1.0 - Fn;
-    float wE = mix(0.05, 0.15, oldK) + 0.1 * (1.0 - smoothstep(0.15, 0.6, halo)) + fwidth(detail);
+${CRESTFOAM_OLD ? "" : `    // Issue #44: dense fresh foam drove the threshold 1 - Fn to 0, so every crest was one closed white sheet.
+    // A broken-foam field (the wind streaks above, long downwind, and a band field long along the crest)
+    // scales the fresh mask by 0.55-1.65 (mean ~1.1 before the cap, so the coverage holds) and keeps it under 0.9: the bubble
+    // detail always opens holes and streaks, the edges are softer, the folding lip opens where the field is
+    // low. Only the near lace path; past the lace (farW) the foam is the mip-averaged coverage, as before.
+    float brkB = valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0);  // bands along the crest
+    float brk = clamp(0.55 * strk + 0.45 * mix(0.5, brkB, oSm), 0.0, 1.0);
+    float brkK = freshW * smoothstep(0.25, 0.8, Fm);
+    Fn = mix(Fn, min(Fn * (0.55 + 1.1 * smoothstep(0.25, 0.75, brk)), 0.9), brkK);
+`}    float mT = 1.0 - Fn;
+    float wE = mix(0.05, 0.15, oldK) + 0.1 * (1.0 - smoothstep(0.15, 0.6, halo)) + fwidth(detail)${CRESTFOAM_OLD ? "" : " + 0.08 * brkK"};
     float aN = smoothstep(mT - wE, mT + wE, detail) * smoothstep(0.0, 0.1, Fm);
-    aN = max(aN, smoothstep(0.3, 0.8, tip) * smoothstep(0.1, 0.35, detail));  // the folding lip is nearly closed
+    aN = max(aN, smoothstep(0.3, 0.8, tip) * smoothstep(0.1, 0.35, detail)${CRESTFOAM_OLD ? "" : " * mix(1.0, smoothstep(0.3, 0.7, brk), brkK)"});  // the folding lip is nearly closed
     // A5: once the lace is sub-pixel or past ~150 m, the foam is the mip-averaged coverage
     // (Dupuy-Bruneton): thresholding a ~uniform detail by 1 - F covers about F of the area,
     // so the far opacity is the coverage at the pixel's footprint, a smooth whitening.
@@ -1664,7 +1675,13 @@ ${SHORE_OLD ? "" : `      // v32-realism3 #35: the lifted sand is still seen thr
     FmF *= foamSh;
 #endif
     float farW = max(smoothstep(0.35, 1.0, fpM), smoothstep(120.0 * lodScale, 180.0 * lodScale, eyeD));
-    float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
+${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0.9 sheet where FmF nears 1) takes the slow octaves of the
+    // same streak and crest-band fields, 0.8-1.4 (mean 1.1, the clamp at 1 takes the top back), faded to the plain coverage as the 2.2 m streaks
+    // drop under a pixel (fpM 0.6-2 m), so nothing aliases, greys or crawls at distance.
+    float fSf = 1.0 - smoothstep(0.6, 2.0, fpM);
+    float brkF = mix(0.5, 0.6 * valueNoise(vec2(qw.x / 16.0, qw.y / 2.2) + 71.0) + 0.4 * valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0), fSf);
+    FmF = FmF * mix(1.0, 0.8 + 0.6 * smoothstep(0.2, 0.8, brkF), smoothstep(0.3, 0.8, FmF));
+`}    float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
     float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
     // Lighting: wrap-Lambert on the wave normal plus the foam height bump (B channel), sun and sky.
     float e1 = 1.0 / 1024.0;
@@ -1679,7 +1696,7 @@ ${SHORE_OLD ? "" : `      // v32-realism3 #35: the lifted sand is still seen thr
     vec3 foamC = mix(vec3(0.84, 0.87, 0.89), vec3(0.98, 0.99, 1.0) * mix(vec3(1.0), uSunC, 0.45), 0.55 + 0.45 * sunT);
     foamC = mix(foamC, foamC * (0.55 + 0.9 * uWarm.rgb * vec3(0.58, 0.72, 0.83)), 0.3 * uWarm.w); // a pink/orange cast at sunset
     foamC *= 1.0 - 0.22 * t3.a * o3 * freshV;                       // 1-3 cm bubble pits
-    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
+${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
     // brighter (~0.85). foamC above is the lit colour at fresh albedo, in display space.
     foamWhiteG = foamC; // the surf is fresh foam
     float alb = mix(0.45, 0.85, max(freshV, tip));
