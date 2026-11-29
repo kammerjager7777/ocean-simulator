@@ -16,6 +16,7 @@ import { GRAVITY } from "./gravity.js";
 import { wavenumber, peakAngularFrequency } from "./spectrum.js";
 import { peakScale } from "./steepness.js";
 import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, SHORE_SWELL, SHORE_TILE_BANDS, SWELL_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
+import { REEF_MODE } from "./island.js";
 
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 // ?island=1 only, and on unless ?shore=0. Off, every shader and the atlas are as they were.
@@ -276,7 +277,7 @@ export function createShoreWaves() {
     const tideM = Number(tide) || 0;
     const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}${swSp ? `,sp${swSp.toFixed(3)}` : ""}` : ""}${tideM ? `|tide ${tideM.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;

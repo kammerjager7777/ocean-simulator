@@ -20,7 +20,7 @@
 // page and directly in tools/shore-bake-test.mjs.
 import { GRAVITY } from "./gravity.js";
 import { wavenumber } from "./spectrum.js";
-import { islandAt, sandbarBed } from "./island.js";
+import { islandAt, sandbarBed, setReefMode } from "./island.js";
 
 export const SHORE_N = 256;       // cells per side of one baked tile
 export const SHORE_BANDS = 3;     // the wind sea's: b0 visible chop, b1 the spectral peak, b2 its longest waves
@@ -413,7 +413,8 @@ export function shoreBandPeriods(peakPeriod) {
 // leaves its two tiles zero.
 // swell.spread (#42, radians, default SWELL_SPREAD) sets the half-angle between its two arrivals: the
 // Spread control, Clean (lined up) to Mixed (crossed). tide (#42, m) bakes over the bed at that tide.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0 }) {
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null }) {
+  setReefMode(reef); // (#41: the page's ?reef=old / ?reefseed, which a worker cannot read for itself)
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const I = islandAt(size, depth, type, { tide });
   const D = Math.max(0.5, Number(depth) || 40);

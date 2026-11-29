@@ -62,6 +62,26 @@ export function islandTypeFromSearch(search) {
 const URL_TYPE = typeof location !== "undefined" ? islandTypeFromSearch(location.search) : "reef";
 // The page's island type: fixed for the page (a type pick reloads), so the shaders are built for it alone.
 export const ISLAND_PAGE_TYPE = URL_TYPE;
+// The reef's irregular bathymetry (#41): reefBed. ?reef=old: the radial reef (one profile all the way
+// round). ?reefseed=N: another fixed layout (the default is hand-set: the wide flat on +x, the terrace on
+// the swell side of the default 330 deg swell, a pass in the lee).
+const REEF_Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+export const REEF_OLD = REEF_Q.get("reef") === "old";
+// The page's reef mode, for the shore bake's worker (whose own location has no page query): it sets it
+// from the bake's parameters (setReefMode) before it builds the island.
+let reefOld = REEF_OLD;
+function reefLayout(seed) {
+  if (!Number.isFinite(seed)) return { thW: 0.25, thT: 2.55, nCh: 2, ch: [0.25 + Math.PI + 0.3, 0.25 - 1.6, 0] };
+  let t = (Math.floor(seed) * 2654435761) >>> 0;
+  const rnd = () => { t = (t + 0x6d2b79f5) >>> 0; let x = Math.imul(t ^ (t >>> 15), 1 | t); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+  const thW = 2 * Math.PI * rnd() - Math.PI, thT = thW + 1.6 + 1.6 * rnd(), nCh = 1 + Math.floor(3 * rnd());
+  const ch = [0, 1, 2].map((i) => (i < nCh ? thW + Math.PI * (0.7 + 0.6 * rnd()) + (i * 2 * Math.PI) / 3 : 0));
+  return { thW, thT, nCh, ch };
+}
+const REEF_SEED = REEF_Q.has("reefseed") ? Number(REEF_Q.get("reefseed")) : NaN;
+let reefSeed = REEF_SEED;
+export const REEF_MODE = { old: REEF_OLD, seed: Number.isFinite(REEF_SEED) ? REEF_SEED : null };
+export function setReefMode(m) { if (m) { reefOld = !!m.old; reefSeed = Number.isFinite(m.seed) ? m.seed : NaN; } }
 
 // The builder knobs. Slopes are rise over run.
 export const ISLAND_DEFAULTS = Object.freeze({
@@ -522,6 +542,7 @@ function islandShape(size, depth, type, opts) {
     ease,
     bedFloor: -200,
   };
+  if (kind === "reef" && !reefOld) I.reef = reefLayout(reefSeed);
   return I;
 }
 
@@ -659,8 +680,12 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   if (r >= I.Rbank) return yFloor;
   const Rb = I.Rberm;
   let y;
+  let Rt0 = I.Rt0;
   if (I.type === "rocky" && r < I.Rt0) {
     y = rockyInner(r, I, dx, dz);
+  } else if (I.reef && r > Rb) {
+    const q = reefBed(r, th, I, yFloor);
+    y = q[0]; Rt0 = q[1];
   } else if (r <= Rb) {
     // Flat crown into the berm. Slope is 0 at the centre and the face slope
     // where the beach starts, so the join is not a kink.
@@ -713,11 +738,85 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   if (I.type !== "rocky") y += 0.16 * scH * Math.exp(-Math.pow((r - Rb) / 4, 2));
   // The dunes fade out over the outer quarter of the crown. They used to stop at Rberm, a step of up to 0.2 m.
   if (r < Rb && I.type !== "rocky") y += 0.1 * scH * Math.sin(0.42 * r + 2 * th) * Math.sin(0.28 * r - 3 * th) * crownFade(r / Rb);
-  const uS = Math.min(1, Math.max(0, (r - I.Rt0) / Math.max(I.Rbank - I.Rt0, 1)));
+  const uS = Math.min(1, Math.max(0, (r - Rt0) / Math.max(I.Rbank - Rt0, 1)));
   const sp = Math.sin(Math.PI * uS);
   y += I.spur * Math.sin(7 * th + 0.8) * sp * sp;
   return islandTideBed(Math.max(y, yFloor), yFloor, I.tide || 0);
 }
+
+// The reef's inner bed (r over the berm): the beach face, its ease onto the flat, the flat.
+function reefInnerY(r, I) {
+  const ease = I.ease > 0 ? I.ease : 8;
+  const join0 = I.Rface - ease, join1 = I.Rface + ease;
+  if (r <= join0) return I.yBerm - I.faceSlope * (r - I.Rberm);
+  if (r < join1) {
+    const y0 = I.yBerm - I.faceSlope * (join0 - I.Rberm);
+    const y1 = I.yFace - I.shelfSlope * (join1 - I.Rface);
+    const span = Math.max(join1 - join0, 1);
+    return hermite((r - join0) / span, y0, y1, -I.faceSlope * span, -I.shelfSlope * span);
+  }
+  return I.yFace - I.shelfSlope * (r - I.Rface);
+}
+const reefDth = (a, b) => { const d = a - b; return d - 2 * Math.PI * Math.floor(d / (2 * Math.PI) + 0.5); };
+// The reef's irregular bed outside the berm (#41), [y, reef edge radius]. All in the lump-normalised radius
+// r and the angle th, and the same in the GLSL (reefBedG), term for term. Rface (the beach face) and Rbank
+// (where the toe lands on the shelf) are the radial reef's, so the shelf cap, Rwall / Rland and the
+// solver's depth bands are as they were; between them:
+// - the reef edge Rt0 moves with the angle, from Rface (the flat only the face's 2 ease wide) out to 0.45 of
+//   the way from the radial edge to Rbank, or less where that would steepen the toe past 1.35x the radial one
+//   or 40 deg (reefWiden): 8 m to 25 m of flat at 250 m, 32 to 85 at 1000 (3x, 2.7x), wide round thW, narrow
+//   elsewhere. The toe runs from there to Rbank, its start slope the flat's, so it is
+//   steeper where the flat is wide.
+// - passes: nCh channels about 5 sqrt(s) m half-wide (s = size / 250) cut across the flat and the crest,
+//   deepening to 2.5 sqrt(s) m under the flat seaward.
+// - spur and groove on the crest and the upper fore-reef, about 7.5 m apart on the radial reef edge (the spacing
+//   and the height wander along it), 0.2 to 1.8 m of relief (less under a shallow flat, so it never dries).
+// - a terrace on the fore-reef round thT, 3.5 + 1.5 sqrt(s) m deep (at most half the shelf), out to 0.55 of the
+//   toe, where it drops to the toe again: the swell starts breaking further out over it.
+function reefBed(r, th, I, yFloor) {
+  const L = I.reef, sq = Math.sqrt(I.size / 250);
+  const sm = (a, b, v) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const ease = I.ease > 0 ? I.ease : 8, Rf = I.Rface;
+  const qa = 0.5 + 0.5 * (0.62 * Math.cos(th - L.thW) + 0.25 * Math.sin(2 * (th - L.thW) + 1.3) + 0.13 * Math.sin(5 * th + L.thW));
+  const Rhi = I.Rt0 + reefWiden(I.Rbank - I.Rt0, I.yT0 - yFloor);
+  const R0 = Rf + (Rhi - Rf) * qa * qa;
+  const spanT = Math.max(I.Rbank - R0, 1);
+  let y;
+  if (r >= R0) {
+    const y0 = reefInnerY(R0, I);
+    const sl0 = (reefInnerY(R0 - 0.5, I) - y0) / 0.5;
+    const dropT = Math.max(y0 - yFloor, 0.01), B = I.toeShoulder;
+    const a0 = Math.min((sl0 * spanT) / dropT, 1.6 / B), mT = (1 - (B * a0) / 2) / (1 - B);
+    y = y0 - dropT * islandToe((r - R0) / spanT, a0, mT, B);
+  } else {
+    y = reefInnerY(r, I);
+  }
+  const wIn = sm(Rf - ease, Rf - 0.4 * ease, r);
+  if (wIn > 0 && L.nCh > 0) {
+    const yCh = I.yFace - 0.6 - 2.5 * sq * sm(Rf - 0.5 * ease, R0 + 0.15 * spanT, r);
+    let g = 0;
+    for (let i = 0; i < 3; i += 1) if (i < L.nCh) { const u = (reefDth(th, L.ch[i]) * r) / (5 * sq); g = Math.max(g, Math.exp(-u * u)); }
+    y += (Math.min(y, yCh) - y) * g * wIn;
+  }
+  const wS = sm(R0 - 0.35 * (R0 - (Rf - ease)), R0, r) * (1 - sm(R0 + 0.1 * spanT, R0 + 0.3 * spanT, r));
+  if (wS > 0) {
+    const aS = 0.9 * (0.6 + 0.4 * Math.sin(3 * th + 2.1 + L.thW)) * (0.65 + 0.35 * Math.sin(17 * th + 1.1)) * Math.min(1, -I.yT0 / 2.5);
+    y += aS * wS * Math.sin(reefSpurN(I) * th + 1.3 * Math.sin(2 * th + L.thW) + 0.9 * Math.sin(9 * th + 0.7));
+  }
+  if (r > R0) {
+    // (never shallower than the flat's deepest point, so the terrace cannot lift the bed where the toe starts)
+    const dT = Math.max(Math.min(3.5 + 1.5 * sq, 0.5 * -yFloor), 1 - I.yT0 + 0.45 * I.shelfSlope * (I.Rbank - I.Rt0));
+    const uT = reefDth(th, L.thT) / 0.5;
+    const gT = Math.exp(-uT * uT) * (1 - sm(R0 + 0.55 * spanT, R0 + 0.75 * spanT, r));
+    y += (Math.max(y, -dT - 0.03 * (r - R0)) - y) * gT;
+  }
+  return [y, R0];
+}
+// How far the widest flat runs past the radial reef edge: 0.45 of the toe, but never so far that the toe's
+// mean slope passes 1.35 times the radial one or 40 deg, whichever is steeper, and always a metre short of
+// Rbank (span, drop: the radial toe's).
+const reefWiden = (span, drop) => Math.max(0, Math.min(Math.min(0.45 * span, span - 1), span - drop / Math.max((1.35 * drop) / Math.max(span, 1), 0.84)));
+const reefSpurN = (I) => Math.max(8, Math.round((2 * Math.PI * I.Rt0) / 7.5));
 
 // The hand-over, in units of blendK: g(u) for u = (face bed - shoreface) / blendK, 0 with slope 0
 // at u = 0, and u itself from u = 1 on (slope 1). Its slope rises to 1.15 by u = 0.15 and eases back to 1,
@@ -851,6 +950,8 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     uIsI: [I.nBars > 1 ? I.Rtr2 : 0, I.yTr2 || 0, I.Rc2 || 0, I.yC2 || 0],
     // .z: the tide (#42, islandTideBed), m
     uIsJ: [I.barVar || 0, islandTapSlope(I), I.tide || 0, 0],
+    uIsR: I.reef ? [I.reef.thW, I.reef.thT, I.reef.nCh, reefSpurN(I)] : [0, 0, 0, 0],
+    uIsS: I.reef ? [I.reef.ch[0], I.reef.ch[1], I.reef.ch[2], I.size / 250] : [0, 0, 0, 1],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -873,7 +974,71 @@ const GLSL_TOE = `  } else if (r >= Rt0) {
     float spanT = max(Rbank - Rt0, 1.0);
     y = yT0 - max(yT0 - yFloor, 0.0) * islandToe((r - Rt0) / spanT, uIsD.w, uIsE.x, uIsE.w);
 `;
+const GLSL_REEF_IRR = `float reefInnerY(float r) {
+  float ease = uIsA.z > 0.0 ? uIsA.z : 8.0;
+  float join0 = uIsA.y - ease, join1 = uIsA.y + ease;
+  if (r <= join0) return uIsB.x - uIsB.z * (r - uIsA.x);
+  if (r < join1) {
+    float y0 = uIsB.x - uIsB.z * (join0 - uIsA.x);
+    float y1 = uIsB.y - uIsB.w * (join1 - uIsA.y);
+    float span = max(join1 - join0, 1.0);
+    return iHermite((r - join0) / span, y0, y1, -uIsB.z * span, -uIsB.w * span);
+  }
+  return uIsB.y - uIsB.w * (r - uIsA.y);
+}
+float reefDth(float a, float b) { float d = a - b; return d - 6.2831853 * floor(d / 6.2831853 + 0.5); }
+// (#41) island.js reefBed, term for term: the reef edge radius on this angle, and the bed outside the berm.
+float reefRt0(float th, float yFloor) {
+  float qa = 0.5 + 0.5 * (0.62 * cos(th - uIsR.x) + 0.25 * sin(2.0 * (th - uIsR.x) + 1.3) + 0.13 * sin(5.0 * th + uIsR.x));
+  float spanB = uIsD.z - uIsD.x, dropB = uIsD.y - yFloor;
+  float Rhi = uIsD.x + max(0.0, min(min(0.45 * spanB, spanB - 1.0), spanB - dropB / max(1.35 * dropB / max(spanB, 1.0), 0.84)));
+  return uIsA.y + (Rhi - uIsA.y) * qa * qa;
+}
+float reefBedG(float r, float th, float yFloor, float R0) {
+  float sq = sqrt(uIsS.w);
+  float ease = uIsA.z > 0.0 ? uIsA.z : 8.0, Rf = uIsA.y;
+  float spanT = max(uIsD.z - R0, 1.0);
+  float y;
+  if (r >= R0) {
+    float y0 = reefInnerY(R0);
+    float sl0 = (reefInnerY(R0 - 0.5) - y0) / 0.5;
+    float dropT = max(y0 - yFloor, 0.01), B = uIsE.w;
+    float a0 = min(sl0 * spanT / dropT, 1.6 / B), mT = (1.0 - B * a0 * 0.5) / (1.0 - B);
+    y = y0 - dropT * islandToe((r - R0) / spanT, a0, mT, B);
+  } else {
+    y = reefInnerY(r);
+  }
+  float wIn = smoothstep(Rf - ease, Rf - 0.4 * ease, r);
+  if (wIn > 0.0 && uIsR.z > 0.5) {
+    float yCh = uIsB.y - 0.6 - 2.5 * sq * smoothstep(Rf - 0.5 * ease, R0 + 0.15 * spanT, r);
+    float g = 0.0, u;
+    u = reefDth(th, uIsS.x) * r / (5.0 * sq); g = max(g, exp(-u * u));
+    if (uIsR.z > 1.5) { u = reefDth(th, uIsS.y) * r / (5.0 * sq); g = max(g, exp(-u * u)); }
+    if (uIsR.z > 2.5) { u = reefDth(th, uIsS.z) * r / (5.0 * sq); g = max(g, exp(-u * u)); }
+    y += (min(y, yCh) - y) * g * wIn;
+  }
+  float wS = smoothstep(R0 - 0.35 * (R0 - (Rf - ease)), R0, r) * (1.0 - smoothstep(R0 + 0.1 * spanT, R0 + 0.3 * spanT, r));
+  if (wS > 0.0) {
+    float aS = 0.9 * (0.6 + 0.4 * sin(3.0 * th + 2.1 + uIsR.x)) * (0.65 + 0.35 * sin(17.0 * th + 1.1)) * min(1.0, -uIsD.y / 2.5);
+    y += aS * wS * sin(uIsR.w * th + 1.3 * sin(2.0 * th + uIsR.x) + 0.9 * sin(9.0 * th + 0.7));
+  }
+  if (r > R0) {
+    float dT = max(min(3.5 + 1.5 * sq, 0.5 * -yFloor), 1.0 - uIsD.y + 0.45 * uIsB.w * (uIsD.z - uIsD.x));
+    float u = reefDth(th, uIsR.y) / 0.5;
+    float gT = exp(-u * u) * (1.0 - smoothstep(R0 + 0.55 * spanT, R0 + 0.75 * spanT, r));
+    y += (max(y, -dT - 0.03 * (r - R0)) - y) * gT;
+  }
+  return y;
+}
+`;
 const GLSL_BED = {
+  reefIrr: `  if (r <= Rb) {
+    y = iHermite(r / max(Rb, 1.0), peak, yB, 0.0, -face * Rb);
+  } else {
+    Rt0 = reefRt0(th, yFloor);
+    y = reefBedG(r, th, yFloor, Rt0);
+  }
+`,
   reef: `  if (r <= Rb) {
     y = iHermite(r / max(Rb, 1.0), peak, yB, 0.0, -face * Rb);
 ${GLSL_TOE}  } else {
@@ -1019,7 +1184,7 @@ float islandToe(float u, float a0, float m, float b) {
   if (u > 1.0 - b) return 1.0 - m * (1.0 - u) * (1.0 - u) / (2.0 * b);
   return b * (a0 + m) * 0.5 + m * (u - b);
 }
-${GLSL_HELPERS[t]}float islandBedRel(float rx, float rz, float D) {
+${GLSL_HELPERS[t]}${t === "reef" && !reefOld ? GLSL_REEF_IRR : ""}float islandBedRel(float rx, float rz, float D) {
 ${GLSL_HEAD_ANGLE[pw ? "powers" : "polar"]}  float yFloor = -max(D, 0.5);
   float Rbank = uIsD.z;
   if (r >= Rbank) return yFloor;
@@ -1030,7 +1195,7 @@ ${GLSL_HEAD_ANGLE[pw ? "powers" : "polar"]}  float yFloor = -max(D, 0.5);
   float Rt0 = uIsD.x;
   float yT0 = uIsD.y;
   float y = 0.0;
-${GLSL_BED[t]}${t === "rocky" ? "" : pw ? GLSL_CROWN_SAND_POWERS : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
+${GLSL_BED[t === "reef" && !reefOld ? "reefIrr" : t]}${t === "rocky" ? "" : pw ? GLSL_CROWN_SAND_POWERS : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
   float sp = sin(3.14159265 * uS);
   y += uIsE.y * ${pw ? `(${trig("7", 0.8)})` : "sin(7.0 * th + 0.8)"} * sp * sp;
   y = max(y, yFloor);
@@ -1075,6 +1240,8 @@ uniform vec4 uIsK; // beach crown exponent (0: the reef's cubic crown or the roc
 uniform vec4 uIsH; // beach bar: trough foot radius (0: no bar), trough depth, crest radius, crest depth
 uniform vec4 uIsI; // beach outer bar: trough foot radius (0: none), its depth, crest radius, crest depth
 uniform vec4 uIsJ; // beach bar crests' alongshore rise and fall (share of the depth), the bed's slope bound (view.js), the tide (m, #42), unused
+uniform vec4 uIsR; // the reef's layout (#41, reefBed): wide-flat angle thW, terrace angle thT, passes nCh, spur count
+uniform vec4 uIsS; // the reef's pass angles (3), size / 250
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;

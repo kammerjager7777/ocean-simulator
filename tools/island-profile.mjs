@@ -22,7 +22,7 @@ register("./query-loader.mjs", import.meta.url);
 
 const I_ = await import("../src/physics/island.js");
 const { bedRelief, VISUAL_CUT } = await import("../src/render/seabed.js");
-const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_FINE, SHELF_MAX } = I_;
+const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, setReefMode, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_FINE, SHELF_MAX } = I_;
 
 const fails = [];
 const fail = (msg) => { fails.push(msg); };
@@ -40,27 +40,29 @@ const f32 = Math.fround;
 const glslMath = {
   sin: Math.sin, cos: Math.cos, exp: Math.exp, sqrt: Math.sqrt, abs: Math.abs, pow: Math.pow,
   atan: (y, x) => (x === undefined ? Math.atan(y) : Math.atan2(y, x)),
-  max: Math.max, min: Math.min,
+  max: Math.max, min: Math.min, floor: Math.floor,
   clamp: (x, a, b) => Math.min(b, Math.max(a, x)),
   smoothstep: (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); },
   mix: (a, b, t) => a + (b - a) * t,
 };
 // The shaders carry the page's type alone (islandCoreGlsl(type)): each island runs its own type's text.
 const coreJs = Object.fromEntries(["reef", "beach", "rocky"].map((t) => [t, glslToJs(islandCoreGlsl(t))]));
+// (#41) The reef's irregular bed (the default) and the radial one (?reef=old): each type's text for each.
+setReefMode({ old: true }); const coreJsOld = { reef: glslToJs(islandCoreGlsl("reef")) }; setReefMode({ old: false });
 // None of the other types' lines are in a type's text (the reef's shader pays for no rock or beach).
 {
   const only = { reef: [], beach: ["beachCos", "beachHandOver", "uIsH", "uIsK"], rocky: ["rockRelief", "rockFace"] };
   for (const t of Object.keys(only)) for (const o of Object.keys(only)) if (o !== t) for (const w of only[o])
     if (new RegExp(`\\b${w}\\b`).test(islandCoreGlsl(t))) fail(`islandCoreGlsl(${t}) carries ${o}'s ${w}`);
 }
-const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF", "uIsG", "uIsH", "uIsI", "uIsJ", "uIsK"];
+const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF", "uIsG", "uIsH", "uIsI", "uIsJ", "uIsK", "uIsR", "uIsS"];
 function glslFor(I) {
   const u = islandUniformVecs(I);
   // Uniforms go to the card as float32.
   const v4 = (a) => ({ x: f32(a[0]), y: f32(a[1]), z: f32(a[2]), w: f32(a[3]) });
   const names = Object.keys(glslMath);
   const fn = new Function(...UNIS, ...names,
-    `${coreJs[I.type]}\nreturn { islandBedRel, islandVisMap, islandFloorSink, islandDrawnShelf };`);
+    `${I.type === "reef" && !I.reef ? coreJsOld.reef : coreJs[I.type]}\nreturn { islandBedRel, islandVisMap, islandFloorSink, islandDrawnShelf };`);
   return fn(...UNIS.map((k) => v4(u[k])), ...names.map((k) => glslMath[k]));
 }
 
@@ -83,9 +85,12 @@ const DEPTHS = [2, 5, 10, 20, 40, 50, 60, 80];
 const SIZES = [60, 100, 180, 250, 1000];
 const TYPES = ["reef", "beach", "rocky"];
 
-for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
+// (#41) The reef twice: its irregular bed (parity, no NaN, no dry flat, the shelf at Rbank, no wall), then the
+// radial one (?reef=old), which every shape check below is written for.
+for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) for (const rm of (type === "reef" ? [{ old: false }, { old: true }] : [{ old: true }])) {
+  setReefMode(rm);
   const I = islandAt(size, D, type);
-  const tag = `${type} L=${size} D=${D}`;
+  const tag = `${type}${I.reef ? "(irregular)" : ""} L=${size} D=${D}`;
   const G = glslFor(I);
   // 1. parity on a grid over the whole map (and a ring past it), and the visual sister.
   let maxBed = 0, maxVis = 0, nan = 0;
@@ -108,6 +113,19 @@ for (const size of SIZES) for (const type of TYPES) for (const D of DEPTHS) {
   if (maxVis > 1e-3) fail(`${tag}: GLSL visual floor differs from JS by ${maxVis.toFixed(5)} m`);
   for (const k of ["Rt0", "Rbank", "toeA0", "toeM", "visSquash", "wallMin", "wallMax"]) if (!Number.isFinite(I[k])) fail(`${tag}: ${k} is ${I[k]}`);
 
+  if (I.reef) {
+    let dry = 0, wall = 0, shelf = 0;
+    for (let a = 0; a < 720; a += 1) {
+      const th = (a / 720) * 2 * Math.PI, f = prof(I, D, th);
+      if (Math.abs(f(I.Rbank - 1e-6) + Math.max(D, 0.5)) > 1e-3) shelf += 1;
+      for (let r = I.Rface + 0.5; r < I.Rbank; r += 0.1) { const y = f(r); if (y > -0.2) dry += 1; if (Math.abs(f(r + 0.1) - y) > 0.1 * 3.5) wall += 1; }
+    }
+    if (dry) fail(`${tag}: ${dry} samples within 0.2 m of the surface outside the beach face`);
+    // (only on the shelves the slider reaches at this size: past maxShelfDepth even the radial toe is forced to a wall)
+    if (wall && D <= maxShelfDepth(size, "reef")) fail(`${tag}: ${wall} samples steeper than 74 deg`);
+    if (shelf) fail(`${tag}: ${shelf} angles where the toe misses the shelf at Rbank`);
+    continue;
+  }
   // 2. joins, C0 and C1, on several angles.
   const joins = [["Rberm", I.Rberm], ["Rt0", I.Rt0], ["Rbank", I.Rbank]];
   if (type === "beach") joins.push(["Rbeach", I.Rbeach], ["face end", I.RfaceS], ["knee end", I.RfaceS + I.kneeW]);
