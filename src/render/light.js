@@ -354,12 +354,12 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fpF, float fpC, out vec2 xzS, ou
 //    ceiling 1 + CW_PEAK; only the sun's share is focused (CAUS_SKY), and nothing is tinted but a slight
 //    warm white on the lines (CAUS_SUN_WARM).
 #define CW_MAX 8.0
-#define CW_SCALE ${causQ("causscale", 24.0, 0.5, 80).toFixed(3)}
+#define CW_SCALE ${causQ("causscale", 18.0, 0.5, 80).toFixed(3)}
 #define CW_DPOW ${causQ("causdpow", 0.85, 0, 1.5).toFixed(3)}
 #define CW_XF ${causQ("causxf", 0.3, 0.02, 1).toFixed(3)}
 #define CW_GAP ${causQ("causwgap", 0.12, 0, 1).toFixed(3)}
-#define CW_LINE ${causQ("causwline", 1.0, 0, 4).toFixed(3)}
-#define CW_PEAK ${causQ("causwpeak", 1.6, 0.1, 8).toFixed(3)}
+#define CW_LINE ${causQ("causwline", 1.45, 0, 4).toFixed(3)}
+#define CW_PEAK ${causQ("causwpeak", 2.2, 0.1, 8).toFixed(3)}
 #define CW_DEEP ${causQ("causwdeep", 0.7, 0, 1).toFixed(3)}
 #define CW_LONG ${causQ("causwlong", 1.0, 0, 4).toFixed(3)}
 #define CW_SOFT ${causQ("causwsoft", 1.0, 0, 8).toFixed(3)}
@@ -414,7 +414,8 @@ vec3 causWave(vec3 bedP, vec3 sunDir, float fp) {
   // Past ~4 m the bed is far, dim and seen through a lot of water: the tone eases to the plain light (deeper
   // gaps, fuller lift), as the calm floor did (the floors seen through the walls keep their net).
   float deepK = smoothstep(3.0, 7.0, d);
-  float c = e < 0.0 ? mix(CW_GAP, CW_DEEP, deepK) * e : mix(CW_LINE, max(CW_LINE, 1.6), deepK) * e;
+  // (In the first half metre the map is drawn magnified and its lines come out softer: a little more lift there.)
+  float c = e < 0.0 ? mix(CW_GAP, CW_DEEP, deepK) * e : mix(CW_LINE * mix(1.2, 1.0, smoothstep(0.5, 1.0, d)), max(CW_LINE, 1.6), deepK) * e;
   c = c > 0.0 ? c / (1.0 + c / mix(CW_PEAK, 3.0, deepK)) : c;
   c *= smoothstep(0.03, 0.25, d) * mix(1.0, 0.6, rough / max(CAUS_SMEAR, 1e-3) * 0.5) / (1.0 + 0.5 * murk);
   vec3 warm = mix(vec3(1.0), CAUS_SUN_WARM, uCausK.z * smoothstep(0.0, 1.2, c));
@@ -1028,20 +1029,23 @@ function link(gl, vs, fs) {
 // the patch's texels (a bilinear slope has a constant curvature per texel, and draws the texel grid).
 // Rays start a margin outside the tile (the patch is periodic), so the tile's edges get their neighbours' light
 // and the map wraps without a seam.
-//   ?causfocus=  how far past their first focus the rays are traced: the rms of (ray shift gradient), 0.9. The
+//   ?causfocus=  how far past their first focus the rays are traced: the rms of (traced depth x the gradient of the ray shift per metre), 1.0. The
 //                patch's curvature changes with the wind (at 6 m/s it focuses about three times sooner than at
 //                12), so the traced depth is set each frame from the curvature measured on the patch itself
 //                (pass 0): the net keeps the same state, thin crossing lines, at every wind.
 //   ?causblur=   the least splat sigma in map texels
+//   ?causevery=  the map is redrawn every this many frames (2: the ripples reform over about half a second,
+//                so 30 maps a second is as smooth as 60 and costs half)
 //   ?causspread= the weight of the ripples that run +-45 degrees off the wind
-const CW_RAYS = 1100, CW_MARGIN = 0.045;
+const CW_RAYS = 900, CW_SLOPE = 450, CW_MARGIN = 0.045;
 export const CW_KNOBS = Object.freeze({
-  focus: causQ("causfocus", 0.9, 0.05, 6),
-  blur: causQ("causblur", 0.7, 0.4, 3),
+  focus: causQ("causfocus", 1.0, 0.05, 6),
+  blur: causQ("causblur", 0.65, 0.4, 3),
+  every: Math.round(causQ("causevery", 2, 1, 8)),
   spread: causQ("causspread", 0.8, 0, 1.5),
 });
-// Pass 1: the slope under every ray, into a CW_RAYS^2 float target (so the ray's vertex shader reads it, and
-// its two neighbours', with three fetches).
+// Pass 1: the ripples' slope into a CW_SLOPE^2 float target (two samples a patch texel; the rays' vertex
+// shader reads it, bilinear, for the ray and its two neighbours).
 // Short ripples run in a wide fan about the wind, not in one direction like the patch's longer waves, and it
 // is crossing ripples that close the light into a net: two of the three copies are read turned +-45 degrees
 // (and 1.41x smaller, which keeps the tile periodic), weighted by ?causspread= against the wind-aligned one.
@@ -1079,17 +1083,29 @@ vec2 cwSlope(vec2 U) {
   sC = vec2(sC.x - sC.y, sC.x + sC.y) * 0.70710678;
   return (sqrt(wA) * sA + sqrt(wB) * sB + sqrt(wC) * sC) / sqrt(wA + wB + wC);
 }`;
-// Pass 0: the patch's mean square curvature this frame (per tile unit), sampled on a CW_STAT^2 grid; its mips
-// average it, and the rays' vertex shader reads the 1 x 1 level.
+// Pass 0: how fast the rays' landing shift changes from ray to ray this frame (the mean square gradient of the
+// shift per metre of depth, per tile unit), sampled on a CW_STAT^2 grid; its mips average it, and the rays'
+// vertex shader reads the 1 x 1 level. It is measured through the real refraction under the real sun, so a
+// low sun, which shifts a ray further for the same slope, is traced to a shallower depth and not past focus.
 const CW_STAT = 128;
 const CW_STAT_FS = `#version 300 es
 precision highp float;
 ${CW_SLOPE_GLSL}
+uniform vec3 uSun;
 out vec4 o;
+vec2 shiftAt(vec2 U, vec3 sun, vec3 flatRay) {
+  vec2 s = cwSlope(U);
+  vec3 ray = refract(-sun, normalize(vec3(-s.x, 1.0, -s.y)), 1.0 / 1.333);
+  if (ray.y > -0.05) ray = flatRay;
+  return ray.xz / -ray.y;
+}
 void main() {
   vec2 U = gl_FragCoord.xy / ${CW_STAT}.0;
   const float e = ${(1 / 1024).toFixed(8)};
-  vec2 s0 = cwSlope(U), a = (cwSlope(U + vec2(e, 0.0)) - s0) / e, b = (cwSlope(U + vec2(0.0, e)) - s0) / e;
+  vec3 sun = normalize(uSun);
+  vec3 flatRay = refract(-sun, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+  if (flatRay.y > -0.02) flatRay = vec3(0.0, -1.0, 0.0);
+  vec2 s0 = shiftAt(U, sun, flatRay), a = (shiftAt(U + vec2(e, 0.0), sun, flatRay) - s0) / e, b = (shiftAt(U + vec2(0.0, e), sun, flatRay) - s0) / e;
   o = vec4(a.x * a.x + b.y * b.y + 0.5 * (a.y + b.x) * (a.y + b.x), 0.0, 0.0, 1.0);
 }`;
 const CW_SLOPE_FS = `#version 300 es
@@ -1097,7 +1113,7 @@ precision highp float;
 ${CW_SLOPE_GLSL}
 out vec4 o;
 void main() {
-  o = vec4(cwSlope(gl_FragCoord.xy / ${CW_RAYS}.0 * ${(1 + 2 * CW_MARGIN).toFixed(4)} - ${CW_MARGIN.toFixed(4)}), 0.0, 1.0);
+  o = vec4(cwSlope(gl_FragCoord.xy / ${CW_SLOPE}.0 * ${(1 + 2 * CW_MARGIN).toFixed(4)} - ${CW_MARGIN.toFixed(4)}), 0.0, 1.0);
 }`;
 // Pass 2: the rays. A ray's splat is as wide as its neighbours are far (where the light spreads the rays
 // thin out, and fixed-size points there would show the ray grid as grain), and carries the same light.
@@ -1111,7 +1127,7 @@ out vec2 vK;
 float gQ;
 vec2 hitAt(ivec2 ij, vec3 sun, vec3 flatRay) {
   ij = clamp(ij, ivec2(0), ivec2(${CW_RAYS - 1}));
-  vec2 s = texelFetch(uSlope, ij, 0).xy;
+  vec2 s = textureLod(uSlope, (vec2(ij) + 0.5) / ${CW_RAYS}.0, 0.0).xy;
   vec3 ray = refract(-sun, normalize(vec3(-s.x, 1.0, -s.y)), 1.0 / 1.333);
   if (ray.y > -0.05) ray = flatRay;
   vec2 U = (vec2(ij) + 0.5) / ${CW_RAYS}.0 * ${(1 + 2 * CW_MARGIN).toFixed(4)} - ${CW_MARGIN.toFixed(4)};
@@ -1122,9 +1138,8 @@ void main() {
   vec3 sun = normalize(uSun);
   vec3 flatRay = refract(-sun, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   if (flatRay.y > -0.02) flatRay = vec3(0.0, -1.0, 0.0);
-  // The traced depth (tile units): a slope s shifts a ray 0.25 s per unit depth, so the shift's gradient is
-  // 0.25 x depth x curvature; its rms is the focus number.
-  gQ = uRay.x / (0.2498 * sqrt(max(texelFetch(uStat, ivec2(0), ${Math.round(Math.log2(CW_STAT))}).r, 1e-6)));
+  // The traced depth (tile units): the focus number is the rms of (depth x the shift's gradient).
+  gQ = uRay.x / sqrt(max(texelFetch(uStat, ivec2(0), ${Math.round(Math.log2(CW_STAT))}).r, 1e-6));
   vec2 h = hitAt(ij, sun, flatRay);
   vec2 ex = (hitAt(ij + ivec2(1, 0), sun, flatRay) - h) * uRay.z, ey = (hitAt(ij + ivec2(0, 1), sun, flatRay) - h) * uRay.z;
   float far = max(max(length(ex), length(ey)), 0.7071 * max(length(ex + ey), length(ex - ey)));
@@ -1265,15 +1280,15 @@ void main() {
       cw.out = link(gl, CW_TRI_VS, CW_OUT_FS);
       cw.stat = link(gl, CW_TRI_VS, CW_STAT_FS);
       cw.S = Object.fromEntries(["uFine", "uFineP"].map((n) => [n, gl.getUniformLocation(cw.slope, n)]));
-      cw.T = Object.fromEntries(["uFine", "uFineP"].map((n) => [n, gl.getUniformLocation(cw.stat, n)]));
+      cw.T = Object.fromEntries(["uFine", "uFineP", "uSun"].map((n) => [n, gl.getUniformLocation(cw.stat, n)]));
       cw.U = Object.fromEntries(["uSlope", "uStat", "uSun", "uRay"].map((n) => [n, gl.getUniformLocation(cw.rays, n)]));
       cw.O = Object.fromEntries(["uAcc", "uRect", "uMean"].map((n) => [n, gl.getUniformLocation(cw.out, n)]));
       gl.activeTexture(gl.TEXTURE23);
       cw.stex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, cw.stex);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG16F, CW_RAYS, CW_RAYS);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG16F, CW_SLOPE, CW_SLOPE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       cw.sfb = gl.createFramebuffer();
@@ -1317,13 +1332,19 @@ void main() {
     gl.enable(gl.SCISSOR_TEST);
     gl.clearColor(0.35355, 0.35355, 0.35355, 1);
     for (const L of CW_LEVELS) { gl.scissor(L.x, L.y, L.res + 2 * CW_GUT, L.res + 2 * CW_GUT); gl.clear(gl.COLOR_BUFFER_BIT); }
-    cw.neutral = true;
+    cw.neutral = true; cw.drawn = false;
   }
   // Leaves the framebuffer, viewport, scissor box, program and vertex array changed (update() puts them back,
   // with the blend state it saved); blending, culling and the depth test are put back here.
   function cwPass(o, sunDir) {
     const fine = o.fine;
     if (!cw.ok || !fine || !o.fineTex || !(fine[3] > 0) || !(fine[2] > 1)) { if (!cw.neutral) cwNeutral(); return; }
+    // Redrawn every CW_KNOBS.every frames, and at once when the sun has moved or the map was neutral.
+    cw.frame = (cw.frame || 0) + 1;
+    const sunKey = sunDir[0] + 7 * sunDir[1] + 13 * sunDir[2];
+    cw.last = { o: { fine, fineTex: o.fineTex }, sun: sunDir };
+    if (!cw.benchAll && !cw.neutral && cw.drawn && sunKey === cw.sunKey && cw.frame % CW_KNOBS.every !== 0) return;
+    cw.sunKey = sunKey; cw.drawn = true;
     const cull = gl.isEnabled(gl.CULL_FACE), dtest = gl.isEnabled(gl.DEPTH_TEST), wasBlend = gl.isEnabled(gl.BLEND);
     const bf = [gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA, gl.BLEND_DST_ALPHA].map((k) => gl.getParameter(k));
     const be = [gl.BLEND_EQUATION_RGB, gl.BLEND_EQUATION_ALPHA].map((k) => gl.getParameter(k));
@@ -1339,9 +1360,10 @@ void main() {
     gl.useProgram(cw.stat);
     gl.uniform1i(cw.T.uFine, 23);
     gl.uniform4f(cw.T.uFineP, fine[2], fine[1] / 127, 0, CW_KNOBS.spread);
+    gl.uniform3f(cw.T.uSun, sunDir[0], sunDir[1], sunDir[2]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindFramebuffer(gl.FRAMEBUFFER, cw.sfb);
-    gl.viewport(0, 0, CW_RAYS, CW_RAYS);
+    gl.viewport(0, 0, CW_SLOPE, CW_SLOPE);
     gl.useProgram(cw.slope);
     gl.uniform1i(cw.S.uFine, 23);
     gl.uniform4f(cw.S.uFineP, fine[2], fine[1] / 127, 0, CW_KNOBS.spread);
@@ -1450,7 +1472,8 @@ void main() {
     if (timer && pendingQuery) {
       const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT);
       if (gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT_AVAILABLE) && !disjoint) {
-        info.causGpu = gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT) / 1e6;
+        const ms = gl.getQueryParameter(pendingQuery, gl.QUERY_RESULT) / 1e6;
+        info.causGpu = CAUS_WAVE ? Math.max(ms, 0.9 * (info.causGpu || 0)) : ms; // the pass runs on some frames only: hold its peak
       }
       gl.deleteQuery(pendingQuery);
       pendingQuery = null;
@@ -1541,5 +1564,26 @@ void main() {
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  return { update, bindSea, info, tex: atlas.tex, caust: atlas.tex, shadow: atlas.tex };
+  // Cost check (?gldebug tooling): the ray pass n times with the last inputs, then a 1-pixel readback so the
+  // GPU has finished; returns milliseconds a pass. State is put back as update() does.
+  function cwBench(n = 20) {
+    if (!cw.ok || !cw.last) return -1;
+    const fbo0 = gl.getParameter(gl.FRAMEBUFFER_BINDING), vp = gl.getParameter(gl.VIEWPORT), sc = gl.getParameter(gl.SCISSOR_BOX);
+    const prog0 = gl.getParameter(gl.CURRENT_PROGRAM), vao0 = gl.getParameter(gl.VERTEX_ARRAY_BINDING), scOn = gl.isEnabled(gl.SCISSOR_TEST);
+    const px = new Uint8Array(4);
+    const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.fb); gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
+    const every = cw.benchAll; cw.benchAll = true;
+    cwPass(cw.last.o, cw.last.sun); sync();
+    const t0 = performance.now();
+    for (let i = 0; i < n; i += 1) cwPass(cw.last.o, cw.last.sun);
+    sync();
+    const ms = (performance.now() - t0) / n;
+    cw.benchAll = every;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo0); gl.viewport(vp[0], vp[1], vp[2], vp[3]); gl.scissor(sc[0], sc[1], sc[2], sc[3]);
+    if (scOn) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
+    gl.bindVertexArray(vao0); gl.useProgram(prog0); gl.activeTexture(gl.TEXTURE0);
+    return ms;
+  }
+
+  return { update, bindSea, info, cwBench, tex: atlas.tex, caust: atlas.tex, shadow: atlas.tex };
 }
