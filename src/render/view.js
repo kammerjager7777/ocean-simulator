@@ -622,7 +622,7 @@ vec3 floorMul(vec3 bedP) {
 #define WALL_TINT ${R3V("walltint", [0.5, 0.9, 1.06])}
 #define FLOOR_TINT ${R3V("floortint", [0.3, 0.85, 1.05])}
 #define FLOOR_GAP ${R3Q("floorgap", 1.15, 0.2, 4)}
-#define WALL_STREAK ${R3Q("wallstreak", 0.6, 0, 10)}
+#define WALL_STREAK ${R3Q("wallstreak", 1.2, 0, 10)}
 #define STREAK_F ${R3Q("streakf", 3.5, 0.5, 20)}
 #define WALL_STREAK_D ${R3Q("wallstreakd", 7.0, 1, 30)}
 #define TOP_BOOST ${R3Q("topboost", 2.0, 0, 10)}
@@ -725,9 +725,19 @@ vec4 shaftScatter(vec3 p0, vec3 dr, float len, vec3 Kd, float fpA, float bedF, f
     float gS = dot(causLive(vec3(eS - WALL_STREAK_D * lean, -WALL_STREAK_D), causSunDir(), fpS), vec3(0.2126, 0.7152, 0.0722)) - 1.0;
     float u = dot(eS, tF) + 3.0 * dot(causFftSlope(eS, 2.0), tF);
     float fine = 1.0 - smoothstep(0.012, 0.03, fpS);
-    float n = mix(sfNoise(vec2(u * STREAK_F, 0.12 * dF + 3.0)), 0.55 * sfNoise(vec2(u * STREAK_F, 0.12 * dF + 3.0)) + 0.45 * sfNoise(vec2(u * 2.4 * STREAK_F + 7.0, 0.25 * dF)), fine);
-    float line = smoothstep(0.38, 0.88, n) * (0.35 + 0.65 * sfNoise(vec2(u * 0.6 + 21.0, 0.05 * dF)));
-    float env = smoothstep(0.0, 0.6, dF) * exp(-SHAFT_FADE * xF * xF) * (1.0 - 0.75 * smoothstep(0.2, 0.9, dF / max(dBed, 1.0)));
+    // Round-3 review: soft, feathered streaks of uneven width and brightness that blend into each other,
+    // not evenly spaced hard-edged blinds. The across-face coordinate is warped by a slow noise (uneven
+    // spacing and width), three octaves (~0.5, ~0.25, ~0.1 m) are summed, and the profile is a wide
+    // smoothstep over most of the noise range, so a streak's edge is a long falloff. A slow brightness
+    // noise along the face makes some streaks strong and most faint.
+    float uw = u + 0.9 * sfNoise(vec2(u * 0.7 + 13.0, 0.06 * dF + 1.0));
+    float n = 0.5 * sfNoise(vec2(uw * 0.6 * STREAK_F, 0.08 * dF + 3.0)) + 0.3 * sfNoise(vec2(uw * 1.3 * STREAK_F + 5.0, 0.15 * dF))
+            + 0.2 * mix(0.5, sfNoise(vec2(uw * 3.1 * STREAK_F + 9.0, 0.3 * dF)), fine);
+    float line = smoothstep(0.3, 0.95, n);
+    line *= line * (0.2 + 0.8 * sfNoise(vec2(u * 0.45 + 21.0, 0.04 * dF)));
+    // Feathered in over the first ~1.5 m under the surface and fading the whole way down (half gone by
+    // mid-column), faded with depth as the beams are.
+    float env = smoothstep(0.0, 1.5, dF) * exp(-SHAFT_FADE * xF * xF) * (1.0 - 0.85 * smoothstep(0.0, 1.0, dF / max(dBed, 1.0)));
     // Gone once the streaks are under ~5 pixels apart (the far walls keep the march's curtains), and weaker
     // under a low sun, whose long slant on the cut would otherwise comb the whole face.
     env *= (1.0 - smoothstep(0.03, 0.08, fpS)) * mix(0.3, 1.0, smoothstep(0.4, 0.85, normalize(causSunDir()).y));
