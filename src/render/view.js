@@ -1766,13 +1766,22 @@ function shoreRotSea(src) {
 // 5: which train passes the steepness half alone: swell (r), wind sea (g), chop (b), each e k / 0.2 / 2.
 // 6: the gate's steepness inputs: the swell's mean k / 0.1 (r), eSw / 3 m (g), the wind sea's or chop's k (b).
 // 7: still depth at least 25.99 m (r: the 250 m sea's 26 m shelf), the chop's (g) and wind sea's (b) envelope x 10.
-const CIRC_DBG = SHORE_ON ? Math.max(0, Math.min(7, Math.round(Number(PHYS_Q.get("circdbg")) || 0))) : 0;
+// 8 (#41): the surf's energy weight gSurfE / 2 (r), the incidence weight (g), the island whitecaps (b).
+const CIRC_DBG = SHORE_ON ? Math.max(0, Math.min(8, Math.round(Number(PHYS_Q.get("circdbg")) || 0))) : 0;
 // The surf gate's steepness half (#41): each train's own envelope times its own k (the wind sea's and
 // its chop's 1.3 times over, as they break), the largest of the three. ?surfgate=old: the largest
 // envelope (the swell's, as a rule) times the largest k (the chop's), which passed wherever any chop
 // was baked at all, out to the wind bake's edge on the fade-depth contour.
 const SURFGATE_STEEP = PHYS_Q.get("surfgate") === "old" ? "eSw * max(vSwB.z, max(vWsB.z, vWcB.z))"
   : "max(length(vSwB.xy) * vSwB.z, 1.3 * max(length(vWsB.xy) * vWsB.z, length(vWcB.xy) * vWcB.z))";
+// Island whitecaps and the surf's energy (#41). Seaward of the break line the baked swell and wind sea
+// throw whitecaps of their own, on their crests, in patches, fading out over the depth (isWF, isWO), and
+// the open sea's whitecaps fade out on the same noisy contour (foamSh) instead of at 2 to 7 m of water.
+// The surf's saturation, how much of each crest breaks, how far out it starts and how long its trail
+// lasts all follow the bake's energy flux (A^2 cg, against the open sea's) and the angle the waves meet
+// the slope at (gSurfE): a broad heavy band on the side the waves come from, thin at the sides, quiet in
+// the lee. ?islefoam=old: neither.
+const ISLE_FOAM = SHORE_ON && PHYS_Q.get("islefoam") !== "old";
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
@@ -1801,6 +1810,8 @@ uniform float uWindT;  // the wind sea's peak period, s
 uniform float uChopT;  // its shortest band's, s
 uniform highp vec3 uSurfN; // how many waves of each of the three have gone by (time / period)
 uniform highp float uSwMod; // the wind sea's lift per metre of swell (shoreWaves.js, swMod)
+uniform vec2 uSurfA0; // the open sea's swell (x) and wind sea (y) amplitude, m, as the bake's trains carry them (#41)
+float gSurfE = 1.0; // the surf's energy and incidence weight here (#41, swellFoamSea; 1 = as before)
 // One train of waves (the swell, the wind sea's longer bands, or its short chop) breaking on the
 // baked sea. B: its height here and the same a quarter cycle on, m, and its wavenumber, rad/m
 // (fftView.js, vSwB). T: its period, s. d: the still depth, m. w: the baked sea's share of the
@@ -1922,11 +1933,11 @@ float surfMeander(vec2 pol) {
   return 0.14 * (0.7 * crestNoise(t * p1 + 5.0, pol.y / 18.0 + 3.0, p1) + 0.3 * crestNoise(t * p2 + 9.0, pol.y / 7.5 + 11.0, p2) - 0.5);
 }
 ` : ""}void surfLine(vec4 T4, float U, float eh, float kh, float lh, float fh, float d, vec2 pol, vec3 sd, float nA, float nB, float tex, ${BEACH_SURF ? "vec2 bk, " : ""}inout float clm, inout float roll, inout float near, inout float far) {
-  float over = max((2.0 * eh + lh) / (${SWELL_BREAK.toFixed(3)} * d), eh * kh / 0.3);${BEACH_SURF ? `
+  float over = max((2.0 * eh + lh) / (${SWELL_BREAK.toFixed(3)} * d), eh * kh / 0.3)${ISLE_FOAM ? " * (0.9 + 0.25 * smoothstep(0.3, 2.0, gSurfE))" : ""};${BEACH_SURF ? `
   bool bQ = bk.x >= 0.0;
   if (bQ) over = bk.x > 0.002 ? 0.7 + bk.x : 0.0;` : ""}
   if (T4.x < 0.004 || over < 0.7) return; // not breaking here: nothing to work out
-  float sat = ${BEACH_SURF ? "bQ ? 0.6 * bk.x * smoothstep(0.6, 1.6, bk.y) : " : ""}smoothstep(1.0, 2.4, over);
+  float sat = ${BEACH_SURF ? "bQ ? 0.6 * bk.x * smoothstep(0.6, 1.6, bk.y) : " : ""}smoothstep(1.0, 2.4, over${ISLE_FOAM ? " * mix(0.75, 1.35, smoothstep(0.2, 2.0, gSurfE))" : ""});
   float gU = fh * U + 0.37 * (fh - 1.0);
   float lab = floor(gU);
   // Which of this crest breaks: a pattern along the crest drawn afresh for each wave, sections of
@@ -1943,7 +1954,7 @@ ${BEACH_SURF ? `  // (the four along-crest reads, each a whole number of cells r
   vec4 sP = pol.x * pP / cA;
   float mk = 0.68 * crestNoise(sP.x + ofs, 7.0 * sd.x + 3.1 * wv, pP.x) + 0.32 * crestNoise(sP.y - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv, pP.y);` : `  float sA = pol.x / (sd.y * (0.85 + 0.3 * hash(vec2(wv, 17.0 * sd.x))));
   float mk = 0.68 * valueNoise(vec2(sA + ofs, 7.0 * sd.x + 3.1 * wv)) + 0.32 * valueNoise(vec2(3.3 * sA - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv));`}
-  float th = 0.6 + sd.z - 0.36 * sat - 0.1 * (1.0 - smoothstep(0.6, 2.5, d)) - 0.1 * (1.0 - uIsC.x)${BEACH_SURF ? " - (bQ ? 0.45 * bk.x : 0.0)" : ""};
+  float th = 0.6 + sd.z - 0.36 * sat - 0.1 * (1.0 - smoothstep(0.6, 2.5, d)) - 0.1 * (1.0 - uIsC.x)${ISLE_FOAM ? " - 0.14 * (smoothstep(0.2, 2.0, gSurfE) - 0.4)" : ""}${BEACH_SURF ? " - (bQ ? 0.45 * bk.x : 0.0)" : ""};
   float m = smoothstep(th - 0.05, th + 0.2, mk);
   float zn = T4.x * ${BEACH_SURF ? "(bQ ? bk.x * smoothstep(0.05, 0.35, bk.y) : smoothstep(0.85, 1.5, over * (0.85 + 0.3 * nA)))" : "smoothstep(0.85, 1.5, over * (0.85 + 0.3 * nA))"} * smoothstep(0.04, 0.14, eh);
   // (a breaking crest claims from a few metres ahead of it to six behind, or a third of its own
@@ -1966,11 +1977,11 @@ ${BEACH_SURF ? `  // (the four along-crest reads, each a whole number of cells r
            * (0.55 + 0.9 * ${BEACH_SURF ? "crestNoise(sP.w + ofs, 19.0 + 2.0 * wv, pP.w)" : "valueNoise(vec2(2.3 * sA + ofs, 19.0 + 2.0 * wv))"});
   // (its back is torn: the whitewater pours off it in clumps)
   roll = max(roll, front * (1.0 - smoothstep(0.3 * wR, wR, x - 0.9 * wR * (tex - 0.5))));
-  float dk = exp(-max(x - 0.5 * wR, 0.0) / (${BEACH_SURF ? "(bQ ? 3.0 : 1.3)" : "1.3"} * T4.w)); // 1.3 s since the roller went by; to the power 1.5, 0.9 s${BEACH_SURF ? " (the beach's swell: 3 s)" : ""}
+  float dk = exp(-max(x - 0.5 * wR, 0.0) / (${BEACH_SURF ? "(bQ ? 3.0 : 1.3)" : "1.3"} * T4.w${ISLE_FOAM ? " * (0.7 + smoothstep(0.2, 2.0, gSurfE))" : ""})); // 1.3 s since the roller went by; to the power 1.5, 0.9 s${BEACH_SURF ? " (the beach's swell: 3 s)" : ""}
   // (the foam left behind narrows from the section's ends as it falls back from the roller)
   float tp = smoothstep(0.05, 0.4, m - 0.35 * (1.0 - dk));
   near = max(near, front * tp * (0.85 + 0.15 * sat) * dk * sqrt(dk));
-  far = max(far, front * tp * (0.3 + 0.4 * sat) * dk);
+  far = max(far, front * tp * (0.3 + 0.4 * sat) * dk${ISLE_FOAM ? " * (0.8 + 0.5 * smoothstep(0.2, 2.0, gSurfE))" : ""});
 }
 // A train's phase counted on from wave to wave, in whole waves: the whole number is which wave
 // this is, the rest where on it. y: the phase as the sea draws it here, known only within its
@@ -2013,6 +2024,50 @@ const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65,
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
+  if (ISLE_FOAM) swap("    float foamSh = mix(1.0, smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy)), step(0.5, uIsland));",
+    `    // (#41) The island's own sea, read once here for the surf below. isE: the baked trains' energy flux,
+    // A^2 cg (cg the shallow-water speed, at most the deep-water group speed g T / 4 pi), over the open
+    // sea's: about 1 where the waves come in unhindered, more where the bed focuses them, a tenth in the
+    // lee. isInc: how square the waves (the swell's phase, or the wind sea's where there is no swell) meet
+    // the slope, 1 head on, 0 along it or running off it; 1 on the flat, where there is no slope to meet.
+    float isD = -islandBed(vSea.xy);
+    float isEq = length(vSwB.xy), isEw = 1.3 * length(vWsB.xy), isEc = 1.3 * length(vWcB.xy);
+    float isN = valueNoise(vSea.xy / 17.0 + 41.0);
+    float isCg = sqrt(9.81 * max(isD, 0.3));
+    // (The baked wind sea is only what the FFT sea has lost over the shallows, so it has no open-sea level
+    // to be read against: the flux is the swell's, and counts for the swell's share of the open sea's
+    // energy. With no swell isE is 1 and only the incidence and the bake's own amplitudes shape the surf.)
+    float isF0 = uSurfA0.x * uSurfA0.x * 0.78 * uSwellT, isS = isF0 / max(isF0 + uSurfA0.y * uSurfA0.y * 0.78 * uWindT, 1e-6);
+    float isE = mix(1.0, isEq * isEq * min(isCg, 0.78 * uSwellT) / max(isF0, 1e-6), isS);
+    float isInc = 1.0;
+    {
+      vec2 dpx = dFdx(vSea.xy), dpy = dFdy(vSea.xy);
+      float det = dpx.x * dpy.y - dpx.y * dpy.x;
+      vec3 bI = mix(vWsB, vSwB, step(0.05, isEq));
+      vec2 sP = vec2(bI.y * dFdx(bI.x) - bI.x * dFdx(bI.y), bI.y * dFdy(bI.x) - bI.x * dFdy(bI.y));
+      vec2 sD = vec2(dFdx(isD), dFdy(isD));
+      vec2 gP = vec2(dpy.y * sP.x - dpx.y * sP.y, -dpy.x * sP.x + dpx.x * sP.y);
+      vec2 gD = vec2(dpy.y * sD.x - dpx.y * sD.y, -dpy.x * sD.x + dpx.x * sD.y) / (abs(det) > 1e-12 ? det : 1e-12);
+      float cI = dot(gP, -gD) / max(length(gP) * length(gD), 1e-9) * sign(det);
+      isInc = mix(1.0, smoothstep(-0.1, 0.7, cI), smoothstep(0.004, 0.03, length(gD)));
+    }
+    gSurfE = clamp(isE * (0.45 + 0.55 * isInc), 0.0, 3.0);
+    // How near breaking the trains' envelopes are (their height over 0.78 of the depth), with the noise:
+    // it falls off over the depth seaward of the break line, tens of metres on a gentle slope.
+    float isOv = 2.0 * max(isEq, max(isEw, isEc)) / (${SWELL_BREAK.toFixed(3)} * max(isD, 0.3)) * (0.9 + 0.25 * smoothstep(0.3, 2.0, gSurfE)) * (0.75 + 0.5 * isN);
+    // The island's whitecaps: on the crests of the steepest train, in patches a few metres across, where
+    // the waves are steep (e k over 0.03 to 0.10) and carry energy, fading in from about a twelfth of the
+    // breaking height to the break line. isWF: fresh, isWO: what they leave.
+    float isSt = max(isEq * vSwB.z, max(isEw * vWsB.z, isEc * vWcB.z));
+    float isSeed = uIsland * smoothstep(0.03, 0.10, isSt) * smoothstep(0.25, 1.0, gSurfE) * smoothstep(0.08, 0.7, isOv) * smoothstep(0.3, 0.6, isD);
+    vec3 isBc = isEq * vSwB.z >= max(isEw * vWsB.z, isEc * vWcB.z) ? vSwB : isEw * vWsB.z >= isEc * vWcB.z ? vWsB : vWcB;
+    float isCr = smoothstep(0.25, 0.9, isBc.x / max(length(isBc.xy), 1e-3));
+    float isPt = smoothstep(0.4, 0.75, 0.65 * valueNoise(vSea.xy / 7.0 + 3.0) + 0.35 * valueNoise(vSea.xy / 3.2 + 9.0));
+    float isWF = isSeed * isCr * isPt * 0.85;
+    float isWO = isSeed * smoothstep(0.3, 0.7, 0.6 * valueNoise(vSea.xy / 9.0 + 27.0) + 0.4 * isPt) * 0.45;
+    // The open sea's whitecaps fade out on the same contour (where the island's surf takes over), with the
+    // same noise, and over the shallows as before, but on a noisy depth.
+    float foamSh = mix(1.0, min(smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, isD * (0.75 + 0.5 * isN)), 1.0 - smoothstep(0.55, 1.0, isOv)), step(0.5, uIsland));`);
   swap("    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;",
     `    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
     // The wind sea rides the swell (fftView.js, shoreMod): it stands higher and steeper on a swell
@@ -2027,7 +2082,7 @@ function swellFoamSea(src) {
       // the beach face the solver only has a bore at the waterline, so the baked surf carries on.
       float wSol = vSwS.z * (1.0 - smoothstep(1.2, 1.7, dSw));
       float wBk = 1.0 - (1.0 - uIsC.x) * vSwS.z * (1.0 - smoothstep(0.75, 1.05, dSw));
-${BEACH_SURF ? "      // (On the beach also wherever the bake has the swell breaking, Hs over 0.43 of the depth: surfLine, bk.)\n" : ""}      bool brk = eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && (2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw || ${SURFGATE_STEEP} > 0.2${BEACH_SURF ? " || (uIsC.x > 0.5 && 2.8284 * vSwR > 0.43 * dSw)" : ""});
+${BEACH_SURF ? "      // (On the beach also wherever the bake has the swell breaking, Hs over 0.43 of the depth: surfLine, bk.)\n" : ""}      bool brk = eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && (${ISLE_FOAM ? "(2.0 * eSw + max(vSwB.x, 0.0)) * (0.9 + 0.25 * smoothstep(0.3, 2.0, gSurfE))" : "2.0 * eSw + max(vSwB.x, 0.0)"} > 0.5 * dSw || ${SURFGATE_STEEP} > 0.2${BEACH_SURF ? " || (uIsC.x > 0.5 && 2.8284 * vSwR > 0.43 * dSw)" : ""});
       // a bore's face here, or the foam of one further in (under these the solver has no surf)
       bool sol = wSol > 0.01 && (vSwS.y > 0.01 || vSwS.x > 0.05 * max(dSw, 0.25));
 ${CIRC_DBG === 1 ? `      { float dC = max(dSw, 0.0);
@@ -2036,7 +2091,7 @@ ${CIRC_DBG === 1 ? `      { float dC = max(dSw, 0.0);
         float fw = max(fwidth(dC), 1e-3);
         float ln = max(max(1.0 - smoothstep(0.0, 1.5 * fw, abs(dC - 2.0)), 1.0 - smoothstep(0.0, 1.5 * fw, abs(dC - 6.0))), (1.0 - smoothstep(0.0, 1.5 * fw, abs(mod(dC + 5.0, 10.0) - 5.0))) * step(9.0, dC));
         circDbg = dSw <= 0.0 ? vec3(0.35, 0.3, 0.25) : cR * (1.0 - ln); }
-` : ""}${CIRC_DBG === 3 ? "      circDbg = vec3(length(vSwB.xy) / 3.0, length(vWsB.xy) / 3.0, length(vWcB.xy) / 1.5);\n" : ""}${CIRC_DBG === 4 ? "      circDbg = vec3(eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && 2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw ? 1.0 : 0.0, eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && " + SURFGATE_STEEP + " > 0.2 ? 1.0 : 0.0, sol ? 1.0 : 0.0);\n" : ""}${CIRC_DBG === 5 ? "      circDbg = vec3(length(vSwB.xy) * vSwB.z, 1.3 * length(vWsB.xy) * vWsB.z, 1.3 * length(vWcB.xy) * vWcB.z) / 0.4;\n" : ""}${CIRC_DBG === 2 ? "      circDbg = vSwS;\n" : ""}${CIRC_DBG === 7 ? "      circDbg = vec3(step(25.99, dSw), 10.0 * length(vWcB.xy), 10.0 * length(vWsB.xy));\n" : ""}${CIRC_DBG === 6 ? "      circDbg = vec3(vSwB.z / 0.1, eSw / 3.0, max(vWsB.z, vWcB.z) / 1.0);\n" : ""}      if (uIsland > 0.5 && (brk || sol)) {
+` : ""}${CIRC_DBG === 3 ? "      circDbg = vec3(length(vSwB.xy) / 3.0, length(vWsB.xy) / 3.0, length(vWcB.xy) / 1.5);\n" : ""}${CIRC_DBG === 4 ? "      circDbg = vec3(eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && 2.0 * eSw + max(vSwB.x, 0.0) > 0.5 * dSw ? 1.0 : 0.0, eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && " + SURFGATE_STEEP + " > 0.2 ? 1.0 : 0.0, sol ? 1.0 : 0.0);\n" : ""}${CIRC_DBG === 5 ? "      circDbg = vec3(length(vSwB.xy) * vSwB.z, 1.3 * length(vWsB.xy) * vWsB.z, 1.3 * length(vWcB.xy) * vWcB.z) / 0.4;\n" : ""}${CIRC_DBG === 2 ? "      circDbg = vSwS;\n" : ""}${CIRC_DBG === 7 ? "      circDbg = vec3(step(25.99, dSw), 10.0 * length(vWcB.xy), 10.0 * length(vWsB.xy));\n" : ""}${CIRC_DBG === 6 ? "      circDbg = vec3(vSwB.z / 0.1, eSw / 3.0, max(vWsB.z, vWcB.z) / 1.0);\n" : ""}${CIRC_DBG === 8 && ISLE_FOAM ? "      circDbg = vec3(0.5 * gSurfE, isInc, max(isWF, isWO));\n" : ""}      if (uIsland > 0.5 && (brk || sol)) {
         // Fixed to the sea floor: 9 m sections of a crest that go early or late, 2.5 m clumps, and
         // streaks a metre wide and three or four long that lie across the shore (foam left behind
         // a bore is drawn out along the way it ran), with 0.8 m flecks in them.
@@ -2158,9 +2213,10 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
         }` : ""}${SURF_DBG === 4 ? "\n        swFresh = 0.0; swOld = 0.0; swRel = 0.0;" : ""}${SURF_DBG === 1 ? "\n        surfDbg = vec3(roll, nearE, farE);" : ""}
       }
     }
-    dense = max(dense, swFresh); resid = max(resid, swOld); freshK = max(freshK, swFresh); halo = max(halo, 0.8 * max(swFresh, swOld));`);
+    dense = max(dense, swFresh); resid = max(resid, swOld); freshK = max(freshK, swFresh); halo = max(halo, 0.8 * max(swFresh, swOld));${ISLE_FOAM ? `
+    dense = max(dense, isWF); resid = max(resid, max(isWF, isWO)); freshK = max(freshK, isWF); halo = max(halo, 0.8 * max(isWF, isWO));` : ""}`);
   swap("    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + 0.08 * bh * o2;", "    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + swRel + 0.08 * bh * o2;");
-  swap("    FmF *= foamSh;", "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
+  swap("    FmF *= foamSh;", ISLE_FOAM ? "    FmF = max(FmF * foamSh, max(max(swFresh, swOld), 0.6 * max(isWF, isWO)));" : "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
   if (SURF_DBG && SURF_DBG <= 3) swap("    if (FOAM_DEBUG) color = ", "    color = surfDbg;\n    if (FOAM_DEBUG) color = ");
   if (CIRC_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = circDbg;\n    if (FOAM_DEBUG) color = ");
   if (SEAM_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = " + [
@@ -3375,7 +3431,7 @@ void main() {
     return fft.replace(a, "float mss = max(lobeVariance(subMss, chopMss, chopKeptHere, fineMss, fineKeptHere, gridDx, gridDy) + (1.0 - vShW * vShW) * uGridMss, 1e-4);");
   })() : fft;
   // Beach page: the sea fragment's four beds at vSea.xy (the coast box's centre, rest, is that point) are one.
-  const fftB = BEACH_SURF && fftM.includes("float islandBed(vec2 xz)") ? islandBedOnce(fftM, ["float bedA = islandBed(vSea.xy);", "smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy))", "float dSw = -islandBed(vSea.xy);", "float bC = islandBed(rest);"]) : fftM;
+  const fftB = BEACH_SURF && fftM.includes("float islandBed(vec2 xz)") ? islandBedOnce(fftM, ["float bedA = islandBed(vSea.xy);", ISLE_FOAM ? "float isD = -islandBed(vSea.xy);" : "smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy))", "float dSw = -islandBed(vSea.xy);", "float bC = islandBed(rest);"]) : fftM;
   return { fragBody, cpu, gpu, fft: fftB };
 }
 
@@ -4660,6 +4716,9 @@ export function createView(canvas) {
               const nT = (T) => ((S ? S.t : 0) / T) % 1024;
               gl.uniform3f(gl.getUniformLocation(program, "uSurfN"), nT(S && S.swellT > 0 ? S.swellT : 10), nT(S && S.windT > 0 ? S.windT : 6), nT(S && S.chopT > 0 ? S.chopT : 4)); }
             gl.uniform1f(gl.getUniformLocation(program, "uSwMod"), S ? S.swMod : 0);
+            { const la = gl.getUniformLocation(program, "uSurfA0"); // (#41) open-sea amplitudes the surf's energy is read against
+              if (la) { let q = 0, w = 0; if (S && S.sw0) for (let i = 0; i < 16; i += 1) { const a = S.sw0[4 * i] || 0; if (i >= 12) q += a * a; else w += a * a; }
+                gl.uniform2f(la, Math.sqrt(2 * q) * (S ? S.swell || 0 : 0), Math.sqrt(2 * w)); } } // (x sqrt 2: each band comes in as two arrivals)
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
