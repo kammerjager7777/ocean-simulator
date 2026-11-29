@@ -182,21 +182,23 @@ const SEAFLOOR = {
   rock: [0.18, 0.15, 0.12],                            // rock / coralline
   face: [0.02641, 0.06404, 0.1222],                  // the water body face (palette 10:01, linear): the wall top
   meniscus: [0.08231, 0.27064, 0.56329],                 // TRANSL_COLOR (linear), 50% in the 0.10 m band
-  sky: SEA_PARAMS.get("sky") === "storm" ? [0.1620, 0.1752, 0.2122] : [0.2961, 0.3935, 0.4480], // sky horizon (linear), Fresnel on the walls <= 8%
+  sky: [0.2961, 0.3935, 0.4480], skyStorm: [0.1620, 0.1752, 0.2122], // sky horizon (linear; clear / storm), Fresnel on the walls <= 8%
   rippleLen: 0.10, rippleAmp: 0.08,                    // 10 cm sand ripples, +-8% shading at the top
   sliceBand: 0.4,                                      // floor cross-section band at the wall bottom (m)
 };
 // ?sky=storm: overcast / storm sky (neutral grey ~#70747F, no direct sun); default = the approved sky.
 // GAD 10:14 (b): under storm only, the reflection's horizon cut-off (SKY_SEEN) is relaxed: an
 // overcast sky is bright right down to the horizon, so rays reflected near it still see grey.
-const STORM = SEA_PARAMS.get("sky") === "storm";
+// #11 sky follow-up: the storm sky is a runtime switch, one uniform uStorm (0 clear, 1 storm) in the sea, floor and
+// cluster programs, set every frame from __oceanSky.storm (sky.js: ?sky=storm at load, the Storm preset at run time).
+// The storm values below are the storm ends of mix(clear, storm, uStorm); nothing recompiles.
+const STORM_DECL = "#ifndef U_STORM\n#define U_STORM\nuniform float uStorm;\n#endif\n";
 // GAD 10:26: under sky=storm only, everything lit from above in the water (body upwelling,
 // translucency lift, floor, walls, reef) is scaled by the overcast-to-clear global irradiance
 // ratio. Kasten & Czeplak (1980), Solar Energy 24:177-189: G(N)/G_clear = 1 - 0.75 (N/8)^3.4,
 // so at full overcast (N = 8 oktas) 0.25. Roughness, reflectance and the sky reflection are untouched.
-const UPWELL = STORM ? 1 - 0.75 * Math.pow(8 / 8, 3.4) : 1;
-const SKY_HORIZON = STORM ? [0.439, 0.455, 0.498] : [0.58, 0.66, 0.70];
-const SKY_ZENITH_C = STORM ? [0.36, 0.37, 0.41] : [0.36, 0.47, 0.57];
+const UPWELL_GLSL = `mix(1.0, ${(1 - 0.75 * Math.pow(8 / 8, 3.4)).toFixed(4)}, uStorm)`;
+// The storm sky colours (#70747F horizon, #5C5E69 zenith) live in sky.js (STORM_SKY): the dome and the reflection keys.
 const v3 = (a) => `vec3(${a.map((x) => Number(x).toFixed(6)).join(", ")})`;
 const SEAFLOOR_FS = `
 varying float vKind;
@@ -215,17 +217,18 @@ const vec3 SB_FOG = ${v3(SEABED_LUT.fog)};
 vec3 sbRow(float z, float row) { return texture2D(seabedLut, vec2((clamp(z * uClarK / SB_DZ, 0.0, SB_N - 1.0) + 0.5) / SB_N, (row + 0.5) / 3.0)).rgb; }
 const vec3 SF_KD = ${v3(SEAFLOOR.kd)};
 const float SF_GAIN = ${Number(SEAFLOOR.gain).toFixed(6)};
+${STORM_DECL}
 const vec3 SF_RINF = ${v3(SEAFLOOR.rInf)};
 const vec3 SF_SAND = ${v3(SEAFLOOR.sand)};
 const vec3 SF_CORAL = ${v3(SEAFLOOR.coral)};
 const vec3 SF_ROCK = ${v3(SEAFLOOR.rock)};
 const vec3 SF_FACE = ${v3(SEAFLOOR.face)};
 const vec3 SF_MENISCUS = ${v3(SEAFLOOR.meniscus)};
-const vec3 SF_SKY = ${v3(SEAFLOOR.sky)};
+${STORM_DECL}#define SF_SKY mix(${v3(SEAFLOOR.sky)}, ${v3(SEAFLOOR.skyStorm)}, uStorm)
 const float SF_RIPPLE_LEN = ${SEAFLOOR.rippleLen.toFixed(4)};
 const float SF_RIPPLE_AMP = ${SEAFLOOR.rippleAmp.toFixed(4)};
 const float SF_SLICE = ${SEAFLOOR.sliceBand.toFixed(4)};
-const float SF_UPWELL = ${UPWELL.toFixed(4)};
+#define SF_UPWELL ${UPWELL_GLSL}
 ${WAVENUMBER_GLSL}vec3 sfEncode(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float sfHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float sfNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -2337,7 +2340,7 @@ const V30_DEFS = [
   "#define GRADE_P 0.1023", "#define GRADE_M 0.39", "#define GRADE_G 1.0", "#define GRADE_CAP 0.77", "#define GRADE_KNEE 0.56",
   "#define GRADE_HUE 204.0", "#define SUNW_LO 0.0", "#define SUNW_HI 0.7", "#define SUNW_VY0 0.15", "#define SUNW_VY1 0.45", "#define SUN_REFL_K 0.5", "#define SUN_TROUGH_K 0.25", "#define SUN_GLINT_K 0.2", "#define SUN_EXPO_K 0.72", "#define PATCH_ROT 1.0", "#define GRADE_WK 3.5", "#define GRADE_SAT 0.82", "#define GRADE_VMAX 0.898",
 ].join("\n") + "\n";
-const REFLECT_DEFS = `#define SKY_ZENITH ${SKY_ZENITH_C.join(", ")}\n` + V30_DEFS + (STORM ? "#define SKY_SEEN_LO -0.40\n#define SKY_SEEN_HI -0.20\n" : "#define SKY_SEEN_LO -0.04\n#define SKY_SEEN_HI 0.14\n") + "#define REFLECT_GAIN 2.4\n";
+const REFLECT_DEFS = V30_DEFS + "#define SKY_SEEN_LO mix(-0.04, -0.40, uStorm)\n#define SKY_SEEN_HI mix(0.14, -0.20, uStorm)\n" + "#define REFLECT_GAIN 2.4\n";
 // Finer patch distance fade (metres from the eye), kept together. Set by measurement:
 // at full strength out to 30-40 m its ripples drove the sun glint into frame-to-frame
 // sparkle there (sub-pixel normals, and glint is too nonlinear for mips to average);
@@ -2351,7 +2354,7 @@ const FINE_DEFS = "#define FINE_FADE_NEAR (20.0 * lodScale)\n#define FINE_FADE_F
 // falls as the slope spread widens. Water luminance rolls off softly from WATER_KNEE (110)
 // toward WATER_MAX (135), so aged foam (about 140-165) and fresh foam (195) stay brighter.
 // Beyond about 60 m the shoulder starts at WATER_KNEE_FAR (100) instead (see the glint display).
-const LIGHT_DEFS = `#define UPWELL ${UPWELL.toFixed(4)}\n#define SKY_HORIZON_C ${SKY_HORIZON.join(", ")}\n#define SUN_IRRADIANCE ${STORM ? "0.0" : "0.25"}\n` + "#define WATER_KNEE 0.4314\n#define WATER_MAX 0.5294\n#define WATER_KNEE_FAR 0.3922\n#define SHOULDER_BLEND_NEAR (50.0 * lodScale)\n#define SHOULDER_BLEND_FAR (70.0 * lodScale)\n#define SHOULDER_FAR_N 3.0\n#define LUMA 0.2126, 0.7152, 0.0722\n#define GLINT_FADE_REF 0.03\n#define GLINT_FADE_NEAR (15.0 * lodScale)\n#define GLINT_FADE_FAR (30.0 * lodScale)\n";
+const LIGHT_DEFS = `#define UPWELL ${UPWELL_GLSL}\n#define SUN_IRRADIANCE (0.25 * (1.0 - uStorm))\n` + "#define WATER_KNEE 0.4314\n#define WATER_MAX 0.5294\n#define WATER_KNEE_FAR 0.3922\n#define SHOULDER_BLEND_NEAR (50.0 * lodScale)\n#define SHOULDER_BLEND_FAR (70.0 * lodScale)\n#define SHOULDER_FAR_N 3.0\n#define LUMA 0.2126, 0.7152, 0.0722\n#define GLINT_FADE_REF 0.03\n#define GLINT_FADE_NEAR (15.0 * lodScale)\n#define GLINT_FADE_FAR (30.0 * lodScale)\n";
 // Translucency (subsurface light through thin crests), kept together. vThin is the
 // physics' transmission through the crest (surface.js, TRANSLUCENCY): 0 on flat or thick
 // water. Light reaching the eye through it: the sun (TRANSL_SCATTER x irradiance x a
@@ -2391,6 +2394,7 @@ uniform vec3 eye;
 uniform float lodScale; // #34 Detail distance (1 = as before): the camera-distance fades are multiplied by it
 uniform float depth;
 uniform vec3 uSkyHorM; uniform vec3 uSkyZenM; uniform vec3 uGlitM; // v30.23 sky keys (1 at 11:00)
+${STORM_DECL}
 uniform vec3 uSunC; uniform vec4 uWarm; uniform float uClarK; // v30.24: sun light colour / noon, warm horizon / noon + weight; clarity Kd scale for the seabed LUT
 ${BED_GLSL}${RIPPLE_GLSL}
 uniform float showFlags;
@@ -3549,6 +3553,7 @@ float valueNoise(vec2 p) {
 ${causLiveGlsl()}
 const vec3 SF_KD = ${v3(SEAFLOOR.kd)};
 const float SF_GAIN = ${Number(SEAFLOOR.gain).toFixed(6)};
+${STORM_DECL}
 const vec3 SF_RINF = ${v3(SEAFLOOR.rInf)};
 vec3 sfEncode(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 void main() {
@@ -3588,7 +3593,7 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
   }
   if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), clamp((vW.y + depth) / 4.0, 0.0, 1.0)); return; } // v30.5 scene pass
   float gain = SF_GAIN * mix(1.65, 1.35, rock);
-  fragColor = vec4(sfEncode(${UPWELL.toFixed(4)} * (texture(seabedLut, uA).rgb + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
+  fragColor = vec4(sfEncode(${UPWELL_GLSL} * (texture(seabedLut, uA).rgb + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
 
 export function createView(canvas) {

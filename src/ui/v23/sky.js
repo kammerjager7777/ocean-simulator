@@ -28,6 +28,14 @@ const K = {
   night: { zen: "#060B18", hor: "#1A2740", disc: "#F2EEDF", glit: "#CFDAEA", gi: 0.08 },
 };
 for (const k of Object.values(K)) for (const c of ["zen", "hor", "disc", "glit"]) k[c] = lin(hex(k[c]));
+// #11 the storm sky (?sky=storm at load; the Storm preset switches it at run time through setStormSky): overcast,
+// no sun disc, no moon, no stars, no glitter, no warm low-sun tint. The colours are view.js's storm sky
+// (display sRGB #70747F horizon, #5C5E69 zenith); the clock still runs and still dims the day.
+const STORM_DISP = { hor: [0.439, 0.455, 0.498], zen: [0.36, 0.37, 0.41] };
+const STORM_SKY = { hor: lin(STORM_DISP.hor), zen: lin(STORM_DISP.zen), disp: STORM_DISP };
+let stormSky = typeof location !== "undefined" && new URLSearchParams(location.search).get("sky") === "storm";
+export const isStormSky = () => stormSky;
+export function setStormSky(on) { stormSky = !!on; }
 const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 // v30.22b sea tint, kept (approved): identity at or above the 11:00 elevation
@@ -135,6 +143,20 @@ export function publish(m, enabled = true, VI = null) {
     L = [Math.cos(el) * Math.cos(a) * l, Math.sin(el) * l, Math.cos(el) * Math.sin(a) * l];
   }
   globalThis.__oceanSun = L;
+  if (stormSky) {
+    // Overcast: the storm grey, dimmed with the clock by the clear sky's own horizon brightness (1 by day, dark at
+    // night). Reflection keys: the storm sky over the reflection's own clear colours (REFL_HORIZON #A9CBE0,
+    // REFL_ZENITH #4F8FC4, the same units), over the sea tint the shader applies after, like refl() below.
+    const Y = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2], b = Math.min(1, Y(key.hor) / Y(noon.hor));
+    const RH = [0.6627, 0.7961, 0.8784], RZ = [0.3098, 0.5608, 0.7686];
+    if (Ldir) { Ldir.sunOn = 0; Ldir.moonOn = 0; }
+    globalThis.__oceanSky = {
+      t: m, e, night, storm: 1, zen: STORM_SKY.zen.map((v) => v * b), hor: STORM_SKY.hor.map((v) => v * b), disc: STORM_SKY.hor, dirs: Ldir, stars: 0, moonDisc: STORM_SKY.hor,
+      reflHor: STORM_SKY.disp.hor.map((v, i) => (v / RH[i]) * b / t3[i]), reflZen: STORM_SKY.disp.zen.map((v, i) => (v / RZ[i]) * b / t3[i]), glit: [0, 0, 0],
+      sunC: [1, 1, 1], warm: [1, 1, 1, 0], arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" },
+    };
+    return e;
+  }
   globalThis.__oceanSky = {
     t: m, e, night, zen: key.zen, hor: key.hor, disc: key.disc,
     reflHor: ident ? [1, 1, 1] : refl(key.hor, noon.hor), reflZen: ident ? [1, 1, 1] : refl(key.zen, noon.zen),

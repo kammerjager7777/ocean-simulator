@@ -14,6 +14,7 @@ import { sample, release, cancel, velocity } from "./coast.js";
 import { bfLevel, BF } from "./arrow.js";
 import { swellView, setSwellUser, setSwellUserMany, relockSwell } from "./swell.js";
 import { writeSwellParams, writeSeaParams, PRESET_NAMES } from "./share.js";
+import { isStormSky, setStormSky } from "./sky.js";
 import { SHORE_ON, SWELL_LIMITS, swellUser } from "../../physics/shoreWaves.js";
 import { GRAVITY } from "../../physics/gravity.js";
 
@@ -66,7 +67,7 @@ export const PRESETS = {
   // the peak wave fits, over the abyss (1000 m) with the island off, seen from the boat. scene: the size, the
   // depth (both island off only; the island keeps its own size and shelf) and the camera. A preset without one puts back what
   // was there before the Storm (applyPreset).
-  storm: { name: "Storm", spd: 25, from: 135, age: 1, tide: 0.7, swell: { height: 2.5, period: 16, from: 160, spread: 0.45 }, scene: { size: 1000, depth: 1000, cam: "boat" } },
+  storm: { name: "Storm", spd: 25, from: 135, age: 1, tide: 0.7, swell: { height: 2.5, period: 16, from: 160, spread: 0.45 }, scene: { size: 1000, depth: 1000, cam: "boat", sky: "storm" } },
 };
 
 // ---------- DOM ----------
@@ -435,13 +436,14 @@ function writeAddress() {
     const u = new URL(location.href);
     writeSwellParams(u.searchParams, swellUser);
     writeSeaParams(u.searchParams, { tide: ISLAND ? tideNow() : 0, preset: sea.preset });
+    if (isStormSky()) u.searchParams.set("sky", "storm"); else if (u.searchParams.get("sky") === "storm") u.searchParams.delete("sky");
     history.replaceState(history.state, "", u.toString());
   } catch { /* a file: page */ }
 }
 // #11 the scene a preset can carry (Storm): the sea size, the depth (island off) and the camera. The size,
 // the depth request and the camera's mode before it are kept (sea.before) and put back by a preset without
 // one (the overview camera: Reset view). At load an address ?size=, ?depth= or camera wins over the preset.
-function sceneNow() { return { size: num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth") }; }
+function sceneNow() { return { size: num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth"), sky: isStormSky() }; }
 function setCam(mode, tries = 0) {
   const V = globalThis.__oceanViewCmd;
   if (!V) { if (tries < 120) requestAnimationFrame(() => setCam(mode, tries + 1)); return; }
@@ -461,12 +463,14 @@ function applyScene(sc, load) {
     if (sc.size && !ISLAND && !keepSize) ui.set("size", String(sc.size));
     if (sc.depth && !ISLAND && !keepDepth && globalThis.__depthRequest) globalThis.__depthRequest.set(sc.depth);
     if (sc.cam && !keepCam) setCam(sc.cam);
+    if (sc.sky) setStormSky(sc.sky === "storm"); // the storm sky; the clock is left as it is
   } else if (sea.before) {
     const b = sea.before;
     sea.before = null;
     ui.set("size", String(b.size));
     if (globalThis.__depthRequest) globalThis.__depthRequest.set(b.depth);
     setCam("overview");
+    setStormSky(b.sky); // the sky from before the Storm (on if the page was already ?sky=storm)
   }
 }
 export function applyPreset(name, load = false) {
@@ -584,7 +588,7 @@ ui.register({
     tog($s("#ss-swell"), "hl", ui.arrowHover === "swell" || ui.seaHover === "swell");
     if (!note.hidden) summary();
     fitStack();
-    ui.debug.seaStack = { preset: sea.preset, custom: sea.custom, locked: SHORE_ON ? swellView().locked : null, tide: tideNow(), spread: SHORE_ON ? swellView().spread : null, chop, chopAuto: !over, ageHours: seaAgeHours(num("age"), spd), windFrom: windFrom(), force };
+    ui.debug.seaStack = { preset: sea.preset, stormSky: isStormSky(), custom: sea.custom, locked: SHORE_ON ? swellView().locked : null, tide: tideNow(), spread: SHORE_ON ? swellView().spread : null, chop, chopAuto: !over, ageHours: seaAgeHours(num("age"), spd), windFrom: windFrom(), force };
   },
   hide() { stack.classList.remove("on"); ui.seaHover = null; },
 });
