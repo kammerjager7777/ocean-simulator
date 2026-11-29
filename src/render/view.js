@@ -1054,6 +1054,14 @@ float seafloorSeeThrough() {
 
 const PHYS_Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
+// v32-realism3 #35: ?shorecol=old is the 5e7e54f shallow water (the veil that held the shallows clear: no absorption under
+// ~1.7 m whatever the depth or the clarity). The new water is plain Beer-Lambert over the real optical path.
+const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
+// ?shorepath= the optical path through the shallow column as a multiple of its depth (down for the sun, back up for
+// the eye, slanted); ?shorelift= how much of the old dry-sand lift is taken out in 0.03-0.6 m of water (1: all of it).
+// ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
+const SHORE_WL = SHORE_OLD ? 0 : Number(PQ("shorewl", 0.75)), SHORE_WL_DARK = Number(PQ("shorewldark", 0.08));
+const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v30c: water clarity is a hidden URL parameter (?clarity=1 clear tropical, default; 0 = turbid coastal)
 // v30.23 clarity (modern-ui-spec Addendum A): Secchi depth Zsd (m) -> the water model. Green Kd = 1.7 / Zsd.
 // 18.5..22.3 m runs the v30.8 turbidity t = (Kd - 0.076225) / 0.0785 up to t = 0.2 (22.30 m, t = 0, is the default K).
@@ -1137,7 +1145,9 @@ ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 
     vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
     // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
-    float veil = smoothstep(0.2, 1.7, H);
+    // v32-realism3 #35: no veil. It held T at 1 (no absorption at all) under ~1.7 m of water, whatever the depth or the
+    // clarity: the shallows were drawn as clear glass, so the shore could not be told from the sand.
+    float veil = ${SHORE_OLD ? "smoothstep(0.2, 1.7, H)" : "1.0"};
 ${hazeOff("fog") ? "    veil *= smoothstep(2.5, 3.5, H); // ?hazedbg=fog: clear see-through under ~3 m\n" : ""}    float plunge = smoothstep(6.0, 22.0, H);
     vec3 Rcol = mix(Rinf, Rinf * vec3(0.38, 0.55, 0.95), plunge);
     vec3 Rw;
@@ -1408,7 +1418,12 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
 ${ROCKY_PAGE ? "      warmK = 0.3;\n" : ""}${REEF_PAGE ? "      // Issue #6: the reef flat's thin water is clear water over sand (its body, above), not lifted toward\n      // dry sand: a little of the lift is kept so the flat still meets the beach face without a seam.\n      warmK = 1.0 - 0.85 * reefFlatK;\n" : ""}#endif
       float warmW = 0.7 * shoreK * (1.0 - smoothstep(0.1, 0.9, H)) * warmK;
       vec3 sandD = (albShore / SAND_K) * vec3(0.86, 0.82, 0.76) * mix(0.7, 1.0, shB);
-      water = mix(water, sandD, warmW);
+${SHORE_OLD ? "" : `      // v32-realism3 #35: the lifted sand is still seen through the water over it: down and back up the live
+      // column (Beer-Lambert per channel on ~2.2 H of path), in display terms (^1/2.2), so a hand-deep film
+      // is sand and half a metre already loses red toward turquoise; murky water greens it sooner.
+      sandD *= pow(exp(-Kd * (${SHORE_K.path.toFixed(3)} * H)), vec3(1.0 / 2.2));
+      warmW *= 1.0 - smoothstep(0.03, 0.6, H) * ${SHORE_K.liftCut.toFixed(3)};
+`}      water = mix(water, sandD, warmW);
     }
     // --- foam (v32: one soft mask, revealed through the lace; Sea of Thieves / Tessendorf 2020) ---
     // The 30 Hz sim (gpuSurface COVER_FS) is the mask: fresh whitewater, residual foam and the
@@ -2986,7 +3001,7 @@ ${ROCKY_PAGE ? `      {
       // Under the running sheet the sand is a touch less dark (the water over it is lit), so the
       // darkest sand is just landward of the water, where it has only just drained. Warm: water in the
       // pores darkens and saturates the sand, it does not grey it.
-      color = mix(color, color * vec3(0.74, 0.68, 0.59), wetLive * (1.0 - damp * 0.7) * (1.0 - 0.15 * filmNow) * 0.68);
+      color = mix(color, color * vec3(0.74, 0.68, 0.59), wetLive * (1.0 - damp * 0.7) * (1.0 - 0.15 * filmNow) * ${SHORE_OLD ? "0.68" : "0.82"}); // v32-realism3 #35: 0.68 -> 0.82
       // Issue #6: sand under the running sheet is a little cooler (seen through a few centimetres of
       // water), so the sheet's landward edge, the moving waterline, shows against the wet sand it
       // leaves behind.
@@ -2998,7 +3013,7 @@ ${ROCKY_PAGE ? `      {
         vec3 Hw = normalize(Vw + normalize(lightDir));
         float spw = pow(max(dot(nBed, Hw), 0.0), 48.0);
         float frw = 0.02 + 0.98 * pow(1.0 - max(dot(nBed, Vw), 0.0), 5.0);
-        color += wetFresh * clamp(cover, 0.0, 1.0) * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86));
+        color += wetFresh * clamp(cover, 0.0, 1.0) * ${SHORE_OLD ? "1.0" : "1.4"} * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86)); // #35: glossier
       }
       // The milky aeration skirt belongs to the water: only on the part of the pixel that is still sea.
       vec3 milkyS = mix(color, vec3(0.60, 0.86, 0.85), 0.55);
@@ -3006,7 +3021,22 @@ ${ROCKY_PAGE ? `      {
       vec3 surfC = mix(mix(color, vec3(0.60, 0.86, 0.85), 0.5), foamWhiteG * (0.9 + 0.1 * ndl), smoothstep(0.15, 0.7, surf) * mix(0.75, 1.0, lip));
       color = mix(color, surfC, clamp(surfA, 0.0, 0.78));
     }
-${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope direction so reef-crest bending is obvious.
+${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super hard to see"): the waterline. A thin bright line of foam and
+    // bubbles where the water is 1-5 cm deep at the live edge (rel, the bed above the solver's surface: it runs up
+    // and drains back with the swash), brightest on a fresh run-up front (the film just arrived over sand), broken by
+    // drifting noise and the foam detail so it is a lace, not an outline; and just seaward of it the water darkens a
+    // touch where it first gets deep enough to absorb and refract. Off on dry sand, inland and up a rocky cliff.
+    {
+      float wl = smoothstep(-0.055, -0.02, rel) * (1.0 - smoothstep(-0.012, 0.006, rel));
+      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
+      wl = max(wl, 0.8 * runF);
+      float brk = smoothstep(0.3, 0.7, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
+      float keep = (1.0 - inland) * smoothstep(0.3, 3.0, uWindU)${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
+      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * mix(0.3, 1.0, brk) * keep, 0.0, 0.85));
+      float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(-0.05, -0.015, rel));
+      color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland);
+    }
+`}${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope direction so reef-crest bending is obvious.
     {
       vec2 sl = vNormal.xz;
       float ang = atan(sl.y, sl.x);
