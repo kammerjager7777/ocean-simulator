@@ -2381,7 +2381,10 @@ const REFLECT_DEFS = V30_DEFS + "#define SKY_SEEN_LO mix(-0.04, -0.40, uStorm)\n
 // at full strength out to 30-40 m its ripples drove the sun glint into frame-to-frame
 // sparkle there (sub-pixel normals, and glint is too nonlinear for mips to average);
 // fading over 20-40 m leaves the water from 30 m out moving exactly as without it.
-const FINE_DEFS = "#define FINE_FADE_NEAR (20.0 * lodScale)\n#define FINE_FADE_FAR (40.0 * lodScale)\n";
+// #21 (c) near detail (?neardetail=0 leaves it out): capillary ripples under the finer patch, drawn
+// within 40 m of the eye only (nearDetail below), so a view from further out is the same picture.
+const NEAR_DETAIL = typeof location === "undefined" || new URLSearchParams(location.search).get("neardetail") !== "0";
+const FINE_DEFS = "#define FINE_FADE_NEAR (20.0 * lodScale)\n#define FINE_FADE_FAR (40.0 * lodScale)\n" + `#define NEAR_DETAIL ${NEAR_DETAIL ? 1 : 0}\n`;
 // Sun lighting, kept together. These are light levels, not roughness (roughness comes
 // only from roughness.js). SUN_IRRADIANCE is the display exposure of the sun's glint.
 // Physically the sun is about 18 times the sky's radiance (about 11.5 in these units);
@@ -2525,6 +2528,46 @@ vec2 fineSlope(vec2 p) {
 vec2 finerSlope(vec2 p) {
   return patchSlope(fineTex, fineSize, fineScale, p, fineSize / 56.0, 200.0);
 }
+#if NEAR_DETAIL
+// #21 (c) near detail: the capillary and short gravity ripples (6.5 to 42 cm) the finer patch is too
+// coarse to hold when the eye is a metre or two over the water. Four octaves of value noise with its
+// analytic gradient, each stretched across its own heading near the wind's (crests long across the
+// wind), each carried downwind at its own phase speed, their slopes added to the finer patch's. No
+// texture: a 289-cell permutation hash, and four headings, so no repeat shows inside 40 m. Strength
+// follows the wind; each octave goes as its wavelength nears the pixel; all of it is 0 from 40 m out.
+uniform vec3 uNear; // sim time (s), wind (m/s), on
+float ndHash(vec2 i) {
+  i = i - floor(i / 289.0) * 289.0;
+  float a = mod((34.0 * i.x + 1.0) * i.x, 289.0) + i.y;
+  return mod((34.0 * a + 1.0) * a, 289.0) / 289.0;
+}
+vec3 ndNoise(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+  float a = ndHash(i), b = ndHash(i + vec2(1.0, 0.0)), c = ndHash(i + vec2(0.0, 1.0)), d = ndHash(i + vec2(1.0, 1.0));
+  float k = a - b - c + d;
+  return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * (vec2(b - a, c - a) + k * u.yx));
+}
+vec2 nearDetail(vec2 p, float d, float fw) {
+  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * (1.0 - smoothstep(12.0, 40.0, d));
+  if (amp <= 0.0) return vec2(0.0);
+  vec2 w = travel / max(length(travel), 1e-4);
+  vec2 s = vec2(0.0);
+  for (int o = 0; o < 4; o += 1) {
+    float fo = float(o);
+    float lam = 0.42 * pow(0.535, fo);            // 0.42, 0.22, 0.12, 0.064 m
+    float spd = 0.8 - 0.16 * fo;                  // phase speed, m/s
+    float turn = fo == 0.0 ? 0.0 : fo == 1.0 ? 0.55 : fo == 2.0 ? -0.62 : 1.05;
+    float cs = cos(turn), sn = sin(turn);
+    vec2 dir = vec2(w.x * cs - w.y * sn, w.x * sn + w.y * cs), per = vec2(-dir.y, dir.x);
+    vec2 q = p - dir * spd * uNear.x;
+    vec3 nz = ndNoise(vec2(dot(q, dir), 0.55 * dot(q, per)) / lam + vec2(17.3 * fo, 41.9 * fo));
+    float keep = 1.0 - smoothstep(0.25 * lam, 0.5 * lam, fw);
+    s += keep * (nz.y * dir + 0.55 * nz.z * per);
+  }
+  return 0.09 * amp * s;
+}
+#endif
 // The mip level the GPU samples a patch at (texel footprint, with anisotropic filtering
 // taking up to anisoMax samples along the long axis), and the slope variance kept there.
 float mipLevel(vec2 uv, float n) {
@@ -2594,6 +2637,14 @@ void main() {
   float fineFade = fineOn * (1.0 - smoothstep(FINE_FADE_NEAR, FINE_FADE_FAR, distEye));
   // Always sampled (no branch), so its mip level comes from well-defined derivatives.
   vec2 ff = finerSlope(vWorld.xz) * fineFade;
+#if NEAR_DETAIL
+#ifdef HAS_DERIV
+  float ndFw = length(fwidth(vWorld.xz));
+#else
+  float ndFw = distEye * 0.0015;
+#endif
+  ff += nearDetail(vWorld.xz, distEye, ndFw);
+#endif
   float ny = max(nBig.y, 0.2);
 #ifdef HAS_DERIV
   vec2 sBig = nBig.xz / ny;
@@ -4310,6 +4361,7 @@ export function createView(canvas) {
     fineSize: gl.getUniformLocation(program, "fineSize"),
     fineScale: gl.getUniformLocation(program, "fineScale"),
     fineOn: gl.getUniformLocation(program, "fineOn"),
+    nearU: gl.getUniformLocation(program, "uNear"),
     subMss: gl.getUniformLocation(program, "subMss"),
     chopMss: gl.getUniformLocation(program, "chopMss"),
     fineMss: gl.getUniformLocation(program, "fineMss"),
@@ -5254,6 +5306,7 @@ export function createView(canvas) {
     gl.uniform1f(locs.fineSize, state.finePatch ? state.finePatch.size : 1);
     gl.uniform1f(locs.fineScale, FINE_SCALE);
     gl.uniform1f(locs.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
+    if (locs.nearU) gl.uniform3f(locs.nearU, state.fx ? state.fx.t : 0, state.fx ? state.fx.speed : 0, chopOff ? 0 : 1);
     const rough = state.roughness || { subGrid: 0, coarse: 0, fine: 0 };
     gl.uniform1f(locs.subMss, rough.subGrid);
     if (locs.gridMss) gl.uniform1f(locs.gridMss, rough.grid || 0);
