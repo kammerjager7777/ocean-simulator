@@ -1338,6 +1338,13 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
           ivec2 o = ivec2(k & 1, k >> 1);
           vec4 t = texelFetch(sceneTex, clamp(s00 + o, ivec2(0), sMax), 0);
           float w = (o.x == 1 ? sfr.x : 1.0 - sfr.x) * (o.y == 1 ? sfr.y : 1.0 - sfr.y);
+          // #45: the texel is what the camera sees at the projected end of this pixel's refracted ray. A coral
+          // head or rock there whose top stands well above that end is an occluder in front of it, not on the
+          // ray. The heads stand on the bank's rim with the water a few metres deep just past them, and the
+          // rays from there projected onto them: each head was drawn up the screen as a tall vertical streak
+          // (worse at low tide, which raises the bed and brings more heads up to the rim). Such a texel is a
+          // miss. A head on the ray stands at most about its own height above the end.
+          if (t.a > 0.001) w *= 1.0 - smoothstep(0.8 + 0.25 * H, 1.4 + 0.25 * H, (t.a - 1.0) * depth - (vWorld.y - H));
           if (t.a > 0.001 || dot(t.rgb, vec3(1.0)) > 0.04) { sc += w * t; cov += w; }
         }
         sc /= max(cov, 1e-4);
@@ -1347,7 +1354,7 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
         vec3 alb = pow(sc.rgb, vec3(2.2)) * SAND_K;
         float sandK = sc.a > 0.001 ? 0.0 : shoreK;
         alb = mix(alb, albShore, sandK);
-        float hr = sc.a * 4.0;
+        float hr = min(sc.a * depth, 4.0); // #45: the island page stores the height as a share of the depth; same 4 m cap as before
         float down = max(H - hr, 0.0), path = tb * (down / max(H, 1e-3));
         path = mix(path, min(path, 2.0 * down), sandK); // shore: a short optical path, on the order of the column
         vec3 T = exp(-KdW * (down + path))${SHORE2 ? " * s2View(path)" : ""};
@@ -3521,6 +3528,8 @@ void main() {
 }
 
 // v29 coral / rock clusters: instanced heads seated on the drawn floor (see buildClusters).
+// #45: the island page (?island=1 at load, as ISLAND_ON in the sea shader) stores the scene hits' height differently.
+const ISLAND_PAGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
 export const CLUSTER_VS = `#version 300 es
 layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
 uniform mat4 viewProj; uniform float depth;
@@ -3622,7 +3631,10 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
     rho *= mix(0.5, 1.0, sh);
     rho *= mix(vec3(1.0), ratio, strength);
   }
-  if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), clamp((vW.y + depth) / 4.0, 0.0, 1.0)); return; } // v30.5 scene pass
+  // v30.5 scene pass: albedo + the hit's height above the open floor in alpha (0 = sand). #45: on the island page
+  // as a share of the depth, not clamped at 4 m: every head on the bank stood > 4 m up, so the sea could not
+  // tell where one was (see the hit test in PHYS_SEA). The island-off page keeps its 4 m scale.
+  if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), ${ISLAND_PAGE ? "clamp((vW.y + depth) / max(depth, 1.0), 1.0 / 255.0, 1.0)" : "clamp((vW.y + depth) / 4.0, 0.0, 1.0)"}); return; }
   float gain = SF_GAIN * mix(1.65, 1.35, rock);
   fragColor = vec4(sfEncode(${UPWELL_GLSL} * (STORM_SLATE_L(texture(seabedLut, uA).rgb) + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
