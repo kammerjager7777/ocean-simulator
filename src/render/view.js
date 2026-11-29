@@ -835,7 +835,9 @@ vec4 seafloorShade() {
 #else
     float hSat = max(depth - bedRelief(vWorld.xz, depth), 0.0);
 #endif
-    float eSat = mix(1.0, SAND_SAT, 1.0 - smoothstep(0.7, 1.2, hSat));
+    // v32-realism3 (#36 review): the beige held to ~2 m (it ended at 0.7-1.2 m, and 1 m sand read grey-green under
+    // the new shallow absorption); ?shorecol=old keeps the old range.
+    float eSat = mix(1.0, SAND_SAT, 1.0 - ${typeof location !== "undefined" && new URLSearchParams(location.search).get("shorecol") === "old" ? "smoothstep(0.7, 1.2, hSat)" : "smoothstep(1.6, 2.6, hSat)"});
     al = eSat > 1.001 ? pow(max(al, 0.0), vec3(eSat)) * (dot(al, vec3(0.2126, 0.7152, 0.0722)) / max(dot(pow(max(al, 0.0), vec3(eSat)), vec3(0.2126, 0.7152, 0.0722)), 1e-4)) : al;
     return vec4(sfEncode(clamp(al, 0.0, 1.0)), 0.0);
   }

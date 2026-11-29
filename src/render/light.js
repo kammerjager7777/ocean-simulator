@@ -132,9 +132,9 @@ export const SHAFT_LOOK_FIX3 = !(SHAFT_LOOK29 || SHAFT_LOOK_FIX1 || SHAFT_LOOK_F
 // v32-realism3 #36 (Michael: "our caustics are too extreme", hard white veins, dark gaps, odd colours in the first metre):
 // calm caustics. ?caus=old is the whole 5e7e54f caustic (lace on, no calming). Knobs (causCalm): ?causgapk= the share of a
 // gap's dip kept (0.18), ?causcon= of a broad patch's lift (0.15), ?causline= the extra lift of the sharp folds (1.0),
-// ?causpeak= the soft ceiling over flat-sea light (1.1), ?causlift= the energy put back on the whole bed (0.1),
-// ?causchroma= the share of the colour split kept (0.25); in causLive: ?caussmall= the shallow ripple cell scale (0.55),
-// ?causrip= the shallow ripples' amplitude (2.0x).
+// ?causpeak= the soft ceiling over flat-sea light (1.1), ?causlift= the energy put back on the whole bed (0: the web carries it),
+// ?causchroma= the share of the colour split kept (0.25); in causLive: ?caussmall= the shallow ripple cell scale (0.35),
+// ?causrip= the shallow ripples' weight (1.0), ?causweb= the web's peak lift (1.5), ?causwebw= its line width in cells (0.09), ?causwarp= the bend of its lines (0.8).
 export const CAUS_CALM = !(typeof location !== "undefined" && new URLSearchParams(location.search).get("caus") === "old");
 // v32-realism fix 3: ?causfocus=old keeps the #24 focus-with-depth curve and the single knee (A/B).
 const CAUS_FOCUS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("causfocus") === "old";
@@ -168,12 +168,15 @@ export function causLiveGlsl() {
 #define CAUS_CALM ${CAUS_CALM ? 1 : 0}
 #define CAUS_CALM_CON ${causQ("causcon", 0.15, 0, 1).toFixed(3)}
 #define CAUS_CALM_LINE ${causQ("causline", 1.0, 0, 2).toFixed(3)}
-#define CAUS_CALM_LIFT ${causQ("causlift", 0.1, 0, 0.5).toFixed(3)}
+#define CAUS_CALM_LIFT ${causQ("causlift", 0.0, 0, 0.5).toFixed(3)}
 #define CAUS_CALM_GAP ${causQ("causgapk", 0.18, 0, 1).toFixed(3)}
 #define CAUS_CALM_PEAK ${causQ("causpeak", 1.1, 0.1, 4).toFixed(3)}
-#define CAUS_CALM_RIP ${causQ("causrip", 2.0, 0, 4).toFixed(3)}
+#define CAUS_CALM_RIP ${causQ("causrip", 1.0, 0, 4).toFixed(3)}
+#define CAUS_CALM_WEB ${causQ("causweb", 1.5, 0, 4).toFixed(3)}
+#define CAUS_CALM_WARP ${causQ("causwarp", 0.8, 0, 2).toFixed(3)}
+#define CAUS_CALM_WEBW ${causQ("causwebw", 0.09, 0.02, 0.5).toFixed(3)}
 #define CAUS_CALM_CHROMA ${causQ("causchroma", 0.25, 0, 1).toFixed(3)}
-#define CAUS_CALM_SMALL ${causQ("caussmall", 0.55, 0.2, 1).toFixed(3)}
+#define CAUS_CALM_SMALL ${causQ("caussmall", 0.35, 0.1, 1).toFixed(3)}
 #define CAUS_LACE_HI 3.0
 #define CAUS_LACE_K 9.0
 #define CAUS_LACE_S 0.9
@@ -478,6 +481,37 @@ float causLace(vec2 p, vec2 slope, float t, float fp) {
   float line = a + 0.8 * b + 2.5 * a * b;
   return line * (1.0 - smoothstep(0.03, 0.08, fp));
 }
+// v32-realism3 (#36 review): the calm floor's fine web. Thin soft bright lines along the cell borders of two
+// Voronoi layers (F2 - F1: 0 on a border), the same cells and drift as causRipple, so the web is where the
+// ripples' cells meet and nowhere else: the cells themselves are plain sand. Faded out before the lines get
+// under a couple of pixels.
+float causWebLine(vec2 p, float w) {
+  // Warped (two octaves of value noise, up to ~0.4 cell): curved borders that bend and bunch like real
+  // caustic filaments, not straight polygon edges; and uneven along their length.
+  vec2 wp = vec2(valueNoise(p * 0.9 + 3.7), valueNoise(p * 0.9 + 19.1)) - 0.5
+          + 0.5 * (vec2(valueNoise(p * 2.1 + 7.3), valueNoise(p * 2.1 + 41.9)) - 0.5);
+  float amp = 0.45 + 0.55 * smoothstep(0.25, 0.75, valueNoise(p * 0.6 + 11.3));
+  p += CAUS_CALM_WARP * wp;
+  vec2 i = floor(p), f = p - i;
+  float F1 = 8.0, F2 = 8.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 o = vec2(float(x), float(y));
+    vec2 r = o + causCell(ivec2(i + o)) - f;
+    float dd = dot(r, r);
+    if (dd < F1) { F2 = F1; F1 = dd; } else if (dd < F2) { F2 = dd; }
+  }
+  float e = sqrt(F2) - sqrt(F1);
+  float l = 1.0 - smoothstep(0.0, w * mix(0.7, 1.4, amp), e);
+  return l * l * amp;
+}
+float causWeb(vec2 p, float t, float fp) {
+  const float C1 = 0.85, C2 = 1.37;
+  vec2 q1 = mat2(0.8, 0.6, -0.6, 0.8) * p / C1 + t * vec2(0.17, 0.05);
+  vec2 q2 = mat2(0.28, -0.96, 0.96, 0.28) * p / C2 + t * vec2(-0.06, 0.11);
+  float w1 = CAUS_CALM_WEBW + 1.5 * fp / C1, w2 = CAUS_CALM_WEBW + 1.5 * fp / C2;
+  float l = max(causWebLine(q1, w1), 0.7 * causWebLine(q2, w2));
+  return l * (1.0 - smoothstep(0.03, 0.12, fp));
+}
 // Mean-1 shimmer at surface point p (metres), t the sim time, fp the pixel footprint (fades out before the
 // cells get small on screen, so it never aliases).
 float causRipple(vec2 p, float t, float fp) {
@@ -544,8 +578,13 @@ vec3 causLive(vec3 bedP, vec3 sunDir, float fp) {
   // Only the cells' bright web is kept (the edges, above the field's mean): the cell centres were dark dots, a
   // leopard pattern of blobs once the broad focusing under them was calmed. A small constant keeps the mean.
   if (d < 6.0 && rw > 0.001) {
-    float rr = causRipple((xzS + 1.0 * (xzS - xz0)) / rsc, uCausT, fp / rsc) - 1.0;
-    g *= 1.0 + rw * (gCausCalm ? max(rr, 0.0) - 0.03 : rr);
+    if (gCausCalm) {
+      // The calm floor: only a thin bright web along the ripple cells' borders (causWeb); the cells between are
+      // plain sand (no dark centres: the Worley shimmer's cell centres read as a leopard pattern once calmed).
+      g *= 1.0 + rw * CAUS_CALM_WEB * (1.0 + 0.6 * (1.0 - smoothstep(0.5, 1.0, d))) * causWeb((xzS + 1.0 * (xzS - xz0)) / rsc, uCausT, fp / rsc);
+    } else {
+      g *= 1.0 + rw * (causRipple((xzS + 1.0 * (xzS - xz0)) / rsc, uCausT, fp / rsc) - 1.0);
+    }
   }
 #else
   if (d < 6.0 && rw > 0.001) g *= 1.0 + rw * (causRipple(xzS + 1.0 * (xzS - xz0), uCausT, fp) - 1.0);
