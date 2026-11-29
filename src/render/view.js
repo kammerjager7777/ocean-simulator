@@ -14,6 +14,7 @@ import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
+import { godRaysGlsl, godRaysDeclGlsl, createGodRays, RAYS_ON } from "./godRays.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
 const R3Q = (name, def, lo, hi) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? NaN : Number(q); return (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def).toFixed(4); };
@@ -499,7 +500,7 @@ vec2 shaftExit(vec2 xz, float dR, vec3 sunDir, float dBedR); // v32-realism fix 
 vec2 shaftExitS(vec2 xz, float dR, vec3 sunDir, float dBedR, vec2 s0);
 vec2 shaftSlope(vec2 xz, vec3 sunDir);
 vec2 causFftSlope(vec2 xz, float lod);
-// Issue #26: the sun the water refracts, for the floor caustic and the light shafts: the clock sun on
+${godRaysDeclGlsl()}// Issue #26: the sun the water refracts, for the floor caustic and the light shafts: the clock sun on
 // the sky dome and the dial (uShadeSun, sky.js sunVector; the moon at night), the same one the rock
 // clusters' caustic and the shadows use. lightDir, the surface's shading light, keeps the same azimuth
 // at an art-directed lower elevation (about 0.39x: 26 deg when the disc is at 67 deg), and refracting
@@ -919,10 +920,18 @@ vec4 seafloorShade() {
     float lenW = dIn.y < -1e-3 ? max(vWorld.y - yFloorV, 0.0) / -dIn.y : 1e3;
     // Real minus drawn bed depth: where the exit points line up with the floor caustic's.
     float offB = yFloorV - bedW;
+#if RAYS_NEW
+    // v32-realism3 (#37): the rays are the sun's single scatter in the water behind the face, marched in
+    // the volume (godRays.js) and added here as light: nothing is drawn in the face's own coordinates.
+    shaftW.a = raysTap(lenW, 1.0);
+    shaftW.rgb = RAYS_WALL_K * RAYS_TINT * shaftW.a * 0.54 * WATER_E * mix(vec3(1.0), uSunC, 0.7) * (1.0 - F)
+               * smoothstep(SF_SLICE, SF_SLICE + 0.8, vWorld.y - yFloorV);
+#else
     shaftW = shaftScatter(vWorld, dIn, lenW, Kd3, uCausPix * 2.0, 0.0, cutK, offB, max(-bedW, 0.0), SHAFT_C);
     // Down the face it fades with the light left at that depth, on the same 1.6x drawn-depth falloff
     // as the wall body (so it goes cyan, then out, with the water); off on the sand strip, as before.
     shaftW.rgb *= (topC - deepC) * exp(-Kd3 * (1.6 * z)) * smoothstep(SF_SLICE, SF_SLICE + 0.8, vWorld.y - yFloorV) * mix(vec3(1.0), uSunC, 0.5);
+#endif
     linW += shaftW.rgb;
     dbgIn = true;
   }
@@ -1003,11 +1012,12 @@ vec4 seafloorShade() {
   float dA = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   float dB = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
   outc += (dA + dB - 1.0) / 255.0;
+  if (RAYS_DBG) return vec4(mix(vec3(sqrt(clamp(2.0 * shaftW.a, 0.0, 1.0))), vec3(0.3, 0.2, 0.1), sandW), 1.0); // ?raysdbg=1: the ray buffer, raw
   if (SHAFT_DBG) {
     vec3 dbgC = !dbgIn ? vec3(0.0, 0.25, 0.0) : vec3(max(shaftW.a, 0.0), max(-shaftW.a, 0.0) * 0.6, max(shaftW.a, 0.0));
     return vec4(mix(dbgC, max(outc, vec3(0.0)), sandW), 1.0); // the sand strip stays sand
   }
-#if SHAFT_FIX3
+#if SHAFT_FIX3 && !RAYS_NEW
   // v32-bundle3 rays round 3: the upper column holds as a body of water (in Michael's old shot the floor's
   // net shows only in the lower half, under a flat teal veil with streaks): over the top WALL_VEIL_F of the
   // drawn column the face is at least WALL_VEIL opaque, easing to the path-based opacity below. ?wallveil=0 off.
@@ -1347,15 +1357,33 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
 #else
       const float TOP_BOOSTK = 1.0, VOL_BOOSTK = 1.0;
 #endif
-      if (deepF * exp(-6.0 * Kd.g) > 0.01 || SHAFT_DBG) {
+#if !RAYS_NEW
+      const float RAYS_SH = 1.0;
+#endif
+#if RAYS_NEW
+      // v32-realism3 (#37): the same in-volume rays seen down through the surface (godRays.js), along this
+      // pixel's own refracted path to the bed; in the sun's shadow and under foam they go, as before.
+      float RAYS_SH = 1.0 - smoothstep(4.5, 7.0, H);
+      shaftW.a = RAYS_TOP > 0 ? (1.0 - RAYS_SH) * raysTap(tb, 0.0) : 0.0;
+      lin += (1.0 - FrS) * RAYS_TOP_K * RAYS_TINT * shaftW.a * 0.54 * WATER_E * mix(vec3(1.0), uSunC, 0.7) * smoothstep(0.3, 0.9, H)
+           * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+#endif
+      // v32-realism3: over a shallow bed (to 4.5 m, gone by 7 m) the older from-above terms stay as they
+      // were: there they are mostly the bed's own caustic seen through a short column (the caustic views
+      // at 0.5-4 m are unchanged by the new rays), and the new march takes over as they fade (RAYS_SH).
+      // ?rays=old: at every depth, as before.
+      if ((deepF * exp(-6.0 * Kd.g) > 0.01 || SHAFT_DBG) && RAYS_SH > 0.001) {
         float bedF = dot(causC, vec3(0.2126, 0.7152, 0.0722)) - 1.0;
-        shaftW = shaftScatter(vWorld, dr, tb, Kd, uCausPix * 2.0, bedF, 1.0, 0.0, H, SHAFT_C_TOP);
-        lin += (1.0 - FrS) * body * shaftW.rgb * SHAFT_TOP * deepF * TOP_BOOSTK * mix(vec3(1.0), uSunC, 0.5) * mix(0.3, 1.0, shSurf)
+        vec4 shaftO = shaftScatter(vWorld, dr, tb, Kd, uCausPix * 2.0, bedF, 1.0, 0.0, H, SHAFT_C_TOP);
+#if !RAYS_NEW
+        shaftW = shaftO;
+#endif
+        lin += RAYS_SH * (1.0 - FrS) * body * shaftO.rgb * SHAFT_TOP * deepF * TOP_BOOSTK * mix(vec3(1.0), uSunC, 0.5) * mix(0.3, 1.0, shSurf)
              * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
       }
 #if SHAFT_VOL
       // v32-realism fix 4: the shafts as single scatter in the volume (shaftVol.js), toward the sun most.
-      if (deepF > 0.01) lin += (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+      if (deepF > 0.01 && RAYS_SH > 0.001) lin += RAYS_SH * (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
 #endif
     }
 ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?hazedbg=sheen: no Fresnel sky under ~3 m\n" : ""}    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
@@ -1475,6 +1503,7 @@ ${ROCKY_PAGE ? "      warmK = 0.3;\n" : ""}${REEF_PAGE ? "      // Issue #6: the
     // ?shaftdbg=1: the shared shaft term, raw (the integrated signed focus, before any amplitude, sun,
     // clarity or depth fade): magenta for a gathered beam, green between beams, on black.
     if (SHAFT_DBG) color = vec3(max(shaftW.a, 0.0), max(-shaftW.a, 0.0) * 0.6, max(shaftW.a, 0.0));
+    if (RAYS_DBG) color = vec3(sqrt(clamp(2.0 * shaftW.a, 0.0, 1.0)));
     if (FOAM_DEBUG) color = vec3(clamp(max(dense, 0.6 * resid), 0.0, 1.0));
     // 3 = (dW young strands, Sd.r old strands, fpM / 2 m)
     if (SAND_DBG2) color = texture(sceneTex, gl_FragCoord.xy / vec2(textureSize(sceneTex, 0))).rgb;
@@ -3021,7 +3050,7 @@ vec3 shaftField(vec2 xz, vec2 seg, float fp) {
 // Their means over the whole tile (the last mip): taken off, so the shafts are beams and the gaps between
 // them, not a lift of the whole column.
 vec3 shaftFieldMean() { return textureLod(fftR3, vec2(0.5), log2(float(physN))).yzw; }
-${shaftVolGlsl()}${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `in vec4 vCoast;
+${shaftVolGlsl()}${godRaysGlsl()}${typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? `in vec4 vCoast;
 in vec2 vBedG;
 in float vFloorGrid;
 in float vEta;
@@ -4268,6 +4297,7 @@ export function createView(canvas) {
   const noCull = typeof location !== "undefined" && /[?&]nocull=1/.test(location.search);
   let buoyView = null; let boatView = null;
   let lightMaps = null;
+  let godRays = null; // v32-realism3 (#37): the in-volume ray pass (godRays.js)
   // Menu ink probe: up to 16 exact screen pixels, every 10th frame. A downscale blit of the
   // default framebuffer came back black on this GL, so these are direct reads (a few hundred bytes).
   const lumProbe = { buf: new Uint8Array(4), n: 0 };
@@ -4765,6 +4795,28 @@ export function createView(canvas) {
           globalThis.__lightMaps = lightMaps;
           lightMaps.bindSea(program);
           globalThis.__lightCost.frameAt = performance.now() - tLight;
+          // v32-realism3 (#37): the in-volume god rays, marched at low resolution into the light atlas' free
+          // block (godRays.js), before anything of the main view is drawn.
+          if (RAYS_ON && !godRays) godRays = createGodRays(gl, lightMaps.tex);
+          if (godRays) timed("render:rays", () => {
+            const wz = waterFromZsd(state.clarity ?? 22.3024);
+            const bbG = (0.0011 + 1.75 * (0.0035 + 0.012 * wz.t)) * wz.sb;
+            const isl = state.island && state.island.on ? useIsland(state.size || fft.L, state.depth) : null;
+            const sq = isl && Number.isFinite(isl.visSquash) ? Math.min(1, Math.max(0, isl.visSquash)) : 1;
+            const sd = globalThis.__oceanShadeSun;
+            godRays.render({
+              vp: vpMat, eye, cw: canvas.width, ch: canvas.height, L: fft.L, N: fft.N, depth: state.depth,
+              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : VISUAL_CUT,
+              sun: sd && sd[1] > 0.02 ? sd : sunU, day: lightMaps.info.bisect > 0.5 && lightMaps.info.bisect < 1.5 ? 0 : lightMaps.info.day,
+              kd: 1.15 * (0.06 + 0.05 * wz.t) * wz.sa + bbG, bb: bbG,
+              fftR0: fft.R[0], fftR1: fft.R[1], fftR2: fft.R[2], chopTex: gpuChop ? gpuChop.slopeTex : chopTex.tex,
+              chop: [state.chopPatch ? state.chopPatch.size : 1, CHOP_SCALE, gpuChop ? state.chopPatch.n : chopTex.n, state.chopPatch && !chopOff ? 1 : 0],
+              chopMss: state.chopPatch && state.roughness ? state.roughness.coarse : 0,
+            });
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.enable(gl.DEPTH_TEST); gl.useProgram(program); if (vao) gl.bindVertexArray(vao);
+            godRays.bindSea(program);
+          });
         }
         // The caustic pass binds the height field on units 0 and 1. The chop
         // patches live there. Put them back before the floor, the walls and
