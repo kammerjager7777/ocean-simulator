@@ -1098,6 +1098,40 @@ export function islandBedOnce(src, sites) {
 // The physics bed and its visual sister in a program with the depth uniform and
 // bedRelief (BED_GLSL): islandBed, islandBedVis (the drawn bank) and islandFloorV
 // (the floor grid and wall-bottom vertex height, over the drawn shelf).
+// The swash solver's drawn weight at its outer edge (#41). It was 1 - smoothstep(0.80, 0.96) of the
+// Euclidean distance over the half span: a perfect disc that the refraction rings hugged. Now the fade
+// runs on the bed's lump-normalised radius, pushed in and out by a fixed ±10 % ripple of the position
+// (a few lobes round the grid, the same on every load), and it never takes the solver away where the
+// depth weight still wants it (wD, 1 in under uDLo of water) unless the rounded, rippled edge of the
+// solver's own square does: a rounded (cube-norm), rippled (±8 %) edge that ends at least 2 % inside
+// the square, so the grid's straight sides never print. fftView.js (drawn), islandGpu.js (GPU probe and its CPU copy) all use this. ?swefade=old: the disc.
+export const SWEFADE_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("swefade") === "old";
+export const SWE_EDGE_GLSL = SWEFADE_OLD ? `
+float sweEdgeW(vec2 q, float half_, float wD) { return 1.0 - smoothstep(0.80, 0.96, length(q) / max(half_, 1.0)); }
+` : `
+float sweEdgeW(vec2 q, float half_, float wD) {
+  vec2 u = q / max(half_, 1.0);
+  float th = atan(u.y, u.x);
+  float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
+  float n = 0.6 * sin(5.3 * u.x + 2.0 * sin(3.1 * u.y) + 1.1) + 0.4 * sin(6.7 * u.y - 1.7 * sin(4.3 * u.x) + 0.4);
+  float eR = 1.0 - smoothstep(0.80, 0.96, length(u) / max(1.0 + lump, 0.75) * (1.0 + 0.1 * n));
+  vec2 a = abs(u);
+  float sq = pow(pow(a.x, 3.0) + pow(a.y, 3.0), 1.0 / 3.0) * (1.0 + 0.08 * n);
+  return min(max(eR, wD), 1.0 - smoothstep(0.76, 0.90, sq));
+}
+`;
+export function sweEdgeW(qx, qz, half, wD) {
+  const sm = (a, b, v) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const h = Math.max(half, 1), ux = qx / h, uz = qz / h;
+  if (SWEFADE_OLD) return 1 - sm(0.80, 0.96, Math.hypot(ux, uz));
+  const th = Math.atan2(uz, ux);
+  const lump = 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4);
+  const n = 0.6 * Math.sin(5.3 * ux + 2 * Math.sin(3.1 * uz) + 1.1) + 0.4 * Math.sin(6.7 * uz - 1.7 * Math.sin(4.3 * ux) + 0.4);
+  const eR = 1 - sm(0.80, 0.96, Math.hypot(ux, uz) / Math.max(1 + lump, 0.75) * (1 + 0.1 * n));
+  const sq = Math.pow(Math.pow(Math.abs(ux), 3) + Math.pow(Math.abs(uz), 3), 1 / 3) * (1 + 0.08 * n);
+  return Math.min(Math.max(eR, wD), 1 - sm(0.76, 0.90, sq));
+}
+
 export const ISLAND_VIS_GLSL = `
 ${ISLAND_GLSL}
 float islandBed(vec2 xz) { return islandBedD(xz, depth); }

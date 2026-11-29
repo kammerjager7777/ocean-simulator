@@ -152,7 +152,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 `;
 
 import { BED_GLSL } from "./seabed.js";
-import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
+import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0 } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
@@ -336,8 +336,10 @@ ${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}    
     // the depth weight is still 1, so the square printed through as straight seams. Fade the
     // drawn SWE to 0 on a circle well inside the square (0.80 -> 0.96 of the half span): the
     // swash and the inner flat keep the solver, the rim of the grid is the FFT sea again.
-    float sweEdge = 1.0 - smoothstep(0.80, 0.96, length(xz - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0));
-    float sweWgt = ${REFRACT_A0 ? "sweOk * sweEdge * (1.0 - tS * tS * (3.0 - 2.0 * tS))" : "0.0"};
+    // (#41: not a circle any more; island.js, sweEdgeW.)
+    float wDs = 1.0 - tS * tS * (3.0 - 2.0 * tS);
+    float sweEdge = sweEdgeW(xz - (uSweOrigin + 0.5 * uSweSpan), 0.5 * uSweSpan, wDs);
+    float sweWgt = ${REFRACT_A0 ? "sweOk * sweEdge * wDs" : "0.0"};
 ${CIRC_DBG === 2 ? "    vSwS = vec3(sweEdge, sweWgt, 1.0 - tS * tS * (3.0 - 2.0 * tS)); // (?circdbg=2)\n" : ""}    float yReef = mix(ySea, yBed + sweH, sweWgt);
     // Through the waterline the capped sheet becomes the reef (SWE) / FFT blend. No step.
     float y = mix(ySheet, ${REFRACT_A0 ? "yReef" : "ySea"}, smoothstep(-0.06, 0.4, D));
@@ -707,7 +709,7 @@ uniform float block;     // v29: 1 = the cut-away block (tile only, physics fiel
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 ${ISLAND_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}
-${FFT_ISLAND ? ISLAND_VIS_GLSL : ""}${SHORE_VERT_GLSL}
+${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
 uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band

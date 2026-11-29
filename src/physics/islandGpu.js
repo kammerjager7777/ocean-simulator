@@ -5,7 +5,7 @@
 // shallow-water equations. The spectral elevation is not added on again.
 
 import { GRAVITY } from "./gravity.js";
-import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms } from "./island.js";
+import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
 import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK } from "./shoreWaves.js";
 
@@ -122,7 +122,7 @@ uniform float uSweN;
 uniform vec2 uSweOrigin;
 uniform float uSweSpan;
 uniform float uR2, uDLo, uDHi, uHs;
-${ISLAND_GLSL}
+${ISLAND_GLSL}${SWE_EDGE_GLSL}
 ${SHORE_ETA_GLSL}
 out vec4 o;
 vec3 sweCell(ivec2 c) {
@@ -164,8 +164,8 @@ vec4 drawnAt(vec2 p) {
   float ySea = max(yWave, yBed + 0.02);
   float ySheet = yBed + min(film, max(0.0, cap - yBed));
   float tS = clamp((D - uDLo) / max(uDHi - uDLo, 0.01), 0.0, 1.0);
-  float sweEdge = 1.0 - smoothstep(0.80, 0.96, length(p - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0));
-  float sweWgt = sweOk * sweEdge * (1.0 - tS * tS * (3.0 - 2.0 * tS));
+  float wDs = 1.0 - tS * tS * (3.0 - 2.0 * tS);
+  float sweWgt = sweOk * sweEdgeW(p - (uSweOrigin + 0.5 * uSweSpan), 0.5 * uSweSpan, wDs) * wDs;
   float yReef = mix(ySea, yBed + sweH, sweWgt);
   float y = mix(ySheet, yReef, smoothstep(-0.06, 0.4, D));
   gD = D; gBed = yBed; gSol = sweWgt * smoothstep(-0.06, 0.4, D); gSweTop = sweTop;
@@ -892,8 +892,8 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     const ySea = Math.max(yWave, yBed + 0.02);
     const ySheet = yBed + Math.min(film, Math.max(0, cap - yBed));
     const tS = Math.min(1, Math.max(0, (D - profile.dLo) / Math.max(profile.dHi - profile.dLo, 0.01)));
-    const edge = 1 - sm(0.80, 0.96, Math.hypot(x - profile.cx, z - profile.cz) / Math.max(0.5 * profile.span, 1));
-    const w = ok * edge * (1 - tS * tS * (3 - 2 * tS));
+    const wDs = 1 - tS * tS * (3 - 2 * tS);
+    const w = ok * sweEdgeW(x - profile.cx, z - profile.cz, 0.5 * profile.span, wDs) * wDs;
     const yReef = ySea + (yBed + hS - ySea) * w;
     return ySheet + (yReef - ySheet) * sm(-0.06, 0.4, D);
   }
