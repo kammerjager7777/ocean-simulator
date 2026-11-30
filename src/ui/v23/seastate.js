@@ -436,7 +436,10 @@ function writeAddress() {
     const u = new URL(location.href);
     writeSwellParams(u.searchParams, swellUser);
     writeSeaParams(u.searchParams, { tide: ISLAND ? tideNow() : 0, preset: sea.preset });
-    if (isStormSky()) u.searchParams.set("sky", "storm"); else if (u.searchParams.get("sky") === "storm") u.searchParams.delete("sky");
+    // #46 ?sky=storm is only the standalone override: the sky outside the Storm preset (sea.before.sky while the
+    // Storm scene is on). ?preset=storm already brings the storm sky at load, and writing sky=storm for it made a
+    // reload of a Storm address start with the storm sky "from before", so leaving Storm kept it.
+    if (sea.before ? sea.before.sky : isStormSky()) u.searchParams.set("sky", "storm"); else if (u.searchParams.get("sky") === "storm") u.searchParams.delete("sky");
     history.replaceState(history.state, "", u.toString());
   } catch { /* a file: page */ }
 }
@@ -494,6 +497,9 @@ export function applyPreset(name, load = false) {
 for (const b of stack.querySelectorAll(".ss-preset")) b.addEventListener("click", (e) => { e.stopPropagation(); applyPreset(b.dataset.p); });
 { // ?preset= at load (after main.js has read the rest of the address)
   const want = (ui.P.get("preset") || "").toLowerCase();
+  // #46 an address 34.19 wrote for the Storm preset carries sky=storm beside preset=storm: that sky is the
+  // preset's, not one from before it, so the sky before the Storm is the clear one.
+  if (want === "storm" && ui.P.get("sky") === "storm") setStormSky(false);
   if (PRESET_NAMES.includes(want)) applyPreset(want, true);
   else sea.snap = snapshot();
 }
@@ -504,7 +510,9 @@ function watchCustom() {
   if (now === sea.snap) return;
   sea.snap = now;
   sea.custom = true;
-  if (sea.preset) { sea.preset = null; globalThis.__seaPreset = null; }
+  // #46 an edit away from a preset that carries a scene (Storm) leaves its scene too: the size, depth, camera
+  // and sky from before it come back, as they do for another preset.
+  if (sea.preset) { sea.preset = null; globalThis.__seaPreset = null; applyScene(null); }
   writeAddress();
 }
 ui.applySeaPreset = applyPreset;
