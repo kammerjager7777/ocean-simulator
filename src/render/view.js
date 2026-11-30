@@ -4590,6 +4590,8 @@ export function createView(canvas) {
     get boatOn() { return !!boatCam; },
     dist(v) { if (Number.isFinite(v)) camera.distance = clampDist(v); },
     look(x, y, z, dur) { lookTo([x, y || 0, z], dur); },
+    // #53 photo mode's slow orbit: turn the orbit camera round its look-at point (radians)
+    yaw(d) { if (Number.isFinite(d)) camera.yaw += d; },
     target: () => camTarget.slice(),
     fit() {
       glideStart(); fpExit(false); boatCamOn(false);

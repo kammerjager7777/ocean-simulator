@@ -37,7 +37,7 @@ const KEYS = [
     [["S"], "Show or hide the stats line"],
     [["9"], "Sky & time back 30 min"],
     [["0"], "Sky & time forward 30 min"],
-    [["Esc"], "Close this list, then the layers sheet, then a settings group"],
+    [["Esc"], "Leave photo mode, close this list, then the layers sheet, then a settings group"],
   ], "A layer key in clean view leaves clean view first. Space is left to a focused button or switch."],
   ["Camera", [
     [["1"], "Orbit"],
@@ -89,6 +89,7 @@ hud.innerHTML = `
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
       ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
       ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 3 times")}
+      <div class="hrow" id="hr-photo" role="button" tabindex="0" aria-label="Photo mode: hide all the controls"><span class="nm l1"><span class="plate">Photo mode</span></span>${CHEV}</div>
     </div>
     <div class="hgrp-panel" id="hg-island" hidden>
       ${backRow("island", "Island")}
@@ -122,6 +123,11 @@ hud.innerHTML = `
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
   <div id="hud-stats" class="plate"><span class="l1 mu">FPS</span> <span class="n3" id="hs-fps">--</span><span class="sep">·</span><span class="l1 mu">Foam</span> <span class="n3" id="hs-foam">--</span><span class="sep">·</span><span class="n3 ac" id="hs-f">F-</span><span id="hs-dcap" hidden><span class="sep">·</span><span class="l1 mu">Depth</span> <span class="n3" id="hs-dcap-v">--</span> <span class="l1 mu">max · limited by ocean size</span></span></div>
   <div id="hud-cam" role="toolbar" aria-label="Camera">${CAMS.map(([m, n]) => `<button class="hc" type="button" data-cam="${m}" aria-label="${n}" title="${n}" aria-keyshortcuts="${CAM_KEY[m]}" aria-pressed="false" tabindex="-1">${CAM_SVG[m]}</button>`).join("")}</div>
+  <div id="photo-chrome" hidden role="toolbar" aria-label="Photo mode">
+    <div class="hrow" id="pc-exit" role="button" tabindex="0" title="Leave photo mode (Esc)"><span class="nm l1"><span class="plate">${BACK}Exit</span></span><span class="n4 plate">Esc</span></div>
+    <div class="hrow" id="pc-save" role="button" tabindex="0" title="Save the sea as a PNG at the drawing size"><span class="nm l1"><span class="plate">Save image</span></span></div>
+    <div class="hrow" id="pc-orbit" role="switch" tabindex="0" aria-checked="false"><span class="nm l1"><span class="plate">Slow orbit</span></span><span class="tg"></span></div>
+  </div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
   <div id="hud-keys" hidden role="dialog" aria-label="Keyboard controls" tabindex="-1">${KEYS_HTML}</div>
   <div id="chop-note" hidden role="note">
@@ -154,6 +160,7 @@ ui.hudGroup = setGroup;
 q("#hb-set").addEventListener("click", () => setPanel(panel === "min" ? "open" : "min"));
 ui.hudH = () => setPanel(panel === "min" ? "open" : "min");
 ui.hudEsc = () => {
+  if (ui.photo) { setPhoto(false); return true; }
   if (keysOpen) { setKeys(false); return true; }
   if (sheet) { sheet = false; syncPanel(); q("#hr-layers").focus({ preventScroll: true }); return true; }
   if (group && panel !== "min") { setGroup(null); return true; }
@@ -162,7 +169,7 @@ ui.hudEsc = () => {
   return false;
 };
 // view.js asks this before Esc takes a first-person camera back to the orbit, so the HUD closes first
-globalThis.__oceanHudBusy = () => !!(keysOpen || (panel !== "min" && (sheet || group)));
+globalThis.__oceanHudBusy = () => !!(ui.photo || keysOpen || (panel !== "min" && (sheet || group)));
 const act = (el, fn) => { el.addEventListener("click", fn); el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { fn(); e.preventDefault(); e.stopPropagation(); } }); };
 act(q("#hr-layers"), () => { sheet = true; syncPanel(); });
 for (const [g] of GROUPS) { act(q(`#hg-${g}-row`), () => setGroup(g)); act(q(`#hg-${g}-back`), () => setGroup(null)); }
@@ -368,6 +375,51 @@ act(q("#hr-fit"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.fi
 act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.reset(); });
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));
 q("#hb-pause").addEventListener("click", () => ui.togglePause());
+// ---------- #53 photo mode: every piece of UI goes (body.photo, v23.css); the sea keeps running ----------
+// A small chrome stays: Exit, Save image, Slow orbit. Esc leaves. The camera keys and the dock's glide still work.
+// grab(): one frame after main.js has drawn (its rAF was queued first), copy the WebGL canvas into a 2D one in the
+// same task, so the drawing buffer is still there without preserveDrawingBuffer. max > 0 scales the long side.
+const grab = (max = 0) => new Promise((res) => requestAnimationFrame(() => {
+  const src = document.getElementById("sea"), w = src.width, h = src.height, k = max ? Math.min(1, max / Math.max(w, h)) : 1;
+  const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+  const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(src, 0, 0, c.width, c.height); res(c);
+}));
+ui.grab = grab;
+let photoOrbit = false, photoFocus = null, orbitLast = 0;
+const orbitOk = () => !ui.reduced && /^(orbit|boat)$/.test(globalThis.__oceanCamMode || "orbit");
+function syncPhoto() {
+  const el = q("#pc-orbit"), ok = orbitOk();
+  setOn(el, photoOrbit && ok); el.setAttribute("aria-disabled", String(!ok)); el.classList.toggle("off", !ok);
+  el.title = ui.reduced ? "Off while the system asks for reduced motion" : ok ? "A slow turn round the look-at point" : "Slow orbit needs the Orbit camera (press 1)";
+}
+function orbitStep(t) {
+  if (!ui.photo || !photoOrbit) { orbitLast = 0; return; }
+  requestAnimationFrame(orbitStep);
+  const dt = orbitLast ? Math.min(0.1, (t - orbitLast) / 1000) : 0; orbitLast = t;
+  // about 3 minutes a turn; the sea's Pause does not stop it (the camera is not the sea)
+  const cmd = globalThis.__oceanViewCmd; if (orbitOk() && cmd && cmd.yaw) cmd.yaw(dt * 0.035);
+}
+function setPhoto(on) {
+  if (!!ui.photo === on) return;
+  ui.photo = on; document.body.classList.toggle("photo", on); q("#photo-chrome").hidden = !on;
+  if (on) { setKeys(false); photoFocus = document.activeElement; q("#pc-exit").focus({ preventScroll: true }); if (photoOrbit) requestAnimationFrame(orbitStep); }
+  else if (photoFocus && photoFocus.focus && document.contains(photoFocus)) photoFocus.focus({ preventScroll: true });
+  syncPhoto();
+}
+ui.setPhoto = setPhoto;
+act(q("#hr-photo"), () => setPhoto(true));
+act(q("#pc-exit"), () => setPhoto(false));
+act(q("#pc-orbit"), () => { if (!orbitOk()) return; photoOrbit = !photoOrbit; syncPhoto(); if (photoOrbit && ui.photo) requestAnimationFrame(orbitStep); });
+act(q("#pc-save"), async () => {
+  try {
+    const c = await grab(0), blob = await new Promise((r) => c.toBlob(r, "image/png"));
+    if (!blob) throw new Error("no image");
+    const a = document.createElement("a"), d = new Date(), z = (n) => String(n).padStart(2, "0");
+    a.href = URL.createObjectURL(blob); a.download = `ocean-${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.png`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch (err) { console.warn(err); }
+});
+addEventListener("oceancam", () => { if (ui.photo) syncPhoto(); });
 // ---------- sync ----------
 const setOn = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); };
 function syncHud() {

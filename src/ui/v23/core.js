@@ -134,7 +134,7 @@ function syncLayerUI() { ui.root.classList.toggle("clean", clean); ui.syncHud();
 // A widget with no layer stays up whenever the HUD is showing. Sky & time
 // must not blank the chop card just because they share a file.
 function layerAlpha(o) {
-  if (!o.layer) return clean || UI_OFF ? 0 : 1;
+  if (!o.layer) return clean || UI_OFF || ui.photo ? 0 : 1; // #53 photo mode hides every on-sea widget
   return vis[o.layer] || 0;
 }
 function setLayer(k, on) { if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on; saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
@@ -158,6 +158,7 @@ addEventListener("keydown", (e) => {
   // #51: Shift+1..6 toggle the layers (by e.code, so Shift+1 is not "!"); bare 1..5 are the cameras (hud.js).
   const m = e.shiftKey && /^(?:Digit|Numpad)([1-6])$/.exec(e.code);
   if (m) { const k = DIGIT[Number(m[1])]; if (k) setLayer(k, !layers[k]); e.preventDefault(); return; } // in clean view: exit clean view first, then toggle
+  if (ui.photo && /^[uUhH]$/.test(e.key)) { e.preventDefault(); return; } // #53 photo mode owns the chrome: U and H wait until it ends
   if (e.key === "u" || e.key === "U") { setClean(!clean); e.preventDefault(); return; }
   if (e.key === "h" || e.key === "H") { ui.hudH && ui.hudH(); e.preventDefault(); e.stopImmediatePropagation(); return; }
   if (e.key === "Escape") { if (ui.hudEsc && ui.hudEsc()) return; for (const o of ui.objs) o.escape && o.escape(); }
@@ -222,7 +223,7 @@ function frame(t) {
   ui.dt = last ? Math.min(0.1, (t - last) / 1000) : 1 / 60; last = t; ui.now = t;
   ui.V = globalThis.__oceanView || null; ui.dpr = devicePixelRatio || 1;
   const step = reduced ? 1 : ui.dt / 0.2;
-  for (const [k] of LAYERS) { const tg = layers[k] && !clean && !UI_OFF ? 1 : 0; vis[k] = vis[k] < tg ? Math.min(tg, vis[k] + step) : Math.max(tg, vis[k] - step); }
+  for (const [k] of LAYERS) { const tg = layers[k] && !clean && !UI_OFF && !ui.photo ? 1 : 0; vis[k] = vis[k] < tg ? Math.min(tg, vis[k] + step) : Math.max(tg, vis[k] - step); }
   { const m = Math.round(ui.todMin ?? 660); if (m !== ui.themeTod) { ui.themeTod = m; theme.applyTod(m); } } // only when t changes
   const ctx = ui.ctx;
   if (ui.V) { const w = Math.round(ui.V.cw * ui.dpr), h = Math.round(ui.V.ch * ui.dpr); if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; } ui.VI = inv4(ui.V.vp); }

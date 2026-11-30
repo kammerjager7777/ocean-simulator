@@ -556,3 +556,15 @@
 #v23-hud .hrow .sum { margin-right: 8px; max-width: 104px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.78; }
 #v23-hud .hg-back { margin-bottom: 2px; }
 #v23-hud .hg-back .nm .plate { display: inline-flex; align-items: center; }
+
+/* #53 photo mode: nothing but the sea and a small chrome (Exit, Save image, Slow orbit) at the bottom centre */
+body.photo > :not(#sea):not(#v23-hud), body.photo #v23-hud > :not(#photo-chrome) { visibility: hidden !important; }
+#photo-chrome { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px;
+  padding: 3px 10px; box-sizing: border-box; pointer-events: auto; background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 18px;
+  opacity: 0.7; transition: opacity 200ms var(--ease); }
+#photo-chrome:hover, #photo-chrome:focus-within { opacity: 1; }
+#photo-chrome[hidden] { display: none; }
+#v23-hud #photo-chrome .hrow { margin: 0; padding: 0 8px; height: 32px; white-space: nowrap; }
+#v23-hud #photo-chrome .hrow .nm { flex: none; margin-right: 8px; }
+#v23-hud #photo-chrome .hrow .nm .plate { display: inline-flex; align-items: center; }
+#v23-hud #photo-chrome .hrow.off { opacity: 0.42; cursor: default; }
