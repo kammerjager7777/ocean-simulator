@@ -42,8 +42,10 @@ void main() {
   }
   // v30.24: soft drifting clouds (cheap 4-octave value noise on the view direction), tinted by the time of day:
   // lit by the sky colour, warm near the sun, dark grey-blue at night (they hide the stars behind them)
+  // #48: the pattern is read at the drift subtracted, so a cloud moves +uDrift: the way the wind blows (uDrift is
+  // the wind's travel heading, core.js). Adding it made the clouds sail upwind, against the arrows and the waves.
   {
-    vec2 cp = d.xz / (0.35 + abs(y)) * 1.6 + uDrift;
+    vec2 cp = d.xz / (0.35 + abs(y)) * 1.6 - uDrift;
     float n = fbm(cp + 0.25 * vec2(fbm(cp * 0.7 + 5.0), fbm(cp * 0.7 + 9.0)));
     float cov = smoothstep(0.52, 0.8, n) * (0.55 + 0.45 * smoothstep(-0.9, -0.2, y));
     vec3 lit = mix(uHor * 1.08 + 0.05, vec3(0.92, 0.94, 0.97), 0.35 * (1.0 - night));
