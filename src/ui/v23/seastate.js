@@ -67,7 +67,9 @@ export const PRESETS = {
   // the peak wave fits, over the abyss (1000 m) with the island off, seen from the boat. scene: the size, the
   // depth (both island off only; the island keeps its own size and shelf) and the camera. A preset without one puts back what
   // was there before the Storm (applyPreset).
-  storm: { name: "Storm", spd: 25, from: 135, age: 1, tide: 0.7, swell: { height: 2.5, period: 16, from: 160, spread: 0.45 }, scene: { size: 1000, depth: 1000, cam: "boat", sky: "storm" } },
+  // #49 clarity: the storm's stirred-up, rain-fed water, a Secchi depth of 6 m (the Murky/Coastal edge), set through
+  // the Clarity control so the meter shows it; the clarity from before comes back when the Storm is left.
+  storm: { name: "Storm", spd: 25, from: 135, age: 1, tide: 0.7, swell: { height: 2.5, period: 16, from: 160, spread: 0.45 }, scene: { size: 1000, depth: 1000, cam: "boat", sky: "storm", clarity: 6 } },
 };
 
 // ---------- DOM ----------
@@ -142,12 +144,14 @@ if (!ISLAND) $s("#ss-tiderow").hidden = true;
 for (const el of stack.querySelectorAll("button, [role=slider], .ss-card")) el.addEventListener("pointerdown", (e) => e.stopPropagation());
 
 // The (i) popover: the live summary, the arrows' legend and the short instructions (#chop-note's look).
+// #48: the legend said the arrows "show where waves come from", which reads as an arrow pointing upwind; they stand
+// there and point downwind, the way the waves (and now the clouds) go.
 const note = document.createElement("div");
 note.id = "sea-note";
 note.hidden = true;
 note.setAttribute("role", "note");
 note.innerHTML = `<div class="sn-sum" id="sn-sum"></div>
-  <p>Arrows on the compass show <b>where waves come from</b>: <span class="k sea">orange</span> the wind sea, <span class="k swell">cyan</span> the swell. Hover a section to light its arrow.</p>
+  <p>Arrows on the compass stand where the waves come from and <b>point the way they travel</b>: <span class="k sea">orange</span> the wind sea, <span class="k swell">cyan</span> the swell. Hover a section to light its arrow.</p>
   <p><b>Presets</b> set wind, sea age${SHORE_ON ? ", swell" : ""}${ISLAND ? " and tide" : ""} in one go; any edit makes the sea Custom.</p>
   ${SHORE_ON ? "<p><b>Swell</b> follows the wind sea while locked. Touching height, period, bearing or spread unlocks it; <b>Relock</b> ties it back.</p>" : ""}
   <p><b>Chop</b> is worked out from the sea (AUTO). Drag its grip to set your own; AUTO or a double-click hands it back.</p>
@@ -445,8 +449,10 @@ function writeAddress() {
 }
 // #11 the scene a preset can carry (Storm): the sea size, the depth (island off) and the camera. The size,
 // the depth request and the camera's mode before it are kept (sea.before) and put back by a preset without
-// one (the overview camera: Reset view). At load an address ?size=, ?depth= or camera wins over the preset.
-function sceneNow() { return { size: num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth"), sky: isStormSky() }; }
+// one (the overview camera: Reset view). At load an address ?size=, ?depth=, ?clarity= or camera wins over the preset.
+// #49 the clarity (Secchi depth) from before is kept too; clarSet is the value the scene put in, so a clarity the
+// user dragged during the Storm (that does not make the sea Custom) is left as they set it.
+function sceneNow() { return { size: num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth"), sky: isStormSky(), clarity: num("clarity"), clarSet: null }; }
 function setCam(mode, tries = 0) {
   const V = globalThis.__oceanViewCmd;
   if (!V) { if (tries < 120) requestAnimationFrame(() => setCam(mode, tries + 1)); return; }
@@ -458,7 +464,7 @@ function setCam(mode, tries = 0) {
   } else { V.boat(false); V.reset(); }
 }
 function applyScene(sc, load) {
-  const P = ui.P, keepSize = load && P.has("size"), keepDepth = load && P.has("depth");
+  const P = ui.P, keepSize = load && P.has("size"), keepDepth = load && P.has("depth"), keepClar = load && P.has("clarity");
   const keepCam = load && ["cam", "camdist", "campitch", "camyaw", "camtarget"].some((k) => P.has(k));
   if (sc) {
     if (!sea.before) sea.before = sceneNow();
@@ -467,6 +473,7 @@ function applyScene(sc, load) {
     if (sc.depth && !ISLAND && !keepDepth && globalThis.__depthRequest) globalThis.__depthRequest.set(sc.depth);
     if (sc.cam && !keepCam) setCam(sc.cam);
     if (sc.sky) setStormSky(sc.sky === "storm"); // the storm sky; the clock is left as it is
+    if (sc.clarity && !keepClar) { ui.set("clarity", String(sc.clarity)); sea.before.clarSet = num("clarity"); }
   } else if (sea.before) {
     const b = sea.before;
     sea.before = null;
@@ -474,6 +481,7 @@ function applyScene(sc, load) {
     if (globalThis.__depthRequest) globalThis.__depthRequest.set(b.depth);
     setCam("overview");
     setStormSky(b.sky); // the sky from before the Storm (on if the page was already ?sky=storm)
+    if (b.clarSet !== null && num("clarity") === b.clarSet) ui.set("clarity", String(b.clarity));
   }
 }
 export function applyPreset(name, load = false) {
