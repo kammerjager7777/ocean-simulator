@@ -306,9 +306,15 @@ function nearestVisible(x, y, limit) {
 }
 
 let ringDrag = false, swDrag = false;
+// #21: the ring, its letters and ticks are an orbit-view aid. In the Boat deck, Boat chase and
+// Beach cameras (view.js __oceanCamMode) the eye stands in the scene and the ring would hang
+// round it in the sky, so it is not drawn and takes no pointer; Orbit, Fit and the boat follow cam keep it.
+const FP_CAMS = new Set(["deck", "chase", "beach"]);
+const ringOff = () => FP_CAMS.has(globalThis.__oceanCamMode);
 const ring = ui.register({
   layer: "wind",
   hit(x, y) {
+    if (ringOff()) return null;
     const { minor } = ringSamples();
     if (minor < 18) return null;
     const m = markAt(x, y, 18, 20);
@@ -317,7 +323,7 @@ const ring = ui.register({
     return null;
   },
   body(x, y) {
-    if (ringSamples().minor < 18) return null;
+    if (ringOff() || ringSamples().minor < 18) return null;
     return markAt(x, y, 12, 13);
   },
   down(h) {
@@ -357,8 +363,9 @@ const ring = ui.register({
   },
   cursor: () => "grab",
   draw(a) {
-    const live = a > 0.5 && !ui.clean;
-    if (!live) { ringDrag = false; swDrag = false; ui.arrowHover = null; cancel("dir"); cancel("swelldir"); return; }
+    const live = a > 0.5 && !ui.clean && !ringOff();
+    if (!live) {
+      if (ringOff()) ui.debug.compass = { hidden: true, cam: globalThis.__oceanCamMode }; ringDrag = false; swDrag = false; ui.arrowHover = null; cancel("dir"); cancel("swelldir"); return; }
     const hov = ui.hover && ui.hover.obj === ring ? ui.hover.h : null;
     // #42: a card section under the pointer (seastate.js) lights its arrow as a hover would, with a glow
     const sec = ui.seaHover || null;
