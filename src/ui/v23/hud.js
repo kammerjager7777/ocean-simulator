@@ -89,6 +89,7 @@ hud.innerHTML = `
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
       ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
       ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 3 times")}
+      ${row("hr-lod-auto", "Auto detail", '<span class="tg"></span>', 'title="Move Detail distance to keep the frame rate at about 50 or above" aria-label="Auto detail distance"')}
       <div class="hrow" id="hr-photo" role="button" tabindex="0" aria-label="Photo mode: hide all the controls"><span class="nm l1"><span class="plate">Photo mode</span></span>${CHEV}</div>
     </div>
     <div class="hgrp-panel" id="hg-island" hidden>
@@ -337,21 +338,56 @@ const lodFit = (v) => Math.min(LOD_MAX, Math.max(LOD_MIN, Math.round(v * 10) / 1
   const raw = new URLSearchParams(location.search).get("lod"), v = raw === null || raw === "" ? NaN : Number(raw);
   globalThis.__detailDist = Number.isFinite(v) ? lodFit(v) : 1;
 }
+// #56 Auto: the multiplier follows the frame rate. A ?lod= in the address is a manual value (Auto off for this visit).
+let lodAuto = store.get("ocean.ui.lodauto", "off") === "on" && new URLSearchParams(location.search).get("lod") === null;
 function syncLod() {
-  const el = q("#hr-lod"), v = globalThis.__detailDist, t = `${v.toFixed(1)}×`;
+  const el = q("#hr-lod"), v = globalThis.__detailDist, t = lodAuto ? `Auto ${v.toFixed(1)}×` : `${v.toFixed(1)}×`;
   const out = q("#hr-lod-v"); if (out.textContent !== t) out.textContent = t;
   el.setAttribute("aria-valuemin", String(LOD_MIN)); el.setAttribute("aria-valuemax", String(LOD_MAX));
-  el.setAttribute("aria-valuenow", String(v)); el.setAttribute("aria-valuetext", `${v.toFixed(1)} times`);
+  el.setAttribute("aria-valuenow", String(v)); el.setAttribute("aria-valuetext", `${lodAuto ? "auto, " : ""}${v.toFixed(1)} times`);
+  const a = q("#hr-lod-auto"); a.classList.toggle("on", lodAuto); a.setAttribute("aria-checked", String(lodAuto));
+}
+function lodUrl(n) {
+  const u = new URL(location.href);
+  if (n === 1 || n === null) u.searchParams.delete("lod"); else u.searchParams.set("lod", String(n));
+  try { history.replaceState(history.state, "", u.toString()); } catch { /* a file: page */ }
 }
 function setLod(v) {
   const n = lodFit(v);
   if (n === globalThis.__detailDist) return;
   globalThis.__detailDist = n;
-  const u = new URL(location.href);
-  if (n === 1) u.searchParams.delete("lod"); else u.searchParams.set("lod", String(n));
-  try { history.replaceState(history.state, "", u.toString()); } catch { /* a file: page */ }
+  lodUrl(n);
   syncLod();
 }
+function setLodAuto(on) {
+  lodAuto = on; store.set("ocean.ui.lodauto", on ? "on" : "off");
+  lodUrl(on ? null : globalThis.__detailDist); // Auto leaves the address clean; back to manual, the value rides as ?lod= again
+  if (on) autoGrace(2000);
+  syncLod();
+}
+// A drag or an arrow on the slider is a manual value: Auto goes off and the value stays where it was put.
+const setLodManual = (v) => { if (lodAuto) setLodAuto(false); setLod(v); };
+act(q("#hr-lod-auto"), () => setLodAuto(!lodAuto));
+// The controller. Its own frame count (the stats line stops counting while it is hidden), read every 0.5 s and
+// smoothed. Below 50 for 1.5 s: one 0.1 step down. Above 56 for 5 s: one 0.1 step up, but not back up to a value
+// that just had to come down for the next 90 s. Holds while paused, hidden, and for a short grace after a camera
+// or sea change and after each step, so a change never slams it to 0.5.
+let autoFrames = 0, autoT = performance.now(), autoFps = 0, autoHold = performance.now() + 4000, lowN = 0, highN = 0, ceilV = Infinity, ceilUntil = 0;
+const autoGrace = (ms) => { autoHold = Math.max(autoHold, performance.now() + ms); lowN = highN = 0; };
+(function count() { autoFrames++; requestAnimationFrame(count); })();
+function autoTick() {
+  const now = performance.now(), dt = now - autoT, f = dt > 0 ? (autoFrames * 1000) / dt : 0; autoFrames = 0; autoT = now;
+  autoFps = autoFps ? autoFps * 0.6 + f * 0.4 : f;
+  ui.debug.lodAuto = { on: lodAuto, fps: Math.round(autoFps * 10) / 10, v: globalThis.__detailDist, hold: Math.max(0, Math.round(autoHold - now)) };
+  if (!lodAuto || ui.paused || document.hidden || now < autoHold) { lowN = highN = 0; return; }
+  if (autoFps < 50) { lowN++; highN = 0; } else if (autoFps > 56) { highN++; lowN = 0; } else lowN = highN = 0;
+  const v = globalThis.__detailDist;
+  if (lowN >= 3 && v > LOD_MIN) { globalThis.__detailDist = lodFit(v - 0.1); ceilV = v; ceilUntil = now + 90000; autoGrace(1500); syncLod(); }
+  else if (highN >= 10 && v < LOD_MAX && !(v + 0.1 >= ceilV - 1e-6 && now < ceilUntil)) { globalThis.__detailDist = lodFit(v + 0.1); autoGrace(2500); syncLod(); }
+}
+addEventListener("oceancam", () => { autoGrace(3000); ceilUntil = 0; });
+addEventListener("visibilitychange", () => autoGrace(2000));
+{ const pnl = document.getElementById("panel"); if (pnl) for (const ev of ["input", "change"]) pnl.addEventListener(ev, () => { autoGrace(3000); ceilUntil = 0; }, true); } // presets and the sea inputs
 function slideRow(id, get, set, { step, big, px }) {
   const el = q(id); let drag = null;
   el.addEventListener("pointerdown", (e) => { e.stopPropagation(); e.preventDefault(); el.focus({ preventScroll: true }); el.setPointerCapture(e.pointerId); drag = { x: e.clientX, v: get() }; });
@@ -364,7 +400,7 @@ function slideRow(id, get, set, { step, big, px }) {
     set(get() + d * (e.shiftKey ? big : step)); e.preventDefault(); e.stopPropagation();
   });
 }
-slideRow("#hr-lod", () => globalThis.__detailDist, setLod, { step: 0.1, big: 0.5, px: 12 });
+slideRow("#hr-lod", () => globalThis.__detailDist, setLodManual, { step: 0.1, big: 0.5, px: 12 });
 syncLod();
 // #21 (b) the Camera row picks the camera (view.js __oceanViewCmd.mode); Beach is there with the island only.
 // #51: the dock (#hud-cam) and the keys 1-5 / C go through the same camPick, so the three always agree.
@@ -535,7 +571,7 @@ setInterval(() => {
   if (!hud.classList.contains("nostats")) {
     put("#hs-fps", txt("st-fps")); const f = txt("st-foam"); put("#hs-foam", f === "--" ? "--" : `${f}%`); put("#hs-f", txt("st-sea"));
   }
-  syncDepthHint();
+  syncDepthHint(); autoTick();
 }, 500);
 // Island on and the depth at the most this sea size allows (main.js applyDepthCap): say so. Run on
 // every re-clamp and edit (the ocean:depthcap event) as well as on the 2 Hz tick, so it never
