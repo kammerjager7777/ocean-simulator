@@ -21,7 +21,7 @@ import { register } from "node:module";
 register("./query-loader.mjs", import.meta.url);
 
 const I_ = await import("../src/physics/island.js");
-const { bedRelief, VISUAL_CUT } = await import("../src/render/seabed.js");
+const { bedRelief, VISUAL_CUT, cutOf, cutT, drawnDepth, abyssOf, openBedY, bedY } = await import("../src/render/seabed.js");
 const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, setReefMode, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_FINE, SHELF_MAX } = I_;
 
 const fails = [];
@@ -435,10 +435,26 @@ if (process.argv.includes("--report")) {
   console.log(out.join("\n") + "\n");
 }
 
+// ---- 5. #47 the island-off drawn depth -------------------------------------------------------------
+// cutOf(D) x D: strictly increasing over the depth stops, the 38% cut (and uCutT 0) up to 40 m, the true
+// depth (cut 1) from 100 to 250 m, the 250 m block past it with the abyss in full by 500 m; never shallower.
+{
+  const stops = [0.5, 1, 2, 5, 10, 20, 40, 50, 60, 70, 80, 100, 150, 200, 250];
+  for (let i = 1; i < stops.length; i++) if (!(drawnDepth(stops[i]) > drawnDepth(stops[i - 1]))) fail(`#47 drawn depth not strictly increasing: ${stops[i - 1]} m ${drawnDepth(stops[i - 1])} -> ${stops[i]} m ${drawnDepth(stops[i])}`);
+  for (let D = 0.5; D < 250; D += 0.5) if (!(drawnDepth(D + 0.5) > drawnDepth(D))) { fail(`#47 drawn depth not strictly increasing at ${D} m`); break; }
+  for (let D = 0.5; D <= 40; D += 0.5) if (cutOf(D) !== VISUAL_CUT || cutT(D) !== 0 || abyssOf(D) !== 0) { fail(`#47 ${D} m is not the 38% cut`); break; }
+  for (const D of [100, 150, 200, 250]) {
+    if (drawnDepth(D) !== D || cutT(D) !== 1 || abyssOf(D) !== 0) fail(`#47 ${D} m not drawn at its true depth (${drawnDepth(D)} m, abyss ${abyssOf(D)})`);
+    if (openBedY(60, -40, 250, D) !== bedY(60, -40, 250, D)) fail(`#47 ${D} m drawn floor is not the real bed`);
+  }
+  for (const D of [500, 1000, 2000, 4000]) if (drawnDepth(D) !== 250 || abyssOf(D) !== 1 || openBedY(60, -40, 250, D) !== bedY(60, -40, 250, 250)) fail(`#47 ${D} m is not the bottomless 250 m block (${drawnDepth(D)} m, abyss ${abyssOf(D)})`);
+  for (let D = 250; D <= 4000; D += 10) if (drawnDepth(D) < drawnDepth(250)) { fail(`#47 ${D} m drawn shallower than 250 m`); break; }
+}
+
 if (fails.length) {
   console.error(`island profile: ${fails.length} failure(s)`);
   for (const m of fails.slice(0, 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
-  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, beach 1:8 swash face, trough and bar(s) as designed at the caps, onto the Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (0.5-4000 on the deep stops with the island off)");
+  console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, beach 1:8 swash face, trough and bar(s) as designed at the caps, onto the Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (0.5-4000 on the deep stops with the island off), #47 island-off drawn depth strictly increasing, 38% to 40 m, true 100-250 m, 250 m bottomless block 500-4000 m");
 }

@@ -8,7 +8,7 @@ const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
-import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf } from "./seabed.js";
+import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
@@ -215,7 +215,8 @@ varying float vKind;
 varying vec4 vSea; // (declared here so the wall shading can read it; dropped from FRAG_FFT_NORMAL below)
 varying float vSurfY;
 uniform float block;
-uniform float uAbyss; // #11 deep floor: 0 on the shelf (and always with the island on), 1 in the abyss (past ~300 m)
+uniform float uAbyss; // #11 deep floor: 0 on the shelf (and always with the island on), 1 in the abyss (#47: 250 m -> 1 by 500 m)
+uniform float uCutT;  // #47 island off: 0 = the slice drawn at 38% of the column, 1 = at its true depth (seabed.js cutT); 0 island on
 uniform sampler2D clusterTex;
 uniform vec3 clusterGrid;
 uniform sampler2D seabedLut;
@@ -885,7 +886,10 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
   float z = max(vSurfY - vWorld.y, 0.0);
   // The drawn cut is 38% of the real column, so a point z below the surface on the cut stands for z / 0.38
   // of real water. The floor behind it is shaded at the real depth; the wall darkens to match.
-  float cutK = 0.38; // drawn height / real depth on this face
+  float cutK = mix(0.38, 1.0, uCutT); // drawn height / real depth on this face
+  // #47 (island off): a taller drawn share puts z on the 38% scale too, as the island's real-height wall does
+  // below, so the body falloff sees the same real depth; z is drawn again for the meniscus test.
+  if (uCutT > 0.0) z *= 0.38 / cutK;
 #ifdef ISLAND_ON
   // With the island on, the cut is only drawn at 38% where the whole wall stands on the shelf
   // (uIsF.x 1). Where the bed runs off the edge on its slope the wall is drawn at its real height
@@ -947,7 +951,7 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
 #else
     float bedW = -depth + bedRelief(vWorld.xz, depth);
 #endif
-    float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
+    float yFloorV = mix(0.0, -depth + bedRelief(vWorld.xz, depth), mix(0.38, 1.0, uCutT));
 #ifdef ISLAND_ON
     if (uHasIsland > 0.5) yFloorV = islandFloorV(vWorld.xz);
 #endif
@@ -970,9 +974,7 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
     linW += shaftW.rgb;
     dbgIn = true;
   }
-#ifdef ISLAND_ON
   z = max(vSurfY - vWorld.y, 0.0);
-#endif
   if (z < 0.10) linW = mix(linW, SF_MENISCUS, 0.2);           // thin lit meniscus at the cut's top edge
   // A cut face is not a mirror. Only a faint, ocean-tinted sky sheen at grazing views.
   linW = mix(linW, SF_SKY * vec3(0.45, 0.85, 0.85), min(F, 0.04));
@@ -986,7 +988,7 @@ ${typeof location !== "undefined" && !/^(old|r3)$/.test(new URLSearchParams(loca
   // face was ~3.3 m of tan on a 40 m sea and read as a sand plinth under the
   // water. The strip sits at the visual cut, not at the full depth.
   // Floor line under this face: the open relief drawn at 38% of the real column, and the drawn bank.
-  float yVis = mix(0.0, -depth + bedRelief(vWorld.xz, depth), 0.38);
+  float yVis = mix(0.0, -depth + bedRelief(vWorld.xz, depth), mix(0.38, 1.0, uCutT)); // #47: the true floor island off past 100 m
 #ifdef ISLAND_ON
   // The wall-bottom vertex height (fftView): the drawn bank, the open floor away from it.
   if (uHasIsland > 0.5) yVis = islandFloorV(vWorld.xz);
@@ -1185,7 +1187,7 @@ const PHYS_SEA = String.raw`
     vec3 bb = (vec3(0.0005, 0.0011, 0.0024) + (0.0035 + 0.012 * WATER_TURB) * vec3(0.75, 1.75, 0.9)) * WATER_SB; // backscatter 1/m
     vec3 Kd = 1.15 * aW + bb;                         // diffuse attenuation (mean cosine ~0.87)
     float H = block > 0.5 || depth < 200.0 ? max(depth + vWorld.y, 0.0) : 1e4;
-    H += 1e4 * uAbyss; // #11: the drawn floor stands at 80 m; the real one is out of reach of the light
+    H += 1e4 * uAbyss; // #11: the drawn floor stands at 250 m (#47); the real one is out of reach of the light
     // v32 shore: a tight waterline band, 1 in the first ~0.7 m of water on the island bank, 0 by 1.3 m
     // (where the turquoise was already right) and off the bank (open sea, walls and deep water never see it). The grey band between the beach and the turquoise was a
     // grazing see-through ray (tb up to H / 0.08) landing off the beach or off-screen on the cool
@@ -4125,9 +4127,10 @@ export function createView(canvas) {
     // One floor vertex, the same y the block mesh writes: the visual cut
     // (VISUAL_CUT of the real column), then, island on, the drawn bank
     // (islandFloorV in fftView: the physics bed through the visual map).
-    // Island off: that vertex is only the centre and the rim; the span is the fan.
+    // Island off: that vertex is only the centre and the rim; the span is the fan, drawn at cutOf(depth)
+    // of the column (#47: the true depth past 100 m; uCutT in the shaders).
     const vertBed = (x, z) => {
-      const yOpen = visualBedY(x, z, L, depth);
+      const yOpen = islandIn ? visualBedY(x, z, L, depth) : openBedY(x, z, L, depth);
       if (!shore) return yOpen;
       return islandFloorVisual(x, z, depth, shore, yOpen);
     };
@@ -4490,6 +4493,7 @@ export function createView(canvas) {
   // A Size change keeps the metre distance, yaw, pitch and target (clamped into the new slice);
   // Fit (the HUD's Fit, __oceanViewCmd.fit()) frames the whole slice again.
   const OPEN_DIST = 460;
+  const FIT_TALL = drawnDepth(40); // #47: the drawn height up to which Fit frames the top corners only (15.2 m)
   const camera = { yaw: 0.75, pitch: 0.5, distance: OPEN_DIST };
   // Zoom: a few metres from the target at every Size, out to 5.6 x Size (1400 m at 250 m, as
   // before), so the whole slice plus the left-hand controls always fit (5600 m at 1000 m).
@@ -4564,13 +4568,25 @@ export function createView(canvas) {
       fpExit(false); boatCamOn(false);
       // Fit centres the slice (target back to its home) and then zooms until the projected
       // footprint of the four top corners is 58% of the short viewport side.
+      // #47: a slice drawn taller than the 40 m one (island off, FIT_TALL) also counts its four floor
+      // corners, and the target drops by half the extra height, so the whole block, top to floor, is framed.
       camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget);
+      const V0 = globalThis.__oceanView;
+      const tallD = V0 && V0.drawnD > FIT_TALL + 1e-6 ? V0.drawnD : 0;
+      if (tallD) camTarget[1] = homeTarget[1] - 0.5 * (tallD - FIT_TALL);
       const targetOf = () => {
-        const V = globalThis.__oceanView, P = globalThis.__oceanUI23 && globalThis.__oceanUI23.proj;
+        const V = globalThis.__oceanView;
+        // #47: the tall slice projects with this frame's matrix (the HUD's proj is a frame behind, and the
+        // eight-corner fit stepped on that stale span out to camMax).
+        const P = tallD ? (V && ((x, y, z) => { const m = V.vp, cw = m[3] * x + m[7] * y + m[11] * z + m[15]; if (cw <= 1e-6) return null;
+          return [((m[0] * x + m[4] * y + m[8] * z + m[12]) / cw * 0.5 + 0.5) * V.cw, (1 - ((m[1] * x + m[5] * y + m[9] * z + m[13]) / cw * 0.5 + 0.5)) * V.ch]; }))
+          : globalThis.__oceanUI23 && globalThis.__oceanUI23.proj;
         if (!V || !P) return 0;
         const h = (V.size || 250) / 2;
-        const pts = [[-h, 0, -h], [-h, 0, h], [h, 0, -h], [h, 0, h]].map((p) => P(p[0], p[1], p[2])).filter(Boolean);
-        if (pts.length < 4) return 0;
+        const corners = [[-h, 0, -h], [-h, 0, h], [h, 0, -h], [h, 0, h]];
+        if (tallD) for (const c of corners.slice()) corners.push([c[0], -tallD, c[2]]);
+        const pts = corners.map((p) => P(p[0], p[1], p[2])).filter(Boolean);
+        if (pts.length < corners.length) return 0;
         const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
         return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
       };
@@ -5210,14 +5226,17 @@ export function createView(canvas) {
       const sd = globalThis.__oceanShadeSun;
       if (su) gl.uniform3f(su, sd ? sd[0] : sunU[0], sd ? sd[1] : sunU[1], sd ? sd[2] : sunU[2]);
     }
-    globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), revz: !!revz, near, far };
+    globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), revz: !!revz, near, far, drawnD: state.island && state.island.on ? 0 : drawnDepth(state.depth) };
     gl.uniform3f(locs.eye, eye[0], eye[1], eye[2]);
-    // #11 deep floor (island off): the block is drawn at most DRAW_DEPTH_MAX deep and the abyss is shaded
-    // (uAbyss); the physics, the buoy and the HUD keep the real depth. Island on: always the real depth.
+    // #11 deep floor (island off): the block is drawn for at most DRAW_DEPTH_MAX of column and the abyss is
+    // shaded (uAbyss); the physics, the buoy and the HUD keep the real depth. #47: island off, the slice is
+    // drawn at cutOf(depth) of that column (uCutT: 38% to 40 m, the true depth from 100 to 250 m).
+    // Island on: always the real depth at the 38% cut (uCutT 0).
     const islandView = !!(state.island && state.island.on);
     const rDepth = islandView ? state.depth : drawDepth(state.depth);
     gl.uniform1f(locs.depth, rDepth);
     { const ab = gl.getUniformLocation(program, "uAbyss"); if (ab) gl.uniform1f(ab, islandView ? 0 : abyssOf(state.depth)); }
+    { const ct = gl.getUniformLocation(program, "uCutT"); if (ct) gl.uniform1f(ct, islandView ? 0 : cutT(state.depth)); }
     if (locs.sceneOn) gl.uniform1f(locs.sceneOn, 0);
     gl.uniform1f(locs.showFlags, showFlags ? 1 : 0);
     { const af = gl.getUniformLocation(program, "uAirOn"); if (af) gl.uniform1f(af, globalThis.__airVis === 0 ? 0 : 1); }
@@ -5461,7 +5480,7 @@ export function createView(canvas) {
             const sd = globalThis.__oceanShadeSun;
             godRays.render({
               vp: vpMat, eye, cw: canvas.width, ch: canvas.height, L: fft.L, N: fft.N, depth: rDepth,
-              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : VISUAL_CUT,
+              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : cutOf(state.depth), // #47: the island-off slice's drawn share
               sun: sd && sd[1] > 0.02 ? sd : sunU, day: lightMaps.info.bisect > 0.5 && lightMaps.info.bisect < 1.5 ? 0 : lightMaps.info.day,
               kd: 1.15 * (0.06 + 0.05 * wz.t) * wz.sa + bbG, bb: bbG,
               fftR0: fft.R[0], fftR1: fft.R[1], fftR2: fft.R[2], chopTex: gpuChop ? gpuChop.slopeTex : chopTex.tex,

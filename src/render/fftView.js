@@ -711,6 +711,7 @@ uniform float minLod;    // shading detail never finer than this level (near-Nyq
 uniform float antiTile;  // 1: mixed copies away from the tile; 0: plain repeat (review only)
 uniform float block;     // v29: 1 = the cut-away block (tile only, physics fields to the very edge, walls and floor)
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
+uniform float uCutT;     // #47 island off: 0 = floor and wall bottoms at 38% of the column, 1 = at the true depth (seabed.js cutT)
 ${ISLAND_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}
 ${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
@@ -1083,7 +1084,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
     // The drawn floor and the wall bottom sit at 38% of the real column so
     // the side is not a 40 m slab. The island lift below puts the shallows back.
     vec2 bxz = (meta.w > 5.5 || (meta.w > 3.5 && meta.w < 4.5)) ? p : vWorld.xz;
-    float yBedV = mix(0.0, -depth + bedRelief(bxz, depth), 0.38);
+    float yBedV = mix(0.0, -depth + bedRelief(bxz, depth), mix(0.38, 1.0, uCutT));
     vWorld = (meta.w > 5.5 || (meta.w > 3.5 && meta.w < 4.5)) ? vec3(p.x, yBedV, p.y) : vec3(vWorld.x, yBedV, vWorld.z);
   }
   if (meta.w < -0.5 && block < 0.5) {

@@ -45,13 +45,29 @@ export const bedY = (x, z, S, D) => -D + bedRelief(x, z, S, D);
 // cut), so the side is not a 40 m slab. Physics, the buoy and the depth gauge stay on the real bed.
 export const VISUAL_CUT = 0.38;
 export const visualBedY = (x, z, S, D) => VISUAL_CUT * bedY(x, z, S, D);
-// #11 deep floor (island off only; the island caps the depth at 80 m): the block is drawn at most
-// DRAW_DEPTH_MAX deep (its 38% cut, ~30 m), however deep the real floor. abyssOf is 0 up to that and 1 by
-// 300 m: the view hides the floor, its caustics and the wall's sand strip and darkens the column instead.
-export const DRAW_DEPTH_MAX = 80;
+// #11 deep floor (island off only; the island caps the depth at 80 m). #47: up to OPEN_TRUE_MAX (250 m)
+// the slice is drawn to its true depth. The drawn share of the column, cutOf(D), eases from VISUAL_CUT at
+// CUT_RAMP[0] (40 m, so the shallow look is unchanged) to 1 at CUT_RAMP[1] (100 m): the drawn depth
+// cutOf(D) x D rises strictly with D and equals D from 100 to 250 m. Past 250 m the block stays 250 m
+// tall (drawDepth caps the column the view is drawn for) and abyssOf goes from 0 at 250 m to 1 by 500 m:
+// the view hides the floor, its caustics and the wall's sand strip and darkens the column instead.
+// The shaders take cutT(D) (uCutT: 0 = the VISUAL_CUT slice, 1 = the true column); unset it reads 0.
+export const OPEN_TRUE_MAX = 250, ABYSS_FULL = 500;
+export const DRAW_DEPTH_MAX = OPEN_TRUE_MAX;
+export const CUT_RAMP = Object.freeze([40, 100]);
 export const drawDepth = (D) => Math.min(Number(D) || 0, DRAW_DEPTH_MAX);
+export function cutT(D) {
+  const t = Math.max(0, Math.min(1, ((Number(D) || 0) - CUT_RAMP[0]) / (CUT_RAMP[1] - CUT_RAMP[0])));
+  return t * t * (3 - 2 * t);
+}
+// The drawn / real height of the island-off slice (the GLSL mix(0.38, 1.0, uCutT)).
+export const cutOf = (D) => { const t = cutT(D); return t > 0 ? VISUAL_CUT + (1 - VISUAL_CUT) * t : VISUAL_CUT; };
+// The island-off drawn floor at (x, z): the bed for the drawn column at the drawn share.
+export const openBedY = (x, z, S, D) => cutOf(D) * bedY(x, z, S, drawDepth(D));
+// The mean drawn depth of the island-off slice (positive metres).
+export const drawnDepth = (D) => cutOf(D) * drawDepth(D);
 export function abyssOf(D) {
-  const t = Math.max(0, Math.min(1, ((Number(D) || 0) - DRAW_DEPTH_MAX) / (300 - DRAW_DEPTH_MAX)));
+  const t = Math.max(0, Math.min(1, ((Number(D) || 0) - OPEN_TRUE_MAX) / (ABYSS_FULL - OPEN_TRUE_MAX)));
   return t * t * (3 - 2 * t);
 }
 // GLSL: float bedRelief(vec2 xz) with uniforms uBedS (block size) and depth (already declared by callers).

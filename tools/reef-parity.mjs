@@ -3,7 +3,8 @@
 // the reef (face to Rbank), a third of them in the passes. Prints max |dy| (m); fails over 1e-3 m.
 // usage (from a folder with playwright): node reef-parity.mjs <page url, e.g. http://127.0.0.1:4233/new/index.html> [extra query]
 import { chromium } from "playwright";
-const base = process.argv[2], extra = process.argv[3] || "";
+// The extra query is appended with its own "&" (a bare "reef=old" was glued onto notext=1 and never applied).
+const base = process.argv[2], extra = ((a) => (a && !a.startsWith("&") ? "&" + a : a))(process.argv[3] || "");
 const b = await chromium.launch({ args: ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"] });
 let worst = 0;
 for (const L of [100, 250, 1000]) {
@@ -47,9 +48,9 @@ for (const L of [100, 250, 1000]) {
       rng[0] = Math.min(rng[0], y); rng[1] = Math.max(rng[1], y);
       if (d > mx) { mx = d; at = [+pts[i * 4].toFixed(2), +pts[i * 4 + 1].toFixed(2), +y.toFixed(4), +out[i * 4].toFixed(4)]; }
     }
-    return { L, D, reef: !!I.reef, n: N, maxAbs: mx, at, yRange: rng.map((v) => +v.toFixed(2)), err: gl.getError() };
+    return { L, D, reef: !!I.reef, reefOld: m.REEF_MODE.old, n: N, maxAbs: mx, at, yRange: rng.map((v) => +v.toFixed(2)), err: gl.getError() };
   }, L);
-  console.log(`size ${r.L} shelf ${r.D} m  irregular=${r.reef}  points ${r.n}  max|dy| ${r.maxAbs.toExponential(2)} m  worst at x,z,js,gpu ${JSON.stringify(r.at)}  bed range ${JSON.stringify(r.yRange)}  glErr ${r.err}`);
+  console.log(`size ${r.L} shelf ${r.D} m  irregular=${r.reef} reefOld=${r.reefOld}  points ${r.n}  max|dy| ${r.maxAbs.toExponential(2)} m  worst at x,z,js,gpu ${JSON.stringify(r.at)}  bed range ${JSON.stringify(r.yRange)}  glErr ${r.err}`);
   worst = Math.max(worst, r.maxAbs); await p.close();
 }
 await b.close();

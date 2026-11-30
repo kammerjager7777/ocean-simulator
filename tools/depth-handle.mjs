@@ -16,7 +16,7 @@ register("./query-loader.mjs", import.meta.url);
 
 const { snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, depthArrow, DEPTH_MIN, DEPTH_MAX, ARROW_HEADS_MIN } = await import("../src/ui/v23/depthDrag.js");
 const { islandAt, sandbarBed, islandFloorVisual, depthRequest, maxShelfDepth, ISLAND_TYPES } = await import("../src/physics/island.js");
-const { bedY, bedRelief, visualBedY, VISUAL_CUT } = await import("../src/render/seabed.js");
+const { bedY, bedRelief, visualBedY, openBedY, VISUAL_CUT } = await import("../src/render/seabed.js");
 
 const fails = [];
 const fail = (m) => fails.push(m);
@@ -154,7 +154,7 @@ const check = (type, S, D, I, x, z, label) => {
   const B = bedFor(S, D, on, on ? type : "reef")(x, z);
   const T = VISUAL_CUT * (-D + bedRelief(x, z, S, D));
   const real = on ? sandbarBed(x, z, D, I) : bedY(x, z, S, D);
-  const drawn = on ? islandFloorVisual(x, z, D, I, T) : visualBedY(x, z, S, D);
+  const drawn = on ? islandFloorVisual(x, z, D, I, T) : openBedY(x, z, S, D);
   const tag = `${type} S=${S} D=${D} at ${x},${z}`;
   if (!Object.is(B.real, real)) fail(`${tag}: overlay real bed is not the physics bed`);
   if (!Object.is(B.drawn, drawn)) fail(`${tag}: overlay drawn bed ${B.drawn} is not the wall vertex ${drawn}`);
@@ -183,8 +183,19 @@ for (const shown of [24.3, 51.7, 78.2]) {
   // check() already holds it to the physics bed at the shown depth; it never reads deeper than that.
   if (!A || A.reached > shown + 0.01) fail(`small sea arrow reads deeper than shown ${shown}: ${A && A.reached}`);
 }
-// Island off: the relief bed, drawn at the 38% cut.
+// Island off: the relief bed, drawn at the 38% cut up to 40 m (the same wall vertex as before #47).
 check("off", 250, 40, null, 125, 125);
+{ const B = bedFor(250, 40, false, "reef")(125, 125); if (!Object.is(B.drawn, visualBedY(125, 125, 250, 40))) fail("off 40 m: drawn bed moved off the 38% cut"); }
+// #47: from 100 to 250 m the drawn bed is the real bed (true depth); past 250 m it stays the 250 m bed.
+for (const D of [100, 150, 200, 250]) {
+  check("off", 250, D, null, 125, 125);
+  const B = bedFor(250, D, false, "reef")(125, 125);
+  if (!Object.is(B.drawn, B.real)) fail(`off ${D} m: drawn bed ${B.drawn} is not the real bed ${B.real}`);
+}
+for (const D of [500, 4000]) {
+  const B = bedFor(250, D, false, "reef")(125, 125);
+  if (!Object.is(B.drawn, bedY(125, 125, 250, 250))) fail(`off ${D} m: drawn bed ${B.drawn} is not the 250 m block's ${bedY(125, 125, 250, 250)}`);
+}
 
 // ---- 3. both heads at 20 / 40 / 80 m on every on-screen near camera ---------------------------
 let heads = 0, headMin = Infinity;

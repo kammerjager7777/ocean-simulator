@@ -2,7 +2,7 @@
 // Same contract as the size handle: frozen screen axis at grab, 1:1 metres per pixel
 // along it, target snaps instantly, the displayed depth eases (critically damped,
 // DEPTH_TAU), and the sim only rebuilds on pointerup or after DEPTH_SETTLE ms still.
-import { bedY, bedRelief, visualBedY, VISUAL_CUT, drawDepth } from "../../render/seabed.js";
+import { bedY, bedRelief, openBedY, VISUAL_CUT } from "../../render/seabed.js";
 import { islandAt, sandbarBed, islandFloorVisual, maxShelfDepth, snapOpenDepth, SHELF_MIN, SHELF_MAX, OPEN_MAX } from "../../physics/island.js";
 
 export const DEPTH_MIN = SHELF_MIN;
@@ -45,8 +45,9 @@ export function depthLabel(v, size, islandOn, type) {
 // water there). Dragging from the surface to the sand line changes the depth by the
 // real column, not by its 38% drawing. A dry or very shallow corner uses a 10 m real
 // column drawn at VISUAL_CUT instead.
-// #11: a deep (island-off) column is drawn at its SHELF_MAX cut (seabed.js drawDepth), so the axis maps
-// the drawn column onto at most SHELF_MAX of "drag metres" (dragU): metres on the shelf, log past it.
+// #11: the axis maps the drawn column onto at most SHELF_MAX of "drag metres" (dragU): metres on the
+// shelf, log past it. #47: an island-off column is drawn at seabed.js cutOf(D) of its depth (the true depth
+// from 100 to 250 m, 250 m past that), so drawnBed is that floor and the axis still spans the drawn column.
 export function depthAxis(proj, x, z, ref, drawnBed) {
   const shallow = !(ref >= 2) || !(drawnBed < -0.5);
   const R = shallow ? 10 : Math.min(ref, SHELF_MAX);
@@ -72,7 +73,7 @@ export function depthFromPixel(axis, grabDepth, grabX, grabY, x, y) {
 
 // The bed at a corner, at set depth D: real is the physics bed (sandbarBed, or the
 // relief bed with the island off), drawn is the wall-bottom / floor-rim vertex the
-// block renders there (islandFloorVisual, or visualBedY with the island off). During a
+// block renders there (islandFloorVisual, or openBedY with the island off: #47 cutOf(D) of the column). During a
 // drag D is the eased shown depth, so this builds its own island instead of moving the
 // live one the sim reads.
 let cache = null;
@@ -83,7 +84,7 @@ export function bedFor(S, D, islandOn, type) {
 }
 // The same pair for a given island I (null: island off).
 export function cornerBed(S, D, I) {
-  if (!I) return (x, z) => ({ real: bedY(x, z, S, D), drawn: visualBedY(x, z, S, drawDepth(D)) });
+  if (!I) return (x, z) => ({ real: bedY(x, z, S, D), drawn: openBedY(x, z, S, D) });
   return (x, z) => ({
     real: sandbarBed(x, z, D, I),
     drawn: islandFloorVisual(x, z, D, I, VISUAL_CUT * (-D + bedRelief(x, z, S, D))),
