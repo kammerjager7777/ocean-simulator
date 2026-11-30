@@ -4,6 +4,8 @@
 // Float, drift and yaw stay in physics/boat.js.
 import { lightSampleGlsl, shadowGlsl } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
+import { parseGLB } from "./glb.js";
+import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
 const VS = `#version 300 es
 layout(location=0) in vec3 pos;
 in vec3 nrm; in vec3 col; in vec3 sail;
@@ -45,9 +47,11 @@ uniform float uSeaL;
 uniform vec2 uCaustO;
 uniform float uCaustTile;
 uniform float uClarK;
+uniform float uTwoSide;
 out vec4 o;
 void main() {
   vec3 n = normalize(vN);
+  if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;
   float d = max(dot(n, normalize(lightDir)), 0.0);
   float sky = 0.5 + 0.5 * n.y;
   vec3 c = vC * (0.32 * sky + 0.78 * d);
@@ -193,23 +197,70 @@ function buildBuoyMesh() {
   return { P: new Float32Array(P), N: new Float32Array(N), C: new Float32Array(C), count: P.length / 3 };
 }
 export const BUOY_LAMP_Y = 4.4;
+// #57 the pirate ship (assets/ship.glb: the Plane, the lights and the camera stripped, the ship node's
+// scale and translation baked in; bow +x, 59.2 m long in the file). Scaled 0.59 to 35 m overall, the
+// waterline's midpoint (file x -1.6) on the body origin and the keel (file y 0.26) SHIP_DRAFT under it.
+// Nine untextured materials: each one's linear baseColorFactor becomes a vertex colour, the one-sided
+// ones first, then the double-sided ones (drawn with the back faces' normals turned round).
+// SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
+// keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
+const SHIP_URL = "assets/ship.glb?v=34.25", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+let shipMesh = null, shipLoad = null;
+function loadShip() {
+  if (shipLoad || typeof fetch !== "function") return;
+  shipLoad = fetch(SHIP_URL).then((r) => { if (!r.ok) throw new Error("ship.glb " + r.status); return r.arrayBuffer(); })
+    .then((buf) => { shipMesh = shipFromPrims(parseGLB(buf)); })
+    .catch((e) => { console.warn("pirate ship not loaded:", e && e.message); });
+}
+export function shipFromPrims(prims) {
+  const order = prims.filter((p) => !p.doubleSided).concat(prims.filter((p) => p.doubleSided));
+  let n = 0; for (const p of order) n += p.idx.length;
+  const P = new Float32Array(n * 3), N = new Float32Array(n * 3), C = new Float32Array(n * 3);
+  let o = 0, one = 0;
+  for (const p of order) {
+    for (let t = 0; t < p.idx.length; t++, o++) {
+      const i = p.idx[t];
+      P[o * 3] = (p.pos[i * 3] - SHIP_CX) * SHIP_S; P[o * 3 + 1] = (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S - SHIP_DRAFT; P[o * 3 + 2] = p.pos[i * 3 + 2] * SHIP_S;
+      if (p.nrm) { N[o * 3] = p.nrm[i * 3]; N[o * 3 + 1] = p.nrm[i * 3 + 1]; N[o * 3 + 2] = p.nrm[i * 3 + 2]; } else N[o * 3 + 1] = 1;
+      C[o * 3] = p.color[0] + SHIP_LIFT; C[o * 3 + 1] = p.color[1] + SHIP_LIFT; C[o * 3 + 2] = p.color[2] + SHIP_LIFT;
+    }
+    if (!p.doubleSided) one = o;
+  }
+  return { P, N, C, count: n, oneSided: one };
+}
+const buildShip = () => { loadShip(); return shipMesh; };
 export function createBuoyView(gl) { return createBoatView(gl, buildBuoyMesh); }
-export function createBoatView(gl, build = buildMesh) {
+export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("boat shader: " + gl.getShaderInfoLog(o)); return o; };
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "boat link failed");
   assertFragmentSamplers(gl, prog, FS, "boat");
-  const m = build(); const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
-  [["pos", m.P], ["nrm", m.N], ["col", m.C]].forEach(([n, d]) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
-    const l = gl.getAttribLocation(prog, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0); });
-  if (m.S) {
-    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, m.S, gl.STATIC_DRAW);
-    const l = gl.getAttribLocation(prog, "sail"); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
-  }
-  gl.bindVertexArray(null);
-  const U = { vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
+  // The ship's mesh arrives with the fetch: until then draw and castShadow skip it.
+  let m = null, vao = null;
+  const ready = () => {
+    if (vao) return true;
+    m = build(); if (!m) return false;
+    vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    [["pos", m.P], ["nrm", m.N], ["col", m.C]].forEach(([n, d]) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
+      const l = gl.getAttribLocation(prog, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0); });
+    if (m.S) {
+      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, m.S, gl.STATIC_DRAW);
+      const l = gl.getAttribLocation(prog, "sail"); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
+    }
+    gl.bindVertexArray(null);
+    return true;
+  };
+  // one-sided triangles first, then the double-sided ones with their back faces lit as front faces
+  const tris = () => {
+    const one = m.oneSided === undefined ? m.count : m.oneSided;
+    if (U.twoSide) gl.uniform1f(U.twoSide, 0);
+    if (one > 0) gl.drawArrays(gl.TRIANGLES, 0, one);
+    if (one < m.count) { if (U.twoSide) gl.uniform1f(U.twoSide, 1); gl.drawArrays(gl.TRIANGLES, one, m.count - one); }
+  };
+  const U = { twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   return { draw(boat, vp, sun, fx) {
+    if (!ready()) return;
     const pose = sailPose(boat, fx);
     gl.useProgram(prog); gl.bindVertexArray(vao); gl.enable(gl.DEPTH_TEST);
     gl.uniformMatrix4fv(U.vp, false, vp); gl.uniformMatrix4fv(U.model, false, boat.matrix()); gl.uniform3f(U.lightDir, sun[0], sun[1], sun[2]);
@@ -228,10 +279,11 @@ export function createBoatView(gl, build = buildMesh) {
       gl.uniform1f(U.clar, light.clar || 1);
       gl.activeTexture(gl.TEXTURE0);
     }
-    gl.drawArrays(gl.TRIANGLES, 0, m.count); gl.bindVertexArray(null);
+    tris(); gl.bindVertexArray(null);
     if (m.S && boat && Number.isFinite(boat.yaw)) globalThis.__oceanSail = { ...pose, yaw: boat.yaw, flap: reduce ? 0 : 1 };
   },
   castShadow(prog, mvpLoc, mvp) {
+    if (!ready()) return;
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
     gl.uniformMatrix4fv(mvpLoc, false, mvp);

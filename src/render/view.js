@@ -8,6 +8,10 @@ const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
+import { BOAT_OLD } from "../physics/boat.js";
+// #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
+// that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
+const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 };
 import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
@@ -2633,8 +2637,8 @@ float boatShade(vec2 xz, vec3 L) {
   vec2 q = xz - ctr;
   float along = dot(q, s);
   float cross = q.x * s.y - q.y * s.x;
-  float len = 5.2 * horiz / elev;
-  float e = along * along / (len * len) + cross * cross / (2.3 * 2.3);
+  float len = ${SHADE.len} * horiz / elev;
+  float e = along * along / (len * len) + cross * cross / (${SHADE.wid} * ${SHADE.wid});
   return mix(0.62, 1.0, smoothstep(0.35, 1.15, sqrt(e)));
 }
 void main() {
@@ -4570,7 +4574,8 @@ export function createView(canvas) {
   // boat (its heave eased over ~1.5 s) and the eye sits a few metres above the sea where it is (main.js
   // probes the drawn surface there, slot 12 of the boat's probe), so a 13 m sea never swallows it. The
   // orbit, zoom and pitch stay the user's; a pan, a click-to-look, Reset or Fit hands the camera back.
-  const BOAT_CAM = { dist: 55, pitch: 0.06, clear: 2.5, lift: 1.4 };
+  // #57 the 35 m ship (masts ~29 m): farther back, the target ~9 m up the rig, the eye 3 m over the sea.
+  const BOAT_CAM = BOAT_OLD ? { dist: 55, pitch: 0.06, clear: 2.5, lift: 1.4 } : { dist: 92, pitch: 0.06, clear: 3, lift: 9 };
   let boatCam = null;
   const boatCamOn = (on, o = {}) => {
     if (!on) { if (boatCam) camTarget[1] = homeTarget[1]; boatCam = null; globalThis.__oceanBoatCam = null; globalThis.__oceanEyeXZ = null; return; }
@@ -4650,10 +4655,14 @@ export function createView(canvas) {
   // damped springs (FP_T s), so the eye rides the sea without the full lurch. A drag looks round (FP.yaw,
   // FP.pitch); the wheel sets the chase distance. The beach eye is 1.6 m over the island's ground (tide
   // included), walks on WASD or the arrows (1.4 m/s, Shift 4 m/s) and refuses a step into the water or off the slice.
-  const FP = { mode: null, yaw: 0, pitch: 0, chase: Math.hypot(22, 6), saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false };
-  const DECK_EYE = [-2.6, 2.6, 1.0]; // body frame: aft of the cabin, to starboard of the boom, 2 m over the deck
+  // #57 the ship: chase 80 m back on the same 15 degree rise, looking 11 m up the rig, so the 35 m hull
+  // and its masts fit a 1280x800 frame; the deck eye on the main deck between the mizzen and the main
+  // mast, 1.8 m over the planking (deck at file y 8.6), 2.4 m to starboard of the centreline.
+  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11, deck: [-2.0, 3.2, 2.4] };
+  const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false };
+  const DECK_EYE = BOAT_OLD ? [-2.6, 2.6, 1.0] : SHIP_CAM.deck; // body frame (sloop: aft of the cabin, to starboard of the boom, 2 m over the deck)
   const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
-  const FP_PITCH = 1.2, CHASE_MIN = 8, CHASE_MAX = 80;
+  const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? 1.2 : SHIP_CAM.lookUp;
   const camModeUrl = fftParams.get("cam");
   // Game Programming Gems 4, 1.10: a critically damped spring toward g over about T seconds.
   const smoothCD = (s, g, dt, T) => {
@@ -4774,7 +4783,7 @@ export function createView(canvas) {
       up = [sr * Math.sin(S.h.v), cr, sr * Math.cos(S.h.v)];
     } else {
       const a = Math.max(0.02, Math.min(FP_PITCH, CHASE_UP + FP.pitch)), yaw = S.h.v + FP.yaw;
-      look = [b.x, S.y.v + 1.2, b.z];
+      look = [b.x, S.y.v + CHASE_LOOK, b.z];
       eye = [look[0] - Math.cos(a) * Math.cos(yaw) * FP.chase, look[1] + Math.sin(a) * FP.chase, look[2] + Math.cos(a) * Math.sin(yaw) * FP.chase];
       if (S.sea !== null && eye[1] < S.sea + 2) eye[1] = S.sea + 2;
     }
@@ -5278,7 +5287,7 @@ export function createView(canvas) {
     {
       const bu = gl.getUniformLocation(program, "uBoat");
       const b = state && state.boat;
-      if (bu) gl.uniform4f(bu, b ? b.x : 0, b ? b.z : 0, b ? Math.max(0.2, b.y + 1.2) : 0, b ? 1 : 0);
+      if (bu) gl.uniform4f(bu, b ? b.x : 0, b ? b.z : 0, b ? Math.max(0.2, b.y + SHADE.up) : 0, b ? 1 : 0);
       const su = gl.getUniformLocation(program, "uShadeSun");
       const sd = globalThis.__oceanShadeSun;
       if (su) gl.uniform3f(su, sd ? sd[0] : sunU[0], sd ? sd[1] : sunU[1], sd ? sd[2] : sunU[2]);
