@@ -120,7 +120,8 @@ hud.innerHTML = `
   </div>
   <div id="hud-sheet" class="sheet-off">
     <div class="hrow" id="hs-back" role="button" tabindex="0" aria-label="Back"><span class="nm l1"><span class="plate">${BACK}Layers</span></span><span class="l2 plate" id="hs-hide">Hide all <span class="n4">U</span></span></div>
-    ${LAYERS.map(([k, n, , d]) => `<div class="hrow" id="hl-${k}" role="switch" tabindex="0"><span class="dg n4 tx plate">${d}</span><span class="nm l1"><span class="plate">${n}</span></span><span class="tg"></span></div>`).join("")}
+    <div class="hrow" id="hs-all" role="button" tabindex="0" hidden title="Leave solo: the layers as they were"><span class="nm l1"><span class="plate">Show all</span></span><span class="n4 plate" id="hs-solo-n"></span></div>
+    ${LAYERS.map(([k, n, , d]) => `<div class="hrow" id="hl-${k}" role="switch" tabindex="0"><span class="dg n4 tx plate">${d}</span><span class="nm l1"><span class="plate">${n}</span></span><span class="solo n4 plate" role="button" tabindex="0" data-k="${k}" aria-pressed="false" title="Show only ${n}">Solo</span><span class="tg"></span></div>`).join("")}
     <div class="hrows-end"></div>
   </div>
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
@@ -173,7 +174,7 @@ ui.hudEsc = () => {
 };
 // view.js asks this before Esc takes a first-person camera back to the orbit, so the HUD closes first
 globalThis.__oceanHudBusy = () => !!(ui.photo || keysOpen || (panel !== "min" && (sheet || group)));
-const act = (el, fn) => { el.addEventListener("click", fn); el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { fn(); e.preventDefault(); e.stopPropagation(); } }); };
+const act = (el, fn) => { el.addEventListener("click", fn); el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { fn(e); e.preventDefault(); e.stopPropagation(); } }); };
 act(q("#hr-layers"), () => { sheet = true; syncPanel(); });
 for (const [g] of GROUPS) { act(q(`#hg-${g}-row`), () => setGroup(g)); act(q(`#hg-${g}-back`), () => setGroup(null)); }
 // ---------- keyboard controls list (#33): opens beside the settings column; Esc or a press outside closes it ----------
@@ -429,6 +430,9 @@ addEventListener("keydown", (e) => {
 act(q("#hr-fit"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.fit(); });
 act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.reset(); });
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));
+// #55 Solo on each layer row; Show all (or leaving the sheet) puts the set back
+for (const el of hud.querySelectorAll("#hud-sheet .solo")) act(el, (e) => { if (e) e.stopPropagation(); ui.soloLayer(ui.solo === el.dataset.k ? null : el.dataset.k); });
+act(q("#hs-all"), () => { ui.soloLayer(null); q("#hs-back").focus({ preventScroll: true }); });
 q("#hb-pause").addEventListener("click", () => ui.togglePause());
 // ---------- #53 photo mode: every piece of UI goes (body.photo, v23.css); the sea keeps running ----------
 // A small chrome stays: Exit, Save image, Slow orbit. Esc leaves. The camera keys and the dock's glide still work.
@@ -485,6 +489,8 @@ function syncHud() {
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
   const n = LAYERS.filter(([k]) => ui.layers[k]).length, cnt = q("#hr-cnt"); cnt.textContent = ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`; // the count is always --hud-text (§9.3; accent "CLEAN" measured 4.09:1 at dusk)
   for (const [k] of LAYERS) setOn(q("#hl-" + k), ui.layers[k]);
+  { const so = ui.solo; q("#hs-all").hidden = !so; q("#hs-solo-n").textContent = so ? ui.LNAME[so].toUpperCase() : "";
+    for (const el of hud.querySelectorAll("#hud-sheet .solo")) { const on = el.dataset.k === so; el.classList.toggle("on", on); el.setAttribute("aria-pressed", String(on)); } }
   syncSums(n);
   const p = ui.inputs.pause.checked; hud.classList.toggle("paused", p); const pb = q("#hb-pause"); pb.setAttribute("aria-pressed", String(p)); const pl = p ? "Resume simulation" : "Pause simulation";
   pb.setAttribute("aria-label", pl); pb.title = pl; // #32: the button is the icon alone; the hover tip says what it does

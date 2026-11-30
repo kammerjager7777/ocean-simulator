@@ -582,3 +582,11 @@ body.photo > :not(#sea):not(#v23-hud), body.photo #v23-hud > :not(#photo-chrome)
 #v23-hud .hrow.hsc { height: 40px; cursor: default; }
 #v23-hud .hsc-th { flex: none; width: 52px; height: 32px; object-fit: cover; margin-right: 8px; border-radius: 4px; border: 1px solid rgba(246, 248, 255, 0.3); }
 #v23-hud .hsc-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+
+/* #55 Solo on each layer row of the Layers sheet; the Show all row appears while one is soloed */
+#v23-hud #hud-sheet .solo { margin-right: 10px; padding: 1px 0; border-bottom: 1px solid transparent; opacity: 0.55; cursor: pointer; }
+#v23-hud #hud-sheet .solo:hover { opacity: 0.9; }
+#v23-hud #hud-sheet .solo.on { opacity: 1; color: var(--accent); border-bottom-color: var(--accent); }
+#v23-hud #hud-sheet .solo:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+#v23-hud #hs-all #hs-solo-n { margin-right: 4px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent); }
+#hud-sheet [hidden] { display: none !important; }

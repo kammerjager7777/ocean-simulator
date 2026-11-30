@@ -30,7 +30,8 @@ const UI_OFF = P.get("ui") === "0";
 const layers = migrateLayers(store.get("ocean.ui.layers", ""));
 const LAYER_URL = P.get("layers"); // ?layers=all|none|wind,tod,... (timing and review only; not saved)
 if (LAYER_URL) { const want = LAYER_URL === "all" ? LAYERS.map((l) => l[0]) : LAYER_URL === "none" ? [] : LAYER_URL.split(","); for (const [k] of LAYERS) layers[k] = want.includes(k); }
-const saveLayers = () => { if (!LAYER_URL) store.set("ocean.ui.layers", JSON.stringify({ v: 6, ...layers })); };
+let solo = null, soloSaved = null; // #55 the soloed layer, and the set it stands in for (never saved)
+const saveLayers = () => { if (!LAYER_URL && !solo) store.set("ocean.ui.layers", JSON.stringify({ v: 6, ...layers })); };
 saveLayers();
 let clean = store.get("ocean.ui.clean", "off") === "on";
 const vis = {}; for (const [k] of LAYERS) vis[k] = layers[k] && !clean ? 1 : 0;
@@ -137,8 +138,16 @@ function layerAlpha(o) {
   if (!o.layer) return clean || UI_OFF || ui.photo ? 0 : 1; // #53 photo mode hides every on-sea widget
   return vis[o.layer] || 0;
 }
-function setLayer(k, on) { if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on; saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
+// A layer key or switch while soloed goes back to the saved set first, then toggles that layer in it.
+function setLayer(k, on) { if (solo) { Object.assign(layers, soloSaved); solo = null; soloSaved = null; } if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on; saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
 function setClean(on) { clean = on; store.set("ocean.ui.clean", on ? "on" : "off"); syncLayerUI(); ui.toast("Clean view", on); }
+// #55 Solo: show only layer k (null puts the set back as it was). Clean view stays its own switch.
+function soloLayer(k) {
+  if (k && LNAME[k]) { if (!solo) soloSaved = { ...layers }; for (const [j] of LAYERS) layers[j] = j === k; solo = k; }
+  else if (solo) { Object.assign(layers, soloSaved); solo = null; soloSaved = null; }
+  syncLayerUI();
+}
+ui.soloLayer = soloLayer; Object.defineProperty(ui, "solo", { get: () => solo });
 ui.setLayer = setLayer; ui.setClean = setClean; ui.syncLayerUI = syncLayerUI;
 ui.togglePause = () => { inputs.pause.checked = !inputs.pause.checked; inputs.pause.dispatchEvent(new Event("change", { bubbles: true })); ui.syncHud(); };
 
