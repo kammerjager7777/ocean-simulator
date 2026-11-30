@@ -4548,6 +4548,18 @@ export function createView(canvas) {
     camEase = { from: camTarget.slice(), to, t0: performance.now(), dur: Math.max(1e-3, dur) * 1000 };
     globalThis.__oceanLook = { to: to.slice(), at: performance.now() };
   };
+  // #51 the mode glide: a camera change (the dock, the keys, the Camera row, Fit, Reset, Esc) eases the drawn world
+  // eye, look-at point and up from the pose last drawn to the destination's LIVE pose (orbit or first person,
+  // worked out every frame as usual) over GLIDE_S, then simply stops blending, so the hand-off has no pop. A press
+  // mid-glide starts again from the pose on screen. A drag, the wheel or WASD drive the destination meanwhile.
+  // Never on load (?cam=, the first frame has drawn nothing), never with prefers-reduced-motion.
+  const GLIDE_S = 0.6;
+  let glide = null, lastDrawn = null;
+  const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const glideStart = () => {
+    if (!lastDrawn || topView || reducedMotion()) { glide = null; return; }
+    glide = { eye: lastDrawn.eye.slice(), look: lastDrawn.look.slice(), up: lastDrawn.up.slice(), t0: performance.now(), dur: GLIDE_S * 1000 };
+  };
   const stepEase = (now) => {
     if (!camEase) return;
     const t = Math.min(1, (now - camEase.t0) / camEase.dur), e = 1 - (1 - t) * (1 - t) * (1 - t);
@@ -4569,7 +4581,7 @@ export function createView(canvas) {
     boatCam = { y: null, sea: null, t: 0 };
   };
   globalThis.__oceanViewCmd = {
-    reset() { fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
     boat(on = true, o) { if (on) fpExit(false); boatCamOn(on, o); camModeEmit(); },
     // #21 (b): orbit | fit | boat | deck | chase | beach; returns the mode now in force
     mode(m) { return m === undefined ? camModeName() : camMode(m); },
@@ -4580,7 +4592,7 @@ export function createView(canvas) {
     look(x, y, z, dur) { lookTo([x, y || 0, z], dur); },
     target: () => camTarget.slice(),
     fit() {
-      fpExit(false); boatCamOn(false);
+      glideStart(); fpExit(false); boatCamOn(false);
       // Fit centres the slice (target back to its home) and then zooms until the projected
       // footprint of the four top corners is 58% of the short viewport side.
       // #47: a slice drawn taller than the 40 m one (island off, FIT_TALL) also counts its four floor
@@ -4591,9 +4603,11 @@ export function createView(canvas) {
       if (tallD) camTarget[1] = homeTarget[1] - 0.5 * (tallD - FIT_TALL);
       const targetOf = () => {
         const V = globalThis.__oceanView;
+        // #51: while the glide runs the drawn matrix is the blend; measure on the destination's own (vpDest).
+        const vpm = V && V.vpDest;
         // #47: the tall slice projects with this frame's matrix (the HUD's proj is a frame behind, and the
         // eight-corner fit stepped on that stale span out to camMax).
-        const P = tallD ? (V && ((x, y, z) => { const m = V.vp, cw = m[3] * x + m[7] * y + m[11] * z + m[15]; if (cw <= 1e-6) return null;
+        const P = tallD || vpm ? (V && ((x, y, z) => { const m = vpm || V.vp, cw = m[3] * x + m[7] * y + m[11] * z + m[15]; if (cw <= 1e-6) return null;
           return [((m[0] * x + m[4] * y + m[8] * z + m[12]) / cw * 0.5 + 0.5) * V.cw, (1 - ((m[1] * x + m[5] * y + m[9] * z + m[13]) / cw * 0.5 + 0.5)) * V.ch]; }))
           : globalThis.__oceanUI23 && globalThis.__oceanUI23.proj;
         if (!V || !P) return 0;
@@ -4676,12 +4690,14 @@ export function createView(canvas) {
     const inp = typeof document !== "undefined" && document.getElementById("boat");
     if (inp && !inp.checked) { inp.checked = true; inp.dispatchEvent(new Event("change", { bubbles: true })); }
   };
-  function camMode(m) {
-    if (m === "orbit") { fpExit(true); camModeEmit(); return "orbit"; }
-    if (m === "fit") { fpExit(true); globalThis.__oceanViewCmd.fit(); camModeEmit(); return "orbit"; }
-    if (m === "boat") { fpExit(false); boatCamOn(true); camModeEmit(); return "boat"; }
+  function camMode(m, instant = false) {
+    const go = () => { if (instant) glide = null; else glideStart(); };
+    if (m === "orbit") { go(); fpExit(true); camModeEmit(); return "orbit"; }
+    if (m === "fit") { go(); fpExit(true); globalThis.__oceanViewCmd.fit(); camModeEmit(); return "orbit"; }
+    if (m === "boat") { go(); fpExit(false); boatCamOn(true); camModeEmit(); return "boat"; }
     if (m !== "deck" && m !== "chase" && m !== "beach") return camModeName();
     if (m === "beach" && !islandOnNow()) return camModeName();
+    go();
     if (m !== "beach") ensureBoat();
     if (!FP.mode) FP.saved = { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, target: camTarget.slice(), boat: !!boatCam };
     if (boatCam) { boatCam = null; globalThis.__oceanBoatCam = null; }
@@ -5191,7 +5207,7 @@ export function createView(canvas) {
       boatEyeY = boatCam.sea;
     }
     if (FP.pending === null && /^(deck|chase|beach|orbit)$/.test(camModeUrl || "")) FP.pending = camModeUrl;
-    if (FP.pending && !topView) { const m = FP.pending; FP.pending = false; if (m !== "orbit") camMode(m); else camModeEmit(); }
+    if (FP.pending && !topView) { const m = FP.pending; FP.pending = false; if (m !== "orbit") camMode(m, true); else camModeEmit(); }
     const fpv = FP.mode && !topView ? fpStep(state) : null;
     if (fpv) {
       for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
@@ -5219,8 +5235,31 @@ export function createView(canvas) {
       const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7;
       if (eye[1] < gY) eye[1] = gY;
     }
-    const view = lookAt(eye, topView ? [0, 0, 0] : camTarget, topView ? [0, 0, -1] : fpv ? fpv.up : [0, 1, 0]);
-    globalThis.__oceanCam = topView ? [0, 0] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
+    const look = topView ? [0, 0, 0] : camTarget.slice(), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
+    // #51 the mode glide (see glideStart): blend from the pose drawn when the change began to this live pose.
+    let dest = null;
+    if (glide && !topView) {
+      const t = Math.min(1, (performance.now() - glide.t0) / glide.dur);
+      if (t >= 1) glide = null;
+      else {
+        const k = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; // ease in-out cubic
+        dest = { eye: eye.slice(), look: look.slice(), up: up.slice() };
+        for (let i = 0; i < 3; i++) {
+          eye[i] = glide.eye[i] + (eye[i] - glide.eye[i]) * k;
+          look[i] = glide.look[i] + (look[i] - glide.look[i]) * k;
+          up[i] = glide.up[i] + (up[i] - glide.up[i]) * k;
+        }
+        const ul = Math.hypot(up[0], up[1], up[2]); if (ul > 1e-6) for (let i = 0; i < 3; i++) up[i] /= ul; else up.splice(0, 3, 0, 1, 0);
+        if (eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
+        if (state.island && state.island.on) { const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7; if (eye[1] < gY) eye[1] = gY; }
+        if (Math.hypot(look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]) < 1e-3) for (let i = 0; i < 3; i++) look[i] = dest.look[i];
+        camDist = Math.hypot(look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]);
+        lastCamDist = camDist; globalThis.__oceanCamDist = camDist;
+      }
+    }
+    lastDrawn = { eye: eye.slice(), look: look.slice(), up: up.slice() };
+    const view = lookAt(eye, look, up);
+    globalThis.__oceanCam = topView ? [0, 0] : [look[0], look[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
     // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);
     // the old standard path keeps its 1 m / 0.5 m near, eased in for a close camera.
@@ -5229,6 +5268,7 @@ export function createView(canvas) {
     const proj = perspectiveFor(gl, Math.PI / 4, canvas.width / canvas.height, near, far);
     lastPick.eye = eye; lastPick.state = state;
     const vpMat = multiply(proj, view);
+    const vpDest = dest ? multiply(proj, lookAt(dest.eye, dest.look, dest.up)) : null;
     if (drawSkyDome(gl, vpMat)) { gl.useProgram(program); if (vao) gl.bindVertexArray(vao); } // v30.23 sky dome backdrop
     gl.uniformMatrix4fv(locs.viewProj, false, vpMat);
     const sunU = globalThis.__oceanSun || sun; // v30.21: time-of-day slider (identity at 11:00)
@@ -5241,7 +5281,7 @@ export function createView(canvas) {
       const sd = globalThis.__oceanShadeSun;
       if (su) gl.uniform3f(su, sd ? sd[0] : sunU[0], sd ? sd[1] : sunU[1], sd ? sd[2] : sunU[2]);
     }
-    globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), revz: !!revz, near, far, drawnD: state.island && state.island.on ? 0 : drawnDepth(state.depth) };
+    globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), vpDest, glide: !!glide, revz: !!revz, near, far, drawnD: state.island && state.island.on ? 0 : drawnDepth(state.depth) };
     gl.uniform3f(locs.eye, eye[0], eye[1], eye[2]);
     // #11 deep floor (island off): the block is drawn for at most DRAW_DEPTH_MAX of column and the abyss is
     // shaded (uAbyss); the physics, the buoy and the HUD keep the real depth. #47: island off, the slice is
