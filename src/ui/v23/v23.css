@@ -550,3 +550,9 @@
 #hud-cam .hc.on .ic { stroke: var(--accent); }
 #hud-cam .hc:focus-visible { outline: 1px solid #F5F7FB; outline-offset: 2px; }
 #v23-hud.clean #hud-cam { opacity: 0; pointer-events: none; }
+
+/* #52 grouped settings: the group list and each group's panel share #hud-rows, one shown at a time */
+#hud-rows [hidden] { display: none !important; }
+#v23-hud .hrow .sum { margin-right: 8px; max-width: 104px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.78; }
+#v23-hud .hg-back { margin-bottom: 2px; }
+#v23-hud .hg-back .nm .plate { display: inline-flex; align-items: center; }

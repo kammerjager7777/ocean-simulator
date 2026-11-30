@@ -4788,7 +4788,7 @@ export function createView(canvas) {
     addEventListener("keydown", (e) => {
       if (!FP.mode) return;
       FP.run = e.shiftKey;
-      if (e.key === "Escape" && free(e.target)) { camMode("orbit"); return; }
+      if (e.key === "Escape" && free(e.target)) { if (!(globalThis.__oceanHudBusy && globalThis.__oceanHudBusy())) camMode("orbit"); return; } // #52 an open HUD level takes Esc first
       if (FP.mode !== "beach" || !free(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       const k = WALK[e.code]; if (!k) return;
       FP.keys.add(k); e.preventDefault(); e.stopImmediatePropagation();
