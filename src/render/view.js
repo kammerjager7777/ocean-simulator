@@ -1836,6 +1836,13 @@ const ISLE_FOAM = SHORE_ON && PHYS_Q.get("islefoam") !== "old";
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// #50 the bar's whitewater (sbB) and the thin old foam round it stood wherever the swell's rms envelope is over
+// 0.43 of the depth, whatever the phase: on the beach face that is every metre under ~0.6 m, so a 0.4 m swell
+// in a light breeze drew a static white ring right round the island, lee and all. Now only a surf that is
+// really running (the open sea's Hs times the local energy and incidence, gSurfE) keeps foam standing between
+// crests; under it the foam comes in behind each crest and goes again, fainter and shorter, scaled to the
+// height. ?barfoam=old: as before.
+const BAR_OLD = PHYS_Q.get("barfoam") === "old";
 // ?seamdbg=1..11 (beach page only; compiled out otherwise): the boundaries under the surf, tinted.
 // 1: the foam's near (r) and far (b) path, farW, and the pixel footprint fpM / 1 m (g). 2: the tile
 // mesh: a vertex off the 2-cell lattice (r: a full-density or refined chunk shows a weave, a half-density
@@ -2250,7 +2257,15 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
           // it, and 1.04 times 6c41df8's over a wave (a node port of these lines, sections all breaking). (exp(-phC / 0.3) alone jumped from 0.04 to 1 at every crest, all along
           // it, wherever the bar breaks and not only where a roller is drawn: a straight seam across the surf
           // at each crest line, bright and fresh behind it, grey and old ahead.)
-          if (bkQ.x > 0.0) { float phC = fract(uQ - 0.5); far = max(far, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35))); sbB = bkQ.x * (0.52 + 0.48 * surfAfter(phC, 0.3));${SEAM_DBG ? " seamC = vec3(phC, sbB, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35)));" : ""} }
+          if (bkQ.x > 0.0) { float phC = fract(uQ - 0.5);${BAR_OLD ? `
+            far = max(far, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35))); sbB = bkQ.x * (0.52 + 0.48 * surfAfter(phC, 0.3));` : `
+            // (#50) how much surf is running: the open sea's Hs, swell and wind sea (uSurfA0 is sqrt 2 sigma
+            // each). (Not gSurfE: inside the surf zone the bake's energy is already spent, so it read a Trade
+            // bar as a ripple.) From 1.6 m it is as before.
+            float hRun = 2.8284 * length(uSurfA0);
+            float stand = smoothstep(0.7, 1.6, hRun), amt = mix(0.3, 1.0, smoothstep(0.25, 1.6, hRun));
+            far = max(far, amt * 0.6 * bkQ.x * (0.6 * stand + (1.0 - 0.6 * stand) * surfAfter(phC, mix(0.12, 0.35, stand))));
+            sbB = amt * bkQ.x * (0.52 * stand + (1.0 - 0.52 * stand) * surfAfter(phC, mix(0.1, 0.3, stand)));`}${SEAM_DBG ? " seamC = vec3(phC, sbB, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35)));" : ""} }
 ` : ""}        }
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
