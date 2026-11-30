@@ -155,7 +155,8 @@ addEventListener("keydown", (e) => {
     ui.togglePause(); e.preventDefault(); return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const m = /^(?:Digit|Numpad)([1-7])$/.exec(e.code);
+  // #51: Shift+1..6 toggle the layers (by e.code, so Shift+1 is not "!"); bare 1..5 are the cameras (hud.js).
+  const m = e.shiftKey && /^(?:Digit|Numpad)([1-6])$/.exec(e.code);
   if (m) { const k = DIGIT[Number(m[1])]; if (k) setLayer(k, !layers[k]); e.preventDefault(); return; } // in clean view: exit clean view first, then toggle
   if (e.key === "u" || e.key === "U") { setClean(!clean); e.preventDefault(); return; }
   if (e.key === "h" || e.key === "H") { ui.hudH && ui.hudH(); e.preventDefault(); e.stopImmediatePropagation(); return; }

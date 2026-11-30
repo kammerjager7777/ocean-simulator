@@ -534,3 +534,19 @@
 #sea-note .sn-sum { margin: 0 0 10px; padding: 0 0 8px; border-bottom: 1px solid rgba(246, 248, 255, 0.18); }
 #sea-note .sn-sum p { margin: 0; font: 400 11px/15px var(--mono); font-variant-numeric: tabular-nums; color: rgba(220, 226, 234, 0.9); }
 #sea-note .sn-sum p.comb { margin-top: 2px; font-size: 12px; color: #F6F8FF; }
+
+/* #51 camera dock: bottom centre, the instrument plate (black, fine light edge), #hb-set's glyph family.
+   The lit camera carries the accent, like a paused #hb-pause. Hidden in clean view; the keys still work. */
+#hud-cam { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 2px; padding: 3px;
+  background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 14px; pointer-events: auto;
+  transition: opacity 200ms var(--ease); }
+#hud-cam .hc { width: 36px; height: 34px; display: grid; place-items: center; padding: 0; margin: 0; border: 0; border-radius: 10px;
+  background: transparent; color: #F6F8FF; cursor: pointer; font: inherit; transition: background 120ms var(--ease), box-shadow 120ms var(--ease); }
+#hud-cam .hc[hidden] { display: none; }
+#hud-cam .hc svg { width: 20px; height: 20px; }
+#hud-cam .hc .ic { fill: none; stroke: #F6F8FF; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: stroke 120ms var(--ease); }
+#hud-cam .hc:hover { background: rgba(246, 248, 255, 0.10); }
+#hud-cam .hc.on { background: rgba(var(--accent-rgb), 0.16); box-shadow: inset 0 0 0 1.5px #D7ECFF; }
+#hud-cam .hc.on .ic { stroke: var(--accent); }
+#hud-cam .hc:focus-visible { outline: 1px solid #F5F7FB; outline-offset: 2px; }
+#v23-hud.clean #hud-cam { opacity: 0; pointer-events: none; }

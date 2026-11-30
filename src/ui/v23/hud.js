@@ -11,17 +11,27 @@ const CHEV = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true"><path d="M
 const BACK = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true" style="margin:0 6px 0 0"><path d="M6 1.5L2 5L6 8.5"/></svg>`;
 // #21 (b) the Camera row: Fit is an action (it frames the slice, then the camera is the orbit again)
 const CAMS = [["orbit", "Orbit"], ["fit", "Fit"], ["deck", "Boat deck"], ["chase", "Boat chase"], ["beach", "Beach"]];
+// #51 the camera dock's glyphs, in the #hb-set / #hb-pause family (viewBox -10 -10 20 20, round strokes)
+const svgCam = (d) => `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="ic" d="${d}"/></svg>`;
+const CAM_SVG = {
+  orbit: svgCam("M-7.5 0a7.5 3.2 0 1 0 15 0a7.5 3.2 0 1 0 -15 0M-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M5.2 -2.3V-2.3"),
+  fit: svgCam("M-7 -3V-7H-3M3 -7H7V-3M7 3V7H3M-3 7H-7V3M-2.5 0H2.5M0 -2.5V2.5"),
+  deck: svgCam("M-8 -3H8M-6.5 7L-1.4 -0.6H1.4L6.5 7M0 2.2V7"),
+  chase: svgCam("M-7 2H7L4.6 5.6H-4.6ZM0 2V-7.2M0 -6.2L4.6 -0.4H0"),
+  beach: svgCam("M-4 -1.5a4 4 0 0 1 8 0M-8 -1.5H8M-8 3.2c1.6 -1.3 2.4 -1.3 4 0s2.4 1.3 4 0s2.4 -1.3 4 0s2.4 1.3 4 0"),
+};
+const CAM_KEY = { orbit: "1", fit: "2", deck: "3", chase: "4", beach: "5" };
 // #33: the global keys, read from the live handlers (core.js, ui.js, solar.js), and the arrows a focused
 // instrument takes (solar.js, meters.js). onsea.js is not loaded, so none of its keys are here.
 const KEYS = [
   ["Anywhere", [
     [["Space"], "Pause or resume the sea"],
-    [["1"], "Wind layer on / off"],
-    [["2"], "Buoy layer on / off"],
-    [["3"], "Cross-section layer on / off"],
-    [["4"], "Ripple touch layer on / off"],
-    [["5"], "Sky & time layer on / off"],
-    [["6"], "Block handles layer on / off"],
+    [["Shift", "1"], "Wind layer on / off"],
+    [["Shift", "2"], "Buoy layer on / off"],
+    [["Shift", "3"], "Cross-section layer on / off"],
+    [["Shift", "4"], "Ripple touch layer on / off"],
+    [["Shift", "5"], "Sky & time layer on / off"],
+    [["Shift", "6"], "Block handles layer on / off"],
     [["U"], "Clean view on / off"],
     [["H"], "Open or minimise settings"],
     [["S"], "Show or hide the stats line"],
@@ -30,6 +40,12 @@ const KEYS = [
     [["Esc"], "Close this list, then the layers sheet"],
   ], "A layer key in clean view leaves clean view first. Space is left to a focused button or switch."],
   ["Camera", [
+    [["1"], "Orbit"],
+    [["2"], "Fit: frame the ocean, then orbit"],
+    [["3"], "Boat deck"],
+    [["4"], "Boat chase"],
+    [["5"], "Beach (island on)"],
+    [["C"], "Next view: Orbit, Boat deck, Boat chase, Beach"],
     [["W", "A", "S", "D"], "Beach: walk (also the arrows), Shift runs"],
     [["Esc"], "Boat deck, Boat chase, Beach: back to the orbit view"],
   ], "Drag to look round. The wheel sets the chase distance. A two-finger trackpad scroll pans the orbit view."],
@@ -84,6 +100,7 @@ hud.innerHTML = `
   </div>
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
   <div id="hud-stats" class="plate"><span class="l1 mu">FPS</span> <span class="n3" id="hs-fps">--</span><span class="sep">·</span><span class="l1 mu">Foam</span> <span class="n3" id="hs-foam">--</span><span class="sep">·</span><span class="n3 ac" id="hs-f">F-</span><span id="hs-dcap" hidden><span class="sep">·</span><span class="l1 mu">Depth</span> <span class="n3" id="hs-dcap-v">--</span> <span class="l1 mu">max · limited by ocean size</span></span></div>
+  <div id="hud-cam" role="toolbar" aria-label="Camera">${CAMS.map(([m, n]) => `<button class="hc" type="button" data-cam="${m}" aria-label="${n}" title="${n}" aria-keyshortcuts="${CAM_KEY[m]}" aria-pressed="false" tabindex="-1">${CAM_SVG[m]}</button>`).join("")}</div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
   <div id="hud-keys" hidden role="dialog" aria-label="Keyboard controls" tabindex="-1">${KEYS_HTML}</div>
   <div id="chop-note" hidden role="note">
@@ -245,21 +262,66 @@ function slideRow(id, get, set, { step, big, px }) {
 slideRow("#hr-lod", () => globalThis.__detailDist, setLod, { step: 0.1, big: 0.5, px: 12 });
 syncLod();
 // #21 (b) the Camera row picks the camera (view.js __oceanViewCmd.mode); Beach is there with the island only.
+// #51: the dock (#hud-cam) and the keys 1-5 / C go through the same camPick, so the three always agree.
+const islandOn = () => new URLSearchParams(location.search).get("island") === "1";
+function camPick(m) {
+  if (m === "beach" && !islandOn()) return; // never enter a hidden camera
+  const cmd = globalThis.__oceanViewCmd; if (cmd && cmd.mode) cmd.mode(m); syncCam();
+}
 for (const el of hud.querySelectorAll("#hr-cam .ity")) {
-  const pick = () => { const cmd = globalThis.__oceanViewCmd; if (cmd && cmd.mode) cmd.mode(el.dataset.cam); syncCam(); };
+  const pick = () => camPick(el.dataset.cam);
   el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
 }
+const dockBtns = () => [...hud.querySelectorAll("#hud-cam .hc")].filter((b) => !b.hidden);
+for (const el of hud.querySelectorAll("#hud-cam .hc")) {
+  // A mouse press does not keep the focus, so Esc and the beach walk (they want a free target, view.js) work next.
+  el.addEventListener("click", (e) => { e.stopPropagation(); camPick(el.dataset.cam); if (e.detail) el.blur(); });
+  // a toolbar: one tab stop, the arrows move along it (roving tabindex)
+  el.addEventListener("keydown", (e) => {
+    const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0, bs = dockBtns();
+    if (!d && e.key !== "Home" && e.key !== "End") return;
+    const i = bs.indexOf(el), j = e.key === "Home" ? 0 : e.key === "End" ? bs.length - 1 : (i + d + bs.length) % bs.length;
+    for (const b of bs) b.tabIndex = b === bs[j] ? 0 : -1;
+    bs[j].focus({ preventScroll: true }); e.preventDefault(); e.stopPropagation();
+  });
+}
 function syncCam() {
-  const m = globalThis.__oceanCamMode || "orbit", isl = new URLSearchParams(location.search).get("island") === "1";
+  const m = globalThis.__oceanCamMode || "orbit", isl = islandOn();
   for (const el of hud.querySelectorAll("#hr-cam .ity")) {
     const c = el.dataset.cam, on = c === m || (c === "orbit" && m === "boat");
     el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on));
     if (c === "beach") { el.hidden = !isl; el.setAttribute("aria-disabled", String(!isl)); }
   }
+  const dock = hud.querySelectorAll("#hud-cam .hc");
+  for (const el of dock) {
+    const c = el.dataset.cam, on = c === m || (c === "orbit" && m === "boat");
+    el.classList.toggle("on", on); el.setAttribute("aria-pressed", String(on));
+    if (c === "beach") el.hidden = !isl;
+  }
+  // keep the one tab stop on the lit button unless focus is already inside the dock
+  if (!hud.querySelector("#hud-cam").contains(document.activeElement)) {
+    const bs = dockBtns(), lit = bs.find((b) => b.classList.contains("on")) || bs[0];
+    for (const b of bs) b.tabIndex = b === lit ? 0 : -1;
+  }
 }
 addEventListener("oceancam", syncCam);
 syncCam();
+// #51 camera keys: bare 1-5 pick a camera, C steps through the views that stay (Fit is an action, so not in
+// the cycle). Not while typing, never with a modifier (Shift+1-6 are the layers, core.js).
+const CAM_BY_DIGIT = ["orbit", "fit", "deck", "chase", "beach"];
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.repeat) return;
+  const t = e.target;
+  if (t && (t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && !/range|checkbox/.test(t.type)) || t.isContentEditable)) return;
+  const d = /^(?:Digit|Numpad)([1-5])$/.exec(e.code);
+  if (d) { camPick(CAM_BY_DIGIT[Number(d[1]) - 1]); e.preventDefault(); return; }
+  if (e.code === "KeyC") {
+    const cyc = ["orbit", "deck", "chase"].concat(islandOn() ? ["beach"] : []);
+    const cur = globalThis.__oceanCamMode === "boat" ? "orbit" : globalThis.__oceanCamMode || "orbit";
+    camPick(cyc[(cyc.indexOf(cur) + 1) % cyc.length]); e.preventDefault();
+  }
+});
 act(q("#hr-fit"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.fit(); });
 act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.reset(); });
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));

@@ -78,7 +78,7 @@ const SW = () => swellView().dirDeg;
 const FW = () => wrap(D() + 180), FS = () => wrap(SW() + 180);
 if (SHORE_ON) ui.slider("Swell direction", () => [SW(), `swell toward ${SW()} degrees`], (e) => { if (!/Arrow(Left|Right)/.test(e.key)) return false; cancel("swelldir"); setSwellUser("dir", wrap(SW() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 15 : 1))); return true; });
 
-const HUD = ["hud-rows", "hud-sheet", "hud-head", "hb-set", "hb-pause", "hud-pl", "hud-stats", "hud-ver", "sea-stack", "solar-dial"];
+const HUD = ["hud-rows", "hud-sheet", "hud-head", "hb-set", "hb-pause", "hud-pl", "hud-stats", "hud-ver", "hud-cam", "sea-stack", "solar-dial"];
 function covered(x, y) {
   for (const id of HUD) {
     const node = document.getElementById(id);

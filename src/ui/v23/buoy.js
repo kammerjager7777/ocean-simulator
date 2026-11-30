@@ -29,7 +29,7 @@ pop.addEventListener("pointerdown", (e) => e.stopPropagation());
 let hudR = [], hudT = -1e9;
 function hudRegions() {
   if (ui.now - hudT < 500) return hudR; hudT = ui.now; hudR = [];
-  for (const id of ["hb-set", "hud-title", "hud-rows", "hud-sheet", "hb-pause", "hud-pl", "hud-toast"]) { const el = document.getElementById(id); if (!el) continue; const r = el.getBoundingClientRect(); if (r.width && getComputedStyle(el).opacity !== "0") hudR.push([r.left - 8, r.top - 8, r.right + 8, r.bottom + 8]); }
+  for (const id of ["hb-set", "hud-title", "hud-rows", "hud-sheet", "hb-pause", "hud-pl", "hud-toast", "hud-cam"]) { const el = document.getElementById(id); if (!el) continue; const r = el.getBoundingClientRect(); if (r.width && getComputedStyle(el).opacity !== "0") hudR.push([r.left - 8, r.top - 8, r.right + 8, r.bottom + 8]); }
   return hudR;
 }
 const hitsHud = (x, y, w, h) => hudRegions().some((r) => x < r[2] && x + w > r[0] && y < r[3] && y + h > r[1]);
