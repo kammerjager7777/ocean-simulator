@@ -4479,7 +4479,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=34.20";
+    img.src = "assets/foam-lace.png?v=34.21";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
