@@ -568,3 +568,17 @@ body.photo > :not(#sea):not(#v23-hud), body.photo #v23-hud > :not(#photo-chrome)
 #v23-hud #photo-chrome .hrow .nm { flex: none; margin-right: 8px; }
 #v23-hud #photo-chrome .hrow .nm .plate { display: inline-flex; align-items: center; }
 #v23-hud #photo-chrome .hrow.off { opacity: 0.42; cursor: default; }
+
+/* #54 saved scenes (Info group): the name field, then one row per scene with its thumbnail */
+#v23-hud .hsc-new input { flex: 1; min-width: 0; margin-right: 8px; padding: 2px 0; background: transparent; border: 0; border-bottom: 1px solid rgba(246, 248, 255, 0.45);
+  color: #F6F8FF; font: 500 12px/16px var(--sans); letter-spacing: 0.02em; outline: none; pointer-events: auto; }
+#v23-hud .hsc-new input:focus { border-bottom-color: var(--accent); }
+#v23-hud .hsc-ok, #v23-hud .hsc-del { margin-right: 6px; padding: 1px 2px; cursor: pointer; opacity: 0.8; }
+#v23-hud .hsc-ok:hover, #v23-hud .hsc-del:hover { opacity: 1; }
+#v23-hud .hsc-del.arm { color: var(--accent); opacity: 1; }
+#v23-hud .hsc-ok:focus-visible, #v23-hud .hsc-del:focus-visible, #v23-hud .hsc-nm:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+#hsc-list { max-height: calc(100vh - 420px); overflow-y: auto; overflow-x: hidden; }
+#hsc-list:empty { display: none; }
+#v23-hud .hrow.hsc { height: 40px; cursor: default; }
+#v23-hud .hsc-th { flex: none; width: 52px; height: 32px; object-fit: cover; margin-right: 8px; border-radius: 4px; border: 1px solid rgba(246, 248, 255, 0.3); }
+#v23-hud .hsc-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }

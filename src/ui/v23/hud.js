@@ -111,6 +111,9 @@ hud.innerHTML = `
       ${backRow("info", "Info")}
       ${row("hr-stats", "Stats", '<span class="tg"></span>')}
       <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
+      <div class="hrow" id="hr-scene" role="button" tabindex="0" aria-expanded="false" aria-controls="hr-scene-new"><span class="nm l1"><span class="plate">Save scene</span></span><span class="n4 plate" id="hr-scene-n"></span></div>
+      <div class="hrow hsc-new" id="hr-scene-new" hidden><input id="hsc-name" type="text" maxlength="40" placeholder="Scene name" aria-label="Scene name" autocomplete="off" spellcheck="false"><span class="n4 plate hsc-ok" id="hsc-ok" role="button" tabindex="0">Save</span></div>
+      <div id="hsc-list" role="list" aria-label="Saved scenes"></div>
       <div class="hrow" id="hr-keys" role="button" tabindex="0" aria-haspopup="dialog" aria-controls="hud-keys" aria-expanded="false"><span class="nm l1"><span class="plate">Keyboard controls</span></span>${CHEV}</div>
     </div>
     <div class="hrows-end"></div>
@@ -242,6 +245,58 @@ act(q("#hr-share"), async () => {
     ui.toast("Copy failed", false);
   }
 });
+// ---------- #54 saved scenes: the Copy link URL, a name, a time and a small JPEG, kept in localStorage ----------
+// Loading one goes to its address the way a pasted Copy link would (island and type reload anyway).
+const SCENES_KEY = "ocean.ui.scenes", SCENES_MAX = 20;
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+function scenesGet() { try { const j = JSON.parse(localStorage.getItem(SCENES_KEY) || "[]"); return Array.isArray(j) ? j.filter((x) => x && typeof x.url === "string") : []; } catch { return []; } }
+function scenesPut(list) { try { localStorage.setItem(SCENES_KEY, JSON.stringify(list)); return true; } catch (err) { console.warn(err); return false; } }
+let delArm = null, delTimer = 0;
+function syncScenes() {
+  const list = scenesGet(), box = q("#hsc-list"), n = list.length;
+  q("#hr-scene-n").textContent = n ? `${n}/${SCENES_MAX}` : "";
+  const sum = q("#hg-info-sum"); if (sum) sum.textContent = n ? `${n} saved` : "";
+  box.innerHTML = list.map((x, i) => `<div class="hrow hsc" role="listitem" data-i="${i}"><img class="hsc-th" alt="" src="${esc(x.thumb || "")}"><span class="nm l1 hsc-nm" role="button" tabindex="0" title="Load ${esc(x.name)} (${esc((x.at || "").slice(0, 16).replace("T", " "))})"><span class="plate">${esc(x.name)}</span></span><span class="n4 plate hsc-del${delArm === x.at ? " arm" : ""}" role="button" tabindex="0" aria-label="Delete ${esc(x.name)}">${delArm === x.at ? "Delete?" : "×"}</span></div>`).join("");
+}
+function sceneLoad(x) {
+  const src = new URL(x.url, location.href), u = new URL(location.href);
+  u.search = src.search; u.hash = src.hash; location.assign(u.toString());
+}
+function sceneForm(open) {
+  const f = q("#hr-scene-new"); f.hidden = !open; q("#hr-scene").setAttribute("aria-expanded", String(open));
+  if (open) { const inp = q("#hsc-name"); inp.value = `Scene ${scenesGet().length + 1}`; inp.focus(); inp.select(); }
+}
+async function sceneSave() {
+  const name = q("#hsc-name").value.trim().slice(0, 40) || `Scene ${scenesGet().length + 1}`;
+  const url = shareUrl(shareSettingsFromPage(), location.href);
+  let thumb = ""; try { thumb = (await grab(200)).toDataURL("image/jpeg", 0.72); } catch (err) { console.warn(err); }
+  const list = scenesGet(); list.unshift({ name, at: new Date().toISOString(), url, thumb });
+  const drop = list.length > SCENES_MAX; if (drop) list.length = SCENES_MAX;
+  if (!scenesPut(list)) { ui.toast("Scene not saved", "STORAGE FULL"); return; }
+  sceneForm(false); syncScenes(); ui.toast(name, drop ? "SAVED · OLDEST DROPPED" : "SAVED");
+  q("#hr-scene").focus({ preventScroll: true });
+}
+act(q("#hr-scene"), () => sceneForm(q("#hr-scene-new").hidden));
+act(q("#hsc-ok"), sceneSave);
+q("#hsc-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { sceneSave(); e.preventDefault(); }
+  else if (e.key === "Escape") { sceneForm(false); q("#hr-scene").focus({ preventScroll: true }); e.preventDefault(); }
+  e.stopPropagation();
+});
+// one listener on the list: the name loads; the × arms a "Delete?" for 3 s and a second press deletes
+const sceneAct = (e) => {
+  const it = e.target.closest(".hsc"); if (!it) return;
+  const list = scenesGet(), x = list[Number(it.dataset.i)]; if (!x) return;
+  if (e.target.closest(".hsc-nm")) { sceneLoad(x); return; }
+  if (!e.target.closest(".hsc-del")) return;
+  clearTimeout(delTimer);
+  if (delArm !== x.at) { delArm = x.at; delTimer = setTimeout(() => { delArm = null; syncScenes(); }, 3000); syncScenes(); }
+  else { delArm = null; scenesPut(list.filter((y) => y !== x)); syncScenes(); ui.toast(x.name, "DELETED"); }
+  const again = q(`#hsc-list .hsc[data-i="${it.dataset.i}"] .hsc-del`) || q("#hr-scene"); if (e.type === "keydown") again.focus({ preventScroll: true });
+};
+q("#hsc-list").addEventListener("click", (e) => { e.stopPropagation(); sceneAct(e); });
+q("#hsc-list").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { sceneAct(e); e.preventDefault(); e.stopPropagation(); } });
+addEventListener("storage", (e) => { if (e.key === SCENES_KEY) syncScenes(); });
 // The island row and the type pick reload the page: the sea size and the requested depth ride
 // along as ?size= / ?depth= (main.js reads them once), so a switch never loses the request (#20).
 function carryDepth(u) {
@@ -464,7 +519,7 @@ new MutationObserver(syncHud).observe(document.body, { attributes: true, attribu
 // ---------- toast (§6.5) ----------
 let tt = 0;
 ui.toast = (name, on) => {
-  q("#ht-n").textContent = name; const s = q("#ht-s"); s.textContent = on ? "ON" : "OFF"; s.style.color = "var(--hud-text)"; // §9.2/9.3: accent / muted words measured < 4.5:1 at dusk; the accent tick under the toast carries the accent
+  q("#ht-n").textContent = name; const s = q("#ht-s"); s.textContent = typeof on === "string" ? on : on ? "ON" : "OFF"; s.style.color = "var(--hud-text)"; // §9.2/9.3: accent / muted words measured < 4.5:1 at dusk; the accent tick under the toast carries the accent
   const t = q("#hud-toast"); t.classList.add("on"); clearTimeout(tt); tt = setTimeout(() => t.classList.remove("on"), 1200);
 };
 // ---------- stats (2 Hz) from the hidden strip's values ----------
@@ -486,5 +541,5 @@ function syncDepthHint() {
 }
 globalThis.addEventListener("ocean:depthcap", syncDepthHint);
 syncDepthHint();
-syncPanel(); syncHud();
+syncPanel(); syncHud(); syncScenes();
 if (new URLSearchParams(location.search).get("notext") === "1") document.documentElement.classList.add("notext");
