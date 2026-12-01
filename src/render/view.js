@@ -8,10 +8,11 @@ const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
-import { BOAT_OLD } from "../physics/boat.js";
+import { BOAT_OLD, SHIP_RISE } from "../physics/boat.js";
 // #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
 // that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
-const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 };
+// #58 the ship rides SHIP_RISE (1.2 m) higher than 34.26, its shading body with it.
+const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 + SHIP_RISE };
 import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
@@ -4575,7 +4576,7 @@ export function createView(canvas) {
   // probes the drawn surface there, slot 12 of the boat's probe), so a 13 m sea never swallows it. The
   // orbit, zoom and pitch stay the user's; a pan, a click-to-look, Reset or Fit hands the camera back.
   // #57 the 35 m ship (masts ~29 m): farther back, the target ~9 m up the rig, the eye 3 m over the sea.
-  const BOAT_CAM = BOAT_OLD ? { dist: 55, pitch: 0.06, clear: 2.5, lift: 1.4 } : { dist: 92, pitch: 0.06, clear: 3, lift: 9 };
+  const BOAT_CAM = BOAT_OLD ? { dist: 55, pitch: 0.06, clear: 2.5, lift: 1.4 } : { dist: 92, pitch: 0.06, clear: 3, lift: 9 + SHIP_RISE };
   let boatCam = null;
   const boatCamOn = (on, o = {}) => {
     if (!on) { if (boatCam) camTarget[1] = homeTarget[1]; boatCam = null; globalThis.__oceanBoatCam = null; globalThis.__oceanEyeXZ = null; return; }
@@ -4658,7 +4659,8 @@ export function createView(canvas) {
   // #57 the ship: chase 80 m back on the same 15 degree rise, looking 11 m up the rig, so the 35 m hull
   // and its masts fit a 1280x800 frame; the deck eye on the main deck between the mizzen and the main
   // mast, 1.8 m over the planking (deck at file y 8.6), 2.4 m to starboard of the centreline.
-  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11, deck: [-2.0, 3.2, 2.4] };
+  // #58 the hull rides SHIP_RISE higher (draft 2.3 m): the deck eye and the chase look-at rise with it.
+  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [-2.0, 3.2 + SHIP_RISE, 2.4] };
   const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false };
   const DECK_EYE = BOAT_OLD ? [-2.6, 2.6, 1.0] : SHIP_CAM.deck; // body frame (sloop: aft of the cabin, to starboard of the boom, 2 m over the deck)
   const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;

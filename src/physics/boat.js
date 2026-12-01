@@ -10,8 +10,11 @@ const BOAT_DRIFT = typeof location !== "undefined" && new URLSearchParams(locati
 // #57 the default boat is Michael's 35 m pirate ship (assets/ship.glb, boatView.js); ?boat=old keeps the
 // v31.8 procedural 8 m sloop with every constant below as it was.
 export const BOAT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("boat") === "old";
-// The ship's draft (the keel 3.5 m under the still waterline, boatView.js puts the mesh there).
-export const SHIP_DRAFT = 3.5;
+// The ship's draft (the keel under the still waterline, boatView.js puts the mesh there). #58 2.3 m, was 3.5:
+// the lower gun ports' frames start 2.53 m over the keel (openings 2.75-3.06 m), so in calm water the frames
+// clear the sea by 0.23 m and the openings by 0.45 m; the upper row (3.27-4.00 m) by about 1 m.
+// SHIP_RISE is how far the hull came up from 34.26: the deck, chase and Storm cameras and the shade follow it.
+export const SHIP_DRAFT = 2.3, SHIP_RISE = 3.5 - SHIP_DRAFT;
 // #58 how far the hull reaches from the body origin in plan (the buoy keeps clear of it as the boat swings):
 // the sloop's 4.2 m, the ship's 22 m (the bowsprit's tip; the stern is 13 m aft).
 export const BOAT_REACH = BOAT_OLD ? 4.2 : 22;
@@ -21,10 +24,13 @@ const RHO = 1025;
 // that far under the body origin and the origin floats at the still waterline. Heave carries 50% added
 // mass, the rig and the long hull make pitch and roll inertias large: heave ~3.3 s, pitch ~3.6 s, roll ~6 s
 // (the sloop's are about 1.2 s and 1.1 s), and the damping is about half critical.
+// #58 the draft is 2.3 m: the mean immersion (1.84 m, the still-water equilibrium) stays inside it, so the
+// origin still floats at the waterline; a column's immersion caps at 1.6 HULL_D = 3.7 m (2x the still
+// water's). IXK 5 -> 5.6 keeps the roll inertia (BEAM^2 + HULL_D^2) and so the ~6 s roll period of 34.26.
 const K = BOAT_OLD ? {
   MASS: 6500, LEN: 8.0, BEAM: 2.8, HULL_D: 1.1, PROBE_Y: -0.8, WP: 0.78, IXK: 1.4, IZK: 0.9, ADDED: 1, DAMP: 2600, PMAX: 0.6, RMAX: 0.8, VANE: 0.02,
 } : {
-  MASS: 200000, LEN: 20.5, BEAM: 7.2, HULL_D: SHIP_DRAFT, PROBE_Y: -1.84, WP: 0.72, IXK: 5, IZK: 2, ADDED: 1.5, DAMP: 47000, PMAX: 0.3, RMAX: 0.4, VANE: 0.01,
+  MASS: 200000, LEN: 20.5, BEAM: 7.2, HULL_D: SHIP_DRAFT, PROBE_Y: -1.84, WP: 0.72, IXK: 5.6, IZK: 2, ADDED: 1.5, DAMP: 47000, PMAX: 0.3, RMAX: 0.4, VANE: 0.01,
 };
 const { MASS, LEN, BEAM, HULL_D } = K;
 const IX = MASS * (BEAM * BEAM + HULL_D * HULL_D) / 12 * K.IXK; // roll
