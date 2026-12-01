@@ -45,6 +45,9 @@ export function encodeShare(s) {
 
 // If the share says the island is on, the shader is only built when island=1
 // is its own query. Add it and reload once.
+// #71: it never takes an island=1 away. An s= that says the island is off beside an explicit
+// island=1 is the Island row's own reload (hud.js) on a page that had a share in its address:
+// removing the flag turned the island off again a moment after it appeared. The flag wins.
 export function islandRedirect(href) {
   const u = new URL(href);
   const s = parseShare(u.search);
@@ -54,11 +57,18 @@ export function islandRedirect(href) {
     u.searchParams.set("island", "1");
     return u.href;
   }
-  if (!s.island && has) {
-    u.searchParams.delete("island");
-    return u.href;
-  }
   return null;
+}
+// #71: a reload the HUD makes (the Island row, the island and boat types) keeps any s= in the
+// address. Its island bit and sea size are rewritten to the new page's, so the share never
+// disagrees with the explicit flags. size null leaves the share's own size.
+export function reshare(params, { island, size = null }) {
+  const raw = params.get("s");
+  if (!raw || !parseShare("?s=" + encodeURIComponent(raw))) return;
+  const p = raw.split(".");
+  p[9] = island ? "1" : "0";
+  if (Number.isFinite(size) && size > 0) p[3] = String(Math.round(size));
+  params.set("s", p.join("."));
 }
 
 export function shareSettingsFromPage() {

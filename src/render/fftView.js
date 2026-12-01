@@ -762,13 +762,15 @@ void explicitAt(vec2 p, float lod, inout float h, inout vec2 sh, inout vec2 sl, 
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + b.z;
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
 }
 // #65 the open swell's extra shading slope (x1.z, OPEN_SWELL_SHADE - 1) on a normal read from the physics
 // tile, which holds the swell at its true slope only. The swell's waves come first in the list, so with no
 // swell (or the island on) the loop stops at once.
+// It is the only place x1.z is read: the explicit sums (explicitAt, explicitAt2) keep every wave at its
+// true slope (#72: 34.28 also added x1.z, a gain, to those slope sums as if it were a slope).
 vec3 swellShade(vec2 p, float lod, vec3 n) {
   if (xCount < 1 || x1[0].z <= 0.0) return n;
   float texel = fftL / float(physN) * exp2(lod);
@@ -800,12 +802,12 @@ void explicitAt2(vec2 p, float lod, float lodB, inout float h, inout vec2 sh, in
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + b.z;
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
     float ktB = a.y * texelB;
     float aB = amp * exp(-ktB * ktB / 24.0);
     vec2 gB = aB * a.y * c * a.zw;
-    slB += gB * (b.y > 0.5 ? 2.0 : 1.0) + b.z;
+    slB += gB * (b.y > 0.5 ? 2.0 : 1.0);
     sqB += aB * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
 }

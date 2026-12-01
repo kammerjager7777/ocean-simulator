@@ -119,8 +119,10 @@ stack.innerHTML = `
   <div class="ss-div" id="ss-div"></div>
   <div class="ss-sec" id="ss-swell" data-sec="swell">
     <div class="ss-shead"><span class="ss-rule swell"></span><span class="ss-name swell">Swell</span><span class="ss-sp"></span>
-      <span class="ss-lock" id="ss-locked" title="The swell follows the wind sea: its height, period and bearing come from the wind and the sea age">${I.lock}Follows wind</span>
-      <button type="button" class="ss-relock" id="ss-relock" hidden title="Unlocked: you set the swell. Relock ties it back to the wind sea.">${I.open}Relock</button></div>
+      ${ISLAND
+        ? `<span class="ss-lock" id="ss-locked" title="The swell follows the wind sea: its height, period and bearing come from the wind and the sea age">${I.lock}Follows wind</span>`
+        : `<span class="ss-lock" id="ss-locked" title="The swell's height and period follow the wind sea and its age. It is a sea of its own, so its bearing does not turn with the wind: from SSW 200° unless you set one.">${I.lock}Follows sea</span>`}
+      <button type="button" class="ss-relock" id="ss-relock" hidden title="${ISLAND ? "Unlocked: you set the swell. Relock ties it back to the wind sea." : "Unlocked: you set the swell. Relock ties its height and period back to the wind sea and its bearing to SSW 200°."}">${I.open}Relock</button></div>
     <div class="ss-drums">
       <div class="ss-drum"><div class="ss-dlab">Height</div><div class="ss-dwheel" id="ss-swh" role="slider" tabindex="0" aria-label="Swell height. Drag or flick up and down, or use the arrow keys."><canvas width="164" height="76"></canvas></div></div>
       <div class="ss-drum"><div class="ss-dlab">Period</div><div class="ss-dwheel" id="ss-swt" role="slider" tabindex="0" aria-label="Swell period. Drag or flick up and down, or use the arrow keys."><canvas width="164" height="76"></canvas></div></div>
@@ -155,7 +157,7 @@ note.setAttribute("role", "note");
 note.innerHTML = `<div class="sn-sum" id="sn-sum"></div>
   <p>Arrows on the compass stand where the waves come from and <b>point the way they travel</b>: <span class="k sea">orange</span> the wind sea, <span class="k swell">cyan</span> the swell. Hover a section to light its arrow.</p>
   <p><b>Presets</b> set wind, sea age, swell${ISLAND ? " and tide" : ""} in one go; any edit makes the sea Custom.</p>
-  <p><b>Swell</b> follows the wind sea while locked. Touching height, period, bearing or spread unlocks it; <b>Relock</b> ties it back.</p>
+  <p><b>Swell</b> follows the wind sea while locked${ISLAND ? "" : " (height and period; its bearing stays from SSW 200°, it does not turn with the wind)"}. Touching height, period, bearing or spread unlocks it; <b>Relock</b> ties it back.</p>
   <p><b>Chop</b> is worked out from the sea (AUTO). Drag its grip to set your own; AUTO or a double-click hands it back.</p>
   ${ISLAND ? "<p><b>Tide</b> raises or lowers the water at the island: high covers the reef, low leaves more dry.</p>" : ""}`;
 document.body.appendChild(note);
@@ -526,6 +528,9 @@ function watchCustom() {
   writeAddress();
 }
 ui.applySeaPreset = applyPreset;
+// #71 for the HUD's reloads (hud.js carryDepth): the scene of the preset in force, and the size and
+// depth from before it (null without one).
+ui.seaScene = () => ({ scene: sea.preset && PRESETS[sea.preset] ? PRESETS[sea.preset].scene || null : null, before: sea.before ? { ...sea.before } : null });
 
 // ---------- hover cross-highlight (arrow.js lights the arrow) ----------
 for (const id of ["ss-wind", "ss-swell"]) {

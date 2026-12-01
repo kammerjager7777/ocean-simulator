@@ -333,7 +333,7 @@ export const BUOY_LAMP_Y = 4.4;
 // ones first, then the double-sided ones (drawn with the back faces' normals turned round).
 // SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
 // keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
-const SHIP_URL = "assets/ship.glb?v=34.29", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+const SHIP_URL = "assets/ship.glb?v=34.30", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
 let shipMesh = null, shipLoad = null;
 function loadShip() {
   if (shipLoad || typeof fetch !== "function") return;

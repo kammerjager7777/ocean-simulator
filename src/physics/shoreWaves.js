@@ -90,6 +90,17 @@ export function swellFromSea(age, windSpeed, windDir) {
   const height = amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
   return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount, spread: SWELL_SPREAD };
 }
+// #70: with the island off (the open sea, no shore layer) the swell is its own sea, not the local
+// wind's: while locked, or for any field the user has not set, its height and period still come
+// from the sea age (swellFromSea) but its bearing is fixed, from SSW 200 degrees (toward 20, the
+// Groundswell preset's), so turning the wind no longer turns it. With the shore layer on the
+// derived bearing stays SWELL_OFFSET_DEG off the wind, so the swell wraps the island from its
+// own side as before.
+export const SWELL_OPEN_FROM_DEG = 200;
+export function swellDerived(age, windSpeed, windDir, shore = SHORE_ON) {
+  const s = swellFromSea(age, windSpeed, windDir);
+  return shore ? s : { ...s, dir: (((SWELL_OPEN_FROM_DEG + 180) % 360) * Math.PI) / 180 };
+}
 // #42 Spread, Clean (0) to Mixed (1): the half-angle between the swell's two arrivals, from a lined-up
 // 2.3 degrees to a crossed 26 degrees each side. Left alone it is SWELL_SPREAD (0.12 rad, 7 degrees),
 // SWELL_SPREAD_DEFAULT on the control. The scatter of the band's four components in heading and

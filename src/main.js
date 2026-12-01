@@ -4,7 +4,7 @@ import { createWind } from "./physics/wind.js";
 import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
-import { createShoreWaves, SHORE_ON, swellFromSea, swellUser, resolveSwell } from "./physics/shoreWaves.js";
+import { createShoreWaves, SHORE_ON, swellFromSea, swellDerived, swellUser, resolveSwell } from "./physics/shoreWaves.js";
 import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, OPEN_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -114,9 +114,10 @@ function swellNow(windDir) {
 // #65: with the shore layer off (the island off, or ?shore=0) the same swell goes into the open-ocean
 // sea as its own explicit waves (gpuSurface.js, shoreWaves.js openSwellComponents). With the shore
 // layer on it is not added there: the layer already draws it over the whole island map.
+// #70: its derived bearing is fixed (from SSW 200, swellDerived), not the wind's plus 25 degrees.
 function swellOpen(windDir) {
   if (SHORE_ON) return null;
-  return resolveSwell(swellFromSea(scenario.seaAge, wind.speed, windDir), swellUser);
+  return resolveSwell(swellDerived(scenario.seaAge, wind.speed, windDir, false), swellUser);
 }
 
 // With the island on, the depth control is the open-shelf depth and starts at SHELF_DEFAULT
