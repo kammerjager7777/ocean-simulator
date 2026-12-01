@@ -3598,20 +3598,23 @@ void main() {
   // underside, whichever way its facet leans; above it an underside facet is left out (nothing added, no discard).
   float uwP = uUW.x > 0.5 ? uwWaterPx(normalize(vWorld - uUWEye)) : 0.0;
   if (uUW.x > 0.5 && uwP < 0.5 && dot(vNormal, uUWEye - vWorld) < 0.0) { gl_FragColor = vec4(0.0); return; }
-  if (uwP > 0.5) {
-    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(30.0, 120.0, length(vWorld - uUWEye)));
-    vec3 nG = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0))); // the sea's own per-pixel normal
-    vec3 nU = normalize(vec3(nG.x / max(nG.y, 0.2) - sU.x, 1.0, nG.z / max(nG.y, 0.2) - sU.y));
-    float dU = length(vWorld - uUWEye);
-    vec3 lin = uwFog(uwSurface(nU, vWorld), vWorld) + uwRays(dU);
-    gl_FragColor = vec4(uwOut(lin), 1.0);
-    return;
-  }
+  // the pixel's foam, read once (above the water as before; the underside below shows it too)
   if (FOAM_PIX) {
     vec4 pf, pg; foamPix(vSea.xy, pf, pg);
     float kp = clamp(vFoamKeep, 0.0, 1.0);
     vFoam = pf.x * kp; vFade = pf.y * kp; vAge = pf.z; vAhead = pg.x; vRun = pg.y; vRecent = pg.z * kp; vFlag = pg.w * kp;
   } else { vFoam = rawFoam(); vFlag = rawFlag(); vRecent = rawRecent(); vFade = rawFade(); vAge = rawAge(); vAhead = rawAhead(); vRun = rawRun(); }
+  if (uwP > 0.5) {
+    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(30.0, 120.0, length(vWorld - uUWEye)));
+    vec3 nG = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0))); // the sea's own per-pixel normal
+    vec3 nU = normalize(vec3(nG.x / max(nG.y, 0.2) - sU.x, 1.0, nG.z / max(nG.y, 0.2) - sU.y));
+    float dU = length(vWorld - uUWEye);
+    // the foam seen from below: soft and whitish (the daylight diffused through it), over the window and the mirror
+    float fmU = smoothstep(0.05, 0.9, clamp(vFoam, 0.0, 1.0)) * 0.85;
+    vec3 lin = uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld) + uwRays(dU);
+    gl_FragColor = vec4(uwOut(lin), 1.0);
+    return;
+  }
   subMss = subMssU + vLodLost;
   {
     float c0 = texelFetch(bandStats, ivec2(0, 0), 0).x;
@@ -5849,7 +5852,7 @@ export function createView(canvas) {
       // #58 dry hull: the ship's inside, dark and in the depth buffer, before the water (boatView.drawMask)
       if (state.boat && webgl2 && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
       timed("render:fftMesh", () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
-      if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.draw(state.boat, vpMat, sunU, state.fx || null, eye); gl.bindVertexArray(vao); gl.useProgram(program); }
@@ -6283,12 +6286,12 @@ function createSpray(gl) {
 uniform highp sampler2D physA; uniform highp sampler2D physL; uniform highp sampler2D physG; uniform highp sampler2DArray physS; uniform float uStr; uniform float uU;
 uniform int physN; uniform float fftL; uniform float uT; uniform float uFrac; uniform float pixAngle;
 uniform vec2 uDir; uniform vec3 eye; uniform mat4 viewProj; uniform float uLand;
-out float vA; out vec3 vS;
+out float vA; out vec3 vS; out vec3 vP;
 float hsh(float n) { return fract(sin(n * 12.9898 + 78.233) * 43758.5453); }
 void main() {
   float id = float(gl_VertexID);
   float h1 = hsh(id * 0.731 + 1.0), h2 = hsh(id * 1.913 + 2.0), h3 = hsh(id * 0.377 + 3.0);
-  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0;
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0; vP = vec3(0.0);
   if (h3 > uFrac) return;
   float wk = clamp((uU - 8.0) / 17.0, 0.0, 1.0);   // v30.13: 0 at 8 m/s .. 1 at 25
   float life = (0.3 + 0.25 * h2) * (1.0 + 1.6 * wk * wk); // short droplets at low wind, streaming spume (to ~1.4 s) at 25
@@ -6334,6 +6337,7 @@ void main() {
   float px = sizeM / (d * pixAngle);
   vec3 vel = vec3(hv.x, vy - 9.8 * tau, hv.y);
   vec4 q0 = viewProj * vec4(pos, 1.0), q1 = viewProj * vec4(pos + 0.05 * vel, 1.0);
+  vP = pos;
   vec2 sd = q1.xy / q1.w - q0.xy / q0.w;
   float elong = 1.0;
   gl_PointSize = clamp(px * (1.0 + tau), 1.0, 24.0);                 // the puff spreads as it drifts
@@ -6343,27 +6347,34 @@ void main() {
   gl_Position = q0;
 }`;
   const fs = `#version 300 es
+precision highp float;
+${UW_GLSL}
 precision mediump float;
 #define SPRAY_MASK ${SEA_PARAMS.get("spraymask") === "1" ? "true" : "false"}
-in float vA; in vec3 vS; out vec4 o;
+in float vA; in vec3 vS; in highp vec3 vP; out vec4 o;
 void main() { vec2 c = gl_PointCoord * 2.0 - 1.0;
   // v30.16 uneven shapes: rotated to the motion, squashed by the elongation, lumpy rim from the seed
   float ca = cos(vS.z), sa = sin(vS.z); c = vec2(ca * c.x - sa * c.y, sa * c.x + ca * c.y); c.y *= vS.y;
   float r2 = dot(c, c); if (r2 > 1.0) discard;   // v30.19: round soft puff
   if (SPRAY_MASK) { if (vA * (1.0 - r2 * r2) < 0.02) discard; o = vec4(0.0, 1.0, 0.0, 1.0); return; } // QM spray mask: pure green
   vec3 col = mix(vec3(0.66, 0.74, 0.82), vec3(0.94, 0.96, 0.96), 0.45 + 0.55 * clamp(0.5 - 0.5 * c.y, 0.0, 1.0)); // sunlit top, sky-lit underside (as the foam)
-  o = vec4(col, vA * exp(-3.0 * r2) * (1.0 - r2)); } // peak 0.96 x 255 = 245`;
+  float aS = vA * exp(-3.0 * r2) * (1.0 - r2);
+  // #76 seen from under the water (only through the window): soft whitish foam through the water, not a dark blot
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vP - uUWEye)) > 0.5) { o = vec4(uwOut(uwFog(uwFoam(vP), vP)), aS * 0.8); return; }
+  o = vec4(col, aS); } // peak 0.96 x 255 = 245`;
   const prog = gl.createProgram();
   gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, vs)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, fs));
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.warn("spray", gl.getProgramInfoLog(prog)); return null; }
   const U = {}; for (const n of ["physA", "physL", "physG", "physS", "uStr", "uU", "physN", "fftL", "uT", "uFrac", "pixAngle", "uDir", "eye", "viewProj", "uLand"]) U[n] = gl.getUniformLocation(prog, n);
+  // #76: the water's uniforms (uUW.x 0 in the air), set by the caller's uwSet after useProgram
   const vao = gl.createVertexArray(); let landFb = null;
   return {
-    draw(state, g, fft, vp, eye, pixAngle) {
+    draw(state, g, fft, vp, eye, pixAngle, uwSet) {
       const frac = SPRAY_SHARE * Math.min(1, Math.max(0, (state.fx.speed - 8) / 17)) ** 1.5; // v30.13: a little from 8-10 m/s, all points at 25
       if (frac <= 0) return;
       gl.useProgram(prog); gl.bindVertexArray(vao);
+      if (uwSet) uwSet(prog);
       [["physA", g.A, 2], ["physL", g.L, 4], ["physG", g.G, 6]].forEach(([n, tex, u]) => { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(U[n], u); });
       gl.activeTexture(gl.TEXTURE0 + 18); gl.bindTexture(gl.TEXTURE_2D_ARRAY, g.STR || null); gl.uniform1i(U.physS, 18); gl.uniform1f(U.uStr, g.STR ? 1 : 0); gl.uniform1f(U.uU, state.fx.speed); if (U.uT) gl.uniform1f(U.uT, state.fx.t || 0);
       gl.activeTexture(gl.TEXTURE0);

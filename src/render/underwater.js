@@ -66,10 +66,17 @@ vec3 uwInf(vec3 dir, float y) {
   float z = max(uUW.y - y, 0.0);
   vec3 lev = uUWTop * exp(-uUWKd * z);
   float up = dir.y;
-  float g = mix(0.16, 1.0, smoothstep(-0.95, 0.1, up)) + 1.3 * up * smoothstep(0.0, 1.0, up);
+  // 34.32 polish: the light comes from above. Looking up is the bright direction (2.3 x the horizontal top colour
+  // straight up, as before); the horizon is a third of that; looking down falls to near black, and the down path
+  // is the light that came the long way through the water, so it is bluer as well as darker (exp(-Kd 4 m) at
+  // straight down: reds 0.2, greens 0.74, blues 0.89 of the level, then x 0.03).
+  float dn = clamp(-up, 0.0, 1.0);
+  float gU = 0.30 + 2.0 * up * smoothstep(0.0, 1.0, up);
+  float gD = mix(0.03, 0.30, (1.0 - dn) * (1.0 - dn));
+  vec3 g = up >= 0.0 ? vec3(gU) : gD * exp(-uUWKd * 4.0 * dn);
   float cs = dot(dir, uwSunDown());
   float ph = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);   // Henyey-Greenstein g 0.75 (0.04 at 90 degrees, 5 toward the sun)
-  return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0));
+  return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0) * mix(1.0, 0.3, dn));
 }
 // What lies at p, of linear colour lin, seen from the eye through the water.
 vec3 uwFog(vec3 lin, vec3 p) {
@@ -99,11 +106,38 @@ vec3 uwSurface(vec3 n, vec3 p) {
     vec3 T = exp(-uUWKd * uUW.z * tb);
     refl = uwBed(vec3(0.42, 0.40, 0.33), q, vec3(1.0), uUWBed.y) * T + refl * (1.0 - T);
   }
-  vec3 t = refract(I, -n, 1.333);
-  if (dot(t, t) < 1e-6) return refl;               // total internal reflection: the water below
-  float cT = clamp(dot(t, n), 0.0, 1.0);
-  float F = 0.02 + 0.98 * pow(1.0 - cT, 5.0);
-  return mix(uwSky(t), refl, F);
+  // 34.32 polish: faint moving wave texture on the mirror (the facets that lean toward the light above are lighter),
+  // so the water outside the window is not flat patches.
+  float sl = n.x * 0.6 + n.z * 0.8;
+  refl *= clamp(1.0 + 2.2 * sl + 1.5 * (1.0 - n.y), 0.65, 1.45);
+  // Snell's window, soft: the refracted ray by hand, with k clamped at the critical angle (the ray grazes the
+  // horizon there instead of vanishing), the window's weight a small smoothstep on cos(incidence) about the
+  // critical cosine (0.661), and a bright, slightly bloomed ring of the compressed horizon sky on the edge.
+  const float ETA = 1.333, COSC = 0.6614;
+  float ci = dot(I, n);
+  float k = 1.0 - ETA * ETA * (1.0 - ci * ci);
+  float cT = sqrt(max(k, 0.0));
+  vec3 t = normalize(ETA * I + (cT - ETA * ci) * n + vec3(0.0, 1e-3, 0.0));
+  float win = smoothstep(COSC - 0.012, COSC + 0.02, ci);
+  float F = 0.02 + 0.98 * pow(1.0 - clamp(cT, 0.0, 1.0), 5.0);
+  float wT = win * (1.0 - F);
+  float rq = (ci - COSC - 0.03) / 0.035; float ring = exp(-rq * rq);
+  vec3 c = mix(refl, uwSky(t), clamp(wT * 1.15, 0.0, 1.0));
+  return c + ring * 0.45 * mix(uUWHor, vec3(dot(uUWHor, vec3(0.333))), 0.4) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0));
+}
+// A cheap waved normal for the surface where no mesh is drawn (the backdrop): a few moving procedural waves along
+// the wind's rough direction, steepness like the live sea's, no texture. dist fades it toward flat far off.
+vec3 uwWaveN(vec2 xz, float t, float dist) {
+  vec2 g = vec2(0.0);
+  vec4 K = vec4(0.62, 1.07, 1.83, 3.1), A = vec4(0.085, 0.06, 0.04, 0.025);
+  vec2 d0 = vec2(0.8, 0.6), d1 = vec2(0.45, 0.89), d2 = vec2(0.97, -0.24), d3 = vec2(-0.3, 0.95);
+  float w0 = sqrt(9.81 * K.x), w1 = sqrt(9.81 * K.y), w2 = sqrt(9.81 * K.z), w3 = sqrt(9.81 * K.w);
+  g += d0 * A.x * cos(K.x * dot(d0, xz) - w0 * t);
+  g += d1 * A.y * cos(K.y * dot(d1, xz) - w1 * t + 1.3);
+  g += d2 * A.z * cos(K.z * dot(d2, xz) - w2 * t + 4.1);
+  g += d3 * A.w * cos(K.w * dot(d3, xz) - w3 * t + 2.2);
+  g *= 1.6 * (1.0 - smoothstep(25.0, 140.0, dist));
+  return normalize(vec3(-g.x, 1.0, -g.y));
 }
 // A bed (or a reef head) of reflectance rho at p seen from under the water, before the fog: the sun left at its depth
 // (caus: the caustic and the shadow), and the water's own light from above. gain: the floor's SF_GAIN.
@@ -113,6 +147,11 @@ vec3 uwBed(vec3 rho, vec3 p, vec3 caus, float gain) {
   float day = clamp(uUWSun.w, 0.0, 1.0);
   vec3 sun = gain * 1.6 * day * mu * exp(-uUWKd * z / mu) * caus;
   return rho * (sun + 1.6 * uwInf(vec3(0.0, 1.0, 0.0), p.y));
+}
+// Foam (or spray) seen from below at p: the daylight diffused through it, soft and whitish, before the fog.
+vec3 uwFoam(vec3 p) {
+  float day = clamp(uUWSun.w, 0.0, 1.0);
+  return vec3(0.86, 0.92, 0.95) * (0.5 * dot(uUWHor, vec3(0.333)) * (0.2 + 0.8 * day) + 1.2 * uwInf(vec3(0.0, 1.0, 0.0), p.y));
 }
 vec3 uwOut(vec3 lin) {
   vec3 e = lin * uUW.w;
@@ -162,7 +201,7 @@ void main() {
 const SCREEN_FS = `#version 300 es
 precision highp float;
 ${UW_GLSL}
-uniform float uMode; uniform float uPixA;
+uniform float uMode; uniform float uPixA; uniform float uT;
 in vec3 vDir;
 out vec4 o;
 void main() {
@@ -173,7 +212,7 @@ void main() {
     // water on the way. Only a ray that never reaches it (into the deep) is the water's own endless path.
     float dz = uUW.y - uUWEye.y;
     vec3 lin;
-    if (dir.y > 1e-4 && dz > 0.0) { vec3 p = uUWEye + dir * (dz / dir.y); lin = uwFog(uwSurface(vec3(0.0, 1.0, 0.0), p), p); }
+    if (dir.y > 1e-4 && dz > 0.0) { vec3 p = uUWEye + dir * (dz / dir.y); lin = uwFog(uwSurface(uwWaveN(p.xz, uT, dz / dir.y), p), p); }
     else lin = uwInf(dir, uUWEye.y + dir.y * 4.0);
     o = vec4(uwOut(lin), 1.0);
     return;
@@ -192,7 +231,7 @@ void main() {
 const SNOW_VS = `#version 300 es
 ${UW_GLSL}
 uniform mat4 uVP; uniform float uT; uniform float uPx; uniform float uB;
-out vec3 vC; out float vA;
+out vec3 vC; out float vA; out float vSoft;
 float h1(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
 void main() {
   float i = float(gl_VertexID);
@@ -204,9 +243,14 @@ void main() {
   gl_Position = c;
   float d = length(p - uUWEye);
   float under = step(p.y, uUW.y - 0.05);
-  float r = mix(0.004, 0.012, h1(i + 2.2) * h1(i + 4.4));        // grain radius, m
+  float r = mix(0.005, 0.016, h1(i + 2.2) * h1(i + 4.4));        // grain radius, m
   float sz = 2.0 * r * uPx / max(d, 0.05);
-  gl_PointSize = clamp(sz, 1.0, 7.0) * under;
+  // 34.32 polish: a shallow depth of field. Grains nearer than ~1.5 m blur into larger, softer discs (the same light
+  // spread over the bigger disc, so they do not flare); far ones stay the grain's own size, at least a pixel.
+  float coc = 1.6 * uPx * 0.004 * max(1.5 - d, 0.0) / max(d, 0.1);
+  float szB = min(sz + coc, 22.0);
+  gl_PointSize = max(szB, 1.0) * under;
+  vSoft = clamp(coc / max(szB, 1.0), 0.0, 1.0);
   float fadeEdge = 1.0 - smoothstep(0.38 * uB, 0.5 * uB, d);     // no pop at the box's wrap
   vec3 dir = (p - uUWEye) / max(d, 1e-3);
   float z = max(uUW.y - p.y, 0.0);
@@ -215,17 +259,17 @@ void main() {
   vec3 lit = uUWTop * exp(-uUWKd * z) * (1.2 + 3.0 * clamp(uUWSun.w, 0.0, 1.0) * min(phs, 6.0)) * 2.5;
   vec3 T = exp(-uUWKd * uUW.z * d);
   vC = lit;
-  vA = fadeEdge * under * min(1.0, sz * sz) * dot(T, vec3(0.2, 0.5, 0.3)) * 0.9;
+  vA = fadeEdge * under * min(1.0, sz * sz) * dot(T, vec3(0.2, 0.5, 0.3)) * 1.15 * mix(1.0, 0.45, vSoft) * (1.0 + 0.6 * (1.0 - smoothstep(0.5, 3.0, d)));
   if (under < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const SNOW_FS = `#version 300 es
 precision highp float;
 ${UW_GLSL}
-in vec3 vC; in float vA;
+in vec3 vC; in float vA; in float vSoft;
 out vec4 o;
 void main() {
   vec2 q = gl_PointCoord * 2.0 - 1.0;
-  float a = (1.0 - smoothstep(0.35, 1.0, dot(q, q))) * vA;
+  float a = (1.0 - smoothstep(mix(0.35, 0.0, vSoft), 1.0, dot(q, q))) * vA;
   if (a < 0.003) discard;
   o = vec4(uwOut(vC), a);
 }`;
@@ -245,14 +289,14 @@ export function createUnderwater(gl) {
   const screen = link(gl, SCREEN_VS, SCREEN_FS), snow = link(gl, SNOW_VS, SNOW_FS);
   const vao = gl.createVertexArray();
   const cache = new Map();
-  const SL = { inv: gl.getUniformLocation(screen, "uInvVP"), mode: gl.getUniformLocation(screen, "uMode"), pixA: gl.getUniformLocation(screen, "uPixA") };
+  const SL = { inv: gl.getUniformLocation(screen, "uInvVP"), mode: gl.getUniformLocation(screen, "uMode"), pixA: gl.getUniformLocation(screen, "uPixA"), t: gl.getUniformLocation(screen, "uT") };
   const NL = { vp: gl.getUniformLocation(snow, "uVP"), t: gl.getUniformLocation(snow, "uT"), px: gl.getUniformLocation(snow, "uPx"), b: gl.getUniformLocation(snow, "uB") };
   const t0 = performance.now();
   // mode 0 backdrop (after the sky, before the scene), 1 the meniscus (last). u: { on, h, eye, p }, inv: inverse view-projection.
   function screenPass(mode, u, inv, pixA) {
     gl.useProgram(screen); gl.bindVertexArray(vao);
     setUwUniforms(gl, screen, cache, u);
-    gl.uniformMatrix4fv(SL.inv, false, inv); gl.uniform1f(SL.mode, mode); gl.uniform1f(SL.pixA, pixA);
+    gl.uniformMatrix4fv(SL.inv, false, inv); gl.uniform1f(SL.mode, mode); gl.uniform1f(SL.pixA, pixA); gl.uniform1f(SL.t, ((performance.now() - t0) / 1000) % 4000);
     const dt = gl.isEnabled(gl.DEPTH_TEST), bl = gl.isEnabled(gl.BLEND);
     gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
     if (mode > 0) { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); } else gl.disable(gl.BLEND);

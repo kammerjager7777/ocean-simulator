@@ -150,7 +150,15 @@ void main() {
   }
   c += add * (uLit > 0.5 ? mix(0.45, 1.0, sh) : 1.0);
   // #76 seen from under the water (the free camera): the water between the hull and the eye
-  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { o = vec4(uwOut(uwFog(c, vW)), 1.0); return; }
+  // 34.32 polish: the water's own light on the hull (what reaches it from where the face points: dim on the flat
+  // bottom, brighter up the sides) and a faint lit rim on edges that turn up toward the light, then the fog.
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) {
+    vec3 Vu = normalize(uUWEye - vW);
+    vec3 wl = uwInf(n, vW.y) + 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) * clamp(0.5 + 0.5 * n.y, 0.0, 1.0);
+    float rimU = pow(1.0 - clamp(abs(dot(n, Vu)), 0.0, 1.0), 3.0) * smoothstep(-0.6, 0.4, n.y);
+    vec3 hc = c + vC * 1.4 * wl + rimU * 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+    o = vec4(uwOut(uwFog(hc, vW)), 1.0); return;
+  }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
 }`;
 // #58 the dry-hull mask's shaders: position only, a near-black hold (no samplers).
