@@ -3464,6 +3464,23 @@ uniform vec3 dayTint;
 ${UW_GLSL}
 // #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
 vec3 uwRays(float len) { return RAYS_TOP_K * RAYS_TINT * raysTap(len, 0.0) * 0.54; }
+// 34.33 the surface from below: looking toward the refracted sun the view ray runs along the beams, so the march maps
+// all its samples onto one surface point and a defocusing crest there leaves no glow at all on that ray: dark holes
+// in the window (34.32's blotches, clusters up to ~300 px across). Toward the sun, the tap is filled up to most of the
+// brightest of eight taps on two rings (60 and 160 px) round it, the same buffer: no new sampler.
+vec3 uwRaysSun(float len, vec3 dir) {
+  float r = raysTap(len, 0.0);
+  float sw = smoothstep(0.62, 0.85, dot(dir, uwSunDown()));
+  if (sw > 0.0) {
+    float m = 0.0;
+    for (int k = 0; k < 8; k++) {
+      float a = float(k) * 0.7854 + (k < 4 ? 0.39 : 0.0);
+      m = max(m, raysTapAt(gl_FragCoord.xy + vec2(cos(a), sin(a)) * (k < 4 ? 60.0 : 160.0), len, 0.0));
+    }
+    r = max(r, sw * 0.8 * m);
+  }
+  return RAYS_TOP_K * RAYS_TINT * r * 0.54;
+}
 // #76 the floor seen directly from an eye under the water: the sand lit by the sun left at its drawn depth, with
 // the floor caustic and the sun shadow, then the water between it and the eye (uwFog), and the shafts on that path.
 vec3 uwFloorLin() {
@@ -3564,7 +3581,7 @@ void main() {
   // #76 seen from under the water (uUW.x: the eye is in or at the water): the floor directly, through the water.
   if (vKind > 1.5 && uUW.x > 0.5 && sfRaw < 0.5 && uwWaterPx(normalize(vWorld - uUWEye)) > 0.5) {
     float dU = length(vWorld - uUWEye);
-    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU) * mix(1.0, 0.35, clamp((uUWEye.y - vWorld.y) / max(dU, 1e-3) * 2.5, 0.0, 1.0)); // shafts dimmer looking down
+    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU) * uwEdgeK(vWorld) * mix(1.0, 0.35, clamp((uUWEye.y - vWorld.y) / max(dU, 1e-3) * 2.5, 0.0, 1.0)); // shafts dimmer looking down
     gl_FragColor = vec4(uwOut(lin), 1.0);
     return;
   }
@@ -3611,8 +3628,9 @@ void main() {
     float dU = length(vWorld - uUWEye);
     // the foam seen from below: soft and whitish (the daylight diffused through it), over the window and the mirror
     float fmU = smoothstep(0.05, 0.9, clamp(vFoam, 0.0, 1.0)) * 0.85;
-    vec3 lin = uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld) + uwRays(dU);
+    vec3 lin = uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld) + uwRaysSun(dU, normalize(vWorld - uUWEye)) * uwEdgeK(vWorld);
     gl_FragColor = vec4(uwOut(lin), 1.0);
+    if (UW_DBG > 0) gl_FragColor = vec4(fmU, uwDbgT, sqrt(raysTap(dU, 0.0) * 4.0), 1.0);
     return;
   }
   subMss = subMssU + vLodLost;
@@ -4551,7 +4569,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=34.32";
+    img.src = "assets/foam-lace.png?v=34.33";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
@@ -5442,7 +5460,7 @@ export function createView(canvas) {
         const sk = globalThis.__oceanSky, sa = globalThis.__oceanShadeSun || globalThis.__oceanSun || sun;
         const day = Math.max(0, Math.min(1, (sa[1] + 0.02) / 0.15)), dT = globalThis.__oceanDay;
         const hB = Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth);
-        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
+        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, half: (state.size || viewSize) / 2, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
         if (!uwR) uwR = createUnderwater(gl);
       }
     }
@@ -5734,6 +5752,7 @@ export function createView(canvas) {
             gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
             gl.enable(gl.DEPTH_TEST); gl.useProgram(program); if (vao) gl.bindVertexArray(vao);
             godRays.bindSea(program);
+            globalThis.__oceanRaysBind = (p) => godRays.bindSea(p); // 34.33: boatView, for the hull from under the water
           });
         }
         // The caustic pass binds the height field on units 0 and 1. The chop
@@ -5850,7 +5869,8 @@ export function createView(canvas) {
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
       // #58 dry hull: the ship's inside, dark and in the depth buffer, before the water (boatView.drawMask)
-      if (state.boat && webgl2 && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
+      // 34.33: not from under the water (the hull hides the inside from below; its near-black edge showed as a black seam)
+      if (state.boat && webgl2 && !uw && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
       timed("render:fftMesh", () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });

@@ -113,15 +113,17 @@ export function godRaysDeclGlsl() {
 // The beam's colour: sunlit water, blue-green-white (never warmer than the water it lights).
 #define RAYS_TINT vec3(${RAYS_KNOBS.tint.map((v) => v.toFixed(3)).join(", ")})
 float raysTap(float lenTrue, float wall);
+float raysTapAt(vec2 fc, float lenTrue, float wall);
 `;
 }
 export function godRaysGlsl() {
-  if (!RAYS_ON) return "float raysTap(float lenTrue, float wall) { return 0.0; }\n";
+  if (!RAYS_ON) return "float raysTap(float lenTrue, float wall) { return 0.0; }\nfloat raysTapAt(vec2 fc, float lenTrue, float wall) { return 0.0; }\n";
   return `uniform vec4 uRays;     // xy: atlas texels per screen pixel, z: view extinction (1/m), w: 1 when the buffer is drawn
 uniform vec4 uRaysBox;  // x0, y0, x1, y1: the buffer's texel-centre bounds in the atlas
-float raysTap(float lenTrue, float wall) {
+// fc: the screen pixel to read at (raysTap: this one; #76 underwater, also a ring of neighbours toward the sun).
+float raysTapAt(vec2 fc, float lenTrue, float wall) {
   if (uRays.w < 0.5) return 0.0;
-  vec2 st = clamp(uRaysBox.xy + gl_FragCoord.xy * uRays.xy - 0.5, uRaysBox.xy, uRaysBox.zw);
+  vec2 st = clamp(uRaysBox.xy + fc * uRays.xy - 0.5, uRaysBox.xy, uRaysBox.zw);
   ivec2 i0 = ivec2(floor(st)); vec2 f = st - vec2(i0);
   ivec2 i1 = min(i0 + 1, ivec2(uRaysBox.zw));
   vec4 a = texelFetch(uLight, i0, 0), b = texelFetch(uLight, ivec2(i1.x, i0.y), 0);
@@ -137,6 +139,7 @@ float raysTap(float lenTrue, float wall) {
   float eTrue = 1.0 - exp(-uRays.z * max(lenTrue, 0.0));
   return ${RAYS_MAX.toFixed(3)} * e * e * min(eTrue / eA, 1.0);
 }
+float raysTap(float lenTrue, float wall) { return raysTapAt(gl_FragCoord.xy, lenTrue, wall); }
 `;
 }
 

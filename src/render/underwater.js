@@ -34,6 +34,7 @@ export const UW_KNOBS = Object.freeze({
   sky: num("uwsky", 1.0, 0.1, 4),
   lens: 0.1,                           // the waterline: the eye straddles the surface within this (m)
   horizon: 20,                         // and the split sits on the surface's horizon seen at this distance (m)
+  dbg: Math.round(num("uwdbg", 0, 0, 1)), // 1: the surface from below paints foam weight red, a TIR facet inside the window green
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
 // style, translated) and the programs below alike.
@@ -45,7 +46,17 @@ uniform vec4 uUWSun;   // xyz: the sun in air, w: daylight 0..1
 uniform vec3 uUWEye;
 uniform vec3 uUWHor; uniform vec3 uUWZen; // the sky seen out through the window (linear)
 uniform vec3 uUWTint;  // dayTint
-uniform vec2 uUWBed;   // x: the drawn floor's height under the eye, y: the floor's gain (SF_GAIN)
+uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floor's gain (SF_GAIN), z: the drawn block's half side (m)
+#define UW_DBG ${UW_KNOBS.dbg}
+float uwDbgT;          // uwdbg=1: how much of the pixel is a TIR facet inside the window
+// 34.33: the god-ray shafts fade out along each view ray as it nears the drawn block's edge (from 30% of the way to
+// it), so the floor and the surface meet the backdrop past them (which has no shafts) without a dark band where the
+// meshes end; a fraction of the way, not metres, so near the horizon the fade still spans many pixels.
+float uwEdgeK(vec3 p) {
+  vec2 d = p.xz - uUWEye.xz;
+  vec2 f = (sign(d) * uUWBed.z - uUWEye.xz) / max(abs(d), vec2(1e-3)) * sign(d);
+  return 1.0 - smoothstep(0.3, 1.0, 1.0 / max(min(f.x, f.y), 1e-3));
+}
 // The waterline split, as the ray's dir.y: a ray below it starts in the water. With the eye more than UW_LENS under
 // (over) the local surface plane, every ray starts in (out of) the water; within it the split is where the plane
 // is seen UW_HORIZON metres off (on the water's own horizon, dz = 0: dir.y 0), sweeping to all-water / all-air
@@ -118,8 +129,10 @@ vec3 uwSurface(vec3 n, vec3 p) {
   refl *= clamp(1.0 + 2.2 * sl + 1.5 * (1.0 - n.y), 0.65, 1.45);
   // 34.32 fix: a steep facet inside the flat surface's window (I.y past the critical cosine) that still reflects
   // totally is not a dark hole: it mirrors the bright window round it, so it reads as soft whitish light.
+  // 34.33: fully, and as bright as the window's own sky (it was 0.75 x the horizon, darker than the sky round it).
   float inW = smoothstep(0.69, 0.80, I.y);
-  refl = mix(refl, 0.75 * mix(uUWHor, vec3(dot(uUWHor, vec3(0.333))), 0.5) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0)), 0.8 * inW);
+  vec3 skyW = mix(uUWHor, uUWZen, 0.5);
+  refl = mix(refl, mix(skyW, vec3(dot(skyW, vec3(0.333))), 0.4) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0)), inW);
   // Snell's window, soft: the refracted ray by hand, with k clamped at the critical angle (the ray grazes the
   // horizon there instead of vanishing), the window's weight a small smoothstep on cos(incidence) about the
   // critical cosine (0.661), and a bright, slightly bloomed ring of the compressed horizon sky on the edge.
@@ -133,6 +146,7 @@ vec3 uwSurface(vec3 n, vec3 p) {
   float wT = win * (1.0 - F);
   float rq = (ci - COSC - 0.03) / 0.035; float ring = exp(-rq * rq);
   vec3 c = mix(refl, uwSky(t), clamp(wT * 1.15, 0.0, 1.0));
+  uwDbgT = inW * (1.0 - clamp(wT * 1.15, 0.0, 1.0));
   return c + ring * 0.45 * mix(uUWHor, vec3(dot(uUWHor, vec3(0.333))), 0.4) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0));
 }
 // A cheap waved normal for the surface where no mesh is drawn (the backdrop): a few moving procedural waves along
@@ -163,7 +177,10 @@ vec3 uwBed(vec3 rho, vec3 p, vec3 caus, float gain) {
 // Foam (or spray) seen from below at p: the daylight diffused through it, soft and whitish, before the fog.
 vec3 uwFoam(vec3 p) {
   float day = clamp(uUWSun.w, 0.0, 1.0);
-  return vec3(0.86, 0.92, 0.95) * (0.5 * dot(uUWHor, vec3(0.333)) * (0.2 + 0.8 * day) + 1.2 * uwInf(vec3(0.0, 1.0, 0.0), p.y));
+  // 34.33: foam under daylight is lit by the sun and the whole sky, so from below it is brighter than the window's
+  // sky behind it, not half of it (the dark blotches inside the window in 34.32 were the foam patches).
+  vec3 skyW = mix(uUWHor, uUWZen, 0.5);
+  return vec3(0.92, 0.96, 1.0) * (dot(skyW, vec3(0.333)) * (0.15 + 1.15 * day) + 1.2 * uwInf(vec3(0.0, 1.0, 0.0), p.y));
 }
 vec3 uwOut(vec3 lin) {
   vec3 e = lin * uUW.w;
@@ -196,7 +213,7 @@ export function setUwUniforms(gl, program, cache, u) {
   const p = u.p;
   gl.uniform4f(L.uUW, 1, u.h, UW_KNOBS.c, UW_KNOBS.expo);
   gl.uniform3fv(L.uUWKd, p.Kd); gl.uniform3fv(L.uUWTop, p.top); gl.uniform4fv(L.uUWSun, p.sun);
-  if (L.uUWBed) gl.uniform2f(L.uUWBed, u.floorY ?? -40, u.gain ?? 1);
+  if (L.uUWBed) gl.uniform3f(L.uUWBed, u.floorY ?? -40, u.gain ?? 1, u.half ?? 125);
   gl.uniform3fv(L.uUWEye, u.eye); gl.uniform3fv(L.uUWHor, p.hor); gl.uniform3fv(L.uUWZen, p.zen); gl.uniform3fv(L.uUWTint, p.tint);
 }
 

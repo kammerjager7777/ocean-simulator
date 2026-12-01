@@ -7,6 +7,7 @@ import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
 import { UW_GLSL, setUwUniforms } from "./underwater.js";
+import { godRaysGlsl, godRaysDeclGlsl } from "./godRays.js";
 const VS = `#version 300 es
 layout(location=0) in vec3 pos;
 in vec3 nrm; in vec3 col; in vec3 sail;
@@ -84,6 +85,7 @@ precision highp float;
 in vec3 vN; in vec3 vC; in vec3 vW;
 uniform vec3 lightDir;
 ${lightSampleGlsl()}
+${godRaysDeclGlsl()}${godRaysGlsl()}
 uniform mat4 uShVP;
 uniform float uCausDay;
 ${shadowGlsl()}
@@ -157,7 +159,17 @@ void main() {
     vec3 wl = uwInf(n, vW.y) + 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) * clamp(0.5 + 0.5 * n.y, 0.0, 1.0);
     float rimU = pow(1.0 - clamp(abs(dot(n, Vu)), 0.0, 1.0), 3.0) * smoothstep(-0.6, 0.4, n.y);
     vec3 hc = c + vC * 1.4 * wl + rimU * 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
-    o = vec4(uwOut(uwFog(hc, vW)), 1.0); return;
+    // 34.33: the water's scattered light all round the hull (it was a flat dark cutout), and a veil of the water
+    // behind it along the view (the same path light as the fog's), heavier where the face turns away, so the
+    // silhouette's edge dissolves into the water instead of a hard black line.
+    hc += vC * 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) + 0.12 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+    vec3 dV = -Vu;
+    vec3 bg = uwInf(dV, uUWEye.y + dV.y * 4.0);
+    float edgeV = pow(1.0 - clamp(abs(dot(n, Vu)), 0.0, 1.0), 1.5);
+    // and the god-ray shafts in the water between (the sea's own buffer, through the uLight atlas the hull already
+    // samples): the surface round the hull carries them, so without them the hull read as a dark cutout.
+    vec3 sh = RAYS_TOP_K * RAYS_TINT * raysTap(length(vW - uUWEye), 0.0) * 0.54 * uwEdgeK(vW);
+    o = vec4(uwOut(mix(uwFog(hc, vW), bg, 0.3 + 0.6 * edgeV) + sh), 1.0); return;
   }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
 }`;
@@ -345,7 +357,7 @@ export const BUOY_LAMP_Y = 4.4;
 // ones first, then the double-sided ones (drawn with the back faces' normals turned round).
 // SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
 // keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
-const SHIP_URL = "assets/ship.glb?v=34.32", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+const SHIP_URL = "assets/ship.glb?v=34.33", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
 let shipMesh = null, shipLoad = null;
 function loadShip() {
   if (shipLoad || typeof fetch !== "function") return;
@@ -646,6 +658,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       gl.activeTexture(gl.TEXTURE0);
     }
     setUwUniforms(gl, prog, uwCache, globalThis.__oceanUWFull); // #76
+    if (globalThis.__oceanUWFull && globalThis.__oceanRaysBind) globalThis.__oceanRaysBind(prog); // 34.33: the shafts on the hull
     tris(); gl.bindVertexArray(null);
     if (m.S && boat && Number.isFinite(boat.yaw)) globalThis.__oceanSail = { ...pose, yaw: boat.yaw, flap: reduce ? 0 : 1 };
   },
