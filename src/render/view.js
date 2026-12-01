@@ -3564,7 +3564,7 @@ void main() {
   // #76 seen from under the water (uUW.x: the eye is in or at the water): the floor directly, through the water.
   if (vKind > 1.5 && uUW.x > 0.5 && sfRaw < 0.5 && uwWaterPx(normalize(vWorld - uUWEye)) > 0.5) {
     float dU = length(vWorld - uUWEye);
-    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU);
+    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU) * mix(1.0, 0.35, clamp((uUWEye.y - vWorld.y) / max(dU, 1e-3) * 2.5, 0.0, 1.0)); // shafts dimmer looking down
     gl_FragColor = vec4(uwOut(lin), 1.0);
     return;
   }

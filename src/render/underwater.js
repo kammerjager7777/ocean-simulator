@@ -70,10 +70,13 @@ vec3 uwInf(vec3 dir, float y) {
   // straight up, as before); the horizon is a third of that; looking down falls to near black, and the down path
   // is the light that came the long way through the water, so it is bluer as well as darker (exp(-Kd 4 m) at
   // straight down: reds 0.2, greens 0.74, blues 0.89 of the level, then x 0.03).
+  // 34.32 fix: below the horizon the path radiance falls off fast (0.30 at the horizon, ~0.13 at 6 degrees down,
+  // ~0.03 at 17, 0.012 floor), so looking down is clearly darker than looking toward the surface; and the down
+  // filter takes blue no further than green (blue-green, not royal blue).
   float dn = clamp(-up, 0.0, 1.0);
   float gU = 0.30 + 2.0 * up * smoothstep(0.0, 1.0, up);
-  float gD = mix(0.03, 0.30, (1.0 - dn) * (1.0 - dn));
-  vec3 g = up >= 0.0 ? vec3(gU) : gD * exp(-uUWKd * 4.0 * dn);
+  float gD = 0.30 * exp(-9.0 * dn) + 0.012;
+  vec3 g = up >= 0.0 ? vec3(gU) : gD * exp(-max(uUWKd, vec3(uUWKd.g)) * 4.0 * dn);
   float cs = dot(dir, uwSunDown());
   float ph = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);   // Henyey-Greenstein g 0.75 (0.04 at 90 degrees, 5 toward the sun)
   return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0) * mix(1.0, 0.3, dn));
@@ -82,7 +85,10 @@ vec3 uwInf(vec3 dir, float y) {
 vec3 uwFog(vec3 lin, vec3 p) {
   vec3 d = p - uUWEye; float L = length(d);
   vec3 dir = d / max(L, 1e-4);
-  vec3 T = exp(-uUWKd * uUW.z * L);
+  // looking down, blue is lost as fast as green (the deep's blue-green), so the far floor fades into the dark
+  // down path instead of keeping a royal-blue tint through 20 m of water.
+  vec3 cK = mix(uUWKd, max(uUWKd, vec3(uUWKd.g)), clamp(-dir.y * 3.0, 0.0, 1.0));
+  vec3 T = exp(-cK * uUW.z * L);
   float yS = uUWEye.y + dir.y * min(L, 4.0);       // the path radiance is mostly the first few metres'
   return lin * T + uwInf(dir, yS) * (1.0 - T);
 }
@@ -110,6 +116,10 @@ vec3 uwSurface(vec3 n, vec3 p) {
   // so the water outside the window is not flat patches.
   float sl = n.x * 0.6 + n.z * 0.8;
   refl *= clamp(1.0 + 2.2 * sl + 1.5 * (1.0 - n.y), 0.65, 1.45);
+  // 34.32 fix: a steep facet inside the flat surface's window (I.y past the critical cosine) that still reflects
+  // totally is not a dark hole: it mirrors the bright window round it, so it reads as soft whitish light.
+  float inW = smoothstep(0.69, 0.80, I.y);
+  refl = mix(refl, 0.75 * mix(uUWHor, vec3(dot(uUWHor, vec3(0.333))), 0.5) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0)), 0.8 * inW);
   // Snell's window, soft: the refracted ray by hand, with k clamped at the critical angle (the ray grazes the
   // horizon there instead of vanishing), the window's weight a small smoothstep on cos(incidence) about the
   // critical cosine (0.661), and a bright, slightly bloomed ring of the compressed horizon sky on the edge.
@@ -145,8 +155,10 @@ vec3 uwBed(vec3 rho, vec3 p, vec3 caus, float gain) {
   float z = max(uUW.y - p.y, 0.0);
   float mu = max(uwSunDown().y, 0.25);
   float day = clamp(uUWSun.w, 0.0, 1.0);
-  vec3 sun = gain * 1.6 * day * mu * exp(-uUWKd * z / mu) * caus;
-  return rho * (sun + 1.6 * uwInf(vec3(0.0, 1.0, 0.0), p.y));
+  // 34.32 fix: the bed is lit at the water's own level, not the air's (it was royal blue and brighter than the
+  // water above): the sun x 0.15, the water's light from above x 0.45 of before.
+  vec3 sun = gain * 0.24 * day * mu * exp(-uUWKd * z / mu) * caus;
+  return rho * (sun + 0.72 * uwInf(vec3(0.0, 1.0, 0.0), p.y));
 }
 // Foam (or spray) seen from below at p: the daylight diffused through it, soft and whitish, before the fog.
 vec3 uwFoam(vec3 p) {
