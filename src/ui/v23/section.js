@@ -55,9 +55,15 @@ const wall = ui.register({
     let cr = -Infinity, tr = Infinity; for (let i = 0; i < 256; i++) { cr = Math.max(cr, prof[i]); tr = Math.min(tr, prof[i]); }
     const span = Math.hypot(x1 - x0, z1 - z0), sg = (v) => `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)}`;
     const show = act && g.b && a > 0.5 && !ui.clean;
+    // #74 the wave under the cursor (below) and the sea's Hs: a cursor reading of the surface's height
+    // over still water (+8.74 m) is not the wave's height; H is.
+    const station = st === "hover" && ui.mouse && have ? sectionStation(ui.mouse[0], ui.mouse[1], x0, z0, x1, z1) : null;
+    const wave = station === null ? null : waveAt(prof, station * 255);
+    const hsNow = typeof ui.seaHsCombined === "function" ? ui.seaHsCombined() : null;
     if (show) {
-      chip.set(`<span class="plate"><span class="row">${have ? `<span class="l2 tx">Crest </span><span class="n3 tx">${sg(cr)}</span><span class="l2 tx"> · Trough </span><span class="n3 tx">${sg(tr)}</span><span class="l2 tx"> m</span>` : '<span class="l2 tx">Waves reading…</span>'}</span><span class="row"><span class="l2 tx">Span </span><span class="n3 tx">${span.toFixed(0)}</span><span class="l2 tx"> m</span></span></span>`);
-      const w = chip.w || 170, x = g.b[0] + 20 + w > ui.V.cw - 24 ? g.b[0] - 20 - w : g.b[0] + 20; chip.place(x, Math.max(24, Math.min(ui.V.ch - 24 - 32, g.b[1] - 14)));
+      const hRow = `<span class="row">${wave ? `<span class="l2 tx">Wave </span><span class="n3 tx">H ${mFmt(wave.H)}</span><span class="l2 tx"> m · </span>` : ""}<span class="l2 tx">Hs </span><span class="n3 tx">${hsNow === null ? "–" : mFmt(hsNow)}</span><span class="l2 tx"> m</span></span>`;
+      chip.set(`<span class="plate"><span class="row">${have ? `<span class="l2 tx">Crest </span><span class="n3 tx">${sg(cr)}</span><span class="l2 tx"> · Trough </span><span class="n3 tx">${sg(tr)}</span><span class="l2 tx"> m</span>` : '<span class="l2 tx">Waves reading…</span>'}</span>${hRow}<span class="row"><span class="l2 tx">Span </span><span class="n3 tx">${span.toFixed(0)}</span><span class="l2 tx"> m</span></span></span>`);
+      const w = chip.w || 170, x = g.b[0] + 20 + w > ui.V.cw - 24 ? g.b[0] - 20 - w : g.b[0] + 20; chip.place(x, Math.max(24, Math.min(ui.V.ch - 24 - 48, g.b[1] - 14)));
     }
     chip.show(!!show);
     let curOn = false, cursor = null;
@@ -65,7 +71,7 @@ const wall = ui.register({
       // The cursor ray meets the vertical section plane. A screen fraction along
       // the still-water chord is not that station: perspective packs the far end,
       // so the old line sat off the pointer (to the left in the usual view).
-      const u = sectionStation(ui.mouse[0], ui.mouse[1], x0, z0, x1, z1);
+      const u = station;
       if (u !== null) {
         const x = x0 + (x1 - x0) * u, z = z0 + (z1 - z0) * u;
         const s = u * 255, i0 = Math.min(254, Math.max(0, Math.floor(s))), f = s - i0;
@@ -73,17 +79,37 @@ const wall = ui.register({
         const pt = ui.proj(x, hgt, z), pb = ui.proj(x, bedAt(x, z), z);
         if (pt && pb) {
           T.line(ctx, [pt, pb], { color: T.white, width: 1 });
-          cur.set(`<span class="plate"><span class="n3 tx">${hgt >= 0 ? "+" : "−"}${Math.abs(hgt).toFixed(2)}</span><span class="l2 tx"> m</span></span>`).place(pt[0] + 8, pt[1] - 22);
+          // #74 the wave's trough-to-crest height first; the surface's height over still water after it.
+          cur.set(`<span class="plate">${wave ? `<span class="n3 tx">H ${mFmt(wave.H)}</span><span class="l2 tx"> m · </span>` : ""}<span class="l2 tx">${hgt >= 0 ? "+" : "−"}${Math.abs(hgt).toFixed(2)} m</span></span>`).place(pt[0] + 8, pt[1] - 22);
           curOn = true;
-          cursor = { u, h: hgt, x: pt[0], y: pt[1], bed: pb };
+          cursor = { u, h: hgt, x: pt[0], y: pt[1], bed: pb, wave };
         }
       }
     }
     cur.show(curOn);
-    ui.debug.section = { cov, a: g.a, b: g.b, mid: top[64], have, crest: cr, trough: tr, span, poly, cursor };
+    ui.debug.section = { cov, a: g.a, b: g.b, mid: top[64], have, crest: cr, trough: tr, span, poly, cursor, wave, hs: hsNow };
   },
   hide() { chip.show(false); cur.show(false); },
 });
+const mFmt = (v) => (v < 0.95 ? v.toFixed(2) : v.toFixed(1));
+// #74 the wave at fractional sample s of the profile: the zero-down-crossing wave (crossings of the
+// profile's own mean level) that holds s; H is its crest minus its trough. A wave cut by an end of the
+// wall is measured over the part on it (partial: true).
+export function waveAt(p, s) {
+  const n = p.length;
+  let mean = 0;
+  for (let i = 0; i < n; i += 1) mean += p[i];
+  mean /= n;
+  const down = (i) => p[i] - mean >= 0 && p[i + 1] - mean < 0;
+  const i0 = Math.min(n - 2, Math.max(0, Math.floor(s)));
+  let a = i0;
+  while (a > 0 && !down(a)) a -= 1;
+  let b = i0 + 1;
+  while (b < n - 1 && !down(b)) b += 1;
+  let crest = -Infinity, trough = Infinity;
+  for (let i = a; i <= Math.min(n - 1, b + 1); i += 1) { crest = Math.max(crest, p[i]); trough = Math.min(trough, p[i]); }
+  return { H: crest - trough, crest, trough, from: a, to: b, partial: !down(a) || b >= n - 1 };
+}
 function pointIn(p, poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < ((b[0] - a[0]) * (p[1] - a[1])) / (b[1] - a[1]) + a[0]) c = !c; } return c; }
 function sectionStation(sx, sy, x0, z0, x1, z1) {
   const V = ui.V, m = ui.VI;

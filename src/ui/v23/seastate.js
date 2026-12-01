@@ -202,6 +202,14 @@ export function seaHs() {
   return Math.sqrt(v);
 }
 ui.seaHs = seaHs;
+// #74 the drawn sea's Hs as the summary's "Combined" reads it: the wind sea and the swell together.
+export function seaHsCombined() {
+  const hs = seaHs();
+  if (hs === null) return null;
+  const sw = swellView();
+  return Math.hypot(hs, sw && sw.on ? sw.height : 0);
+}
+ui.seaHsCombined = seaHsCombined;
 function summary() {
   const hs = seaHs(), sw = swellView();
   const swH = sw && sw.on ? sw.height : 0;
