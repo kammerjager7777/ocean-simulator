@@ -192,6 +192,10 @@ export function c2MapGlsl() {
 #define C2_DEEP ${causQ("c2deep", 0.9, 0, 2).toFixed(3)}
 #define C2_RANGE 0.05
 #define C2_DBG ${causQ("c2dbg", 0, 0, 2) | 0}
+// #73: the touch ripples' curvature gain in the caustic (and so the shafts): a 3 m, 22 cm packet against a net
+// held at focus number 1 reads as a warp at its true curvature (x1), as rings of light at x3. ?c2touch=0: no touch
+// ripples in the caustic at all (slope or curvature), the 34.29 #64 look.
+#define C2_TOUCH ${causQ("c2touch", 3.0, 0, 30).toFixed(3)}
 vec2 c2Level(vec2 U, int i) {
   vec3 r = i == 0 ? vec3(${CW_LEVELS[0].x + CW_GUT}.0, ${CW_LEVELS[0].y + CW_GUT}.0, ${CW_LEVELS[0].res}.0)
          : i == 1 ? vec3(${CW_LEVELS[1].x + CW_GUT}.0, ${CW_LEVELS[1].y + CW_GUT}.0, ${CW_LEVELS[1].res}.0)
@@ -558,6 +562,9 @@ ${c2MapGlsl()}vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
   if (Rf.y > -0.02) Rf = vec3(0.0, -1.0, 0.0);
   vec2 xz0 = bedP.xz + d * Rf.xz / Rf.y;
   vec2 s0 = causFftSlope(xz0, 1.0);
+#ifdef TOUCH_RIP
+  if (C2_TOUCH > 0.0) s0 += ripple(xz0).yz;   // #73: the touch ripples' slope bends the sun's ray too
+#endif
   vec3 Rn = refract(-Ls, normalize(vec3(-s0.x, 1.0, -s0.y)), 1.0 / 1.333);
   if (Rn.y > -0.02) Rn = Rf;
   // Where the ray left the surface: through the live FFT normal, then back along the shore waves' shift.
@@ -570,6 +577,9 @@ ${c2MapGlsl()}vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
   vec3 H = causFftHess(xzS, max(fp, 0.12 * d));
 #if CAUS_CHOP
   H += chopOn * causChopHess(xzS, max(fp, 0.08 * d));
+#endif
+#ifdef TOUCH_RIP
+  H += C2_TOUCH * rippleHess(xzS);   // #73: and their curvature focuses it, as the long waves' does
 #endif
   H = a * C2_LONG * H + C2_SHORE * gCausShH;
   // The ripples (c2Jacobian, shared with the god rays): two rungs of the size ladder, weighted by where the depth sits between them.

@@ -14,7 +14,7 @@ import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
 // #58 the ship rides SHIP_RISE (1.2 m) higher than 34.26, its shading body with it.
 const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 + SHIP_RISE };
 import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
-import { RIPPLE_GLSL } from "../physics/ripples.js";
+import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
@@ -3650,6 +3650,7 @@ uniform highp int physN;
 uniform sampler2D chopTex; uniform float chopSize, chopScale, chopN, chopOn;
 uniform sampler2D fineTex; uniform float fineSize, fineScale, fineN, fineOn;
 uniform float uCausPix; uniform vec3 uEye;
+${RIPPLE_GLSL}
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
   q += dot(q, q.yzx + 33.33);
@@ -3971,6 +3972,7 @@ export function createView(canvas) {
     clusters.causT = gl.getUniformLocation(prog, "uCausT");
     clusters.causRough = gl.getUniformLocation(prog, "uCausRough");
     clusters.causMss = gl.getUniformLocation(prog, "uCausMss");
+    clusters.rip = gl.getUniformLocation(prog, "uRip"); clusters.ripP = gl.getUniformLocation(prog, "uRipP"); // #73
     clusters.causK = gl.getUniformLocation(prog, "uCausK");
     clusters.wave = Object.fromEntries(["fftR1", "fftR2", "fftL", "physN", "chopTex", "chopSize", "chopScale", "chopN", "chopOn", "fineTex", "fineSize", "fineScale", "fineN", "fineOn", "uCausPix", "uEye"].map((n) => [n, gl.getUniformLocation(prog, n)]));
     // unit dome: 10 segments x 3 rings + apex, base ring slightly flared, flattened top
@@ -5044,6 +5046,7 @@ export function createView(canvas) {
     if (clusters.causRough) gl.uniform1f(clusters.causRough, CAUS_KNOBS.rough >= 0 ? CAUS_KNOBS.rough : I.rough || 0);
     if (clusters.causK) gl.uniform4f(clusters.causK, CAUS_KNOBS.gap, CAUS_KNOBS.soft, CAUS_KNOBS.warm, CAUS_KNOBS.ripple);
     if (clusters.causMss) gl.uniform2f(clusters.causMss, I.mss[0], I.mss[1]);
+    if (clusters.ripP) { const r = rippleUniforms(I.t || 0); gl.uniform4fv(clusters.rip, r.pack); gl.uniform4f(clusters.ripP, r.p[0], r.p[1], r.p[2], r.p[3]); } // #73: touch ripples in the coral's caustic
     gl.uniform1f(clusters.causDeep, I.deep);
     gl.uniform1f(clusters.seaL, I.seaL);
     if (clusters.caustO) gl.uniform2f(clusters.caustO, I.origin[0], I.origin[1]);
@@ -5570,6 +5573,7 @@ export function createView(canvas) {
               // #64: the floor caustic's murk and C3 roughness, as lightMaps.bindSea / v23hooks set them for the sea
               clarK: 22.3024 / Math.min(40, Math.max(3, state.clarity ?? 22.3024)), causRough: lightMaps.causRough(),
               island: isl, islandC: isl ? [state.island.cx, state.island.cz] : null,
+              t: state.fx ? state.fx.t : 0, // #73: the touch ripples' clock, as v23hooks gives the sea
             });
             gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
             gl.enable(gl.DEPTH_TEST); gl.useProgram(program); if (vao) gl.bindVertexArray(vao);

@@ -57,6 +57,7 @@
 // ?raystint=r,g,b, ?raysdbg=1 shows the buffer.
 import { LIGHT_ATLAS, CAUS_W2, CAUS_KNOBS, CAUS_CHOP, c2MapGlsl } from "./light.js";
 import { ISLAND_GLSL, setIslandUniforms } from "../physics/island.js";
+import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
 
 const Q = () => (typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams());
 const num = (name, def, lo, hi) => { const q = Q().get(name); const v = Number(q); return q !== null && q !== "" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def; };
@@ -276,6 +277,8 @@ vec3 causChopHess(vec2 p, float fp) {
 uniform float uHasIsl;
 ${RAYS_C2 ? ISLAND_GLSL : ""}
 float rayBed(vec2 xz) { return -clamp(islandBedD(xz, uDepth), -max(uDepth, 0.5), -0.05); }
+// #73: the touch ripples (ripples.js), as the floor caustic reads them.
+${RAYS_C2 ? RIPPLE_GLSL : ""}
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
 #define CAUS_SMEAR ${CAUS_KNOBS.smear.toFixed(3)}
 ${RAYS_C2 ? c2MapGlsl() : ""}
@@ -376,6 +379,9 @@ void main() {
     float dc = max(ds, 0.03);
     vec2 xf = p.xz + ds * lean;
     vec2 sf = fftSlope(xf, 1.0);
+#ifdef TOUCH_RIP
+    if (C2_TOUCH > 0.0) sf += ripple(xf).yz;   // #73: as the floor (causWave2)
+#endif
     vec3 Rn = refract(-Ls, normalize(vec3(-sf.x, 1.0, -sf.y)), 1.0 / 1.333);
     if (Rn.y > -0.02) Rn = Rf;
     vec2 xzS = p.xz + ds * Rn.xz / Rn.y;
@@ -387,6 +393,9 @@ void main() {
     vec3 Hl = causFftHess(xzS, max(fpB, 0.12 * dc));
 #if CAUS_CHOP
     if (dc < 6.0) Hl += uChop.w * uGainC * (1.0 - smoothstep(2.0, 6.0, dc)) * causChopHess(xzS, max(fpB, 0.08 * dc));
+#endif
+#ifdef TOUCH_RIP
+    Hl += C2_TOUCH * rippleHess(xzS);
 #endif
     Hl *= 0.2521 * dc * C2_LONG;
     float cell;
@@ -514,7 +523,7 @@ export function createGodRays(gl, atlasTex) {
   if (!RAYS_ON) return null;
   const prog = link(gl, VS, scatterFs());
   const blur = link(gl, VS, BLUR_FS);
-  const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC", "uLight", "uCaus", "uHasIsl"]) U[n] = gl.getUniformLocation(prog, n);
+  const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC", "uLight", "uCaus", "uHasIsl", "uRip", "uRipP"]) U[n] = gl.getUniformLocation(prog, n);
   const B = {}; for (const n of ["uSrc", "uDir", "uOff", "uMax"]) B[n] = gl.getUniformLocation(blur, n);
   const vao = gl.createVertexArray();
   const atlasFb = gl.createFramebuffer();
@@ -535,7 +544,7 @@ export function createGodRays(gl, atlasTex) {
   const state = { w: 0, h: 0, kv: 0, on: false };
   // o: vp (view-projection), eye, cw, ch (canvas), L, N, depth, cutK, sun, day, kd, bb, fftR1, fftR2,
   // chopTex, chop [size, scale, n, on], chopMss, clarK (the floor's uClarK), causRough (its uCausRough),
-  // island (useIsland, or null), islandC (its centre, as the sea's uniforms take it). Leaves the framebuffer, viewport, program and vertex
+  // t (sim time, for the touch ripples), island (useIsland, or null), islandC (its centre, as the sea's uniforms take it). Leaves the framebuffer, viewport, program and vertex
   // array for the caller to put back (restore()).
   function render(o) {
     state.on = false;
@@ -563,6 +572,7 @@ export function createGodRays(gl, atlasTex) {
     // The march draws into its own target; only the last blur writes the atlas, and it does not sample it.
     if (U.uLight) { gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, atlasTex); gl.uniform1i(U.uLight, 20); }
     if (U.uHasIsl) { gl.uniform1f(U.uHasIsl, o.island ? 1 : 0); if (o.island) setIslandUniforms(gl, prog, o.island, o.islandC && o.islandC[0], o.islandC && o.islandC[1]); }
+    if (U.uRipP) { const r = rippleUniforms(o.t || 0); gl.uniform4fv(U.uRip, r.pack); gl.uniform4f(U.uRipP, r.p[0], r.p[1], r.p[2], r.p[3]); } // #73
     gl.uniform4f(U.uCaus, Math.min(1, Math.max(0, ((o.clarK || 1) - 1) / 3)), o.causRough || 0, CAUS_KNOBS.soft, 0);
     gl.uniformMatrix4fv(U.uInvVP, false, inv);
     gl.uniform3f(U.uEye, o.eye[0], o.eye[1], o.eye[2]);

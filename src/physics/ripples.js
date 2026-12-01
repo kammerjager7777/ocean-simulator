@@ -87,4 +87,26 @@ vec3 ripple(vec2 xz) {
   }
   return o;
 }
+// #73: the touch ripples' curvature (hxx, hzz, hxz), for the caustic and the god rays (light.js causWave2,
+// godRays.js): along the ring the carrier's -k0^2 h (the envelope's own curvature is ~(k0 w)^-2 of it and left
+// out), across it the radial slope over r. A ring of crests focuses light as the wind sea's waves do.
+#define TOUCH_RIP 1
+vec3 rippleHess(vec2 xz) {
+  vec3 o = vec3(0.0);
+  if (uRipP.w < 0.5) return o;
+  float k0 = uRipP.x, lam = uRipP.y, cp = sqrt(9.81 / k0), cg = 0.5 * cp;
+  for (int i = 0; i < 16; i += 1) {
+    vec4 s = uRip[i]; if (s.w <= 0.0 || s.z < 0.0) continue;
+    vec2 d = xz - s.xy; float r = length(d); float age = s.z;
+    float w = 0.6 * lam + 0.35 * cg * age, rc = cg * age;
+    float env = s.w * exp(-((r - rc) * (r - rc)) / (w * w)) * exp(-age / uRipP.z) * sqrt(lam / (lam + r)) * min(1.0, 0.55 + age / 0.08);
+    if (env < 1e-5) continue;
+    float ph = k0 * (r - cp * age);
+    vec2 n = r > 1e-3 ? d / r : vec2(1.0, 0.0);
+    float hrr = -env * k0 * k0 * cos(ph);
+    float ht = -env * k0 * sin(ph) / max(r, 0.5);   // dh/dr / r
+    o += vec3(hrr * n.x * n.x + ht * n.y * n.y, hrr * n.y * n.y + ht * n.x * n.x, (hrr - ht) * n.x * n.y);
+  }
+  return o;
+}
 `;
