@@ -579,7 +579,13 @@ body.photo > :not(#sea):not(#v23-hud), body.photo #v23-hud > :not(#photo-chrome)
 #v23-hud .hsc-ok:focus-visible, #v23-hud .hsc-del:focus-visible, #v23-hud .hsc-nm:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
 #hsc-list { max-height: calc(100vh - 420px); overflow-y: auto; overflow-x: hidden; }
 #hsc-list:empty { display: none; }
-#v23-hud .hrow.hsc { height: 40px; cursor: default; }
+#v23-hud .hrow.hsc { height: 40px; cursor: default; box-sizing: border-box; width: 100%; padding-right: 4px; }
+/* #61 the hover outline stays on the row (the base .hrow::after reaches 6px past its right edge, and the list's
+   overflow-x clip cut that border and the × off); the name takes what is left and ellipsizes */
+#v23-hud #hsc-list .hrow::after { inset: 2px 0; }
+#v23-hud .hsc-nm { flex: 1 1 0; }
+#v23-hud .hsc-nm .plate { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v23-hud .hsc-del { flex: none; }
 #v23-hud .hsc-th { flex: none; width: 52px; height: 32px; object-fit: cover; margin-right: 8px; border-radius: 4px; border: 1px solid rgba(246, 248, 255, 0.3); }
 #v23-hud .hsc-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 
