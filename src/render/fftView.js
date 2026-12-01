@@ -745,6 +745,11 @@ float levelVar(float lod) {
   float b = texelFetch(fftStats, ivec2(int(min(l0 + 1.0, fftLevels - 1.0)), 0), 0).x;
   return mix(a, b, lod - l0);
 }
+// #74 perf: XZ_KEEP is exactly 0 (k is never 1e30), so the slope sums stay #72's true slopes. It keeps the
+// loops reading x1[i].z, as 34.29's (wrong) "+ b.z" did: without that read ANGLE's Metal build of this vertex
+// shader ran ~13% slower on ?island=1&lod=1 (56.5 -> 48.5 mean FPS at 1280x800, A/B interleaved, #74
+// REPORT). A literal 0.0 * b.z is folded away and does not help.
+#define XZ_KEEP (b.z * step(1e30, a.y))
 // Explicit waves at p: height, shift (before choppiness), shading slope, squeeze xx zz xz.
 // GAD ring edge: each explicit wave is filtered like the FFT mips at this lod (box of one
 // texel, spacing 2^lod: Gaussian equivalent exp(-(k texel)^2 / 24)); unfiltered, its
@@ -762,7 +767,7 @@ void explicitAt(vec2 p, float lod, inout float h, inout vec2 sh, inout vec2 sl, 
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + XZ_KEEP;
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
 }
@@ -802,12 +807,12 @@ void explicitAt2(vec2 p, float lod, float lodB, inout float h, inout vec2 sh, in
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + XZ_KEEP;
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
     float ktB = a.y * texelB;
     float aB = amp * exp(-ktB * ktB / 24.0);
     vec2 gB = aB * a.y * c * a.zw;
-    slB += gB * (b.y > 0.5 ? 2.0 : 1.0);
+    slB += gB * (b.y > 0.5 ? 2.0 : 1.0) + XZ_KEEP;
     sqB += aB * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
 }
