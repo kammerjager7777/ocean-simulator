@@ -585,7 +585,18 @@ body.photo > :not(#sea):not(#v23-hud), body.photo #v23-hud > :not(#photo-chrome)
 #v23-hud #hsc-list .hrow::after { inset: 2px 0; }
 #v23-hud .hsc-nm { flex: 1 1 0; }
 #v23-hud .hsc-nm .plate { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#v23-hud .hsc-del { flex: none; }
+#v23-hud .hsc-del, #v23-hud .hsc-sh { flex: none; }
+/* #62 Share on each scene row, and the banner a shared scene link opens with */
+#v23-hud .hsc-sh { margin: 0 6px 0 4px; padding: 1px 2px; cursor: pointer; opacity: 0.8; }
+#v23-hud .hsc-sh:hover { opacity: 1; }
+#v23-hud .hsc-sh:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+#hud-scene-banner { position: absolute; left: 50%; top: 76px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; max-width: min(520px, calc(100vw - 48px));
+  box-sizing: border-box; padding: 6px 8px 6px 14px; border-radius: 12px; background: #000; border: 1px solid rgba(246, 248, 255, 0.62); color: #F6F8FF; pointer-events: auto; z-index: 3; }
+#hud-scene-banner[hidden] { display: none; }
+#hud-scene-banner .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 12px/16px var(--sans); letter-spacing: 0.02em; }
+#hud-scene-banner button { flex: none; background: transparent; color: #F6F8FF; border: 1px solid rgba(246, 248, 255, 0.45); border-radius: 8px; padding: 3px 8px; font: 400 11px/14px var(--mono); cursor: pointer; }
+#hud-scene-banner button:hover { border-color: var(--accent); }
+#hud-scene-banner .x { border: 0; padding: 3px 4px; opacity: 0.8; }
 #v23-hud .hsc-th { flex: none; width: 52px; height: 32px; object-fit: cover; margin-right: 8px; border-radius: 4px; border: 1px solid rgba(246, 248, 255, 0.3); }
 #v23-hud .hsc-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 

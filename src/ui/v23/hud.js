@@ -111,7 +111,7 @@ hud.innerHTML = `
     <div class="hgrp-panel" id="hg-info" hidden>
       ${backRow("info", "Info")}
       ${row("hr-stats", "Stats", '<span class="tg"></span>')}
-      <div class="hrow" id="hr-share" role="button" tabindex="0"><span class="nm l1">Copy link</span></div>
+      <div class="hrow" id="hr-share" role="button" tabindex="0" title="Share the current view, unsaved"><span class="nm l1"><span class="plate">Share current view</span></span></div>
       <div class="hrow" id="hr-scene" role="button" tabindex="0" aria-expanded="false" aria-controls="hr-scene-new"><span class="nm l1"><span class="plate">Save scene</span></span><span class="n4 plate" id="hr-scene-n"></span></div>
       <div class="hrow hsc-new" id="hr-scene-new" hidden><input id="hsc-name" type="text" maxlength="40" placeholder="Scene name" aria-label="Scene name" autocomplete="off" spellcheck="false"><span class="n4 plate hsc-ok" id="hsc-ok" role="button" tabindex="0">Save</span></div>
       <div id="hsc-list" role="list" aria-label="Saved scenes"></div>
@@ -133,6 +133,7 @@ hud.innerHTML = `
     <div class="hrow" id="pc-save" role="button" tabindex="0" title="Save the sea as a PNG at the drawing size"><span class="nm l1"><span class="plate">Save image</span></span></div>
     <div class="hrow" id="pc-orbit" role="switch" tabindex="0" aria-checked="false"><span class="nm l1"><span class="plate">Slow orbit</span></span><span class="tg"></span></div>
   </div>
+  <div id="hud-scene-banner" role="region" aria-label="Shared scene" hidden><span class="nm" id="hsb-n"></span><button type="button" id="hsb-save">Save to my scenes</button><button type="button" class="x" id="hsb-x" aria-label="Dismiss">×</button></div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
   <div id="hud-keys" hidden role="dialog" aria-label="Keyboard controls" tabindex="-1">${KEYS_HTML}</div>
   <div id="chop-note" hidden role="note">
@@ -237,17 +238,17 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !chopNote.hidden) { chopNotePinned = false; setChopNote(false); }
 });
 window.addEventListener("resize", () => { if (!chopNote.hidden) placeChopNote(chopCardInfo()); });
-act(q("#hr-share"), async () => {
-  const url = shareUrl(shareSettingsFromPage(), location.href);
-  try {
-    await navigator.clipboard.writeText(url);
-    ui.toast("Link copied", true);
-  } catch (err) {
-    console.error(err);
-    ui.toast("Copy failed", false);
+// #62 sharing: the system share sheet where there is one, else the clipboard and a toast. A saved scene's link
+// carries &scene=<name>, which opens a banner offering to save it into the reader's own scenes.
+async function shareLink(url, title) {
+  if (typeof navigator.share === "function") {
+    try { await navigator.share({ title, url }); return; } catch (err) { if (err && err.name === "AbortError") return; console.warn(err); }
   }
-});
-// ---------- #54 saved scenes: the Copy link URL, a name, a time and a small JPEG, kept in localStorage ----------
+  try { await navigator.clipboard.writeText(url); ui.toast("Link copied", true); } catch (err) { console.error(err); ui.toast("Copy failed", false); }
+}
+const viewUrl = () => { const u = new URL(shareUrl(shareSettingsFromPage(), location.href)); u.searchParams.delete("scene"); return u.href; };
+act(q("#hr-share"), () => shareLink(viewUrl(), "Ocean Simulator"));
+// ---------- #54 saved scenes: the share URL (#62: without scene=), a name, a time and a small JPEG, kept in localStorage ----------
 // Loading one goes to its address the way a pasted Copy link would (island and type reload anyway).
 const SCENES_KEY = "ocean.ui.scenes", SCENES_MAX = 20;
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -258,7 +259,7 @@ function syncScenes() {
   const list = scenesGet(), box = q("#hsc-list"), n = list.length;
   q("#hr-scene-n").textContent = n ? `${n}/${SCENES_MAX}` : "";
   const sum = q("#hg-info-sum"); if (sum) sum.textContent = n ? `${n} saved` : "";
-  box.innerHTML = list.map((x, i) => `<div class="hrow hsc" role="listitem" data-i="${i}"><img class="hsc-th" alt="" src="${esc(x.thumb || "")}"><span class="nm l1 hsc-nm" role="button" tabindex="0" title="Load ${esc(x.name)} (${esc((x.at || "").slice(0, 16).replace("T", " "))})"><span class="plate">${esc(x.name)}</span></span><span class="n4 plate hsc-del${delArm === x.at ? " arm" : ""}" role="button" tabindex="0" aria-label="Delete ${esc(x.name)}">${delArm === x.at ? "Delete?" : "×"}</span></div>`).join("");
+  box.innerHTML = list.map((x, i) => `<div class="hrow hsc" role="listitem" data-i="${i}"><img class="hsc-th" alt="" src="${esc(x.thumb || "")}"><span class="nm l1 hsc-nm" role="button" tabindex="0" title="Load ${esc(x.name)} (${esc((x.at || "").slice(0, 16).replace("T", " "))})"><span class="plate">${esc(x.name)}</span></span><span class="n4 plate hsc-sh" role="button" tabindex="0" aria-label="Share ${esc(x.name)}" title="Share ${esc(x.name)}">Share</span><span class="n4 plate hsc-del${delArm === x.at ? " arm" : ""}" role="button" tabindex="0" aria-label="Delete ${esc(x.name)}">${delArm === x.at ? "Delete?" : "×"}</span></div>`).join("");
 }
 function sceneLoad(x) {
   const src = new URL(x.url, location.href), u = new URL(location.href);
@@ -270,7 +271,7 @@ function sceneForm(open) {
 }
 async function sceneSave() {
   const name = q("#hsc-name").value.trim().slice(0, 40) || `Scene ${scenesGet().length + 1}`;
-  const url = shareUrl(shareSettingsFromPage(), location.href);
+  const url = viewUrl();
   let thumb = ""; try { thumb = (await grab(200)).toDataURL("image/jpeg", 0.72); } catch (err) { console.warn(err); }
   const list = scenesGet(); list.unshift({ name, at: new Date().toISOString(), url, thumb });
   const drop = list.length > SCENES_MAX; if (drop) list.length = SCENES_MAX;
@@ -290,6 +291,7 @@ const sceneAct = (e) => {
   const it = e.target.closest(".hsc"); if (!it) return;
   const list = scenesGet(), x = list[Number(it.dataset.i)]; if (!x) return;
   if (e.target.closest(".hsc-nm")) { sceneLoad(x); return; }
+  if (e.target.closest(".hsc-sh")) { const u = new URL(x.url, location.href); u.searchParams.set("scene", x.name); shareLink(u.href, x.name); return; }
   if (!e.target.closest(".hsc-del")) return;
   clearTimeout(delTimer);
   if (delArm !== x.at) { delArm = x.at; delTimer = setTimeout(() => { delArm = null; syncScenes(); }, 3000); syncScenes(); }
@@ -299,6 +301,21 @@ const sceneAct = (e) => {
 q("#hsc-list").addEventListener("click", (e) => { e.stopPropagation(); sceneAct(e); });
 q("#hsc-list").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { sceneAct(e); e.preventDefault(); e.stopPropagation(); } });
 addEventListener("storage", (e) => { if (e.key === SCENES_KEY) syncScenes(); });
+// #62 a link with ?scene=<name>: "Scene: <name>" and Save to my scenes (this view under that name, with a
+// thumbnail, the same as Save scene). Dismissing or saving drops scene= from the address bar.
+{
+  const nm = (new URLSearchParams(location.search).get("scene") || "").trim().slice(0, 40);
+  const ban = q("#hud-scene-banner");
+  const close = () => { ban.hidden = true; const u = new URL(location.href); u.searchParams.delete("scene"); history.replaceState(history.state, "", u.href); };
+  if (nm) {
+    q("#hsb-n").textContent = `Scene: ${nm}`; q("#hsb-n").title = nm; ban.hidden = false;
+    q("#hsb-save").addEventListener("click", async (e) => {
+      e.stopPropagation(); q("#hsc-name").value = nm; await sceneSave(); close();
+    });
+    q("#hsb-x").addEventListener("click", (e) => { e.stopPropagation(); close(); });
+    ban.addEventListener("pointerdown", (e) => e.stopPropagation());
+  }
+}
 // The island row and the type pick reload the page: the sea size and the requested depth ride
 // along as ?size= / ?depth= (main.js reads them once), so a switch never loses the request (#20).
 function carryDepth(u) {
