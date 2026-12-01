@@ -107,6 +107,7 @@ hud.innerHTML = `
     <div class="hgrp-panel" id="hg-boat" hidden>
       ${backRow("boat", "Boat")}
       ${row("hr-boat", "Boat", '<span class="tg"></span>')}
+      <div class="hrow" id="hr-btype" role="radiogroup" aria-label="Boat type"><span class="nm l1"><span class="plate">Type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="ship">Pirate ship</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="sloop">Sloop</span></div>
     </div>
     <div class="hgrp-panel" id="hg-info" hidden>
       ${backRow("info", "Info")}
@@ -346,6 +347,21 @@ for (const el of hud.querySelectorAll("#hr-itype .ity")) {
   el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
 }
+// #59 Pirate ship / Sloop. The boat's mesh, mass and cameras are fixed at load (physics/boat.js BOAT_OLD), so
+// this reloads like the island type. The pirate ship is the default and leaves the query clean; ?boat=old
+// still reads as the sloop. Share links and saved scenes carry ?boat= because they start from the address.
+const boatTypeNow = () => (/^(old|sloop)$/.test(new URLSearchParams(location.search).get("boat") || "") ? "sloop" : "ship");
+for (const el of hud.querySelectorAll("#hr-btype .ity")) {
+  const pick = () => {
+    const t = el.dataset.t === "sloop" ? "sloop" : "ship";
+    if (t === boatTypeNow()) return;
+    const u = carryDepth(new URL(location.href));
+    if (t === "sloop") u.searchParams.set("boat", "sloop"); else u.searchParams.delete("boat");
+    location.assign(u.toString());
+  };
+  el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
+}
 // ---------- Detail distance (#34): one multiplier on every camera-distance quality threshold ----------
 // The renderer reads globalThis.__detailDist every frame (view.js detailDist), so a drag shows on the next
 // frame. The address carries it as ?lod= (left out at 1, so a default link stays clean).
@@ -537,6 +553,7 @@ const setOn = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria
 function syncHud() {
   setOn(q("#hr-boat"), ui.inputs.boat.checked); setOn(q("#hr-flags"), ui.inputs.flags.checked); setOn(q("#hr-clean"), ui.clean);
   setOn(q("#hr-island"), new URLSearchParams(location.search).get("island") === "1");
+  { const t = boatTypeNow(); for (const el of hud.querySelectorAll("#hr-btype .ity")) setOn(el, el.dataset.t === t); }
   { const t = islandTypeNow(); for (const el of hud.querySelectorAll("#hr-itype .ity")) { const on = el.dataset.t === t; el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); } }
   hud.classList.toggle("clean", ui.clean); // #31: #v23-hud is not under #onsea-ui, so it carries its own clean class
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
@@ -556,7 +573,7 @@ function syncSums(n) {
   put("view", CAM_NAME[m === "boat" ? "orbit" : m] || "Orbit");
   put("island", islandOn() ? `On · ${{ reef: "Reef", beach: "Beach", rocky: "Rocky" }[islandTypeNow()]}` : "Off");
   put("ocean", ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`);
-  put("boat", ui.inputs.boat.checked ? "On" : "Off");
+  put("boat", ui.inputs.boat.checked ? (boatTypeNow() === "sloop" ? "Sloop" : "Ship") : "Off");
 }
 ui.syncHud = syncHud; ui.inputs.pause.addEventListener("change", syncHud);
 new MutationObserver(syncHud).observe(document.body, { attributes: true, attributeFilter: ["class"] });

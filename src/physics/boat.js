@@ -9,7 +9,8 @@ import { clampToWater, currentIsland, sandbarBed } from "./island.js";
 const BOAT_DRIFT = typeof location !== "undefined" && new URLSearchParams(location.search).get("boatdrift") === "1";
 // #57 the default boat is Michael's 35 m pirate ship (assets/ship.glb, boatView.js); ?boat=old keeps the
 // v31.8 procedural 8 m sloop with every constant below as it was.
-export const BOAT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("boat") === "old";
+// #59 the Boat group's picker writes ?boat=sloop; ?boat=old stays a synonym. No ?boat= is the pirate ship.
+export const BOAT_OLD = typeof location !== "undefined" && /^(old|sloop)$/.test(new URLSearchParams(location.search).get("boat") || "");
 // The ship's draft (the keel under the still waterline, boatView.js puts the mesh there). #58 2.3 m, was 3.5:
 // the lower gun ports' frames start 2.53 m over the keel (openings 2.75-3.06 m), so in calm water the frames
 // clear the sea by 0.23 m and the openings by 0.45 m; the upper row (3.27-4.00 m) by about 1 m.
