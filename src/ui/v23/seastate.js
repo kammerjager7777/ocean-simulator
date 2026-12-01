@@ -19,6 +19,8 @@ import { SWELL_LIMITS, swellUser } from "../../physics/shoreWaves.js";
 import { GRAVITY } from "../../physics/gravity.js";
 
 const ISLAND = ui.P.get("island") === "1";
+// #74 the wind drum's end-stop: 30 m/s, a violent storm (Beaufort 11; #spd max in index.html).
+export const WIND_MAX = 30;
 const WIND_C = "#E8943A", SWELL_C = "#3EC6D4";
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const wrap = (deg) => ((Math.round(deg) % 360) + 360) % 360;
@@ -320,7 +322,7 @@ function drum(id, o) {
 }
 const fmt1 = (v) => (Math.abs(v * 10 - Math.round(v * 10)) < 1e-6 ? v.toFixed(1) : v.toFixed(2));
 const spdDrum = drum("ss-spd", {
-  get: () => num("spd"), set: (v) => ui.set("spd", v), lo: 0, hi: 25, step: 0.5, big: 5, perPx: 0.045, coastKey: "spd",
+  get: () => num("spd"), set: (v) => ui.set("spd", v), lo: 0, hi: WIND_MAX, step: 0.5, big: 5, perPx: 0.045, coastKey: "spd",
   coast: { maxAbs: 14, ignore: 3, stop: 0.35 }, fmt: (v) => v.toFixed(1), unit: "m/s", text: (v) => `${v.toFixed(1)} metres per second`,
   cx: 38, ruleW: 68, row: 15, small: 9, big_px: 15, unit_px: 9, hot: WIND_C,
 });
