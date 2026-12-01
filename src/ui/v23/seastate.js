@@ -13,10 +13,12 @@ import { ui } from "./core.js";
 import { sample, release, cancel, velocity } from "./coast.js";
 import { bfLevel, BF } from "./arrow.js";
 import { swellView, setSwellUser, setSwellUserMany, relockSwell } from "./swell.js";
-import { writeSwellParams, writeSeaParams, PRESET_NAMES } from "./share.js";
+import { writeSwellParams, writeSeaParams, PRESET_NAMES, parseShare } from "./share.js";
 import { isStormSky, setStormSky } from "./sky.js";
 import { SWELL_LIMITS, swellUser } from "../../physics/shoreWaves.js";
 import { GRAVITY } from "../../physics/gravity.js";
+import { peakAngularFrequency, wavenumber } from "../../physics/spectrum.js";
+import { peakScale } from "../../physics/steepness.js";
 
 const ISLAND = ui.P.get("island") === "1";
 // #74 the wind drum's end-stop: 30 m/s, a violent storm (Beaufort 11; #spd max in index.html).
@@ -450,6 +452,7 @@ function snapshot() {
   return JSON.stringify([num("spd"), num("dir"), num("age"), !!(globalThis.__steep && globalThis.__steep.override), swellUser.height, swellUser.period, swellUser.dir, swellUser.spread, ISLAND ? tideNow() : 0]);
 }
 const sea = { preset: null, snap: null, custom: false, before: null };
+const autoTile = { armed: false, active: false, before: null, since: -1, first: true }; // #74 the storm tile (below)
 function writeAddress() {
   try {
     const u = new URL(location.href);
@@ -467,7 +470,7 @@ function writeAddress() {
 // one (the overview camera: Reset view). At load an address ?size=, ?depth=, ?clarity= or camera wins over the preset.
 // #49 the clarity (Secchi depth) from before is kept too; clarSet is the value the scene put in, so a clarity the
 // user dragged during the Storm (that does not make the sea Custom) is left as they set it.
-function sceneNow() { return { size: num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth"), sky: isStormSky(), clarity: num("clarity"), clarSet: null }; }
+function sceneNow() { return { size: autoTile.active ? autoTile.before : num("size"), depth: globalThis.__depthRequest ? globalThis.__depthRequest.request : num("depth"), sky: isStormSky(), clarity: num("clarity"), clarSet: null }; }
 function setCam(mode, tries = 0) {
   const V = globalThis.__oceanViewCmd;
   if (!V) { if (tries < 120) requestAnimationFrame(() => setCam(mode, tries + 1)); return; }
@@ -539,6 +542,62 @@ function watchCustom() {
   writeAddress();
 }
 ui.applySeaPreset = applyPreset;
+
+// #74 the storm tile. With the island off, a wind sea whose peak no longer fits a train of crests on
+// the sea's tile (peak wavelength at this depth over 0.8 of the size: about 16 m/s fully developed
+// at 40 m on the 250 m sea, 24 m/s at the default age) brings the 1000 m sea, as the Storm and
+// Groundswell presets do, by the same live size change (no reload); only the size, not Storm's depth,
+// sky, camera or clarity. Once the peak is back under 0.65 of the size from before, that size comes
+// back. It stays out of the way of:
+//  - the island (a 1000 m sea is a four times bigger island): off on the island page;
+//  - a size the user chose: an address ?size= or a share whose size is not the default 250, or a
+//    size change by hand while it is on, turns it off for the page;
+//  - a preset's scene (Storm, Groundswell): while one is in force it does nothing, and the size from
+//    before it (sea.before, sceneNow) is the size from before the storm tile;
+//  - #71's reloads: hud.js carries the size from before (ui.autoTile) when the Island row turns
+//    the island on, and a share link carries it too (share.js), so neither starts a 1000 m island.
+// A change waits 0.6 s of a steady need (the drum coasts through speeds); the first look at load
+// does not wait. ?autotile=0 turns it off.
+const AUTO_SIZE = 1000, AUTO_IN = 0.8, AUTO_OUT = 0.65;
+{
+  const P = ui.P, share = parseShare(location.search);
+  const chosen = (P.has("size") && Number(P.get("size")) !== 250) || (share && share.size !== 250);
+  autoTile.armed = !ISLAND && P.get("autotile") !== "0" && !chosen;
+}
+globalThis.__autoTile = autoTile;
+ui.autoTile = () => ({ active: autoTile.active, before: autoTile.before, armed: autoTile.armed });
+function peakFits() {
+  const U = num("spd"), age = num("age");
+  if (!(U > 0.5)) return Infinity;
+  const w = peakAngularFrequency(U, GRAVITY) * peakScale(Math.min(age, 1));
+  const cap = globalThis.__depthCap, depth = cap && Number.isFinite(cap.live) ? cap.live : num("depth");
+  return (2 * Math.PI) / Math.max(wavenumber(w, depth, GRAVITY), 1e-6); // the peak wavelength here, m
+}
+function autoTileTick() {
+  if (!autoTile.armed) return;
+  const scene = sea.preset && PRESETS[sea.preset] ? PRESETS[sea.preset].scene : null;
+  if (autoTile.active && num("size") !== AUTO_SIZE) { // the size was changed by hand: leave it to the user
+    autoTile.active = false; autoTile.before = null; autoTile.armed = false; return;
+  }
+  if (scene && scene.size) { // a preset's own sea is in force (its sea.before holds the size from before)
+    if (autoTile.active) { autoTile.active = false; autoTile.before = null; }
+    autoTile.since = -1;
+    return;
+  }
+  const base = autoTile.active ? autoTile.before : num("size");
+  const lp = peakFits();
+  const want = autoTile.active ? !(lp < AUTO_OUT * base) : base < AUTO_SIZE && lp > AUTO_IN * base;
+  if (want === autoTile.active) { autoTile.since = -1; autoTile.first = false; return; }
+  const now = performance.now();
+  if (autoTile.since < 0) autoTile.since = now;
+  if (!autoTile.first && now - autoTile.since < 600) return;
+  autoTile.first = false; autoTile.since = -1;
+  if (want) { autoTile.before = num("size"); autoTile.active = true; ui.set("size", String(AUTO_SIZE)); }
+  else { const b = autoTile.before; autoTile.active = false; autoTile.before = null; ui.set("size", String(b)); }
+  ui.debug.autoTile = { active: autoTile.active, before: autoTile.before, peak: lp };
+}
+setInterval(autoTileTick, 200);
+setTimeout(autoTileTick, 0);
 // #71 for the HUD's reloads (hud.js carryDepth): the scene of the preset in force, and the size and
 // depth from before it (null without one).
 ui.seaScene = () => ({ scene: sea.preset && PRESETS[sea.preset] ? PRESETS[sea.preset].scene || null : null, before: sea.before ? { ...sea.before } : null });

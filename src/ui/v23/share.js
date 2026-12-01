@@ -77,7 +77,8 @@ export function shareSettingsFromPage() {
   return {
     wind: Number(q("spd").value),
     dir: Number(q("dir").value),
-    size: Number(q("size").value),
+    // #74 the storm tile (seastate.js) is not a size the user chose: share the one from before it
+    size: globalThis.__autoTile && globalThis.__autoTile.active ? globalThis.__autoTile.before : Number(q("size").value),
     age: Number(q("age").value),
     cur: Number(q("cur").value),
     override: !!steep.override,

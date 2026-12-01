@@ -332,6 +332,9 @@ function carryDepth(u, islandNext = u.searchParams.get("island") === "1") {
   const islandNow = new URLSearchParams(location.search).get("island") === "1";
   const sc = typeof ui.seaScene === "function" ? ui.seaScene() : null;
   let sizeV = size ? Number(size.value) : null, depthV = r ? r.request : null;
+  // #74 the storm tile (seastate.js) is the open sea's: carry the size from before it.
+  const at = typeof ui.autoTile === "function" ? ui.autoTile() : null;
+  if (at && at.active && Number.isFinite(at.before)) sizeV = at.before;
   if (sc && sc.scene) {
     if (islandNext && !islandNow && sc.before) { sizeV = sc.before.size; depthV = sc.before.depth; }
     else if (!islandNext && islandNow) { if (sc.scene.size) sizeV = null; if (sc.scene.depth) depthV = null; }
