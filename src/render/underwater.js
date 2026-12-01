@@ -19,8 +19,9 @@
 //     caustic, then the fog;
 //   - a backdrop (the water beyond anything drawn), drawn instead of the sky where the ray starts in water;
 //   - marine snow: GPU points in a 16 m box that wraps round the eye (no buffer, no texture);
-//   - the waterline: a pixel's ray starts in the water when the point 0.25 m along it is under the local
-//     surface plane at the eye, so the split is one clean line on the screen, drawn with a thin meniscus.
+//   - the waterline (uwSplit): with the eye within 10 cm of the local surface plane the split is the plane's
+//     own horizon, one clean line on the screen with a thin meniscus; deeper every ray starts in the water.
+//     A ray up from the water that misses the drawn mesh (near plane, edge) meets the flat plane: the window.
 //
 // No new sea sampler: the programs here sample nothing, the sea shader only adds uniforms.
 const Q = () => (typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams());
@@ -31,7 +32,8 @@ export const UW_KNOBS = Object.freeze({
   lev: num("uwlev", 0.75, 0.05, 4),    // the water's path radiance against the cut wall's top colour
   snow: Math.round(num("uwsnow", 2400, 0, 20000)),
   sky: num("uwsky", 1.0, 0.1, 4),
-  near: 0.25,                          // the waterline test's distance along the ray (m)
+  lens: 0.1,                           // the waterline: the eye straddles the surface within this (m)
+  horizon: 20,                         // and the split sits on the surface's horizon seen at this distance (m)
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
 // style, translated) and the programs below alike.
@@ -43,8 +45,16 @@ uniform vec4 uUWSun;   // xyz: the sun in air, w: daylight 0..1
 uniform vec3 uUWEye;
 uniform vec3 uUWHor; uniform vec3 uUWZen; // the sky seen out through the window (linear)
 uniform vec3 uUWTint;  // dayTint
-// 1 when this pixel's ray starts in the water (the waterline split)
-float uwWaterPx(vec3 dir) { return step(uUWEye.y + dir.y * ${UW_KNOBS.near.toFixed(3)}, uUW.y); }
+uniform vec2 uUWBed;   // x: the drawn floor's height under the eye, y: the floor's gain (SF_GAIN)
+// The waterline split, as the ray's dir.y: a ray below it starts in the water. With the eye more than UW_LENS under
+// (over) the local surface plane, every ray starts in (out of) the water; within it the split is where the plane
+// is seen UW_HORIZON metres off (on the water's own horizon, dz = 0: dir.y 0), sweeping to all-water / all-air
+// as the eye goes through the lens.
+float uwSplit() {
+  float dz = uUW.y - uUWEye.y;
+  return dz / max(${UW_KNOBS.horizon.toFixed(1)} * (1.0 - abs(dz) / ${UW_KNOBS.lens.toFixed(3)}), 1e-4);
+}
+float uwWaterPx(vec3 dir) { return step(dir.y, uwSplit()); }
 // The refracted sun under the water, toward the sun (up).
 vec3 uwSunDown() {
   vec3 Ls = normalize(uUWSun.xyz);
@@ -76,11 +86,19 @@ vec3 uwSky(vec3 t) {
   return s + clamp(uUWSun.w, 0.0, 1.0) * (vec3(1.0, 0.97, 0.9) * (40.0 * pow(sd, 1500.0) + 0.5 * pow(sd, 40.0)));
 }
 // The surface seen from below at p, normal n (up). Linear, before the fog.
+vec3 uwBed(vec3 rho, vec3 p, vec3 caus, float gain);
 vec3 uwSurface(vec3 n, vec3 p) {
   vec3 I = normalize(p - uUWEye);
   if (dot(I, n) < 0.02) n = normalize(n + I * (0.02 - dot(I, n)));
   vec3 r = reflect(I, -n);
+  // what the mirror shows: the water below, and in the shallows the sand (at the floor's height under the eye)
   vec3 refl = uwInf(r, p.y);
+  if (r.y < -0.02) {
+    float tb = max(p.y - uUWBed.x, 0.0) / -r.y;
+    vec3 q = p + r * tb;
+    vec3 T = exp(-uUWKd * uUW.z * tb);
+    refl = uwBed(vec3(0.42, 0.40, 0.33), q, vec3(1.0), uUWBed.y) * T + refl * (1.0 - T);
+  }
   vec3 t = refract(I, -n, 1.333);
   if (dot(t, t) < 1e-6) return refl;               // total internal reflection: the water below
   float cT = clamp(dot(t, n), 0.0, 1.0);
@@ -121,12 +139,13 @@ export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM
 
 export function setUwUniforms(gl, program, cache, u) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   if (!L.uUW) return;
   if (!u || !u.on) { gl.uniform4f(L.uUW, 0, 0, UW_KNOBS.c, UW_KNOBS.expo); return; }
   const p = u.p;
   gl.uniform4f(L.uUW, 1, u.h, UW_KNOBS.c, UW_KNOBS.expo);
   gl.uniform3fv(L.uUWKd, p.Kd); gl.uniform3fv(L.uUWTop, p.top); gl.uniform4fv(L.uUWSun, p.sun);
+  if (L.uUWBed) gl.uniform2f(L.uUWBed, u.floorY ?? -40, u.gain ?? 1);
   gl.uniform3fv(L.uUWEye, u.eye); gl.uniform3fv(L.uUWHor, p.hor); gl.uniform3fv(L.uUWZen, p.zen); gl.uniform3fv(L.uUWTint, p.tint);
 }
 
@@ -150,12 +169,18 @@ void main() {
   vec3 dir = normalize(vDir - uUWEye);
   if (uMode < 0.5) {
     if (uwWaterPx(dir) < 0.5) discard;
-    o = vec4(uwOut(uwInf(dir, uUWEye.y + dir.y * 4.0)), 1.0);
+    // A ray up from under the plane meets the surface's underside: Snell's window and its mirror (flat), through the
+    // water on the way. Only a ray that never reaches it (into the deep) is the water's own endless path.
+    float dz = uUW.y - uUWEye.y;
+    vec3 lin;
+    if (dir.y > 1e-4 && dz > 0.0) { vec3 p = uUWEye + dir * (dz / dir.y); lin = uwFog(uwSurface(vec3(0.0, 1.0, 0.0), p), p); }
+    else lin = uwInf(dir, uUWEye.y + dir.y * 4.0);
+    o = vec4(uwOut(lin), 1.0);
     return;
   }
-  // the near point's height over the local surface plane, against a pixel's size there: a band a few pixels wide
-  float s = uUWEye.y + dir.y * ${UW_KNOBS.near.toFixed(3)} - uUW.y;
-  float px = uPixA * ${UW_KNOBS.near.toFixed(3)};
+  // the meniscus: on the split itself, a band a few pixels wide (dir.y is the angle there, near the horizon)
+  float s = dir.y - uwSplit();
+  float px = uPixA;
   float a = 1.0 - smoothstep(0.6 * px, 3.5 * px, abs(s));
   if (a < 0.004) discard;
   vec3 c = s < 0.0 ? vec3(0.02, 0.07, 0.08) : vec3(0.75, 0.86, 0.88);

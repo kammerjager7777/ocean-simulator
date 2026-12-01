@@ -3594,7 +3594,11 @@ void main() {
   }
   // #76 the surface seen from below: Snell's window through the live normal (the grid's and the chop patch's),
   // total internal reflection outside it, then the water on the way to the eye and its shafts.
-  if (uUW.x > 0.5 && dot(vNormal, uUWEye - vWorld) < 0.0) {
+  // Which side is the pixel's: below the waterline split (its ray starts in the water) every surface fragment is the
+  // underside, whichever way its facet leans; above it an underside facet is left out (nothing added, no discard).
+  float uwP = uUW.x > 0.5 ? uwWaterPx(normalize(vWorld - uUWEye)) : 0.0;
+  if (uUW.x > 0.5 && uwP < 0.5 && dot(vNormal, uUWEye - vWorld) < 0.0) { gl_FragColor = vec4(0.0); return; }
+  if (uwP > 0.5) {
     vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(30.0, 120.0, length(vWorld - uUWEye)));
     vec3 nG = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0))); // the sea's own per-pixel normal
     vec3 nU = normalize(vec3(nG.x / max(nG.y, 0.2) - sU.x, 1.0, nG.z / max(nG.y, 0.2) - sU.y));
@@ -5425,16 +5429,17 @@ export function createView(canvas) {
     lastPick.eye = eye; lastPick.state = state;
     const vpMat = multiply(proj, view);
     const vpDest = dest ? multiply(proj, lookAt(dest.eye, dest.look, dest.up)) : null;
-    // #76 under the water: only the free camera (#75) goes there. The eye is in (or within 0.35 m over) the local
+    // #76 under the water: only the free camera (#75) goes there. The eye is in (or within UW_KNOBS.lens over) the local
     // waved surface (probe slot 12 under the eye, main.js); then the water's uniforms, the backdrop, no cut walls,
     // the marine snow and the waterline. Otherwise uUW.x is 0 and nothing of it runs.
     let uw = null;
     if (fpv && fpv.free && webgl2 && fft && !topView) {
       const hS = FP.free && Number.isFinite(FP.free.sea) ? FP.free.sea : 0;
-      if (eye[1] < hS + 0.35) {
+      if (eye[1] < hS + UW_KNOBS.lens) { // above the lens every ray starts in the air: the 34.31 path, walls and all
         const sk = globalThis.__oceanSky, sa = globalThis.__oceanShadeSun || globalThis.__oceanSun || sun;
         const day = Math.max(0, Math.min(1, (sa[1] + 0.02) / 0.15)), dT = globalThis.__oceanDay;
-        uw = { on: true, h: hS, eye: eye.slice(), p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
+        const hB = Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth);
+        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
         if (!uwR) uwR = createUnderwater(gl);
       }
     }

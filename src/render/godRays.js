@@ -307,7 +307,8 @@ void main() {
   vec3 p0, nIn; float cutK, wall;
   // #76 an eye under the water (inside the block, its ray starting in the water: the waterline test of
   // underwater.js): the view ray is already in the water at the eye. No refraction, face 0 (as the top's).
-  bool fromEye = uUnder.x > 0.5 && tN <= 0.0 && uEye.y + rd.y * 0.25 < uUnder.y;
+  float dzU = uUnder.y - uEye.y;   // the same split as underwater.js uwSplit (lens 0.1 m, horizon 20 m)
+  bool fromEye = uUnder.x > 0.5 && tN <= 0.0 && rd.y < dzU / max(20.0 * (1.0 - abs(dzU) / 0.1), 1e-4);
   if (fromEye) {
     p0 = uEye; nIn = vec3(0.0, 1.0, 0.0); cutK = 1.0; wall = 0.0;
   } else if (tN > 0.0 && pN.y <= seaH(pN.xz, 0.0) + 0.15) {
