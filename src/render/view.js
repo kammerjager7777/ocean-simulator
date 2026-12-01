@@ -19,7 +19,8 @@ import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
-import { godRaysGlsl, godRaysDeclGlsl, createGodRays, RAYS_ON } from "./godRays.js";
+import { godRaysGlsl, godRaysDeclGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
+import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater } from "./underwater.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
 const R3Q = (name, def, lo, hi) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? NaN : Number(q); return (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def).toFixed(4); };
@@ -3460,6 +3461,24 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
   gl_FragColor = vec4(color, 1.0);`)
     .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
+${UW_GLSL}
+// #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
+vec3 uwRays(float len) { return RAYS_TOP_K * RAYS_TINT * raysTap(len, 0.0) * 0.54; }
+// #76 the floor seen directly from an eye under the water: the sand lit by the sun left at its drawn depth, with
+// the floor caustic and the sun shadow, then the water between it and the eye (uwFog), and the shafts on that path.
+vec3 uwFloorLin() {
+  vec3 w = vWorld;
+#ifdef ISLAND_ON
+  float bedR = sfRealBed(w.xz);
+  vec3 al = sfSandDetail(w.xz);
+#else
+  float bedR = -depth + bedRelief(w.xz, depth);
+  vec3 al = sfSandTex(w.xz, bedR);
+#endif
+  float sh = shadowVis(w);
+  vec3 cm = floorMul(vec3(w.x, min(bedR, -0.02), w.z));
+  return uwBed(al, w, mix(vec3(1.0), cm, sh) * mix(0.45, 1.0, sh), SF_GAIN);
+}
 ${causLiveGlsl()}
 // Issues #14 / #23: the baked shaft fields (R3.yzw, SHAFT_FS in fftSea.js: the focus at 3, 6 and 12 m)
 // at surface point xz, averaged along seg (metres on the surface: the stretch of exit points one march
@@ -3542,6 +3561,13 @@ vec2 sweSmooth(vec2 world) {
 }
 ` : ""}
 void main() {
+  // #76 seen from under the water (uUW.x: the eye is in or at the water): the floor directly, through the water.
+  if (vKind > 1.5 && uUW.x > 0.5 && sfRaw < 0.5 && uwWaterPx(normalize(vWorld - uUWEye)) > 0.5) {
+    float dU = length(vWorld - uUWEye);
+    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU);
+    gl_FragColor = vec4(uwOut(lin), 1.0);
+    return;
+  }
   if (vKind > 0.5) {
     gl_FragColor = seafloorShade();
     // Walls return the colour unchanged (underLight). The scene copy stays
@@ -3564,6 +3590,17 @@ void main() {
       }
     }` : ""}
     gl_FragColor.rgb *= dayTint;
+    return;
+  }
+  // #76 the surface seen from below: Snell's window through the live normal (the grid's and the chop patch's),
+  // total internal reflection outside it, then the water on the way to the eye and its shafts.
+  if (uUW.x > 0.5 && dot(vNormal, uUWEye - vWorld) < 0.0) {
+    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(30.0, 120.0, length(vWorld - uUWEye)));
+    vec3 nG = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0))); // the sea's own per-pixel normal
+    vec3 nU = normalize(vec3(nG.x / max(nG.y, 0.2) - sU.x, 1.0, nG.z / max(nG.y, 0.2) - sU.y));
+    float dU = length(vWorld - uUWEye);
+    vec3 lin = uwFog(uwSurface(nU, vWorld), vWorld) + uwRays(dU);
+    gl_FragColor = vec4(uwOut(lin), 1.0);
     return;
   }
   if (FOAM_PIX) {
@@ -3650,6 +3687,7 @@ uniform highp int physN;
 uniform sampler2D chopTex; uniform float chopSize, chopScale, chopN, chopOn;
 uniform sampler2D fineTex; uniform float fineSize, fineScale, fineN, fineOn;
 uniform float uCausPix; uniform vec3 uEye;
+${UW_GLSL}
 ${RIPPLE_GLSL}
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -3710,6 +3748,8 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
   // tell where one was (see the hit test in PHYS_SEA). The island-off page keeps its 4 m scale.
   if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), ${ISLAND_PAGE ? "clamp((vW.y + depth) / max(depth, 1.0), 1.0 / 255.0, 1.0)" : "clamp((vW.y + depth) / 4.0, 0.0, 1.0)"}); return; }
   float gain = SF_GAIN * mix(1.65, 1.35, rock);
+  // #76 a head seen from under the water: lit at its depth, then the water between it and the eye
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { fragColor = vec4(uwOut(uwFog(uwBed(rho, vW, vec3(1.0), gain), vW)), 1.0); return; }
   fragColor = vec4(sfEncode(${UPWELL_GLSL} * (STORM_SLATE_L(texture(seabedLut, uA).rgb) + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
 
@@ -4565,7 +4605,7 @@ export function createView(canvas) {
   const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   const glideStart = () => {
     if (!lastDrawn || topView || reducedMotion()) { glide = null; return; }
-    glide = { eye: lastDrawn.eye.slice(), look: lastDrawn.look.slice(), up: lastDrawn.up.slice(), t0: performance.now(), dur: GLIDE_S * 1000 };
+    glide = { eye: lastDrawn.eye.slice(), look: lastDrawn.look.slice(), up: lastDrawn.up.slice(), t0: performance.now(), dur: GLIDE_S * 1000, free: FP.mode === "free" };
   };
   const stepEase = (now) => {
     if (!camEase) return;
@@ -4593,6 +4633,9 @@ export function createView(canvas) {
     boat(on = true, o) { if (on) fpExit(false); boatCamOn(on, o); camModeEmit(); },
     // #21 (b): orbit | fit | boat | deck | chase | beach; returns the mode now in force
     mode(m) { return m === undefined ? camModeName() : camMode(m); },
+    // #75 the free camera: free(true | false[, { eye, yaw, pitch, fov }]); fov() reads the field of view (degrees)
+    free(on = true, pose) { return freeOn(!!on, pose); },
+    get fov() { return (FP.mode === "free" ? FP.fov : fovyNow) * 180 / Math.PI; },
     get fp() { return FP.mode ? { mode: FP.mode, yaw: FP.yaw, pitch: FP.pitch, chase: FP.chase } : null; },
     look2(yaw, pitch) { if (Number.isFinite(yaw)) FP.yaw = yaw; if (Number.isFinite(pitch)) FP.pitch = pitch; },
     get boatOn() { return !!boatCam; },
@@ -4670,7 +4713,12 @@ export function createView(canvas) {
   const EYE_HUMAN = 1.68, HELM_DECK = 6.44 - SHIP_DRAFT, SLOOP_DECK = 0.63;
   const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [-10.1, HELM_DECK + EYE_HUMAN, 0.0] };
   let fovyNow = Math.PI / 4; const HUMAN_FOVY = 62 * Math.PI / 180;
-  const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false };
+  const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false, free: null, prev: null, fov: Math.PI / 4 };
+  // #75 photo mode's free camera: WASD fly in the look frame, Q / E straight down / up, Shift slow, a drag aims
+  // (full pitch, the right vector from the yaw alone so the zenith and the nadir have a defined up), the wheel
+  // sets the field of view (R puts back the default), and no water floor: the eye may go under the sea. It
+  // stops 0.3 m over the drawn seabed / island ground inside the slice.
+  const FREE_SPEED = 5, FREE_SLOW = 0.8, FREE_FOV0 = Math.PI / 4, FREE_FOV_MIN = 20 * Math.PI / 180, FREE_FOV_MAX = 90 * Math.PI / 180;
   const DECK_EYE = BOAT_OLD ? [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0] : SHIP_CAM.deck; // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
   const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
   const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? 1.2 : SHIP_CAM.lookUp;
@@ -4697,9 +4745,10 @@ export function createView(canvas) {
     globalThis.__oceanCamMode = camModeName();
     if (typeof dispatchEvent === "function") dispatchEvent(new CustomEvent("oceancam", { detail: globalThis.__oceanCamMode }));
   };
+  const fovEmit = () => { if (typeof dispatchEvent === "function") dispatchEvent(new CustomEvent("oceanfov", { detail: FP.fov * 180 / Math.PI })); };
   function fpExit(restore) {
     if (!FP.mode) return;
-    const s = FP.saved; FP.mode = null; FP.s = null; FP.walk = null; FP.keys.clear(); FP.saved = null;
+    const s = FP.saved; FP.mode = null; FP.s = null; FP.walk = null; FP.keys.clear(); FP.saved = null; FP.free = null; FP.prev = null;
     globalThis.__oceanEyeXZ = null; globalThis.__oceanFp = null;
     if (restore && s) {
       camera.yaw = s.yaw; camera.pitch = s.pitch; camera.distance = s.distance;
@@ -4717,6 +4766,7 @@ export function createView(canvas) {
     if (m === "orbit") { go(); fpExit(true); camModeEmit(); return "orbit"; }
     if (m === "fit") { go(); fpExit(true); globalThis.__oceanViewCmd.fit(); camModeEmit(); return "orbit"; }
     if (m === "boat") { go(); fpExit(false); boatCamOn(true); camModeEmit(); return "boat"; }
+    if (m === "free") return freeOn(true);
     if (m !== "deck" && m !== "chase" && m !== "beach") return camModeName();
     if (m === "beach" && !islandOnNow()) return camModeName();
     go();
@@ -4724,9 +4774,45 @@ export function createView(canvas) {
     if (!FP.mode) FP.saved = { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, target: camTarget.slice(), boat: !!boatCam };
     if (boatCam) { boatCam = null; globalThis.__oceanBoatCam = null; }
     camEase = null;
-    FP.mode = m; FP.yaw = 0; FP.pitch = m === "chase" ? 0 : m === "beach" ? -0.14 : -0.05; FP.s = null; FP.walk = null; FP.keys.clear(); FP.t = 0;
+    FP.mode = m; FP.yaw = 0; FP.pitch = m === "chase" ? 0 : m === "beach" ? -0.14 : -0.05; FP.s = null; FP.walk = null; FP.keys.clear(); FP.t = 0; FP.free = null; FP.prev = null;
     camModeEmit();
     return m;
+  }
+  // #75 into the free camera from the pose on screen (eye, look and field of view), or out of it to the camera it
+  // was entered from (Orbit, the boat orbit, Boat deck, Boat chase or Shore; the orbit pose as it was left).
+  // pose (optional): { eye: [x, y, z], yaw, pitch, fov (radians) }.
+  function freeOn(on, pose) {
+    if (!on) {
+      if (FP.mode !== "free") return camModeName();
+      const p = FP.prev;
+      if (/^(deck|chase|beach)$/.test(p || "") && !(p === "beach" && !islandOnNow())) return camMode(p);
+      glideStart(); fpExit(true); camModeEmit(); return camModeName();
+    }
+    if (FP.mode !== "free") {
+      const prev = camModeName(), ld = lastDrawn;
+      const e = ld ? ld.eye.slice() : [camTarget[0], camTarget[1] + 10, camTarget[2] + 10], lk = ld ? ld.look : camTarget;
+      let d = [lk[0] - e[0], lk[1] - e[1], lk[2] - e[2]]; const dl = Math.hypot(d[0], d[1], d[2]) || 1; d = d.map((v) => v / dl);
+      if (!FP.mode) FP.saved = { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, target: camTarget.slice(), boat: !!boatCam };
+      if (boatCam) { boatCam = null; globalThis.__oceanBoatCam = null; }
+      camEase = null; glide = null;
+      FP.mode = "free"; FP.prev = prev; FP.s = null; FP.walk = null; FP.keys.clear(); FP.t = 0;
+      FP.yaw = Math.atan2(-d[2], d[0]); FP.pitch = Math.asin(Math.max(-1, Math.min(1, d[1])));
+      FP.fov = fovyNow; FP.free = { pos: e, sea: null };
+    }
+    if (pose) {
+      if (Array.isArray(pose.eye) && pose.eye.length === 3 && pose.eye.every(Number.isFinite)) FP.free.pos = pose.eye.slice();
+      if (Number.isFinite(pose.yaw)) FP.yaw = pose.yaw;
+      if (Number.isFinite(pose.pitch)) FP.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, pose.pitch));
+      if (Number.isFinite(pose.fov)) FP.fov = Math.max(FREE_FOV_MIN, Math.min(FREE_FOV_MAX, pose.fov));
+    }
+    camModeEmit(); fovEmit();
+    return "free";
+  }
+  // The drawn floor under (x, z): the open bed at its drawn share of the column, the island's drawn bank.
+  function drawnFloorY(x, z, st) {
+    const S = st.size || viewSize, D = st.depth;
+    if (st.island && st.island.on) return islandFloorVisual(x, z, D, currentIsland(), visualBedY(x, z, S, D));
+    return openBedY(x, z, S, D);
   }
   // The beach spawn: along the bearing of the boat's mooring, 10 m inland of the waterline (bed 0.15 m over
   // the still water), on ground at least 0.3 m up, facing out to sea.
@@ -4750,6 +4836,26 @@ export function createView(canvas) {
   function fpStep(state) {
     const now = performance.now() / 1000, dt = FP.t ? Math.min(0.1, Math.max(0, now - FP.t)) : 0;
     FP.t = now;
+    if (FP.mode === "free") {
+      const F = FP.free, k = FP.keys, P = F.pos;
+      const d = dirOf(FP.yaw, FP.pitch), sy = Math.sin(FP.yaw), cy = Math.cos(FP.yaw), rt = [sy, 0, cy];
+      const f = (k.has("f") ? 1 : 0) - (k.has("b") ? 1 : 0), r = (k.has("r") ? 1 : 0) - (k.has("l") ? 1 : 0), u = (k.has("u") ? 1 : 0) - (k.has("d") ? 1 : 0);
+      if ((f || r || u) && dt > 0) {
+        const v = (FP.run ? FREE_SLOW : FREE_SPEED) * dt / Math.hypot(f, r, u);
+        for (let i = 0; i < 3; i++) P[i] += (d[i] * f + rt[i] * r + (i === 1 ? u : 0)) * v;
+      }
+      const h = (state.size || viewSize) / 2;
+      if (Math.abs(P[0]) <= h && Math.abs(P[2]) <= h) { const g = drawnFloorY(P[0], P[2], state) + 0.3; if (P[1] < g) P[1] = g; }
+      P[1] = Math.min(P[1], 3000);
+      // the drawn sea under the eye (probe slot 12, main.js), a frame or two old
+      const pd = state.probe && state.probe.data, hs = pd && pd.length > 48 ? pd[48] : NaN;
+      F.sea = Number.isFinite(hs) && Math.abs(hs) < 60 ? hs : F.sea;
+      const eye = P.slice();
+      const up = [rt[1] * d[2] - rt[2] * d[1], rt[2] * d[0] - rt[0] * d[2], rt[0] * d[1] - rt[1] * d[0]];
+      globalThis.__oceanEyeXZ = [eye[0], eye[2]];
+      globalThis.__oceanFp = { mode: "free", eye: eye.slice(), yaw: FP.yaw, pitch: FP.pitch, fov: FP.fov * 180 / Math.PI, seaAtEye: F.sea, slow: !!FP.run };
+      return { eye, look: [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10], up, free: true };
+    }
     if (FP.mode === "beach") {
       if (!(state.island && state.island.on)) { fpExit(true); return null; }
       const I = currentIsland(), h = (state.size || viewSize) / 2 - 1.5;
@@ -4804,6 +4910,7 @@ export function createView(canvas) {
     return { eye, look, up, human: FP.mode === "deck" };
   }
   const WALK = { KeyW: "f", ArrowUp: "f", KeyS: "b", ArrowDown: "b", KeyA: "l", ArrowLeft: "l", KeyD: "r", ArrowRight: "r" };
+  const FLY = { ...WALK, KeyE: "u", KeyQ: "d" }; // #75 the free camera's keys
   if (typeof addEventListener === "function") {
     // Capture, ahead of the page's own keys (S is the stats line): only while the beach camera runs and
     // nothing has the focus (a focused HUD control keeps its own arrows), and never with a modifier.
@@ -4812,11 +4919,20 @@ export function createView(canvas) {
       if (!FP.mode) return;
       FP.run = e.shiftKey;
       if (e.key === "Escape" && free(e.target)) { if (!(globalThis.__oceanHudBusy && globalThis.__oceanHudBusy())) camMode("orbit"); return; } // #52 an open HUD level takes Esc first
+      // #75 the free camera owns W A S D, Q, E, the arrows and R (field of view back to 45 degrees) while it flies,
+      // also with the photo chrome focused (its rows take Enter and Space only); S is then not the stats line.
+      if (FP.mode === "free") {
+        const t = e.target, chrome = t && t.closest && t.closest("#photo-chrome");
+        if (!(free(t) || chrome) || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.code === "KeyR") { if (!e.repeat) FP.fov = FREE_FOV0; e.preventDefault(); e.stopImmediatePropagation(); fovEmit(); return; }
+        const k = FLY[e.code]; if (!k) return;
+        FP.keys.add(k); e.preventDefault(); e.stopImmediatePropagation(); return;
+      }
       if (FP.mode !== "beach" || !free(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       const k = WALK[e.code]; if (!k) return;
       FP.keys.add(k); e.preventDefault(); e.stopImmediatePropagation();
     }, true);
-    addEventListener("keyup", (e) => { FP.run = e.shiftKey; const k = WALK[e.code]; if (k) FP.keys.delete(k); }, true);
+    addEventListener("keyup", (e) => { FP.run = e.shiftKey; const k = FLY[e.code]; if (k) FP.keys.delete(k); }, true);
     addEventListener("blur", () => FP.keys.clear());
   }
   let drag = null;
@@ -4844,8 +4960,10 @@ export function createView(canvas) {
     drag.lastX = event.clientX; drag.lastY = event.clientY;
     if (drag.pan) { if (drag.moved && !topView) panBy(dx, dy); return; }
     if (FP.mode) { // #21 (b) look round: grab the view
-      FP.yaw += dx * 0.004;
-      FP.pitch = Math.max(-FP_PITCH, Math.min(FP_PITCH, FP.pitch + dy * 0.004));
+      // #75 the free camera: all the way up and down, slower at a narrow field of view
+      const fk = FP.mode === "free" ? FP.fov / FREE_FOV0 : 1, lim = FP.mode === "free" ? Math.PI / 2 : FP_PITCH;
+      FP.yaw += dx * 0.004 * fk;
+      FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + dy * 0.004 * fk));
       return;
     }
     camera.yaw -= dx * 0.005;
@@ -4859,6 +4977,8 @@ export function createView(canvas) {
     event.preventDefault();
     const dx = event.deltaX, dy = event.deltaY, now = performance.now();
     if (FP.mode) { // #21 (b): the wheel sets the chase distance; the deck and the beach eye stay put
+      // #75 the free camera: the wheel (or a pinch) sets the field of view, 20-90 degrees
+      if (FP.mode === "free" && dy) { FP.fov = Math.max(FREE_FOV_MIN, Math.min(FREE_FOV_MAX, FP.fov * Math.exp(Math.max(-0.2, Math.min(0.2, dy * (event.deltaMode ? 0.04 : 0.0015)))))); fovEmit(); return; }
       if (FP.mode === "chase" && dy) FP.chase = Math.max(CHASE_MIN, Math.min(CHASE_MAX, FP.chase * Math.exp(Math.max(-0.3, Math.min(0.3, dy * (event.deltaMode ? 0.05 : 0.002))))));
       return;
     }
@@ -4980,6 +5100,7 @@ export function createView(canvas) {
   let buoyView = null; let boatView = null;
   let lightMaps = null;
   let godRays = null; // v32-realism3 (#37): the in-volume ray pass (godRays.js)
+  let uwR = null; // #76 the underwater backdrop, marine snow and waterline (underwater.js)
   // Menu ink probe: up to 16 exact screen pixels, every 10th frame. A downscale blit of the
   // default framebuffer came back black on this GL, so these are direct reads (a few hundred bytes).
   const lumProbe = { buf: new Uint8Array(4), n: 0 };
@@ -5230,8 +5351,14 @@ export function createView(canvas) {
       }
       boatEyeY = boatCam.sea;
     }
-    if (FP.pending === null && /^(deck|chase|beach|orbit)$/.test(camModeUrl || "")) FP.pending = camModeUrl;
-    if (FP.pending && !topView) { const m = FP.pending; FP.pending = false; if (m !== "orbit") camMode(m, true); else camModeEmit(); }
+    if (FP.pending === null && /^(deck|chase|beach|orbit|free)$/.test(camModeUrl || "")) FP.pending = camModeUrl;
+    if (FP.pending && !topView) {
+      const m = FP.pending; FP.pending = false;
+      // #75 ?cam=free&freeeye=x,y,z&freeyaw=&freepitch= (radians)&freefov= (degrees)
+      if (m === "free") { const ev = (fftParams.get("freeeye") || "").split(",").map(Number), fv = Number(fftParams.get("freefov"));
+        freeOn(true, { eye: ev.length === 3 ? ev : null, yaw: fftParams.has("freeyaw") ? Number(fftParams.get("freeyaw")) : NaN, pitch: fftParams.has("freepitch") ? Number(fftParams.get("freepitch")) : NaN, fov: fv > 0 ? fv * Math.PI / 180 : NaN }); }
+      else if (m !== "orbit") camMode(m, true); else camModeEmit();
+    }
     const fpv = FP.mode && !topView ? fpStep(state) : null;
     if (fpv) {
       for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
@@ -5249,7 +5376,7 @@ export function createView(canvas) {
       camTarget[1] + Math.sin(camera.pitch) * camDist,
       camTarget[2] + Math.cos(camera.pitch) * Math.cos(camera.yaw) * camDist,
     ];
-    if (!topView && eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
+    if (!topView && eye[1] < EYE_MIN_Y && !(fpv && fpv.free)) eye[1] = EYE_MIN_Y; // #75 no water floor for the free camera
     if (boatEyeY !== null && eye[1] < boatEyeY) eye[1] = boatEyeY;
     if (!fpv) globalThis.__oceanEyeXZ = boatCam ? [eye[0], eye[2]] : null; // main.js probes the sea here (slot 12)
     globalThis.__oceanBoatCam = boatCam ? { eyeY: eye[1], target: camTarget.slice(), dist: camDist, pitch: camera.pitch, yaw: camera.yaw, seaAtEye: boatCam.sea === null ? null : boatCam.sea - BOAT_CAM.clear } : null;
@@ -5274,8 +5401,8 @@ export function createView(canvas) {
           up[i] = glide.up[i] + (up[i] - glide.up[i]) * k;
         }
         const ul = Math.hypot(up[0], up[1], up[2]); if (ul > 1e-6) for (let i = 0; i < 3; i++) up[i] /= ul; else up.splice(0, 3, 0, 1, 0);
-        if (eye[1] < EYE_MIN_Y) eye[1] = EYE_MIN_Y;
-        if (state.island && state.island.on) { const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7; if (eye[1] < gY) eye[1] = gY; }
+        if (eye[1] < EYE_MIN_Y && !glide.free && !(fpv && fpv.free)) eye[1] = EYE_MIN_Y;
+        if (state.island && state.island.on && !glide.free && !(fpv && fpv.free)) { const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7; if (eye[1] < gY) eye[1] = gY; }
         if (Math.hypot(look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]) < 1e-3) for (let i = 0; i < 3; i++) look[i] = dest.look[i];
         camDist = Math.hypot(look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]);
         lastCamDist = camDist; globalThis.__oceanCamDist = camDist;
@@ -5290,14 +5417,32 @@ export function createView(canvas) {
     // #63 the human cameras (Boat deck, Shore): a 62 degree vertical field (45 elsewhere) and a 6 cm near plane, so a
     // rail at arm's length is not cut.
     const human = !!(fpv && fpv.human && !glide);
-    fovyNow = human ? HUMAN_FOVY : Math.PI / 4;
-    const near = human ? 0.06 : revz ? 0.15 : Math.min(fft ? 1 : 0.5, Math.max(0.1, camDist * 0.01));
+    const freeV = !!(fpv && fpv.free);
+    fovyNow = freeV && !glide ? FP.fov : human ? HUMAN_FOVY : Math.PI / 4;
+    const near = human ? 0.06 : freeV ? 0.1 : revz ? 0.15 : Math.min(fft ? 1 : 0.5, Math.max(0.1, camDist * 0.01));
     const far = Math.max(fft ? (topView ? topHeight + 200 : 4500) : 2000, camDist + 1.5 * (state.size || 0) + 500); // v30.20 far plane follows the zoom
     const proj = perspectiveFor(gl, fovyNow, canvas.width / canvas.height, near, far);
     lastPick.eye = eye; lastPick.state = state;
     const vpMat = multiply(proj, view);
     const vpDest = dest ? multiply(proj, lookAt(dest.eye, dest.look, dest.up)) : null;
+    // #76 under the water: only the free camera (#75) goes there. The eye is in (or within 0.35 m over) the local
+    // waved surface (probe slot 12 under the eye, main.js); then the water's uniforms, the backdrop, no cut walls,
+    // the marine snow and the waterline. Otherwise uUW.x is 0 and nothing of it runs.
+    let uw = null;
+    if (fpv && fpv.free && webgl2 && fft && !topView) {
+      const hS = FP.free && Number.isFinite(FP.free.sea) ? FP.free.sea : 0;
+      if (eye[1] < hS + 0.35) {
+        const sk = globalThis.__oceanSky, sa = globalThis.__oceanShadeSun || globalThis.__oceanSun || sun;
+        const day = Math.max(0, Math.min(1, (sa[1] + 0.02) / 0.15)), dT = globalThis.__oceanDay;
+        uw = { on: true, h: hS, eye: eye.slice(), p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
+        if (!uwR) uwR = createUnderwater(gl);
+      }
+    }
+    globalThis.__oceanUW = uw ? { h: uw.h, eye: uw.eye.slice(), under: uw.eye[1] < uw.h } : null;
+    globalThis.__oceanUWFull = uw; // boatView's fog
     if (drawSkyDome(gl, vpMat)) { gl.useProgram(program); if (vao) gl.bindVertexArray(vao); } // v30.23 sky dome backdrop
+    const vpInv = uw ? invert4(vpMat) : null;
+    if (uw && vpInv) { uwR.backdrop(uw, vpInv); gl.useProgram(program); if (vao) gl.bindVertexArray(vao); }
     gl.uniformMatrix4fv(locs.viewProj, false, vpMat);
     const sunU = globalThis.__oceanSun || sun; // v30.21: time-of-day slider (identity at 11:00)
     gl.uniform3f(locs.lightDir, sunU[0], sunU[1], sunU[2]);
@@ -5311,6 +5456,7 @@ export function createView(canvas) {
     }
     globalThis.__oceanView = { vp: vpMat, eye, w: canvas.width, h: canvas.height, cw: canvas.clientWidth, ch: canvas.clientHeight, size: state.size, sun, camDist, target: camTarget.slice(), vpDest, glide: !!glide, revz: !!revz, near, far, drawnD: state.island && state.island.on ? 0 : drawnDepth(state.depth) };
     gl.uniform3f(locs.eye, eye[0], eye[1], eye[2]);
+    if (uwR) uwR.set(program, uw);
     // #11 deep floor (island off): the block is drawn for at most DRAW_DEPTH_MAX of column and the abyss is
     // shaded (uAbyss); the physics, the buoy and the HUD keep the real depth. #47: island off, the slice is
     // drawn at cutOf(depth) of that column (uCutT: 38% to 40 m, the true depth from 100 to 250 m).
@@ -5574,6 +5720,8 @@ export function createView(canvas) {
               clarK: 22.3024 / Math.min(40, Math.max(3, state.clarity ?? 22.3024)), causRough: lightMaps.causRough(),
               island: isl, islandC: isl ? [state.island.cx, state.island.cz] : null,
               t: state.fx ? state.fx.t : 0, // #73: the touch ripples' clock, as v23hooks gives the sea
+              under: uw ? uw.h : null, // #76: the eye is in the water: march from the eye
+              fov: fpv && fpv.free ? fovyNow : undefined, // #75 (other cameras: the 45 degrees as before)
             });
             gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
             gl.enable(gl.DEPTH_TEST); gl.useProgram(program); if (vao) gl.bindVertexArray(vao);
@@ -5664,6 +5812,7 @@ export function createView(canvas) {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
+            if (uwR) uwR.set(clusters.program, uw);
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }
@@ -5671,7 +5820,7 @@ export function createView(canvas) {
         }
         // v29.1 fix4: walls after the floor and coral. Inner faces (front-facing, seen through the top)
         // opaque; outer faces (back-facing by the perimeter winding) blended over the real floor + coral.
-        timed("render:walls", () => {
+        if (!uw) timed("render:walls", () => { // #76: not from inside the water (no glowing box round the eye)
           gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
           gl.drawElements(gl.TRIANGLES, blockMesh.wallCount, gl.UNSIGNED_INT, 0);
           gl.cullFace(gl.FRONT); gl.enable(gl.BLEND);
@@ -5700,6 +5849,8 @@ export function createView(canvas) {
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.draw(state.boat, vpMat, sunU, state.fx || null, eye); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (globalThis.__oceanBuoy && webgl2) { if (!buoyView) buoyView = createBuoyView(gl); buoyView.draw(globalThis.__oceanBuoy, vpMat, sunU); gl.bindVertexArray(vao); gl.useProgram(program); } // v30.21
+      // #76 the marine snow round the eye, then the waterline's meniscus over everything
+      if (uw && vpInv) { uwR.snow(uw, vpMat, canvas.height / (2 * Math.tan(fovyNow / 2))); uwR.meniscus(uw, vpInv, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (edgeCheck && blockOn) { gl.disable(gl.BLEND); edgeCheckRun(fft.L); }
       gl.disable(gl.BLEND);
       // The shallow-water step renders into this atlas. Leave it unbound so

@@ -34,7 +34,7 @@ const KEYS = [
     [["Shift", "6"], "Block handles layer on / off"],
     [["U"], "Clean view on / off"],
     [["H"], "Open or minimise settings"],
-    [["S"], "Show or hide the stats line"],
+    [["S"], "Show or hide the stats line (not while the free camera flies)"],
     [["9"], "Sky & time back 30 min"],
     [["0"], "Sky & time forward 30 min"],
     [["Esc"], "Leave photo mode, close this list, then the layers sheet, then a settings group"],
@@ -49,6 +49,15 @@ const KEYS = [
     [["W", "A", "S", "D"], "Shore: walk (also the arrows), Shift runs"],
     [["Esc"], "Boat deck, Boat chase, Shore: back to the orbit view"],
   ], "Drag to look round. The wheel sets the chase distance. A two-finger trackpad scroll pans the orbit view."],
+  // #75 photo mode's free camera (view.js FLY): while it flies these keys are the camera's
+  ["Photo mode: free camera", [
+    [["W", "S"], "Fly forward / back along the view (also ↑ ↓)"],
+    [["A", "D"], "Fly left / right (also ← →)"],
+    [["Q", "E"], "Straight down / up"],
+    [["Shift"], "Hold for slow, precise moves"],
+    [["R"], "Field of view back to 45°"],
+    [["Esc"], "Leave photo mode and the free camera"],
+  ], "Turn it on with Free camera in the photo bar. Drag to aim, straight up and down too. The wheel sets the field of view (20–90°). It can go under the sea; 1–5 and C pick another camera."],
   ["When a control is focused", [
     [["←", "→"], "Sky & time dial: 10 min, Shift 60"],
     [["↑", "↓"], "Sea state, wind speed drum: 0.5 m/s, Shift 5"],
@@ -133,6 +142,8 @@ hud.innerHTML = `
     <div class="hrow" id="pc-exit" role="button" tabindex="0" title="Leave photo mode (Esc)"><span class="nm l1"><span class="plate">${BACK}Exit</span></span><span class="n4 plate">Esc</span></div>
     <div class="hrow" id="pc-save" role="button" tabindex="0" title="Save the sea as a PNG at the drawing size"><span class="nm l1"><span class="plate">Save image</span></span></div>
     <div class="hrow" id="pc-orbit" role="switch" tabindex="0" aria-checked="false"><span class="nm l1"><span class="plate">Slow orbit</span></span><span class="tg"></span></div>
+    <div class="hrow" id="pc-free" role="switch" tabindex="0" aria-checked="false" title="Free camera: W A S D fly, Q / E down / up, drag to aim, the wheel zooms, Shift slow"><span class="nm l1"><span class="plate">Free camera</span></span><span class="tg"></span></div>
+    <div class="hrow" id="pc-fov" role="button" tabindex="0" hidden title="Field of view: the wheel changes it; click (or R) for 45°"><span class="nm l1"><span class="plate">FOV</span></span><span class="n4 plate" id="pc-fov-v">45°</span></div>
   </div>
   <div id="hud-scene-banner" role="region" aria-label="Shared scene" hidden><span class="nm" id="hsb-n"></span><button type="button" id="hsb-save">Save to my scenes</button><button type="button" class="x" id="hsb-x" aria-label="Dismiss">×</button></div>
   <div id="hud-toast" class="plate" role="status" aria-live="polite"><span class="l1 tx" id="ht-n"></span><span class="st" id="ht-s"></span></div>
@@ -536,7 +547,12 @@ const grab = (max = 0) => new Promise((res) => requestAnimationFrame(() => {
 ui.grab = grab;
 let photoOrbit = false, photoFocus = null, orbitLast = 0;
 const orbitOk = () => !ui.reduced && /^(orbit|boat)$/.test(globalThis.__oceanCamMode || "orbit");
+const freeNow = () => globalThis.__oceanCamMode === "free";
 function syncPhoto() {
+  // #75 the free camera's switch and its field of view
+  const fr = freeNow(), fv = q("#pc-fov"), cmd = globalThis.__oceanViewCmd;
+  setOn(q("#pc-free"), fr); fv.hidden = !fr;
+  if (fr && cmd) q("#pc-fov-v").textContent = `${Math.round(cmd.fov)}°`;
   const el = q("#pc-orbit"), ok = orbitOk();
   setOn(el, photoOrbit && ok); el.setAttribute("aria-disabled", String(!ok)); el.classList.toggle("off", !ok);
   el.title = ui.reduced ? "Off while the system asks for reduced motion" : ok ? "A slow turn round the look-at point" : "Slow orbit needs the Orbit camera (press 1)";
@@ -552,7 +568,10 @@ function setPhoto(on) {
   if (!!ui.photo === on) return;
   ui.photo = on; document.body.classList.toggle("photo", on); q("#photo-chrome").hidden = !on;
   if (on) { setKeys(false); photoFocus = document.activeElement; q("#pc-exit").focus({ preventScroll: true }); if (photoOrbit) requestAnimationFrame(orbitStep); }
-  else if (photoFocus && photoFocus.focus && document.contains(photoFocus)) photoFocus.focus({ preventScroll: true });
+  else {
+    if (freeNow()) { const cmd = globalThis.__oceanViewCmd; if (cmd && cmd.free) cmd.free(false); } // #75 the free camera is photo mode's
+    if (photoFocus && photoFocus.focus && document.contains(photoFocus)) photoFocus.focus({ preventScroll: true });
+  }
   syncPhoto();
 }
 ui.setPhoto = setPhoto;
@@ -569,6 +588,11 @@ act(q("#pc-save"), async () => {
   } catch (err) { console.warn(err); }
 });
 addEventListener("oceancam", () => { if (ui.photo) syncPhoto(); });
+// #75 Free camera: from the pose on screen; off, back to the camera it came from. A mouse press drops the focus so the
+// keys go straight to the camera (they work with the bar focused too).
+act(q("#pc-free"), (e) => { const cmd = globalThis.__oceanViewCmd; if (!cmd || !cmd.free) return; cmd.free(!freeNow()); syncPhoto(); if (e && e.detail) e.currentTarget.blur(); });
+act(q("#pc-fov"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd && cmd.free && freeNow()) cmd.free(true, { fov: Math.PI / 4 }); syncPhoto(); });
+addEventListener("oceanfov", () => { if (ui.photo) syncPhoto(); });
 // ---------- sync ----------
 const setOn = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); };
 function syncHud() {

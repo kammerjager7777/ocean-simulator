@@ -340,6 +340,8 @@ function frame(now) {
     pts0 = on ? boat.probePoints() : null;
     // #11 boat camera: slot 12 (unused by the hull's 12 points) probes the drawn sea under the eye.
     const eyeXZ = globalThis.__oceanEyeXZ;
+    // #75 the free camera probes the sea under its eye with the boat off too (the other 15 points at the origin, unread).
+    if (!pts0 && eyeXZ && globalThis.__oceanCamMode === "free") pts0 = new Float32Array(32);
     if (pts0 && eyeXZ) { pts0[24] = eyeXZ[0]; pts0[25] = eyeXZ[1]; }
     surface.setProbe(pts0);
     state.boat = on ? boat : null;
