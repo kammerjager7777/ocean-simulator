@@ -12,6 +12,9 @@ const BOAT_DRIFT = typeof location !== "undefined" && new URLSearchParams(locati
 export const BOAT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("boat") === "old";
 // The ship's draft (the keel 3.5 m under the still waterline, boatView.js puts the mesh there).
 export const SHIP_DRAFT = 3.5;
+// #58 how far the hull reaches from the body origin in plan (the buoy keeps clear of it as the boat swings):
+// the sloop's 4.2 m, the ship's 22 m (the bowsprit's tip; the stern is 13 m aft).
+export const BOAT_REACH = BOAT_OLD ? 4.2 : 22;
 const RHO = 1025;
 // Old sloop: 6.5 t, 8 m. The ship: the hull's waterline is about 20.5 m by 7.2 m (35 m overall with the
 // bowsprit), about 200 t. Its columns' mean immersion is MASS / (RHO A), 1.84 m, so the probe points sit
@@ -101,7 +104,8 @@ export function createBoat() {
       }
     }
   };
-  // The ship's home: the sloop's bearing and scale, then out past the drop-off (shipHome), kept until
+  // The ship's home: island on, the sloop's bearing and scale, then out past the drop-off (shipHome); island
+  // off, the centre of the slice (#58). Kept until
   // the sea, the shelf depth or the island (its type or tide) changes.
   function placeShip(size, depth, island) {
     const half = Math.max(Number(size) || 250, 40) / 2, lim = Math.max(20, half - SHIP_WALL);
@@ -109,7 +113,8 @@ export function createBoat() {
     const dd = depth > 0 ? depth : 40;
     if (!shipAt || shipKey.size !== size || shipKey.depth !== dd || shipKey.I !== I) {
       shipKey = { size, depth: dd, I };
-      shipAt = I ? shipHome(HOME_X * s, HOME_Z * s, half, dd, I) : [Math.max(-lim, Math.min(lim, HOME_X * s)), Math.max(-lim, Math.min(lim, HOME_Z * s))];
+      // #58 with the island off the ship homes at the centre of the slice
+      shipAt = I ? shipHome(HOME_X * s, HOME_Z * s, half, dd, I) : [0, 0];
     }
     b.homeX = shipAt[0]; b.homeZ = shipAt[1];
     if (!BOAT_DRIFT) { b.x = shipAt[0]; b.z = shipAt[1]; b.vx = 0; b.vz = 0; return; }

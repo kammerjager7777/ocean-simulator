@@ -10,6 +10,7 @@ import { clampToWater, stillDepth, useIsland } from "../../physics/island.js";
 import { bedRelief } from "../../render/seabed.js";
 import { rippleHeight, addRipple } from "../../physics/ripples.js";
 import { elevAt } from "./sky.js";
+import { BOAT_REACH } from "../../physics/boat.js";
 const T = ui.theme, D2R = Math.PI / 180;
 const SCALE = Number(ui.P.get("buoyx") || 1.45), MASTH = 4.8, HULL_R = 1.5; // mesh: 3 m hull, 4.8 m mast; displayed hull ~4.4 m
 const pos = (() => { try { const j = JSON.parse(ui.store.get("ocean.ui.buoy", "")); if (j && Number.isFinite(j.x) && Number.isFinite(j.z)) return [j.x, j.z]; } catch { /* default */ } return [72, -48]; })();
@@ -34,8 +35,10 @@ function hudRegions() {
 }
 const hitsHud = (x, y, w, h) => hudRegions().some((r) => x < r[2] && x + w > r[0] && y < r[3] && y + h > r[1]);
 const q = (s) => pop.querySelector(s);
-// v30.24 (Michael item 5): kept on the block AND clear of the boat (the 8 m boat's swing radius + the buoy hull + 3 m)
-const BOAT_CLEAR = 4.2 + 3;
+// v30.24 (Michael item 5): kept on the block AND clear of the boat (the boat's swing radius + the buoy hull + 3 m).
+// #58 the swing radius is the boat's: 4.2 m for the sloop, 22 m for the pirate ship. clampPos runs every frame
+// against the live boat, so a saved or default buoy that a new home overlaps slides out (its saved point is kept).
+const BOAT_CLEAR = BOAT_REACH + 3;
 function clampPos(p) {
   const S = ui.S(), m = S / 2 - (HULL_R * b.s + 2); let x = Math.max(-m, Math.min(m, p[0])), z = Math.max(-m, Math.min(m, p[1]));
   const bt = globalThis.__oceanState && globalThis.__oceanState.boat;
