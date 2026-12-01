@@ -717,7 +717,7 @@ ${BED_GLSL}${RIPPLE_GLSL}
 ${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
-uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band
+uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band, extra shading-slope gain (the open swell, #65; else 0)
 out float vBroken;
 out float vLip;
 out float vFoam;
@@ -762,9 +762,26 @@ void explicitAt(vec2 p, float lod, inout float h, inout vec2 sh, inout vec2 sl, 
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + b.z;
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
+}
+// #65 the open swell's extra shading slope (x1.z, OPEN_SWELL_SHADE - 1) on a normal read from the physics
+// tile, which holds the swell at its true slope only. The swell's waves come first in the list, so with no
+// swell (or the island on) the loop stops at once.
+vec3 swellShade(vec2 p, float lod, vec3 n) {
+  if (xCount < 1 || x1[0].z <= 0.0) return n;
+  float texel = fftL / float(physN) * exp2(lod);
+  vec2 g = vec2(0.0);
+  for (int i = 0; i < MAXX; i += 1) {
+    if (i >= xCount || x1[i].z <= 0.0) break;
+    vec4 a = x0[i];
+    float kt = a.y * texel;
+    float t = fract(a.y * (a.z * p.x + a.w * p.y) / TAU + x1[i].x);
+    g += x1[i].z * a.x * exp(-kt * kt / 24.0) * a.y * cos(TAU * t) * a.zw;
+  }
+  vec2 slope = -n.xz / max(n.y, 1e-3) + g;
+  return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 // v28 perf: the same waves at a second lod (lodB, the per-pixel lod) in the same loop: one
 // sin/cos per wave instead of two. The lod-A sums are the same operations as explicitAt.
@@ -783,12 +800,12 @@ void explicitAt2(vec2 p, float lod, float lodB, inout float h, inout vec2 sh, in
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + b.z;
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
     float ktB = a.y * texelB;
     float aB = amp * exp(-ktB * ktB / 24.0);
     vec2 gB = aB * a.y * c * a.zw;
-    slB += gB * (b.y > 0.5 ? 2.0 : 1.0);
+    slB += gB * (b.y > 0.5 ? 2.0 : 1.0) + b.z;
     sqB += aB * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
 }
@@ -1036,6 +1053,7 @@ ${SHORE_TILE}  } else if (mYZ.x != 0.0 || mYZ.y != 0.0) {
     vFoamKeep = keep;
     vThin *= keep; vBroken *= keep; vLip *= keep; vFoam *= keep; vFade *= keep; vFlag *= keep; vRecent *= keep;
   }
+  if (tile && mYZ.x == 0.0 && mYZ.y == 0.0) n = swellShade(p, lodPix, n);
   vNormal = n;
   { float hx = 0.0; vec2 shx = vec2(0.0);
     if (PIXN && !pixDone) explicitAt(p, lodPix, hx, shx, slx, sqx);

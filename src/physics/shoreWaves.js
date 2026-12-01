@@ -176,6 +176,42 @@ const SCATTER = [
 // (fftView.js, gSwU on the beach) takes it in too.
 export function shorePhase0(b, j) { return 2 * Math.PI * ((SCATTER[j][3] + 0.29 * b) % 1); }
 
+// #65 the swell in the open ocean (the island off). With no shore layer to draw it, the same resolved
+// swell (resolveSwell(swellFromSea(..), swellUser)) is handed to the FFT sea as eight explicit
+// components (gpuSurface.js): the shore swell's four scattered components (SCATTER, SWELL_FREQ,
+// SWELL_HEAD, grown with the spread as componentsFor does), each in its two arrivals at +-spread
+// round the swell's heading. They are explicit because 8 to 18 s waves (100 to 506 m) are longer
+// than a quarter of the 250 m tile, where fftSea.js already hands every wave to the explicit path
+// (wFft = 0 below 3 dk); explicit waves are not periodic, so the swell never tiles. No lattice band
+// carries this swell, so on a bigger tile (?size= up to 1000 m) all of it stays explicit too (share 1). Amplitudes come
+// from the significant height (Hs = 4 sqrt(m0), m0 = sum a^2 / 2; each arrival takes half of its
+// component's share), unshoaled, so the open water shows the height the Swell box asks for; k is the
+// finite-depth wavenumber. Phases are shorePhase0 (the second arrival shoreArrivalPhase on) minus
+// omega t at the sim time: the same time and swell give the same sea. Off or ~0 m: none.
+export const OPEN_SWELL_COMPS = 8;
+// The open swell's shading-slope gain (the light only, as SWELL_SHADE for the shore layer). A 2 m, 16 s
+// swell has a slope of about 0.02; in open water there is no shoaling to steepen it, so it needs more
+// than the shore layer's 3 to be picked out from the wind sea. The extra (gain - 1) fades out between 6 and
+// 14 m/s of wind (gpuSurface.js). ?swellshade= overrides it (for tuning).
+export const OPEN_SWELL_SHADE = (() => { const v = Number(Q.get("swellshade")); return Q.get("swellshade") !== null && Number.isFinite(v) && v >= 1 ? v : 8; })();
+export function openSwellComponents(swell, depth, time) {
+  if (!swell || !swell.on || !(swell.height > 0.005) || !(swell.period > 0) || !Number.isFinite(swell.dir)) return [];
+  const sp = Number(swell.spread) > 0 ? Number(swell.spread) : SWELL_SPREAD, ratio = sp / SWELL_SPREAD;
+  const head = SWELL_HEAD * ratio, freq = SWELL_FREQ * (0.5 + 0.5 * ratio);
+  const wb = (2 * Math.PI) / swell.period, q = swell.height / 4, t = Number(time) || 0;
+  const out = [];
+  for (let j = 0; j < 4; j += 1) {
+    const s = SCATTER[j];
+    const omega = wb * (1 + freq * s[0]);
+    const k = wavenumber(omega, depth, GRAVITY);
+    const amplitude = q * Math.sqrt(s[2]);
+    const p0 = shorePhase0(SHORE_SWELL, j) - ((omega * t) % (2 * Math.PI));
+    out.push({ amplitude, breakAmplitude: amplitude, omega, k, direction: swell.dir + sp + head * s[1], phase: p0 });
+    out.push({ amplitude, breakAmplitude: amplitude, omega, k, direction: swell.dir - sp - head * s[1], phase: p0 + shoreArrivalPhase(j) });
+  }
+  return out;
+}
+
 export function peakPeriodFor(windSpeed, age) {
   const w = peakAngularFrequency(Math.max(0, Number(windSpeed) || 0), GRAVITY) * peakScale(age);
   return Math.max(MIN_PEAK, (2 * Math.PI) / w);

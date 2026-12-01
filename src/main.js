@@ -111,6 +111,13 @@ function swellNow(windDir) {
   if (!SHORE_ON) return null;
   return resolveSwell(swellFromSea(scenario.seaAge, wind.speed, windDir), swellUser);
 }
+// #65: with the shore layer off (the island off, or ?shore=0) the same swell goes into the open-ocean
+// sea as its own explicit waves (gpuSurface.js, shoreWaves.js openSwellComponents). With the shore
+// layer on it is not added there: the layer already draws it over the whole island map.
+function swellOpen(windDir) {
+  if (SHORE_ON) return null;
+  return resolveSwell(swellFromSea(scenario.seaAge, wind.speed, windDir), swellUser);
+}
 
 // With the island on, the depth control is the open-shelf depth and starts at SHELF_DEFAULT
 // (60 m, island.js). The open ocean keeps its 40 m, so the island-off page does not change.
@@ -298,7 +305,7 @@ function frame(now) {
     // wait for the card; 'last' is not advanced, so this frame's time goes to the next step
   } else if (!state || !pause.checked) {
     simTime += dt;
-    state = surface.step(simTime, dt, depth);
+    state = surface.step(simTime, dt, depth, swellOpen(wind.direction));
   } else if (surface.refresh) {
     // Paused: the sea holds; the panel picks up counts the card has finished since.
     surface.refresh(state);

@@ -25,6 +25,7 @@ import { slopeBudget } from "./roughness.js";
 import { SEA_RATE, createFftSea, fftSeaProblem, bandSetup, latticeIntegrals, fftShare, deepVariance } from "./fftSea.js";
 import { travelDirection, NO_FOAM_AHEAD, TRANSLUCENCY, crestReachAt, breakRuleAt, foamWindowAt, faceStepsAt, FACE_MAX } from "./surface.js";
 import { foamGain, peakScale } from "./steepness.js";
+import { openSwellComponents, OPEN_SWELL_COMPS, OPEN_SWELL_SHADE } from "./shoreWaves.js";
 
 let simTimeCover = 0; // v30.6: clock for the cover pass eddy field
 const TAU = Math.PI * 2;
@@ -1529,7 +1530,8 @@ export function createGpuSurface(gl, scenario, wind) {
   const bands = scenario.bands.map(createBand);
   const patches = bands.map((band) => (band.spec.patch ? createGpuChopPatch(gl, band.spec) : null));
   const finePatches = bands.map((band) => (band.spec.patch && band.spec.finePatch ? createGpuChopPatch(gl, band.spec, band.spec.finePatch) : null));
-  const maxC = Math.max(1, bands.reduce((sum, band) => sum + band.components.length, 0));
+  // #65: room for the open-ocean swell's explicit components (shoreWaves.js openSwellComponents).
+  const maxC = Math.max(1, bands.reduce((sum, band) => sum + band.components.length, 0) + OPEN_SWELL_COMPS);
   const w0 = new Float32Array(maxC * 4);
   const w1 = new Float32Array(maxC * 4);
   const w2 = new Float32Array(maxC * 4);
@@ -1898,13 +1900,17 @@ export function createGpuSurface(gl, scenario, wind) {
     }
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex.STR); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
   }
-  function step(time, dt, depth) {
+  // openSwell (#65): the resolved swell (main.js swellOpen) when the island is off; null otherwise,
+  // and then nothing here differs from 34.27.
+  function step(time, dt, depth, openSwell = null) {
     timeEmpty();
     lastDepth = depth;
     const winds = bands.map((band) => Object.assign(wind.sample(band.spec, time, dt), { seaAge: scenario.seaAge }));
     testLast.bands = bands; testLast.winds = winds; testLast.comps = [];
     const L = scenario.size;
     bands.forEach((band, i) => retuneBand(band, winds[i], depth, GRAVITY, dt, L / n));
+    // #65: the open-ocean swell, its own sea of explicit waves (phases from the sim time).
+    const swellComps = openSwellComponents(openSwell, depth, time);
     const setup = bandSetup(bands, winds, depth, GRAVITY, L, n);
     // v29.1 depth-limited waves: the drawn sea's Hs is capped at the random-sea saturation ratio
     // x depth (scenario.hsDepthRatio, 0.55; Thornton & Guza, Nelson) by one amplitude scale on every
@@ -1917,6 +1923,8 @@ export function createGpuSurface(gl, scenario, wind) {
       const dk0 = TAU / L;
       let v = lat0.reduce((s0, b) => s0 + b.variance, 0);
       bands.forEach((band) => band.components.forEach((c) => { v += (c.amplitude * c.amplitude / 2) * Math.max(0, 1 - fftShare(c.k, dk0)); }));
+      // the open swell is never on the lattice (no band carries it): all of it is explicit, at any tile size
+      swellComps.forEach((c) => { v += (c.amplitude * c.amplitude) / 2; });
       const hs = 4 * Math.sqrt(v), lim = scenario.hsDepthRatio * depth;
       ampScale = hs > lim ? lim / hs : 1;
       setup.ampScale = ampScale;
@@ -1946,6 +1954,8 @@ export function createGpuSurface(gl, scenario, wind) {
       explicitMss += (a * c.k) ** 2 / 2;
       explicitVar[i] += (a * a) / 2;
     }));
+    let swellVar = 0;
+    swellComps.forEach((c) => { const a = c.amplitude; explicitMss += (a * c.k) ** 2 / 2; swellVar += (a * a) / 2; });
     const gridMss = explicitMss + lattice.reduce((sum, b) => sum + b.mss, 0);
     const roughness = slopeBudget(bands, chopPatch, finePatch, chopIndex >= 0 ? winds[chopIndex].speed : wind.speed, gridMss);
     // GAD perf: the big (far) cascade's FFT runs at most SEA_RATE times a second; between runs its
@@ -1959,10 +1969,15 @@ export function createGpuSurface(gl, scenario, wind) {
     // The components, in double precision here, then as float32 uniforms. Waves with no
     // amplitude are left out (surface.js skips them too).
     let count = 0;
-    for (const band of bands) {
-      const isChop = band.spec.id === "chop" ? 1 : 0;
-      for (const c of band.components) {
-        const sh = share(c);
+    // #65: the open swell's components go first, so the renderer's 64-wave cap can never drop them. Their
+    // extra shading gain (x1.z) is whole up to a 6 m/s wind and gone by 14 m/s: under a strong wind sea the
+    // boosted tilt only tipped the steepest wind-sea facets past the horizon (dark hairlines), and a swell
+    // there does not read from above anyway.
+    const groups = [{ isChop: 0, extraShade: (OPEN_SWELL_SHADE - 1) * Math.min(1, Math.max(0, (14 - wind.speed) / 8)), whole: true, comps: swellComps }, ...bands.map((band) => ({ isChop: band.spec.id === "chop" ? 1 : 0, extraShade: 0, whole: false, comps: band.components }))];
+    for (const group of groups) {
+      const isChop = group.isChop;
+      for (const c of group.comps) {
+        const sh = group.whole ? 1 : share(c);
         if (c.amplitude === 0 || sh === 0) continue;
         const cx = Math.cos(c.direction);
         const cz = Math.sin(c.direction);
@@ -1978,7 +1993,7 @@ export function createGpuSurface(gl, scenario, wind) {
         xw0.set([c.amplitude * sh, c.k, cx, cz], count * 4);
         let ph = c.phase / TAU;
         ph -= Math.floor(ph);
-        xw1.set([ph, isChop, 0, 0], count * 4);
+        xw1.set([ph, isChop, group.extraShade, 0], count * 4);
         w1.set([cx, cz, axH, azH], count * 4);
         w2.set([ax - axH, az - azH, b0, 0], count * 4);
         count += 1;
@@ -2267,6 +2282,8 @@ export function createGpuSurface(gl, scenario, wind) {
         fft: { R: fft.R, stats: fft.statsTex, levels: fft.levels, N: n, L, spacing, choppiness: chopFor(depth), ampScale,
           explicitCount: count, explicit0: xw0.slice(0, Math.max(count, 1) * 4), explicit1: xw1.slice(0, Math.max(count, 1) * 4) } },
       explicitWaves: count,
+      // #65: the open-ocean swell as drawn (0 with the island on, off, or at 0 m).
+      openSwell: { components: swellComps.length, significantHeight: 4 * ampScale * Math.sqrt(swellVar), period: openSwell && swellComps.length ? openSwell.period : 0, dir: openSwell && swellComps.length ? openSwell.dir : 0 },
       probe: probeOut,
       ...countsView(),
       countsStep: counts.step,
