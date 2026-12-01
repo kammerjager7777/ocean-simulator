@@ -1530,6 +1530,12 @@ export function createGpuSurface(gl, scenario, wind) {
   const bands = scenario.bands.map(createBand);
   const patches = bands.map((band) => (band.spec.patch ? createGpuChopPatch(gl, band.spec) : null));
   const finePatches = bands.map((band) => (band.spec.patch && band.spec.finePatch ? createGpuChopPatch(gl, band.spec, band.spec.finePatch) : null));
+  // v32-godrays (#64): a second copy of the fine patch, only for the floor caustic's ray-shift tile (light.js c2Pass).
+  // The floor draws that tile M times its own size (M = the depth's tile width / 13.5 m), and a wave drawn M times
+  // longer runs 1 / sqrt(M) as fast (deep water, w = sqrt(g k)): light.js sets the rate each frame
+  // (globalThis.__causFineRate) and this copy's phases advance at dt x rate, so the drawn net moves as waves of its
+  // drawn size do, at sim time. Same modes and starting phases as the surface's own patch (unchanged).
+  const causFinePatches = bands.map((band) => (band.spec.patch && band.spec.finePatch ? createGpuChopPatch(gl, band.spec, band.spec.finePatch) : null));
   // #65: room for the open-ocean swell's explicit components (shoreWaves.js openSwellComponents).
   const maxC = Math.max(1, bands.reduce((sum, band) => sum + band.components.length, 0) + OPEN_SWELL_COMPS);
   const w0 = new Float32Array(maxC * 4);
@@ -1940,6 +1946,9 @@ export function createGpuSurface(gl, scenario, wind) {
     const chopPatch = patchStates.find((p) => p) || null;
     const fineStates = finePatches.map((patch, i) => (patch ? patch.step(bands[i], winds[i], depth, GRAVITY, dt, patchStates[i].kCut) : null));
     const finePatch = fineStates.find((p) => p) || null;
+    const causRateQ = globalThis.__causFineRate;
+    const causRate = Number.isFinite(causRateQ) && causRateQ > 0 ? Math.min(causRateQ, 1) : 1;
+    const causFine = causFinePatches.map((patch, i) => (patch ? patch.step(bands[i], winds[i], depth, GRAVITY, dt * causRate, patchStates[i].kCut) : null)).find((p) => p) || null;
     const chopIndex = bands.findIndex((band) => band.spec.patch);
     const half = L / 2;
     const spacing = L / n;
@@ -2297,6 +2306,7 @@ export function createGpuSurface(gl, scenario, wind) {
       depth,
       chopPatch,
       finePatch,
+      causFine, // #64: the caustic tile's copy of the fine patch, on the drawn size's clock
       roughness,
       // Stockdon forcing (main.js): deep-water Hs of the swell and wind sea (no chop, shoaling or
       // cap) and the wind sea's spectral peak period. The bands below are the drawn sea.

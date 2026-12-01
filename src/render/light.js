@@ -1411,7 +1411,20 @@ vec2 cwSlope(vec2 U) {
 const C2_STAT_FS = CW_STAT_FS.replace(CW_SLOPE_GLSL, C2_SLOPE_GLSL);
 // The ripple trains for this frame: tile L metres wide, wind speed U (m/s) toward angle dir, sim time t, mss the
 // slope variance they carry. Fixed pseudo-random wavelengths and headings (the same every load).
-function c2Ripples(L, U, dir, t, mss) {
+// v32-godrays (#64): M, how many times its own size the floor draws the tile: the depth's tile width C2_SCALE d^C2_DPOW
+// (causWave2's rung ladder, between its two rungs) over the patch's L. d is the sea's depth with the island off (one
+// flat bed), and C2_DREF (3 m, ?c2dref=) with it on, where the caustics that read are in the shallows; there a bed
+// at 1.5-6 m runs within 0.76-1.32x of its own size's speed (34.28: 1.3-4x too fast). ?c2clock=old: the 34.28 clock.
+const C2_SCALE_JS = causQ("c2scale", 24.0, 0.5, 80), C2_DPOW_JS = causQ("c2dpow", 0.8, 0, 1.5), C2_DREF = causQ("c2dref", 3.0, 0.3, 40);
+const C2_CLOCK_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("c2clock") === "old";
+function c2Mag(L, depth, island) {
+  if (C2_CLOCK_OLD) return 1;
+  const d = Math.max(island ? Math.min(depth, C2_DREF) : depth, 0.03);
+  return Math.max((C2_SCALE_JS * Math.pow(d, C2_DPOW_JS)) / Math.max(L, 1e-3), 1);
+}
+// The ripple trains' phases, advanced each pass at the dispersion of their drawn length (k / M), at sim time.
+const c2RipClock = { t: NaN, ph: new Float64Array(16) };
+function c2Ripples(L, U, dir, t, mss, M = 1) {
   const K = new Float32Array(C2_RIPN * 2), A = new Float32Array(C2_RIPN * 3);
   const h = (i) => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
   // A train's slope amplitude goes as its wavelength (the short end of the band is the weakest), scaled so the
@@ -1424,13 +1437,17 @@ function c2Ripples(L, U, dir, t, mss) {
     const u = 2 * h(j + 40) - 1, ang = dir + 1.15 * u * Math.sqrt(Math.abs(u)) + 0.3 * (2 * h(j + 80) - 1);
     const nx = Math.round((L / lam) * Math.cos(ang)), nz = Math.round((L / lam) * Math.sin(ang));
     const n = Math.hypot(nx, nz) || 1, k = (2 * Math.PI * n) / L;
-    const w = Math.sqrt(9.81 * k + 7.4e-5 * k * k * k);
+    const kd = k / M;   // #64: the drawn wave's number
+    const w = Math.sqrt(9.81 * kd + 7.4e-5 * kd * kd * kd);
+    const dtc = t - c2RipClock.t;
+    c2RipClock.ph[j] = (dtc >= 0 && dtc < 1 ? c2RipClock.ph[j] - w * dtc : -w * t) % 6.283185307179586;
     K[2 * j] = nx; K[2 * j + 1] = nz;
     const ax = (amp * nx) / n, az = (amp * nz) / n, kx = 6.2831853 * nx, kz = 6.2831853 * nz;
-    A[3 * j] = ax; A[3 * j + 1] = az; A[3 * j + 2] = (6.2831853 * h(j + 120) - w * t) % 6.2831853;
+    A[3 * j] = ax; A[3 * j + 1] = az; A[3 * j + 2] = (6.2831853 * h(j + 120) + c2RipClock.ph[j]) % 6.2831853;
     // the same measure as pass 0 (CW_STAT_FS), on the ray shift (~0.2521 x the slope under a high sun)
     grad += 0.5 * 0.2521 * 0.2521 * (ax * ax * kx * kx + az * az * kz * kz + 0.5 * (az * kx + ax * kz) * (az * kx + ax * kz));
   }
+  c2RipClock.t = t;
   return { K, A, grad: Math.sqrt(grad), maxGain: Math.sqrt(Math.max(mss, 0)) };
 }
 const C2_SHIFT_FS = `#version 300 es
@@ -1675,7 +1692,12 @@ void main() {
     const U10 = o.wind || 0, coxMunk = 0.003 + 0.00512 * U10;
     const ripMss = Math.max(coxMunk - (o.gridMss || 0) - (o.chopMss || 0) - (o.fineMss || 0), 0.25 * coxMunk);
     const share = CAUS_KNOBS.ripple * C2_RIPK;
-    const rip = CAUS_KNOBS.ripple > 0 ? c2Ripples(fine[0], U10, o.windDir || 0, o.t || 0, ripMss) : null;
+    // #64: the tile's clock follows its drawn size (c2Mag): the ripple trains here, the fine patch's caustic copy in
+    // gpuSurface (causFine, which reads the rate on its next step).
+    const mag = c2Mag(fine[0], o.depth || 0, !!o.island);
+    globalThis.__causFineRate = 1 / Math.sqrt(mag);
+    const rip = CAUS_KNOBS.ripple > 0 ? c2Ripples(fine[0], U10, o.windDir || 0, o.t || 0, ripMss, mag) : null;
+    cw.mag = mag;
     cw.rip = { mssMax: rip ? ripMss : 0, share: rip ? share : 0, coxMunk, resolved: (o.gridMss || 0) + (o.chopMss || 0) + (o.fineMss || 0) };
     cw.sunKey = sunKey; cw.drawn = true;
     const cull = gl.isEnabled(gl.CULL_FACE), dtest = gl.isEnabled(gl.DEPTH_TEST), wasBlend = gl.isEnabled(gl.BLEND);
@@ -1942,7 +1964,7 @@ void main() {
     if (blend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
     if (scissor) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
     gl.activeTexture(gl.TEXTURE0);
-    globalThis.__lightCost = { causMs: info.causMs, shMs: info.shMs, causGpu: info.causGpu, deep: info.deep, day: info.day, grid: CAUS_WAVE ? CW_RAYS : 0, span: 0, caust: CAUS_WAVE || CAUS_W2 ? CW_RES : 0, tris: 0, tile: 0, fineMss: o.fineMss, fine: o.fine, rip: cw.rip, fft: [physN, L], mode: CAUS_W2 ? (cw.neutral ? "wave 2 (neutral)" : "wave 2") : CAUS_WAVE ? (cw.neutral ? "wave (neutral)" : "wave") : "procedural" };
+    globalThis.__lightCost = { causMs: info.causMs, shMs: info.shMs, causGpu: info.causGpu, deep: info.deep, day: info.day, grid: CAUS_WAVE ? CW_RAYS : 0, span: 0, caust: CAUS_WAVE || CAUS_W2 ? CW_RES : 0, tris: 0, tile: 0, fineMss: o.fineMss, fine: o.fine, rip: cw.rip, mag: cw.mag, fineRate: globalThis.__causFineRate, fft: [physN, L], mode: CAUS_W2 ? (cw.neutral ? "wave 2 (neutral)" : "wave 2") : CAUS_WAVE ? (cw.neutral ? "wave (neutral)" : "wave") : "procedural" };
     return info;
   }
 
