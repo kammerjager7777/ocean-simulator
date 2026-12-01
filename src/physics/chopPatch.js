@@ -125,6 +125,7 @@ export function createChopPatch(bandSpec, patchSpec = bandSpec.patch) {
     // The band's own spectrum for this wind sample, as retuneBand set it: the patch is
     // the same band, so it uses exactly the same formula (no splice at the grid/patch edge).
     const spectrum = band.spectrum;
+    const density = band.patchDensity || spectrum.density; // #74 (gpuPatch.js)
     const omegaLow = band.heldOmegaEdge;
     const calm = windSample.speed < 0.05;
     const halfSpread = bandSpec.spread / 2;
@@ -151,7 +152,7 @@ export function createChopPatch(bandSpec, patchSpec = bandSpec.patch) {
       if (Math.abs(off) > halfSpread) continue;
       // Variance per lattice wave: S(omega) d(omega)/dk D(theta) / k * dk^2.
       const cg = (gravity * t + gravity * k * h * (1 - t * t)) / (2 * w);
-      const e = spectrum.density(w) * cg * dirDensity / k * dk * dk;
+      const e = density(w) * cg * dirDensity / k * dk * dk;
       const a = shoal(Math.sqrt(2 * e), w, k, depth, gravity) * (band.ampScale === undefined ? 1 : band.ampScale);
       amp[i] = a;
       modes += 1;

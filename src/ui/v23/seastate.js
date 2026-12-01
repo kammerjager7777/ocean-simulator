@@ -185,21 +185,27 @@ addEventListener("resize", () => { if (!note.hidden) placeNote(); });
 ui.openSeaNote = setNote;
 
 // ---------- the summary (honest numbers: the drawn sea) ----------
-function seaHs() {
+// #74 the wind sea's Hs: the bands on the grid and as explicit long waves, and the short waves the
+// grid cannot hold, which the two ripple patches carry (the whole sea at 1-2 m/s). ?subgrid=old: the
+// bands alone, as 34.30 (which read 0.0 m at 1 m/s).
+const SUBGRID_OLD = ui.P.get("subgrid") === "old";
+export function seaHs() {
   const st = globalThis.__oceanState;
   if (!st || !st.bands) return null;
   let v = 0;
   for (const b of st.bands) v += (b.significantHeight || 0) ** 2;
+  if (!SUBGRID_OLD) for (const p of [st.chopPatch, st.finePatch]) if (p && p.modes) v += (p.significantHeight || 0) ** 2;
   return Math.sqrt(v);
 }
+ui.seaHs = seaHs;
 function summary() {
   const hs = seaHs(), sw = swellView();
   const swH = sw && sw.on ? sw.height : 0;
-  const f = (v) => (v === null ? "–" : v.toFixed(1));
+  const f = (v) => (v === null ? "–" : v < 0.95 ? v.toFixed(2) : v.toFixed(1)); // #74 light air reads in cm, not 0.0
   const lines = [`<p>Sea ${f(hs)} m from ${pointOf(windFrom())}</p>`];
   lines.push(sw.on ? `<p>Swell ${f(swH)} m / ${Math.round(sw.period)} s from ${pointOf(sw.fromDeg)}</p>` : "<p>Swell off</p>");
   { const a = num("age"), U = num("spd"), h = seaAgeHours(a, U); lines.push(`<p>${ageWord(a)[0].toUpperCase()}${ageWord(a).slice(1)}: ${hoursText(h)} of wind over ${kmText(seaFetchKm(a, U))}</p>`); }
-  lines.push(`<p class="comb">Combined ${hs === null ? "–" : Math.hypot(hs, swH).toFixed(1)} m</p>`);
+  lines.push(`<p class="comb">Combined ${hs === null ? "–" : f(Math.hypot(hs, swH))} m</p>`);
   const html = lines.join("");
   const el = note.querySelector("#sn-sum");
   if (el.innerHTML !== html) el.innerHTML = html;

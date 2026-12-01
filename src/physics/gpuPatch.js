@@ -339,6 +339,9 @@ export function createGpuChopPatch(gl, bandSpec, patchSpec = bandSpec.patch) {
   function step(band, windSample, depth, gravity, dt, kLow = 0) {
     const h = Math.max(depth, 0.5);
     const spectrum = band.spectrum;
+    // #74 every band's waves the big grid cannot hold (gpuSurface.js subGridDensity), not only the
+    // chop band's: at 1-2 m/s the whole wind sea is shorter than 2.4 grid cells.
+    const density = band.patchDensity || spectrum.density;
     const omegaLow = band.heldOmegaEdge;
     const calm = windSample.speed < 0.05;
     const halfSpread = bandSpec.spread / 2;
@@ -362,7 +365,7 @@ export function createGpuChopPatch(gl, bandSpec, patchSpec = bandSpec.patch) {
       slotW[j] = w;
       if (calm || k > kCut || w <= omegaLow || k <= kLow) continue;
       const cg = (gravity * t + gravity * k * h * (1 - t * t)) / (2 * w);
-      const e = spectrum.density(w) * cg * dirDensity / k * dk * dk;
+      const e = density(w) * cg * dirDensity / k * dk * dk;
       slotAmp[j] = shoal(Math.sqrt(2 * e), w, k, depth, gravity) * (band.ampScale === undefined ? 1 : band.ampScale);
       slotOk[j] = 1;
     }

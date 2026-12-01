@@ -2656,7 +2656,7 @@ void main() {
   // away waves a pixel cannot hold, and it is faded out completely by FINE_FADE_FAR
   // (40 m), before its longest waves (1.05 m) shrink to a few pixels from the 6.8 m camera.
   // Foam shaping below keeps using the first patch alone (fs), so foam cover is unchanged.
-  float fineFade = fineOn * (1.0 - smoothstep(FINE_FADE_NEAR, FINE_FADE_FAR, distEye));
+  float fineFade = min(fineOn, 1.0) * (1.0 - smoothstep(FINE_FADE_NEAR * max(fineOn, 1.0), FINE_FADE_FAR * max(fineOn, 1.0), distEye)); // #74 fineOn > 1: light-air reach
   // Always sampled (no branch), so its mip level comes from well-defined derivatives.
   vec2 ff = finerSlope(vWorld.xz) * fineFade;
 #if NEAR_DETAIL
@@ -5407,7 +5407,7 @@ export function createView(canvas) {
     gl.uniform1f(locs.chopOn, state.chopPatch && !chopOff ? 1 : 0);
     gl.uniform1f(locs.fineSize, state.finePatch ? state.finePatch.size : 1);
     gl.uniform1f(locs.fineScale, FINE_SCALE);
-    gl.uniform1f(locs.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
+    gl.uniform1f(locs.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? fineReach(state) : 0);
     if (locs.nearU) gl.uniform3f(locs.nearU, state.fx ? state.fx.t : 0, state.fx ? state.fx.speed : 0, chopOff ? 0 : 1);
     const rough = state.roughness || { subGrid: 0, coarse: 0, fine: 0 };
     gl.uniform1f(locs.subMss, rough.subGrid);
@@ -5746,6 +5746,22 @@ export function createView(canvas) {
   const sun = lowSun ? [0.947, 0.174, 0.267] : [0.78, 0.38, 0.22];
   // ?chop=0 in the address turns the fine chop off, for side-by-side comparison only.
   const chopOff = typeof location !== "undefined" && /[?&]chop=0\b/.test(location.search);
+  // #74 light air: fineOn is also how far the finer patch reaches (1 = its usual 20-40 m fade). When
+  // it carries most of the sea (1-2 m/s: the whole wind sea is shorter than the grid and the first
+  // patch can hold), it reaches as far as the first patch does (160-320 m, x8), so the short waves
+  // show across the sea instead of a mirror past 40 m; its mips still average away what a pixel
+  // cannot hold. With the share under 5% (every wind from about 4 m/s up) it is exactly 1, as before.
+  // ?subgrid=old: always 1.
+  const subgridOld = typeof location !== "undefined" && /[?&]subgrid=old\b/.test(location.search);
+  function fineReach(state) {
+    if (subgridOld) return 1;
+    let total = 0;
+    for (const b of state.bands || []) total += (b.significantHeight / 4) ** 2;
+    for (const p of [state.chopPatch, state.finePatch]) if (p && p.modes) total += (p.significantHeight / 4) ** 2;
+    const share = total > 0 ? (state.finePatch.significantHeight / 4) ** 2 / total : 0;
+    const t = Math.min(1, Math.max(0, (share - 0.05) / 0.55));
+    return 1 + 7 * t * t * (3 - 2 * t);
+  }
   // ?fine=0 turns only the finer patch off, likewise for comparison only.
   const fineOff = typeof location !== "undefined" && /[?&]fine=0\b/.test(location.search);
 
