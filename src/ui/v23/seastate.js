@@ -62,7 +62,9 @@ function hoursText(h) {
 export const PRESETS = {
   calm: { name: "Calm", spd: 3, from: 90, age: 0.9, tide: 0.3, swell: { height: 0.4, period: 14, from: 150, spread: 0.1 } },
   trade: { name: "Trade winds", spd: 9, from: 90, age: 0.42, tide: 0.4, swell: { height: 1.5, period: 11, from: 150, spread: 0.3 } },
-  groundswell: { name: "Groundswell", spd: 4.5, from: 60, age: 0.85, tide: 0, swell: { height: 2, period: 16, from: 200, spread: 0.05 } },
+  // #65 with the island off the 16 s swell (400 m in deep water, about 285 m over the open ocean's 40 m) is drawn in
+  // the open sea, on the 1000 m sea like the Storm's peak, so three or four crests fit instead of one (island off only).
+  groundswell: { name: "Groundswell", spd: 4.5, from: 60, age: 0.85, tide: 0, swell: { height: 2, period: 16, from: 200, spread: 0.05 }, scene: { size: 1000 } },
   // #11 a real storm: 25 m/s over a fully developed sea (Hs ~13 m, an 18 s / 520 m peak), on the 1000 m sea so
   // the peak wave fits, over the abyss (1000 m) with the island off, seen from the boat. scene: the size, the
   // depth (both island off only; the island keeps its own size and shelf) and the camera. A preset without one puts back what
