@@ -186,8 +186,8 @@ void main() {
   vec3 dir = (p - uUWEye) / max(d, 1e-3);
   float z = max(uUW.y - p.y, 0.0);
   float cs = dot(-dir, -uwSunDown());
-  float ph = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);
-  vec3 lit = uUWTop * exp(-uUWKd * z) * (1.2 + 3.0 * clamp(uUWSun.w, 0.0, 1.0) * min(ph, 6.0)) * 2.5;
+  float phs = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);
+  vec3 lit = uUWTop * exp(-uUWKd * z) * (1.2 + 3.0 * clamp(uUWSun.w, 0.0, 1.0) * min(phs, 6.0)) * 2.5;
   vec3 T = exp(-uUWKd * uUW.z * d);
   vC = lit;
   vA = fadeEdge * under * min(1.0, sz * sz) * dot(T, vec3(0.2, 0.5, 0.3)) * 0.9;
