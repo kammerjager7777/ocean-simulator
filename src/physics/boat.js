@@ -92,8 +92,10 @@ export function createBoat() {
     // tan, so its shadow has sand to fall on. 3 m was already the drop-off,
     // where the depth colour is deep blue. Other sizes keep that relationship
     // instead of pinning a 250 m home against the wall.
+    // #69 with the island off the sloop homes at the centre of the slice, as the ship does (#58); island on it
+    // keeps the bank's outer edge below.
     const s = (Number(size) || 250) / 250;
-    let x = HOME_X * s, z = HOME_Z * s;
+    let x = island ? HOME_X * s : 0, z = island ? HOME_Z * s : 0;
     const pr = Math.hypot(x, z) || 1;
     if (pr > maxR) { x *= maxR / pr; z *= maxR / pr; }
     if (island) {
