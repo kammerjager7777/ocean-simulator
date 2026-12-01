@@ -88,13 +88,21 @@ uniform vec4 uB1[${MAXB}];   // direction, half spread, soft width, 1 / spread
 uniform vec4 uB2[${MAXB}];   // model (0 PM, 1 Elfouhaily), break rule (0 none, 1 same, 2 PM), long scale, on
 uniform vec4 uE0[${MAXB}];   // Elfouhaily kp, cp, alphaP, gamma
 uniform vec4 uE1[${MAXB}];   // sigma, alphaM, Omega, km
-uniform vec4 uE2[${MAXB}];   // cm
+uniform vec4 uE2[${MAXB}];   // cm, wind-sea alpha, gamma (#74 JONSWAP; 0.0081, 1 = PM)
 ivec2 latticeOf(ivec2 p) { return ivec2(p.x < uN / 2 ? p.x : p.x - uN, p.y < uN / 2 ? p.y : p.y - uN); }
 float omegaOf(float k) { return sqrt(uG * k * tanh(min(k * uDepth, 20.0))); }
-float pm(float w, float wp) {
+// #74 the band's wind-sea spectrum (spectrum.js jonswap): PM times gamma^exp(-d^2/2), d = (w - wp) / (sigma wp).
+float pm(float w, int b) {
+  float wp = uB0[b].x;
   float ww = max(w, 0.05);
   float r = wp / ww;
-  return 0.0081 * uG * uG / (ww * ww * ww * ww * ww) * exp(-1.25 * r * r * r * r);
+  float s = uE2[b].y * uG * uG / (ww * ww * ww * ww * ww) * exp(-1.25 * r * r * r * r);
+  float gam = uE2[b].z;
+  if (gam > 1.0) {
+    float d = (ww - wp) / ((ww <= wp ? 0.07 : 0.09) * wp);
+    s *= pow(gam, exp(-0.5 * d * d));
+  }
+  return s;
 }
 float elf(float w, int b) {
   float ww = max(w, 0.05);
@@ -151,11 +159,11 @@ void waveAt(ivec2 p, out float a, out float ac, out float ab, out vec2 khat, out
     off = atan(sin(off), cos(off));
     float dir = b1.w * (1.0 - smoothstep(b1.y - b1.z, b1.y + b1.z, abs(off)));
     if (dir <= 0.0) continue;
-    float s = b2.x > 0.5 ? elf(w, b) : pm(w, b0.x) * b2.z;
+    float s = b2.x > 0.5 ? elf(w, b) : pm(w, b) * b2.z;
     float shared = win * wFft * cg * dir / k * uDk * uDk;
     e += s * shared;
     if (b == uChop) ec += s * shared;
-    if (b2.y > 1.5) eb += pm(w, b0.x) * shared;
+    if (b2.y > 1.5) eb += pm(w, b) * shared;
     else if (b2.y > 0.5) eb += s * shared;
   }
   float g = gain(w, k);
@@ -455,6 +463,7 @@ export function bandSetup(bands, winds, depth, gravity, L, N) {
       model: spectrum.model === "elfouhaily" ? 1 : 0,
       breakRule: spec.breakTest === false ? 0 : spec.breakTest === "pm" && spectrum.model !== "pm" ? 2 : 1,
       longScale: Number.isFinite(spectrum.longScale) ? spectrum.longScale : 1, on: w.speed >= 0.05 ? 1 : 0, p, spectrum, dk, kCut, omegaCut,
+      alpha: Number.isFinite(spectrum.alpha) ? spectrum.alpha : 0.0081, gamma: Number.isFinite(spectrum.gamma) ? spectrum.gamma : 1,
     };
   });
 }
@@ -621,7 +630,7 @@ export function createFftSea(gl, N) {
       b2.set([b.model, b.breakRule, b.longScale, b.on], i * 4);
       e0.set([b.p.kp, b.p.cp, b.p.alphaP, b.p.gamma], i * 4);
       e1.set([b.p.sigma, b.p.alphaM, b.p.Om, b.p.km], i * 4);
-      e2.set([b.p.cm, 0, 0, 0], i * 4);
+      e2.set([b.p.cm, b.alpha, b.gamma, 0], i * 4);
     });
     gl.uniform4fv(u.uB0, b0); gl.uniform4fv(u.uB1, b1); gl.uniform4fv(u.uB2, b2);
     gl.uniform4fv(u.uE0, e0); gl.uniform4fv(u.uE1, e1); gl.uniform4fv(u.uE2, e2);

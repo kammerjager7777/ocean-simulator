@@ -19,10 +19,11 @@
 // readFields() reads the whole field back, for parity tests only.
 import { GRAVITY } from "./gravity.js";
 import { createBand, retuneBand, bandVariance } from "./band.js";
+import { wavenumber } from "./spectrum.js";
 import { createGpuChopPatch } from "./gpuPatch.js";
 import { initPassTimer, timed, passTimes, timeEmpty } from "./passTimer.js";
 import { slopeBudget } from "./roughness.js";
-import { SEA_RATE, createFftSea, fftSeaProblem, bandSetup, latticeIntegrals, fftShare, deepVariance } from "./fftSea.js";
+import { SEA_RATE, createFftSea, fftSeaProblem, bandSetup, latticeIntegrals, fftShare, deepVariance, bandWindow } from "./fftSea.js";
 import { travelDirection, NO_FOAM_AHEAD, TRANSLUCENCY, crestReachAt, breakRuleAt, foamWindowAt, faceStepsAt, FACE_MAX } from "./surface.js";
 import { foamGain, peakScale } from "./steepness.js";
 import { openSwellComponents, OPEN_SWELL_COMPS, OPEN_SWELL_SHADE } from "./shoreWaves.js";
@@ -34,6 +35,7 @@ const NEVER = 1e30;
 const BLOCK = 16;
 // v30c foam coverage constants (URL overrides for tuning: ?ftd= ?ftr= ?ffeed= ?fsrc=)
 const FQ = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+const SUBGRID_OLD = FQ.get("subgrid") === "old"; // #74: the patches hold the chop band alone, as 34.30
 const EN_CREF = Number(FQ.get("ecr") || 6.0).toFixed(3); // v30.19 reference crest speed (m/s) for the break-energy scale
 const EN_K = Number(FQ.get("ek") || 4.0).toFixed(3);    // v30.19 coverage calibration (Monahan & O'Muircheartaigh 1980)
 // v32 foam sim (COVER_FS): fixed 30 Hz step; half-lives in seconds (?fhf= fresh, ?fhr0= / ?fhr1= residual
@@ -1908,13 +1910,25 @@ export function createGpuSurface(gl, scenario, wind) {
   }
   // openSwell (#65): the resolved swell (main.js swellOpen) when the island is off; null otherwise,
   // and then nothing here differs from 34.27.
+  function subGridDensity(setup, ci) {
+    const c = setup[ci];
+    const others = setup.filter((b, j) => j !== ci && b.on);
+    return (w) => {
+      let s = c.on ? c.spectrum.density(w) * bandWindow(w, c.lo, Infinity, true) : 0;
+      for (const b of others) s += b.spectrum.density(w) * bandWindow(w, b.lo, b.hi, b.hiHard);
+      return s;
+    };
+  }
   function step(time, dt, depth, openSwell = null) {
     timeEmpty();
     lastDepth = depth;
     const winds = bands.map((band) => Object.assign(wind.sample(band.spec, time, dt), { seaAge: scenario.seaAge }));
     testLast.bands = bands; testLast.winds = winds; testLast.comps = [];
     const L = scenario.size;
-    bands.forEach((band, i) => retuneBand(band, winds[i], depth, GRAVITY, dt, L / n));
+    // #74 the explicit share of each component's whole cell of the spectrum (band.js exShare), not of
+    // its own frequency alone: the split from lattice to explicit (3 to 5 dk) is narrower than a cell.
+    const exWeight = (w) => 1 - fftShare(wavenumber(w, depth, GRAVITY), TAU / L);
+    bands.forEach((band, i) => retuneBand(band, winds[i], depth, GRAVITY, dt, L / n, exWeight));
     // #65: the open-ocean swell, its own sea of explicit waves (phases from the sim time).
     const swellComps = openSwellComponents(openSwell, depth, time);
     const setup = bandSetup(bands, winds, depth, GRAVITY, L, n);
@@ -1928,7 +1942,7 @@ export function createGpuSurface(gl, scenario, wind) {
       const lat0 = latticeIntegrals(setup, depth, GRAVITY, L);
       const dk0 = TAU / L;
       let v = lat0.reduce((s0, b) => s0 + b.variance, 0);
-      bands.forEach((band) => band.components.forEach((c) => { v += (c.amplitude * c.amplitude / 2) * Math.max(0, 1 - fftShare(c.k, dk0)); }));
+      bands.forEach((band) => band.components.forEach((c) => { v += (c.amplitude * c.amplitude / 2) * (c.exShare ?? Math.max(0, 1 - fftShare(c.k, dk0))); }));
       // the open swell is never on the lattice (no band carries it): all of it is explicit, at any tile size
       swellComps.forEach((c) => { v += (c.amplitude * c.amplitude) / 2; });
       const hs = 4 * Math.sqrt(v), lim = scenario.hsDepthRatio * depth;
@@ -1938,6 +1952,13 @@ export function createGpuSurface(gl, scenario, wind) {
     }
     // The ripple patches start exactly where the grid's chop stops.
     bands.forEach((band, i) => { if (band.spec.patch) band.heldOmegaEdge = setup[i].hi; });
+    // #74 light air: what the patches hold is every band's sea past the grid's cut, as the lattice
+    // takes it (each band's spectrum through its own soft window; the chop band open above, as the
+    // patches always ran it), not the chop band's spectrum alone. From about 3 m/s up the grid's cut
+    // is inside the chop band and this is the chop band's spectrum, exactly as before; below that
+    // the swell and wind-sea bands' short waves (the whole sea at 1-2 m/s) are no longer dropped.
+    // ?subgrid=old: the chop band's spectrum alone (34.30).
+    bands.forEach((band, i) => { band.patchDensity = band.spec.patch && !SUBGRID_OLD ? subGridDensity(setup, i) : null; });
     const depthTest = gl.isEnabled(gl.DEPTH_TEST);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
@@ -1957,7 +1978,7 @@ export function createGpuSurface(gl, scenario, wind) {
     // Explicit long waves: the components the tile cannot hold, with energy share 1 - wFft.
     let explicitMss = 0;
     const explicitVar = bands.map(() => 0);
-    const share = (c) => Math.sqrt(Math.max(0, 1 - fftShare(c.k, dk)));
+    const share = (c) => Math.sqrt(c.exShare ?? Math.max(0, 1 - fftShare(c.k, dk)));
     bands.forEach((band, i) => band.components.forEach((c) => {
       const a = c.amplitude * share(c);
       explicitMss += (a * c.k) ** 2 / 2;

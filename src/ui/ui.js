@@ -196,7 +196,7 @@ function update() {
     for (const p of [st.chopPatch, st.finePatch]) if (p && p.modes) s2 += p.significantHeight ** 2;
     set("st-hs", Math.sqrt(s2).toFixed(2));
   }
-  if (u > 0.1) { const Tp = (2 * Math.PI * u) / (0.877 * g); set("st-tp", Tp.toFixed(1)); set("st-lam", wavelength(Tp, depth).toFixed(0)); }
+  if (u > 0.1) { const Tp = (2 * Math.PI * 1.026 * u) / (0.877 * g) /* #74 PM peak with U19.5 = 1.026 U10 */; set("st-tp", Tp.toFixed(1)); set("st-lam", wavelength(Tp, depth).toFixed(0)); }
   else { set("st-tp", "--"); set("st-lam", "--"); }
   // sparkline: last 120 frames, 0-25 ms, 16.7 ms guide
   const W = spark.width, H = spark.height, top = 25;

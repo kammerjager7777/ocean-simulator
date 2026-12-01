@@ -38,16 +38,19 @@ const windFrom = () => wrap(num("dir") + 180);
 // #11: past 1 (fully developed) the age only makes the swell older and longer (spectrum.js), so the hours stay
 // at their fully developed value. seaFetchKm is the fetch the same growth law needs for this peak:
 // X = g F / U^2 = (g Tp / U / 0.286)^3 (about 1000 km at 25 m/s, fully developed).
+// #74 the peak is PM's with the 19.5 m wind (U19.5 = 1.026 U10, spectrum.js), so g Tp / U10 is
+// 2 pi 1.026 / 0.877 = 7.35 fully developed (7.16 before): the fetch is the one that grows the drawn peak.
+const GTPU_PM = (2 * Math.PI * 1.026) / 0.877;
 export const AGE_MAX = 1.3;
 export function seaFetchKm(age, U) {
   if (!(U >= 0.5)) return null;
-  const gTpU = 7.16 / (1 + 0.7 * (1 - clamp(age, 0, 1)));
+  const gTpU = GTPU_PM / (1 + 0.7 * (1 - clamp(age, 0, 1)));
   return ((gTpU / 0.286) ** 3 * U * U) / GRAVITY / 1000;
 }
 const kmText = (km) => (km === null ? "–" : km < 10 ? `${km.toFixed(1)} km` : `${Math.round(km / (km < 100 ? 1 : 10)) * (km < 100 ? 1 : 10)} km`);
 export function seaAgeHours(age, U) {
   if (!(U >= 0.5)) return null;
-  const gTpU = 7.16 / (1 + 0.7 * (1 - clamp(age, 0, 1))); // PM: g Tp / U = 2 pi / 0.877
+  const gTpU = GTPU_PM / (1 + 0.7 * (1 - clamp(age, 0, 1))); // PM: g Tp / U10 = 2 pi 1.026 / 0.877
   const x23 = (gTpU / 0.286) ** 2;
   return (68.8 * x23 * U) / GRAVITY / 3600;
 }
