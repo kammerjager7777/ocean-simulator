@@ -2,7 +2,7 @@
 // pause button (Space), stats line (S, 2 Hz), version, toast. DOM only; the look is v23.css. The old glass panel
 // and strip stay hidden in the DOM because their inputs (#boat, #flags, #pause) and stat ids stay the source of truth.
 import { ui, LAYERS, store, $ } from "./core.js";
-import { shareSettingsFromPage, shareUrl } from "./share.js";
+import { shareSettingsFromPage, shareUrl, reshare } from "./share.js";
 const hud = document.createElement("div"); hud.id = "v23-hud"; document.body.appendChild(hud);
 const vg = document.createElement("div"); vg.id = "v23-vignette"; document.body.appendChild(vg);
 const SVG_SET = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="ic" d="M-7 -4H7M-7 0H7M-7 4H7"/><circle class="dot" cx="-3" cy="-4" r="1.35"/><circle class="dot" cx="3" cy="0" r="1.35"/><circle class="dot" cx="-1" cy="4" r="1.35"/></svg>`;
@@ -319,16 +319,34 @@ addEventListener("storage", (e) => { if (e.key === SCENES_KEY) syncScenes(); });
 }
 // The island row and the type pick reload the page: the sea size and the requested depth ride
 // along as ?size= / ?depth= (main.js reads them once), so a switch never loses the request (#20).
-function carryDepth(u) {
+// #71: islandNext is the island flag of the page being loaded.
+//  - A preset's scene (Storm, Groundswell: a 1000 m sea, Storm's 1000 m abyss) belongs to the
+//    island-off page. Turning the island on from one carries the size and depth from before the
+//    scene (seastate.js sea.before), not the scene's: the island keeps its own size and shelf.
+//    Turning the island off with such a preset in force leaves the scene's own fields out,
+//    so the preset puts them back at load (seastate.js applyScene) rather than the island's.
+//  - Any s= in the address is rewritten to the new island flag and size (share.js reshare), so
+//    it cannot turn the island back off at load.
+function carryDepth(u, islandNext = u.searchParams.get("island") === "1") {
   const r = globalThis.__depthRequest, size = document.getElementById("size");
-  if (size) u.searchParams.set("size", size.value);
-  if (r) u.searchParams.set("depth", String(r.request));
+  const islandNow = new URLSearchParams(location.search).get("island") === "1";
+  const sc = typeof ui.seaScene === "function" ? ui.seaScene() : null;
+  let sizeV = size ? Number(size.value) : null, depthV = r ? r.request : null;
+  if (sc && sc.scene) {
+    if (islandNext && !islandNow && sc.before) { sizeV = sc.before.size; depthV = sc.before.depth; }
+    else if (!islandNext && islandNow) { if (sc.scene.size) sizeV = null; if (sc.scene.depth) depthV = null; }
+  }
+  u.searchParams.delete("size"); u.searchParams.delete("depth");
+  if (Number.isFinite(sizeV)) u.searchParams.set("size", String(sizeV));
+  if (Number.isFinite(depthV)) u.searchParams.set("depth", String(depthV));
+  reshare(u.searchParams, { island: islandNext, size: sizeV });
   return u;
 }
 act(q("#hr-island"), () => {
-  const u = carryDepth(new URL(location.href));
-  if (u.searchParams.get("island") === "1") u.searchParams.delete("island");
-  else u.searchParams.set("island", "1");
+  const on = new URLSearchParams(location.search).get("island") !== "1";
+  const u = carryDepth(new URL(location.href), on);
+  if (on) u.searchParams.set("island", "1");
+  else u.searchParams.delete("island");
   location.assign(u.toString());
 });
 // Reef / Beach / Rocky. The profile is baked at load (shaders, heightmap, swash), so this

@@ -528,6 +528,9 @@ function watchCustom() {
   writeAddress();
 }
 ui.applySeaPreset = applyPreset;
+// #71 for the HUD's reloads (hud.js carryDepth): the scene of the preset in force, and the size and
+// depth from before it (null without one).
+ui.seaScene = () => ({ scene: sea.preset && PRESETS[sea.preset] ? PRESETS[sea.preset].scene || null : null, before: sea.before ? { ...sea.before } : null });
 
 // ---------- hover cross-highlight (arrow.js lights the arrow) ----------
 for (const id of ["ss-wind", "ss-swell"]) {
