@@ -168,6 +168,7 @@ uniform vec4 uChop;      // size (m), scale, n, on
 uniform float uGainC;    // the chop band's Hessian gain
 uniform highp sampler2D uLight;   // v32-godrays (#64): the light atlas, for the floor caustic's wave-2 tile
 uniform vec4 uCaus;      // #64: murk (0..1), the C3 roughness (0..1), the caustic's softness knob, 0
+uniform vec2 uUnder;     // #76: x 1 when the eye is in the water (the free camera), y the local surface height there
 out vec4 o;
 #define RAYS_C2 ${RAYS_C2 ? 1 : 0}
 #define N_STEPS ${K.steps}
@@ -304,7 +305,12 @@ void main() {
   if (tF <= tN) return;
   vec3 pN = uEye + rd * tN;
   vec3 p0, nIn; float cutK, wall;
-  if (tN > 0.0 && pN.y <= seaH(pN.xz, 0.0) + 0.15) {
+  // #76 an eye under the water (inside the block, its ray starting in the water: the waterline test of
+  // underwater.js): the view ray is already in the water at the eye. No refraction, face 0 (as the top's).
+  bool fromEye = uUnder.x > 0.5 && tN <= 0.0 && uEye.y + rd.y * 0.25 < uUnder.y;
+  if (fromEye) {
+    p0 = uEye; nIn = vec3(0.0, 1.0, 0.0); cutK = 1.0; wall = 0.0;
+  } else if (tN > 0.0 && pN.y <= seaH(pN.xz, 0.0) + 0.15) {
     // Through a cut wall (drawn at uCutK of the real column), under the live waterline on it.
     cutK = uCutK; wall = 1.0;
     if (pN.y < -cutK * uDepth) return;
@@ -320,11 +326,16 @@ void main() {
     p0 = uEye + rd * tT;
     nIn = vec3(0.0, 1.0, 0.0);
   }
-  vec3 dw = refract(rd, nIn, 1.0 / 1.333);
+  vec3 dw = fromEye ? rd : refract(rd, nIn, 1.0 / 1.333);
   // Out of the water: the bed, or the far side of the block.
   vec2 invW = 1.0 / vec2(abs(dw.x) > 1e-6 ? dw.x : 1e-6, abs(dw.z) > 1e-6 ? dw.z : 1e-6);
   vec2 e1 = max((-h - p0.xz) * invW, (h - p0.xz) * invW);
   float len = min(e1.x, e1.y);
+  if (fromEye) {
+    // the drawn floor (the slice's drawn share of the column) below, the live surface above
+    if (dw.y < -1e-4) len = min(len, max(p0.y + uCutK * uDepth, 0.0) / -dw.y);
+    if (dw.y > 1e-4) { float tS = max(uUnder.y - p0.y, 0.0) / dw.y; tS = max(seaH((p0 + dw * tS).xz, 1.0) - p0.y, 0.0) / dw.y; len = min(len, tS); }
+  } else
   if (dw.y < -1e-4) len = min(len, max(p0.y + cutK * uDepth, 0.0) / -dw.y);
   len = max(len, 0.0);
   float Kd = uWater.x, kv = uWater.z;
@@ -494,7 +505,7 @@ function link(gl, vs, fs) {
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error("godRays program link error: " + gl.getProgramInfoLog(p));
   return p;
 }
-function invert4(m) {
+export function invert4(m) {
   const a = Array.from(m), inv = new Float32Array(16);
   inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
   inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
@@ -523,7 +534,7 @@ export function createGodRays(gl, atlasTex) {
   if (!RAYS_ON) return null;
   const prog = link(gl, VS, scatterFs());
   const blur = link(gl, VS, BLUR_FS);
-  const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC", "uLight", "uCaus", "uHasIsl", "uRip", "uRipP"]) U[n] = gl.getUniformLocation(prog, n);
+  const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC", "uLight", "uCaus", "uHasIsl", "uRip", "uRipP", "uUnder"]) U[n] = gl.getUniformLocation(prog, n);
   const B = {}; for (const n of ["uSrc", "uDir", "uOff", "uMax"]) B[n] = gl.getUniformLocation(blur, n);
   const vao = gl.createVertexArray();
   const atlasFb = gl.createFramebuffer();
@@ -580,7 +591,8 @@ export function createGodRays(gl, atlasTex) {
     gl.uniform1f(U.uL, o.L); gl.uniform1f(U.uN, o.N);
     gl.uniform1f(U.uDepth, Math.max(o.depth, 0.05)); gl.uniform1f(U.uCutK, o.cutK);
     gl.uniform3f(U.uSun, o.sun[0], o.sun[1], o.sun[2]); gl.uniform1f(U.uDay, o.day);
-    gl.uniform4f(U.uWater, o.kd, o.bb, kv, (Math.PI / 4) / h);
+    gl.uniform4f(U.uWater, o.kd, o.bb, kv, (o.fov || Math.PI / 4) / h);
+    if (U.uUnder) gl.uniform2f(U.uUnder, Number.isFinite(o.under) ? 1 : 0, Number.isFinite(o.under) ? o.under : 0); // #76
     gl.uniform4f(U.uChop, o.chop[0], o.chop[1], o.chop[2], o.chop[3]);
     // As the floor caustic (issue #28): the chop band keeps the slope it has at 6-12 m/s.
     gl.uniform1f(U.uGainC, o.chopMss > 1e-6 ? Math.min(4, Math.max(1, Math.sqrt(0.0025 / o.chopMss))) : 1);

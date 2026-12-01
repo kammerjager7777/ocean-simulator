@@ -6,6 +6,7 @@ import { lightSampleGlsl, shadowGlsl } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
+import { UW_GLSL, setUwUniforms } from "./underwater.js";
 const VS = `#version 300 es
 layout(location=0) in vec3 pos;
 in vec3 nrm; in vec3 col; in vec3 sail;
@@ -94,6 +95,7 @@ uniform float uClarK;
 uniform float uTwoSide;
 in vec2 vMat;
 uniform float uLit; uniform vec3 uEye; uniform vec3 uSkyHor; uniform vec3 uSkyZen; uniform vec3 uSunC;
+${UW_GLSL}
 out vec4 o;
 // #60 the sky the boat reflects: the sky keys (sky.js __oceanSky, linear) from horizon to zenith, the sea below
 vec3 envAt(vec3 r) {
@@ -147,6 +149,8 @@ void main() {
     c *= mix(0.72, 1.0, sh);
   }
   c += add * (uLit > 0.5 ? mix(0.45, 1.0, sh) : 1.0);
+  // #76 seen from under the water (the free camera): the water between the hull and the eye
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { o = vec4(uwOut(uwFog(c, vW)), 1.0); return; }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
 }`;
 // #58 the dry-hull mask's shaders: position only, a near-black hold (no samplers).
@@ -515,6 +519,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("boat shader: " + gl.getShaderInfoLog(o)); return o; };
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "boat link failed");
+  const uwCache = new Map(); // #76 the underwater uniforms' locations
   assertFragmentSamplers(gl, prog, FS, "boat");
   // The ship's mesh arrives with the fetch: until then draw and castShadow skip it.
   let m = null, vao = null;
@@ -632,6 +637,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       gl.uniform1f(U.clar, light.clar || 1);
       gl.activeTexture(gl.TEXTURE0);
     }
+    setUwUniforms(gl, prog, uwCache, globalThis.__oceanUWFull); // #76
     tris(); gl.bindVertexArray(null);
     if (m.S && boat && Number.isFinite(boat.yaw)) globalThis.__oceanSail = { ...pose, yaw: boat.yaw, flap: reduce ? 0 : 1 };
   },
