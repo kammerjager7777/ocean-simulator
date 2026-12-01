@@ -5672,6 +5672,8 @@ export function createView(canvas) {
         gl.enable(gl.BLEND);
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
+      // #58 dry hull: the ship's inside, dark and in the depth buffer, before the water (boatView.drawMask)
+      if (state.boat && webgl2 && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
       timed("render:fftMesh", () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, (Math.PI / 4) / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });

@@ -71,6 +71,15 @@ void main() {
   }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
 }`;
+// #58 the dry-hull mask's shaders: position only, a near-black hold (no samplers).
+const MASK_VS = `#version 300 es
+layout(location=0) in vec3 pos;
+uniform mat4 vp; uniform mat4 model;
+void main() { gl_Position = vp * model * vec4(pos, 1.0); }`;
+const MASK_FS = `#version 300 es
+precision mediump float;
+out vec4 o;
+void main() { o = vec4(0.035, 0.028, 0.024, 1.0); }`;
 const smooth01 = (x) => { const t = Math.min(1, Math.max(0, x)); return t * t * (3 - 2 * t); };
 // Apparent wind in the boat frame. fill is 0 head-to-wind and in a calm, and rises once
 // the wind is far enough off the bow to hold a sail. camber is the billow in metres.
@@ -226,7 +235,85 @@ export function shipFromPrims(prims) {
     }
     if (!p.doubleSided) one = o;
   }
-  return { P, N, C, count: n, oneSided: one };
+  return { P, N, C, count: n, oneSided: one, mask: shipMask(prims) };
+}
+// #58 dry hull: a closed proxy of the hull's inside, drawn dark into the depth buffer before the water, so
+// the sea (and the seabed under it) never shows inside the hull through the door, the hatches or the gun
+// ports. It spans from MASK_Y0 over the keel up to MASK_TOP, 0.38 m above the still waterline: every way
+// into the hull from above that line meets its top or its sides before the water, and the lower cannons
+// (2.71 m over the keel) stay above it. Its outline is the hull skin itself: at each station along x and
+// each level, the outermost hull triangle to port and to starboard (a 2D point-in-triangle test in x-y),
+// pulled in by MASK_IN; a lone narrow station (a port's recessed frame) is widened to its neighbours. A miss between two hits in a column (a gun port) takes their mean; a miss at the
+// bottom or top of a column (the bow's rake, the stern's overhang) closes the section there.
+const MASK_Y0 = 0.3, MASK_TOP = 2.68, MASK_IN = 0.06, MASK_DX = 0.5, MASK_HULL = new Set(["Material", "Material.001"]);
+export function shipMask(prims) {
+  const LV = []; for (let k = 0; k <= 10; k++) LV.push(MASK_Y0 + (MASK_TOP - MASK_Y0) * k / 10);
+  const tris = [];
+  let x0 = 1e9, x1 = -1e9;
+  for (const p of prims) {
+    if (!MASK_HULL.has(p.name)) continue;
+    const W = (i) => [(p.pos[i * 3] - SHIP_CX) * SHIP_S, (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S, p.pos[i * 3 + 2] * SHIP_S];
+    for (let t = 0; t + 2 < p.idx.length; t += 3) {
+      const a = W(p.idx[t]), b = W(p.idx[t + 1]), c = W(p.idx[t + 2]);
+      tris.push([a, b, c]);
+      if (Math.min(a[1], b[1], c[1]) <= MASK_TOP) { x0 = Math.min(x0, a[0], b[0], c[0]); x1 = Math.max(x1, a[0], b[0], c[0]); }
+    }
+  }
+  if (!tris.length || !(x1 > x0)) return null;
+  const XS = []; for (let x = Math.ceil(x0 / MASK_DX) * MASK_DX; x <= x1; x += MASK_DX) XS.push(x);
+  const NX = XS.length, NY = LV.length;
+  const zp = new Float32Array(NX * NY).fill(NaN), zn = new Float32Array(NX * NY).fill(NaN);
+  for (const [a, b, c] of tris) {
+    const tx0 = Math.min(a[0], b[0], c[0]), tx1 = Math.max(a[0], b[0], c[0]), ty0 = Math.min(a[1], b[1], c[1]), ty1 = Math.max(a[1], b[1], c[1]);
+    const den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if (Math.abs(den) < 1e-9) continue;
+    for (let i = 0; i < NX; i++) {
+      const x = XS[i]; if (x < tx0 || x > tx1) continue;
+      for (let j = 0; j < NY; j++) {
+        const y = LV[j]; if (y < ty0 || y > ty1) continue;
+        const l0 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / den, l1 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / den, l2 = 1 - l0 - l1;
+        if (l0 < -1e-6 || l1 < -1e-6 || l2 < -1e-6) continue;
+        const z = l0 * a[2] + l1 * b[2] + l2 * c[2], k = i * NY + j;
+        if (z >= 0 && !(zp[k] >= z)) zp[k] = z;
+        if (z <= 0 && !(zn[k] <= z)) zn[k] = z;
+      }
+    }
+  }
+  // fill: a miss between hits in the column is a port (their mean); outside the column's hits, zero width
+  for (const A of [zp, zn]) for (let i = 0; i < NX; i++) {
+    const col = (j) => A[i * NY + j];
+    for (let j = 0; j < NY; j++) {
+      if (!Number.isNaN(col(j))) continue;
+      let lo = j - 1; while (lo >= 0 && Number.isNaN(col(lo))) lo--;
+      let hi = j + 1; while (hi < NY && Number.isNaN(col(hi))) hi++;
+      A[i * NY + j] = lo >= 0 && hi < NY ? (col(lo) + col(hi)) / 2 : 0;
+    }
+  }
+  // a lone station narrower than both neighbours (the lower ports' recessed frames) takes the narrower one
+  for (const A of [zp, zn]) for (let j = 0; j < NY; j++) for (let i = 1; i + 1 < NX; i++) {
+    const a = Math.abs(A[(i - 1) * NY + j]), b = Math.abs(A[i * NY + j]), c = Math.abs(A[(i + 1) * NY + j]);
+    if (b < a && b < c) A[i * NY + j] = Math.sign(A[i * NY + j] || A[(i - 1) * NY + j]) * Math.min(a, c);
+  }
+  // Only the full body: the stations whose top section is at least 0.62 of the widest. Past them the bow's
+  // rake and the stern's counter curve faster than the stations can follow, and the top would show
+  // outside the hull under the counter; the hull there is only the stem or the sternpost at the waterline.
+  const topW = (i) => zp[i * NY + NY - 1] - zn[i * NY + NY - 1];
+  let wMax = 0; for (let i = 0; i < NX; i++) wMax = Math.max(wMax, topW(i));
+  let ia = 0, ib = NX - 1; while (ia < ib && topW(ia) < wMax * 0.62) ia++; while (ib > ia && topW(ib) < wMax * 0.62) ib--;
+  const pull = (z, sg) => sg * Math.max(0, sg * z - MASK_IN);
+  const out = [];
+  const v = (i, j, side) => [XS[i] + (i === ia ? MASK_IN * 4 : i === ib ? -MASK_IN * 4 : 0), LV[j] - SHIP_DRAFT, side > 0 ? pull(zp[i * NY + j], 1) : pull(zn[i * NY + j], -1)];
+  const quad = (a, b, c, d) => { out.push(...a, ...b, ...c, ...a, ...c, ...d); };
+  for (let i = ia; i < ib; i++) {
+    for (let j = 0; j + 1 < NY; j++) {
+      quad(v(i, j, 1), v(i + 1, j, 1), v(i + 1, j + 1, 1), v(i, j + 1, 1));
+      quad(v(i, j, -1), v(i, j + 1, -1), v(i + 1, j + 1, -1), v(i + 1, j, -1));
+    }
+    quad(v(i, 0, -1), v(i + 1, 0, -1), v(i + 1, 0, 1), v(i, 0, 1)); // bottom
+    quad(v(i, NY - 1, 1), v(i + 1, NY - 1, 1), v(i + 1, NY - 1, -1), v(i, NY - 1, -1)); // top
+  }
+  for (const i of [ia, ib]) for (let j = 0; j + 1 < NY; j++) quad(v(i, j, -1), v(i, j, 1), v(i, j + 1, 1), v(i, j + 1, -1)); // ends
+  return { P: new Float32Array(out), count: out.length / 3 };
 }
 const buildShip = () => { loadShip(); return shipMesh; };
 export function createBuoyView(gl) { return createBoatView(gl, buildBuoyMesh); }
@@ -259,7 +346,33 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   };
   const U = { twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  return { draw(boat, vp, sun, fx) {
+  // #58 the dry-hull mask (the ship only): a depth-and-colour pass with no samplers, before the water.
+  let mk = null;
+  const maskReady = () => {
+    if (mk) return mk.ok;
+    if (!ready()) return false;
+    mk = { ok: false };
+    if (!m.mask) return false;
+    const p2 = gl.createProgram(); gl.attachShader(p2, sh(gl.VERTEX_SHADER, MASK_VS)); gl.attachShader(p2, sh(gl.FRAGMENT_SHADER, MASK_FS)); gl.linkProgram(p2);
+    if (!gl.getProgramParameter(p2, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p2) || "hull mask link failed");
+    assertFragmentSamplers(gl, p2, MASK_FS, "hull mask");
+    const va = gl.createVertexArray(); gl.bindVertexArray(va);
+    const bf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bf); gl.bufferData(gl.ARRAY_BUFFER, m.mask.P, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.bindVertexArray(null);
+    Object.assign(mk, { ok: true, prog: p2, vao: va, vp: gl.getUniformLocation(p2, "vp"), model: gl.getUniformLocation(p2, "model"), count: m.mask.count });
+    return true;
+  };
+  return { drawMask(boat, vp) {
+    if (!maskReady()) return false;
+    const blend = gl.isEnabled(gl.BLEND), cull = gl.isEnabled(gl.CULL_FACE);
+    gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+    gl.useProgram(mk.prog); gl.bindVertexArray(mk.vao);
+    gl.uniformMatrix4fv(mk.vp, false, vp); gl.uniformMatrix4fv(mk.model, false, boat.matrix());
+    gl.drawArrays(gl.TRIANGLES, 0, mk.count); gl.bindVertexArray(null);
+    if (blend) gl.enable(gl.BLEND); if (cull) gl.enable(gl.CULL_FACE);
+    return true;
+  },
+  draw(boat, vp, sun, fx) {
     if (!ready()) return;
     const pose = sailPose(boat, fx);
     gl.useProgram(prog); gl.bindVertexArray(vao); gl.enable(gl.DEPTH_TEST);
