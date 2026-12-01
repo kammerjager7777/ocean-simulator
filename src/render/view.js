@@ -8,7 +8,7 @@ const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
-import { BOAT_OLD, SHIP_RISE } from "../physics/boat.js";
+import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
 // #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
 // that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
 // #58 the ship rides SHIP_RISE (1.2 m) higher than 34.26, its shading body with it.
@@ -4659,10 +4659,17 @@ export function createView(canvas) {
   // #57 the ship: chase 80 m back on the same 15 degree rise, looking 11 m up the rig, so the 35 m hull
   // and its masts fit a 1280x800 frame; the deck eye on the main deck between the mizzen and the main
   // mast, 1.8 m over the planking (deck at file y 8.6), 2.4 m to starboard of the centreline.
-  // #58 the hull rides SHIP_RISE higher (draft 2.3 m): the deck eye and the chase look-at rise with it.
-  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [-2.0, 3.2 + SHIP_RISE, 2.4] };
+  // #58 the hull rides SHIP_RISE higher (draft 2.3 m): the chase look-at rises with it.
+  // #63 the Boat deck eye is a person at the helm: the quarterdeck under the wheel is 6.44 m over the keel
+  // (measured down through the glb at x -10, z 0; the main deck is only 4.23 m over the keel, 1.93 m over the
+  // water), the wheel's hub ~1 m over it at x -9.3, so the eye stands 0.8 m aft of the wheel, 1.68 m over the
+  // planking (body frame: the still waterline at y 0). The sloop: the cockpit deck aft of the cabin is 0.63 m
+  // (its SEC table), the eye 1.68 m over it, to starboard of the boom as before.
+  const EYE_HUMAN = 1.68, HELM_DECK = 6.44 - SHIP_DRAFT, SLOOP_DECK = 0.63;
+  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [-10.1, HELM_DECK + EYE_HUMAN, 0.0] };
+  let fovyNow = Math.PI / 4; const HUMAN_FOVY = 62 * Math.PI / 180;
   const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false };
-  const DECK_EYE = BOAT_OLD ? [-2.6, 2.6, 1.0] : SHIP_CAM.deck; // body frame (sloop: aft of the cabin, to starboard of the boom, 2 m over the deck)
+  const DECK_EYE = BOAT_OLD ? [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0] : SHIP_CAM.deck; // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
   const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
   const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? 1.2 : SHIP_CAM.lookUp;
   const camModeUrl = fftParams.get("cam");
@@ -4761,11 +4768,12 @@ export function createView(canvas) {
         else if (land(W.x, W.z + mz)) { W.z += mz; W.refused += 1; }
         else W.refused += 1;
       }
-      const g = Math.max(0, ground(W.x, W.z));
+      // #63 the drawn sand on the bank sits 8 cm under the analytic bed (island.js islandFloorSink): stand on that
+      const g = Math.max(0, ground(W.x, W.z) - 0.08);
       W.gy = dt > 0 ? W.gy + (g - W.gy) * (1 - Math.exp(-dt / 0.08)) : g;
       const eye = [W.x, W.gy + EYE_H, W.z], d = dirOf(FP.yaw, FP.pitch);
       globalThis.__oceanFp = { mode: "beach", eye: eye.slice(), ground: g, refused: W.refused, yaw: FP.yaw, pitch: FP.pitch };
-      return { eye, look: [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10], up: [0, 1, 0] };
+      return { eye, look: [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10], up: [0, 1, 0], human: true };
     }
     const b = state.boat;
     if (!b) { fpExit(true); return null; }
@@ -4791,7 +4799,7 @@ export function createView(canvas) {
     }
     globalThis.__oceanEyeXZ = [eye[0], eye[2]];
     globalThis.__oceanFp = { mode: FP.mode, eye: eye.slice(), boatY: b.y, seaAtEye: S.sea, yaw: FP.yaw, pitch: FP.pitch, chase: FP.chase };
-    return { eye, look, up };
+    return { eye, look, up, human: FP.mode === "deck" };
   }
   const WALK = { KeyW: "f", ArrowUp: "f", KeyS: "b", ArrowDown: "b", KeyA: "l", ArrowLeft: "l", KeyD: "r", ArrowRight: "r" };
   if (typeof addEventListener === "function") {
@@ -5276,9 +5284,13 @@ export function createView(canvas) {
     // v28: the FFT sea reaches past 2 km.
     // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);
     // the old standard path keeps its 1 m / 0.5 m near, eased in for a close camera.
-    const near = revz ? 0.15 : Math.min(fft ? 1 : 0.5, Math.max(0.1, camDist * 0.01));
+    // #63 the human cameras (Boat deck, Shore): a 62 degree vertical field (45 elsewhere) and a 6 cm near plane, so a
+    // rail at arm's length is not cut.
+    const human = !!(fpv && fpv.human && !glide);
+    fovyNow = human ? HUMAN_FOVY : Math.PI / 4;
+    const near = human ? 0.06 : revz ? 0.15 : Math.min(fft ? 1 : 0.5, Math.max(0.1, camDist * 0.01));
     const far = Math.max(fft ? (topView ? topHeight + 200 : 4500) : 2000, camDist + 1.5 * (state.size || 0) + 500); // v30.20 far plane follows the zoom
-    const proj = perspectiveFor(gl, Math.PI / 4, canvas.width / canvas.height, near, far);
+    const proj = perspectiveFor(gl, fovyNow, canvas.width / canvas.height, near, far);
     lastPick.eye = eye; lastPick.state = state;
     const vpMat = multiply(proj, view);
     const vpDest = dest ? multiply(proj, lookAt(dest.eye, dest.look, dest.up)) : null;
@@ -5453,8 +5465,8 @@ export function createView(canvas) {
       gl.uniform1f(locs.fftLevels, fft.levels);
       gl.uniform1f(locs.fftL, fft.L);
       gl.uniform1f(locs.choppiness, fft.choppiness);
-      gl.uniform1f(locs.pixAngle, (Math.PI / 4) / canvas.height);
-      if (locs.uCausPix) gl.uniform1f(locs.uCausPix, (Math.PI / 4) / canvas.height / lodS);
+      gl.uniform1f(locs.pixAngle, fovyNow / canvas.height);
+      if (locs.uCausPix) gl.uniform1f(locs.uCausPix, fovyNow / canvas.height / lodS);
       gl.uniform1f(locs.lodBias, lodBias / lodS);
       gl.uniform1f(locs.minLod, minLod);
       gl.uniform1f(locs.farHalve, farHalve);
@@ -5499,7 +5511,7 @@ export function createView(canvas) {
           gl.uniform1f(W.fineSize, state.finePatch ? state.finePatch.size : 1); gl.uniform1f(W.fineScale, FINE_SCALE);
           gl.uniform1f(W.fineN, gpuFine ? state.finePatch.n : fineTex.n);
           gl.uniform1f(W.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? 1 : 0);
-          gl.uniform1f(W.uCausPix, (Math.PI / 4) / canvas.height / lodS); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
+          gl.uniform1f(W.uCausPix, fovyNow / canvas.height / lodS); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
         };
         if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, rDepth, state.island && state.island.on);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
@@ -5675,7 +5687,7 @@ export function createView(canvas) {
       // #58 dry hull: the ship's inside, dark and in the depth buffer, before the water (boatView.drawMask)
       if (state.boat && webgl2 && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
       timed("render:fftMesh", () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
-      if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, (Math.PI / 4) / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.draw(state.boat, vpMat, sunU, state.fx || null, eye); gl.bindVertexArray(vao); gl.useProgram(program); }

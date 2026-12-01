@@ -10,7 +10,7 @@ const SVG_PAUSE = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidd
 const CHEV = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true"><path d="M2 1.5L6 5L2 8.5"/></svg>`;
 const BACK = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true" style="margin:0 6px 0 0"><path d="M6 1.5L2 5L6 8.5"/></svg>`;
 // #21 (b) the Camera row: Fit is an action (it frames the slice, then the camera is the orbit again)
-const CAMS = [["orbit", "Orbit"], ["fit", "Fit"], ["deck", "Boat deck"], ["chase", "Boat chase"], ["beach", "Beach"]];
+const CAMS = [["orbit", "Orbit"], ["fit", "Fit"], ["deck", "Boat deck"], ["chase", "Boat chase"], ["beach", "Shore"]];
 // #51 the camera dock's glyphs, in the #hb-set / #hb-pause family (viewBox -10 -10 20 20, round strokes)
 const svgCam = (d) => `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="ic" d="${d}"/></svg>`;
 const CAM_SVG = {
@@ -44,10 +44,10 @@ const KEYS = [
     [["2"], "Fit: frame the ocean, then orbit"],
     [["3"], "Boat deck"],
     [["4"], "Boat chase"],
-    [["5"], "Beach (island on)"],
-    [["C"], "Next view: Orbit, Boat deck, Boat chase, Beach"],
-    [["W", "A", "S", "D"], "Beach: walk (also the arrows), Shift runs"],
-    [["Esc"], "Boat deck, Boat chase, Beach: back to the orbit view"],
+    [["5"], "Shore: stand on the sand (island on)"],
+    [["C"], "Next view: Orbit, Boat deck, Boat chase, Shore"],
+    [["W", "A", "S", "D"], "Shore: walk (also the arrows), Shift runs"],
+    [["Esc"], "Boat deck, Boat chase, Shore: back to the orbit view"],
   ], "Drag to look round. The wheel sets the chase distance. A two-finger trackpad scroll pans the orbit view."],
   ["When a control is focused", [
     [["←", "→"], "Sky & time dial: 10 min, Shift 60"],
