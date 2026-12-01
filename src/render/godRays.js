@@ -27,6 +27,18 @@
 // far sheets blur instead of sparkling; two small blur passes (validity- and face-aware) then take the
 // jitter out and fill a 2-texel skirt outside the water's outline for the bilinear tap.
 //
+// v32-godrays (#64): by default the scattering term is no longer this FFT-only area ratio. Michael: the shafts did
+// not land on the floor's caustics, and read as 6-8 fat columns. They used a different field (the FFT x 4 and the
+// chop band, never the wave-2 ripple tile the floor's net is drawn from), so their folds were the long waves' few,
+// metres-wide ones. Now each sample takes the floor caustic's own function (light.js causWave2's field: the FFT and
+// chop Hessians at the true focal factor, the wave-2 tile through c2Jacobian, the same refraction through the live
+// FFT normal, this frame's tile and the clock sun) at its own depth: the light a bed there would get. Its lines are
+// sheets along the refracted sun (the tile's rungs keep their place from one depth to the next), fine just under the
+// surface and coarser and softer with depth, and on the bed they are the floor's lines. Only the line's thin core is
+// used (the floor adds a wide halo), the blur is 3 taps, and the footprint takes part of a sample's stretch of view ray
+// so the finest rungs fade rather than sparkle. ?raysfield=fft is the 34.28 march above; ?raysdbg=2 shows the shafts'
+// light on the bed for an overlay on ?causdbg=1.
+//
 // The result (sqrt-encoded scalar in R, the face it entered by in B, the extinction 1 - exp(-c L) of the
 // path it assumed in A) is written into the unused right half of the light atlas' caustic block
 // (light.js LIGHT_ATLAS: 2048 x 1024, of which lightCau reads the left 1024), so the sea program reads it
@@ -43,7 +55,8 @@
 // FFT Hessian gain (4), ?raysthr= how far over the flat-sea level a beam starts (0.3), ?rayskeep= how
 // much of a beam carries on below its focus (0.75), ?raysc= view extinction per Kd (3),
 // ?raystint=r,g,b, ?raysdbg=1 shows the buffer.
-import { LIGHT_ATLAS } from "./light.js";
+import { LIGHT_ATLAS, CAUS_W2, CAUS_KNOBS, CAUS_CHOP, c2MapGlsl } from "./light.js";
+import { ISLAND_GLSL, setIslandUniforms } from "../physics/island.js";
 
 const Q = () => (typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams());
 const num = (name, def, lo, hi) => { const q = Q().get(name); const v = Number(q); return q !== null && q !== "" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def; };
@@ -51,6 +64,9 @@ const mode = Q().get("rays");
 export const RAYS_OLD = mode === "old";
 export const RAYS_ON = !RAYS_OLD && mode !== "0" && mode !== "off";
 export const RAYS_TOP_ON = RAYS_ON && Q().get("shaftvol") !== "0";
+// v32-godrays (#64): the shafts are the floor caustic's own bundles (the wave-2 field, c2Jacobian). ?raysfield=fft is
+// the 34.28 march (the FFT and chop Hessians only, its own gains), kept for the A/B; so is any non-wave-2 caustic.
+export const RAYS_C2 = RAYS_ON && CAUS_W2 && !CAUS_KNOBS.old && Q().get("raysfield") !== "fft";
 export const RAYS_KNOBS = Object.freeze({
   k: num("raysk", 1.0, 0, 50),
   g: num("raysg", 0.8, 0, 0.95),
@@ -67,8 +83,14 @@ export const RAYS_KNOBS = Object.freeze({
   murk: num("raysmurk", 1.2, 0, 10),     // v32-realism3: coherent-beam loss per unit of extra (Kd - Kd40) sun path
   murkW: num("raysmurkw", 3.0, 0, 20),   // and the widening of what is left
   fft: num("raysfft", 4.0, 0, 20),
+  core: num("rayscore", 1.0, 0, 1),     // v32-godrays (#64): wave-2 shafts, core share of the line shape
+  c2k: num("raysc2k", 3.0, 0, 50),      // and their gain against the 34.28 FFT shafts' scale
+  fps: num("raysfps", 0.2, 0, 1),      // and the share of a sample's stretch of view ray in their footprint
   tint: (() => { const v = (Q().get("raystint") || "").split(",").map(Number); return v.length === 3 && v.every(Number.isFinite) ? v : [0.08, 0.78, 1.0]; })(),
-  dbg: Q().get("raysdbg") === "1",
+  dbg: Q().get("raysdbg") === "1" || Q().get("raysdbg") === "2",
+  // #64: ?raysdbg=2 shows the buffer with only the march's samples in the last 0.25 m over the bed (the flat sea's
+  // depth), unthresholded: the shafts' own light where they land, to lay over ?causdbg=1 (the floor's) from one camera.
+  bed: Q().get("raysdbg") === "2",
 });
 // Where the buffer sits in the light atlas: right of the 1024 texels lightCau reads, with a gap.
 const X0 = LIGHT_ATLAS.cau + 8;
@@ -143,7 +165,10 @@ uniform float uDay;
 uniform vec4 uWater;     // Kd.g, bb.g, view extinction kv, pixel angle (rad per buffer texel)
 uniform vec4 uChop;      // size (m), scale, n, on
 uniform float uGainC;    // the chop band's Hessian gain
+uniform highp sampler2D uLight;   // v32-godrays (#64): the light atlas, for the floor caustic's wave-2 tile
+uniform vec4 uCaus;      // #64: murk (0..1), the C3 roughness (0..1), the caustic's softness knob, 0
 out vec4 o;
+#define RAYS_C2 ${RAYS_C2 ? 1 : 0}
 #define N_STEPS ${K.steps}
 #define HG_G ${K.g.toFixed(4)}
 #define RAYS_K ${(4.5 * K.k).toFixed(4)}
@@ -154,6 +179,11 @@ out vec4 o;
 #define FOCUS_K ${K.focus.toFixed(4)}
 #define SOFT_K ${K.soft.toFixed(4)}
 #define CHOP_K ${K.chop.toFixed(4)}
+// #64: the wave-2 shafts' share of the floor line's thin core (1) against its halo (0), and their gain.
+#define RAYS_CORE ${K.core.toFixed(4)}
+#define RAYS_C2_K ${K.c2k.toFixed(4)}
+#define RAYS_FPS ${K.fps.toFixed(4)}
+#define RAYS_BED ${K.bed ? 1 : 0}
 // Particle scattering from backscatter (Petzold: ~1.8% of b goes backward).
 #define BBF 0.018
 // The FFT's Hessian is raised as the floor caustic raises it (light.js CAUS_FFT_GAIN 4: a 256-texel tile
@@ -204,6 +234,52 @@ float hg(float c) {
   float g = HG_G, g2 = g * g;
   return 0.0795775 * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5);
 }
+#if RAYS_C2
+// v32-godrays (#64): what the floor caustic (light.js causWave2) reads, word for word, so a shaft is the bundle of
+// rays that makes a line on the sand: the sea's valueNoise, the FFT Hessian and the chop Hessian as the floor reads
+// them, the wave-2 tile and the ripples' Jacobian (c2MapGlsl, the same text the floor includes).
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float valueNoise(vec2 p) {
+  p = mat2(0.8, 0.6, -0.6, 0.8) * p;
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+vec3 causFftHess(vec2 xz, float fp) {
+  float texel = uL / uN;
+  float lod = clamp(log2(max(fp / texel, 1.0)), 0.5, 5.0);
+  float e = texel * exp2(lod);
+  vec2 uv = (xz + 0.5 * uL) / uL + 0.5 / uN;
+  vec2 du = vec2(e / uL, 0.0);
+  float hxx = textureLod(fftR1, uv + du, lod).z - textureLod(fftR1, uv - du, lod).z;
+  float hxz = textureLod(fftR2, uv + du, lod).x - textureLod(fftR2, uv - du, lod).x;
+  float hzz = textureLod(fftR2, uv + du.yx, lod).x - textureLod(fftR2, uv - du.yx, lod).x;
+  return vec3(hxx, hzz, hxz) / (2.0 * e);
+}
+vec3 causChopHess(vec2 p, float fp) {
+  float texel = uChop.x / max(uChop.z, 1.0);
+  float lod = clamp(log2(max(fp / texel, 1.0)), 0.0, 7.0);
+  float e = texel * exp2(lod);
+  float psi = 6.2832 * (valueNoise(p / 41.0 + 11.0) + 0.6 * valueNoise(p / 17.0 + 23.0));
+  vec2 s0 = chopSlope(p, lod, psi);
+  vec2 sx = chopSlope(p + vec2(e, 0.0), lod, psi);
+  vec2 sz = chopSlope(p + vec2(0.0, e), lod, psi);
+  return vec3(sx.x - s0.x, sz.y - s0.y, 0.5 * ((sx.y - s0.y) + (sz.x - s0.x))) / e;
+}
+// The island's bed (island.js, the floor caustic's islandBed), for the depth of the bed a shaft lands on.
+uniform float uHasIsl;
+${RAYS_C2 ? ISLAND_GLSL : ""}
+float rayBed(vec2 xz) { return -clamp(islandBedD(xz, uDepth), -max(uDepth, 0.5), -0.05); }
+#define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
+#define CAUS_SMEAR ${CAUS_KNOBS.smear.toFixed(3)}
+${RAYS_C2 ? c2MapGlsl() : ""}
+#endif
 void main() {
   o = vec4(0.0);
   if (uDay < 0.01) return;
@@ -259,6 +335,9 @@ void main() {
     float u = (float(i) + jit) / float(N_STEPS);
     float q = 1.0 - u * eT;
     float t = -log(q) / kv;
+#if RAYS_BED
+    t = max(len - 0.02 - 0.2 * u, 0.0);   // ?raysdbg=2: every sample in the last 0.2 m of the view ray, on the bed
+#endif
     vec3 p = p0 + dw * t;
     float d = max(seaH(p.xz, 2.0) - p.y, 0.0) / cutK;   // real depth under the live surface
     if (d < 0.02) continue;
@@ -281,6 +360,54 @@ void main() {
     // curtains. Kd40 is the clearest setting (Secchi 40 m), where the look was tuned: unchanged there.
     float murk = max(Kd - 0.0425, 0.0) * s;
     soft *= 1.0 + RAYS_MURK_W * murk;
+#if RAYS_C2
+    // v32-godrays (#64): the floor caustic's own field, at p's own depth. causWave2 draws the light on a bed ds down as
+    // the area ratio of the bundle of sun rays the live surface sends there: the FFT and chop Hessians at the true focal
+    // factor, and the ripple tile at the depth's two rungs (c2Jacobian). Read at p, the same function is the light in
+    // the water ds down: its lines are where the bundles fold at that depth. Each rung's tile keeps its place and turn
+    // from one depth to the next (rung k's second copy is rung k + 1's first), and the surface point is the same all
+    // the way down a refracted sun ray (where the floor's ray left the surface, refracted by the live FFT normal at the
+    // flat exit point), so a line is a sheet hanging along the refracted sun: it comes down from a fine filament under
+    // the surface, and with depth the fine rungs give way to coarser ones (the net widens) and the sun's disc and the
+    // water's scatter soften it. On the bed, ds is the bed's depth and this is the floor's own line: the shafts land on
+    // the bright lines because they are the same light. Same time (this frame's tile and FFT), same clock sun.
+    float ds = max(-p.y / cutK, 0.0);
+    if (uHasIsl > 0.5 && ds >= rayBed(p.xz)) continue;   // inside the island's bank
+    float dc = max(ds, 0.03);
+    vec2 xf = p.xz + ds * lean;
+    vec2 sf = fftSlope(xf, 1.0);
+    vec3 Rn = refract(-Ls, normalize(vec3(-sf.x, 1.0, -sf.y)), 1.0 / 1.333);
+    if (Rn.y > -0.02) Rn = Rf;
+    vec2 xzS = p.xz + ds * Rn.xz / Rn.y;
+    // The footprint: the pixel's cone, and the stretch of surface this sample stands for along the view ray (a share
+    // RAYS_FPS of it; the jitter and the blur take the rest), so the finest rungs under the surface fade instead of
+    // sparkling.
+    float fpB = max(uWater.w * (eyeD + t), RAYS_FPS * rate * dt) * (wall < 0.5 ? 2.0 : 1.0);
+    float roughB = min(uCaus.y * smoothstep(0.6, 4.0, dc), CAUS_SMEAR);
+    vec3 Hl = causFftHess(xzS, max(fpB, 0.12 * dc));
+#if CAUS_CHOP
+    if (dc < 6.0) Hl += uChop.w * uGainC * (1.0 - smoothstep(2.0, 6.0, dc)) * causChopHess(xzS, max(fpB, 0.08 * dc));
+#endif
+    Hl *= 0.2521 * dc * C2_LONG;
+    float cell;
+    mat2 A = c2Jacobian(xzS, dc, fpB, Hl, uCaus.x, roughB, 0.0, cell);
+    float tr = A[0][0] + A[1][1], dA = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+    // The floor's softness at this depth (the sun's disc, the water's scatter, murk, a rough sea, the footprint) on
+    // its line's thin core (the floor adds a halo 2.5-4x as wide, all halo past ~5 m: the shaft is the bundle itself,
+    // centred on the same fold, so narrower than the glow it lands in). Past a fold, C2_IN as on the floor.
+    float deepS = smoothstep(1.2, 5.0, dc);
+    soft = SOFT_K * (C2_SOFT * uCaus.z * (1.0 + C2_SOFTD * min(dc, 4.0) + 2.5 * uCaus.x + 1.5 * roughB) + 0.12 * deepS + 0.6 * fpB / max(cell, 1e-3));
+    soft *= 1.0 + RAYS_MURK_W * murk;
+    float sH = mix(4.0, 2.5, deepS) * soft;
+    float det = 1.0 + tr + dA;
+    det *= det < 0.0 ? C2_IN : 1.0;
+    float g = mix(sqrt((1.0 + sH * sH) / (det * det + sH * sH)), sqrt((1.0 + soft * soft) / (det * det + soft * soft)), RAYS_CORE);
+    float ex = max(g - 1.0 - RAYS_THR, 0.0);
+#if RAYS_BED
+    if (ds < uDepth - 0.25) continue;
+    ex = max(g - 1.0, 0.0);
+#endif
+#else
     float blur = max(fp, SOFT_K * 0.035 * s);
     vec3 H = FFT_GAIN * fftHess(xs, blur);
     // The short waves fold in the first few metres and are scattered out below.
@@ -298,6 +425,10 @@ void main() {
       ex = max(ex, wk * (g - 1.0 - RAYS_THR));
       ak *= 0.667; wk *= RAYS_KEEP;
     }
+#endif
+#if RAYS_C2
+    ex *= RAYS_C2_K;
+#endif
     ex = ex / (1.0 + ex / 4.0);
     acc += ex * smoothstep(0.0, 0.6, d) * exp(-Kd * s) * exp(-RAYS_MURK * murk);
   }
@@ -306,12 +437,18 @@ void main() {
   float b = uWater.y / BBF;
   float ph = hg(dot(Rf, -dw));
   float glow = RAYS_K * 3.14159265 * b * ph * acc * eT / (kv * float(N_STEPS)) * clamp(uDay, 0.0, 1.0);
+#if RAYS_BED
+  glow = 0.12 * acc / float(N_STEPS);   // ?raysdbg=2: no phase function (looking down, the sun is behind)
+#endif
   o = vec4(sqrt(clamp(glow / ${RAYS_MAX.toFixed(3)}, 0.0, 1.0)), 0.0, wall, max(eT, 0.012));
 }`;
 }
 
 // Separable 5-tap blur among valid texels of the same face; an invalid centre takes its valid neighbours
 // (the skirt outside the water's outline).
+// v32-godrays (#64): the wave-2 shafts are a pixel or two wide in the buffer; their blur is 3 taps (1 2 1) a pass, not
+// 5 (1 4 6 4 1), so it takes out the jitter without widening them back into columns. ?raysblur=5 is the old kernel.
+const BLUR_R = RAYS_C2 && Q().get("raysblur") !== "5" ? 1 : 2;
 const BLUR_FS = `#version 300 es
 precision highp float;
 uniform highp sampler2D uSrc;
@@ -324,11 +461,11 @@ void main() {
   vec4 c = texelFetch(uSrc, ip, 0);
   bool ok = c.a > 0.002;
   float ws = 0.0; vec3 acc = vec3(0.0);
-  for (int k = -2; k <= 2; k++) {
+  for (int k = -${BLUR_R}; k <= ${BLUR_R}; k++) {
     ivec2 q = ip + uDir * k;
     if (q.x < 0 || q.y < 0 || q.x > uMax.x || q.y > uMax.y) continue;
     vec4 t = k == 0 ? c : texelFetch(uSrc, q, 0);
-    float w = (k == 0 ? 6.0 : abs(k) == 1 ? 4.0 : 1.0) * step(0.002, t.a);
+    float w = (${BLUR_R === 1 ? "k == 0 ? 2.0 : 1.0" : "k == 0 ? 6.0 : abs(k) == 1 ? 4.0 : 1.0"}) * step(0.002, t.a);
     if (ok) w *= 1.0 - smoothstep(0.25, 0.75, abs(t.b - c.b));
     else if (abs(k) > 1) w = 0.0;
     acc += w * t.rba; ws += w;
@@ -377,7 +514,7 @@ export function createGodRays(gl, atlasTex) {
   if (!RAYS_ON) return null;
   const prog = link(gl, VS, scatterFs());
   const blur = link(gl, VS, BLUR_FS);
-  const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC"]) U[n] = gl.getUniformLocation(prog, n);
+  const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC", "uLight", "uCaus", "uHasIsl"]) U[n] = gl.getUniformLocation(prog, n);
   const B = {}; for (const n of ["uSrc", "uDir", "uOff", "uMax"]) B[n] = gl.getUniformLocation(blur, n);
   const vao = gl.createVertexArray();
   const atlasFb = gl.createFramebuffer();
@@ -397,7 +534,8 @@ export function createGodRays(gl, atlasTex) {
   }
   const state = { w: 0, h: 0, kv: 0, on: false };
   // o: vp (view-projection), eye, cw, ch (canvas), L, N, depth, cutK, sun, day, kd, bb, fftR1, fftR2,
-  // chopTex, chop [size, scale, n, on], chopMss. Leaves the framebuffer, viewport, program and vertex
+  // chopTex, chop [size, scale, n, on], chopMss, clarK (the floor's uClarK), causRough (its uCausRough),
+  // island (useIsland, or null), islandC (its centre, as the sea's uniforms take it). Leaves the framebuffer, viewport, program and vertex
   // array for the caller to put back (restore()).
   function render(o) {
     state.on = false;
@@ -421,6 +559,11 @@ export function createGodRays(gl, atlasTex) {
     gl.activeTexture(gl.TEXTURE10); gl.bindTexture(gl.TEXTURE_2D, o.fftR1); gl.uniform1i(U.fftR1, 10);
     gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, o.fftR2); gl.uniform1i(U.fftR2, 11);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, o.chopTex); gl.uniform1i(U.chopTex, 0);
+    // #64: the light atlas on the unit the sea reads it from (20): the wave-2 tile this frame's caustic pass wrote.
+    // The march draws into its own target; only the last blur writes the atlas, and it does not sample it.
+    if (U.uLight) { gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, atlasTex); gl.uniform1i(U.uLight, 20); }
+    if (U.uHasIsl) { gl.uniform1f(U.uHasIsl, o.island ? 1 : 0); if (o.island) setIslandUniforms(gl, prog, o.island, o.islandC && o.islandC[0], o.islandC && o.islandC[1]); }
+    gl.uniform4f(U.uCaus, Math.min(1, Math.max(0, ((o.clarK || 1) - 1) / 3)), o.causRough || 0, CAUS_KNOBS.soft, 0);
     gl.uniformMatrix4fv(U.uInvVP, false, inv);
     gl.uniform3f(U.uEye, o.eye[0], o.eye[1], o.eye[2]);
     gl.uniform2f(U.uRes, w, h);

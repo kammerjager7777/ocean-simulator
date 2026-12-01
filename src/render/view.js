@@ -5566,6 +5566,9 @@ export function createView(canvas) {
               fftR0: fft.R[0], fftR1: fft.R[1], fftR2: fft.R[2], chopTex: gpuChop ? gpuChop.slopeTex : chopTex.tex,
               chop: [state.chopPatch ? state.chopPatch.size : 1, CHOP_SCALE, gpuChop ? state.chopPatch.n : chopTex.n, state.chopPatch && !chopOff ? 1 : 0],
               chopMss: state.chopPatch && state.roughness ? state.roughness.coarse : 0,
+              // #64: the floor caustic's murk and C3 roughness, as lightMaps.bindSea / v23hooks set them for the sea
+              clarK: 22.3024 / Math.min(40, Math.max(3, state.clarity ?? 22.3024)), causRough: lightMaps.causRough(),
+              island: isl, islandC: isl ? [state.island.cx, state.island.cz] : null,
             });
             gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
             gl.enable(gl.DEPTH_TEST); gl.useProgram(program); if (vao) gl.bindVertexArray(vao);

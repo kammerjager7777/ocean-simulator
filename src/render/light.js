@@ -112,7 +112,7 @@ uniform vec4 uCausK;       // issue #24 knobs: gap, soft, warm, ripple (CAUS_KNO
 // by forward differences, 3 taps on the already-bound chopTex (centre, +x, +z) with one phase turn,
 // faded out below ~6 m where those folds blur anyway. One copy of causLive per program, as before.
 // ?causchop=0 drops the chop band for an A/B. The fine patch stays out.
-const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(location.search));
+export const CAUS_CHOP = !(typeof location !== "undefined" && /[?&]causchop=0\b/.test(location.search));
 // Issue #24 look knobs. Read once from the address; the numbers go to the shaders as one uniform
 // (uCausK, set with the other caustic uniforms), the switches that change the code as defines.
 //   ?causgap=    1.0  gap darkness: 0 = the old look's 0.9 floor with the light on top, 1 = full-energy gaps
@@ -166,6 +166,102 @@ export const SHAFT_LOOK_FIX3 = !(SHAFT_LOOK29 || SHAFT_LOOK_FIX1 || SHAFT_LOOK_F
 export const CAUS_CALM = !(typeof location !== "undefined" && new URLSearchParams(location.search).get("caus") === "old");
 // v32-realism fix 3: ?causfocus=old keeps the #24 focus-with-depth curve and the single knee (A/B).
 const CAUS_FOCUS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("causfocus") === "old";
+// v32-godrays (#64): the wave-2 tile's defines, its taps and the ripples' Jacobian (c2Jacobian), as one block of
+// GLSL: the floor (causLiveGlsl) and the god-ray march (godRays.js) both include it, so they read one field. Needs
+// uLight (the atlas) and valueNoise declared before it.
+export function c2MapGlsl() {
+  return `#define C2_F ${causQ("c2focus", 1.0, 0.1, 4).toFixed(3)}
+#define C2_SCALE ${causQ("c2scale", 24.0, 0.5, 80).toFixed(3)}
+#define C2_DPOW ${causQ("c2dpow", 0.8, 0, 1.5).toFixed(3)}
+#define C2_RUNG ${causQ("c2rung", 1.73, 1.2, 3).toFixed(3)}
+#define C2_SOFT ${causQ("c2soft", 0.035, 0.02, 2).toFixed(3)}
+#define C2_SOFTD ${causQ("c2softd", 0.8, 0, 4).toFixed(3)}
+#define C2_DISP ${causQ("c2disp", 0.04, 0, 0.3).toFixed(4)}
+#define C2_CHROMA ${causQ("c2chroma", 0.7, 0, 2).toFixed(3)}
+#define C2_GAP ${causQ("c2gap", 0.12, 0, 1).toFixed(3)}
+#define C2_LINE ${causQ("c2line", 0.8, 0, 4).toFixed(3)}
+#define C2_PEAK ${causQ("c2peak", 3.5, 0.1, 8).toFixed(3)}
+#define C2_LONG ${causQ("c2long", 1.3, 0, 8).toFixed(3)}
+#define C2_SHORE ${causQ("c2shore", 1.0, 0, 4).toFixed(3)}
+#define C2_FOAM ${causQ("c2foam", 1.0, 0, 2).toFixed(3)}
+#define C2_STEP ${causQ("c2step", 1.0, 0, 2).toFixed(3)}
+#define C2_BLUR ${causQ("c2blur", 1.0, 0, 8).toFixed(3)}
+#define C2_PATCH ${causQ("c2patch", 0.35, 0, 1).toFixed(3)}
+#define C2_IN ${causQ("c2in", 2.0, 0.5, 8).toFixed(3)}
+#define C2_CORE ${causQ("c2core", 0.55, 0, 1).toFixed(3)}
+#define C2_DEEP ${causQ("c2deep", 0.9, 0, 2).toFixed(3)}
+#define C2_RANGE 0.05
+#define C2_DBG ${causQ("c2dbg", 0, 0, 2) | 0}
+vec2 c2Level(vec2 U, int i) {
+  vec3 r = i == 0 ? vec3(${CW_LEVELS[0].x + CW_GUT}.0, ${CW_LEVELS[0].y + CW_GUT}.0, ${CW_LEVELS[0].res}.0)
+         : i == 1 ? vec3(${CW_LEVELS[1].x + CW_GUT}.0, ${CW_LEVELS[1].y + CW_GUT}.0, ${CW_LEVELS[1].res}.0)
+         : i == 2 ? vec3(${CW_LEVELS[2].x + CW_GUT}.0, ${CW_LEVELS[2].y + CW_GUT}.0, ${CW_LEVELS[2].res}.0)
+         : vec3(${CW_LEVELS[3].x + CW_GUT}.0, ${CW_LEVELS[3].y + CW_GUT}.0, ${CW_LEVELS[3].res}.0);
+  vec4 t = textureLod(uLight, (r.xy + fract(U) * r.z) * vec2(${(1 / LIGHT_ATLAS.w).toFixed(9)}, ${(1 / LIGHT_ATLAS.h).toFixed(9)}), 0.0);
+  return (vec2(t.r * 65280.0 + t.g * 255.0, t.b * 65280.0 + t.a * 255.0) * ${(2 / 65535).toFixed(10)} - 1.0) * C2_RANGE;
+}
+// The ripples' ray shift at tile coordinate U (tile units, for a focus number of 1), lod levels down.
+vec2 c2Tap(vec2 U, int i, float f) {
+  vec2 v = c2Level(U, i);
+  if (f > 0.02 && i < 3) v = mix(v, c2Level(U, i + 1), f);
+  return v;
+}
+// One copy: its shift at U, and the shift's gradient there (columns: d / dU.x, d / dU.y), one texel wide.
+mat2 c2Grad(vec2 U, float lod, out vec2 v0) {
+  float l = clamp(lod, 0.0, 3.0);
+  int i = int(l);
+  float f = l - float(i);
+  float e = exp2(l) / ${CW_RES}.0;
+  v0 = c2Tap(U, i, f);
+  return mat2((c2Tap(U + vec2(e, 0.0), i, f) - v0) / e, (c2Tap(U + vec2(0.0, e), i, f) - v0) / e);
+}
+// v32-godrays (#64): the ripples' part of the focusing on a bed d down, shared by the floor (causWave2) and the god
+// rays (godRays.js, which read it at each march sample's own depth: the light in the water d down is the light a bed
+// there would get). Each rung's tile keeps its place and turn from one depth to the next (rung k's second copy is rung
+// k + 1's first), so along a refracted sun ray the lines are sheets. xzS: where the ray left the surface, stepped back
+// here along the ripples' shift; Hl: the long waves' and the shore's part of A. cell: the smaller rung's net cell (m),
+// for the softness's pixel term.
+mat2 c2Jacobian(inout vec2 xzS, float d, float fp, vec3 Hl, float murk, float rough, float turb, out float cell) {
+  // The ripples: two rungs of the size ladder, weighted by where the depth sits between them.
+  float e2 = log(C2_SCALE * pow(max(d, 0.03), C2_DPOW)) / log(C2_RUNG);
+  float k = floor(e2), fk = e2 - k;
+  float Sa = pow(C2_RUNG, k), Sb = C2_RUNG * Sa;
+  float wb = smoothstep(0.0, 1.0, fk), wa = sqrt(1.0 - wb * wb);
+  // Each rung is turned a little against the last (alternately), and has its own place in the tile.
+  float par = mod(k, 2.0);
+  float th = 0.33;
+  mat2 Ma = mat2(cos(th * par), -sin(th * par), sin(th * par), cos(th * par));
+  mat2 Mb = mat2(cos(th * (1.0 - par)), -sin(th * (1.0 - par)), sin(th * (1.0 - par)), cos(th * (1.0 - par)));
+  vec2 oa = fract(vec2(0.37, 0.71) * k), ob = fract(vec2(0.37, 0.71) * (k + 1.0));
+  // The map is read blurred by the pixel and, in map texels, by depth (the water scatters the focus), murk and a rough sea.
+  float blur = C2_BLUR * (3.0 * smoothstep(1.2, 8.0, d) + 4.0 * murk + 2.0 * rough + 3.0 * turb);
+  float pa = fp * ${CW_RES}.0 / Sa, pb = fp * ${CW_RES}.0 / Sb;
+  float lodA = log2(max(sqrt(pa * pa + blur * blur), 1.0)), lodB = log2(max(sqrt(pb * pb + blur * blur), 1.0));
+  // Past the smallest level the net is under a pixel: it fades to the flat light it averages to.
+  float visA = 1.0 - smoothstep(3.0, 4.5, lodA), visB = 1.0 - smoothstep(3.0, 4.5, lodB);
+  // The sea is not evenly ruffled: the focus number drifts over some metres (gusts, the long waves' backs), so the
+  // net is tighter here and looser there, never one even mesh over a whole flat bed.
+  float F = C2_F * (1.0 - 0.6 * turb) * (1.0 + C2_PATCH * (valueNoise(xzS / 6.3 + 17.0) + 0.6 * valueNoise(xzS / 2.1 + 5.0) - 0.8));
+  wa *= F * visA; wb *= F * visB;
+  // One step back along the ripples' own shift (level i's centre taps).
+  // (A rung with no weight, or a net under a pixel, is not read: most of a wide view's sea.)
+  bool onA = wa > 0.004, onB = wb > 0.004;
+  {
+    float la = clamp(lodA, 0.0, 3.0), lb = clamp(lodB, 0.0, 3.0);
+    vec2 sh = vec2(0.0);
+    if (onA) sh += wa * Sa * (c2Tap(Ma * xzS / Sa + oa, int(la), fract(la)) * Ma);
+    if (onB) sh += wb * Sb * (c2Tap(Mb * xzS / Sb + ob, int(lb), fract(lb)) * Mb);
+    xzS -= C2_STEP * sh;
+  }
+  vec2 va, vb;
+  mat2 A = mat2(Hl.x, Hl.z, Hl.z, Hl.y);
+  if (onA) A += wa * (transpose(Ma) * c2Grad(Ma * xzS / Sa + oa, lodA, va) * Ma);
+  if (onB) A += wb * (transpose(Mb) * c2Grad(Mb * xzS / Sb + ob, lodB, vb) * Mb);
+  cell = min(Sa, Sb) * 0.03;
+  return A;
+}
+`;
+}
 export function causLiveGlsl() {
   return `
 #define CAUS_CHOP ${CAUS_CHOP ? 1 : 0}
@@ -451,52 +547,7 @@ vec3 causWave(vec3 bedP, vec3 sunDir, float fp) {
 // scatters, so |det| has a floor that grows with depth, murk and a rough sea: sharp in the shallows, a soft
 // shimmer by 5 m. Red, green and blue bend by different amounts (n 1.331 / 1.334 / 1.337, lifted C2_DISP times so
 // it reads): each has its own det, so a line's two flanks are fringed warm and cool, as the procedural one's were.
-#define C2_F ${causQ("c2focus", 1.0, 0.1, 4).toFixed(3)}
-#define C2_SCALE ${causQ("c2scale", 24.0, 0.5, 80).toFixed(3)}
-#define C2_DPOW ${causQ("c2dpow", 0.8, 0, 1.5).toFixed(3)}
-#define C2_RUNG ${causQ("c2rung", 1.73, 1.2, 3).toFixed(3)}
-#define C2_SOFT ${causQ("c2soft", 0.035, 0.02, 2).toFixed(3)}
-#define C2_SOFTD ${causQ("c2softd", 0.8, 0, 4).toFixed(3)}
-#define C2_DISP ${causQ("c2disp", 0.04, 0, 0.3).toFixed(4)}
-#define C2_CHROMA ${causQ("c2chroma", 0.7, 0, 2).toFixed(3)}
-#define C2_GAP ${causQ("c2gap", 0.12, 0, 1).toFixed(3)}
-#define C2_LINE ${causQ("c2line", 0.8, 0, 4).toFixed(3)}
-#define C2_PEAK ${causQ("c2peak", 3.5, 0.1, 8).toFixed(3)}
-#define C2_LONG ${causQ("c2long", 1.3, 0, 8).toFixed(3)}
-#define C2_SHORE ${causQ("c2shore", 1.0, 0, 4).toFixed(3)}
-#define C2_FOAM ${causQ("c2foam", 1.0, 0, 2).toFixed(3)}
-#define C2_STEP ${causQ("c2step", 1.0, 0, 2).toFixed(3)}
-#define C2_BLUR ${causQ("c2blur", 1.0, 0, 8).toFixed(3)}
-#define C2_PATCH ${causQ("c2patch", 0.35, 0, 1).toFixed(3)}
-#define C2_IN ${causQ("c2in", 2.0, 0.5, 8).toFixed(3)}
-#define C2_CORE ${causQ("c2core", 0.55, 0, 1).toFixed(3)}
-#define C2_DEEP ${causQ("c2deep", 0.9, 0, 2).toFixed(3)}
-#define C2_RANGE 0.05
-#define C2_DBG ${causQ("c2dbg", 0, 0, 2) | 0}
-vec2 c2Level(vec2 U, int i) {
-  vec3 r = i == 0 ? vec3(${CW_LEVELS[0].x + CW_GUT}.0, ${CW_LEVELS[0].y + CW_GUT}.0, ${CW_LEVELS[0].res}.0)
-         : i == 1 ? vec3(${CW_LEVELS[1].x + CW_GUT}.0, ${CW_LEVELS[1].y + CW_GUT}.0, ${CW_LEVELS[1].res}.0)
-         : i == 2 ? vec3(${CW_LEVELS[2].x + CW_GUT}.0, ${CW_LEVELS[2].y + CW_GUT}.0, ${CW_LEVELS[2].res}.0)
-         : vec3(${CW_LEVELS[3].x + CW_GUT}.0, ${CW_LEVELS[3].y + CW_GUT}.0, ${CW_LEVELS[3].res}.0);
-  vec4 t = textureLod(uLight, (r.xy + fract(U) * r.z) * vec2(${(1 / LIGHT_ATLAS.w).toFixed(9)}, ${(1 / LIGHT_ATLAS.h).toFixed(9)}), 0.0);
-  return (vec2(t.r * 65280.0 + t.g * 255.0, t.b * 65280.0 + t.a * 255.0) * ${(2 / 65535).toFixed(10)} - 1.0) * C2_RANGE;
-}
-// The ripples' ray shift at tile coordinate U (tile units, for a focus number of 1), lod levels down.
-vec2 c2Tap(vec2 U, int i, float f) {
-  vec2 v = c2Level(U, i);
-  if (f > 0.02 && i < 3) v = mix(v, c2Level(U, i + 1), f);
-  return v;
-}
-// One copy: its shift at U, and the shift's gradient there (columns: d / dU.x, d / dU.y), one texel wide.
-mat2 c2Grad(vec2 U, float lod, out vec2 v0) {
-  float l = clamp(lod, 0.0, 3.0);
-  int i = int(l);
-  float f = l - float(i);
-  float e = exp2(l) / ${CW_RES}.0;
-  v0 = c2Tap(U, i, f);
-  return mat2((c2Tap(U + vec2(e, 0.0), i, f) - v0) / e, (c2Tap(U + vec2(0.0, e), i, f) - v0) / e);
-}
-vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
+${c2MapGlsl()}vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
   float d = max(-bedP.y, 0.0);
 #if C2_DBG
   // ?c2dbg=1: the shore waves' pull as light (a crest bright, a trough dark); 2: broken water bright.
@@ -521,45 +572,12 @@ vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
   H += chopOn * causChopHess(xzS, max(fp, 0.08 * d));
 #endif
   H = a * C2_LONG * H + C2_SHORE * gCausShH;
-  // The ripples: two rungs of the size ladder, weighted by where the depth sits between them.
-  float e2 = log(C2_SCALE * pow(max(d, 0.03), C2_DPOW)) / log(C2_RUNG);
-  float k = floor(e2), fk = e2 - k;
-  float Sa = pow(C2_RUNG, k), Sb = C2_RUNG * Sa;
-  float wb = smoothstep(0.0, 1.0, fk), wa = sqrt(1.0 - wb * wb);
-  // Each rung is turned a little against the last (alternately), and has its own place in the tile.
-  float par = mod(k, 2.0);
-  float th = 0.33;
-  mat2 Ma = mat2(cos(th * par), -sin(th * par), sin(th * par), cos(th * par));
-  mat2 Mb = mat2(cos(th * (1.0 - par)), -sin(th * (1.0 - par)), sin(th * (1.0 - par)), cos(th * (1.0 - par)));
-  vec2 oa = fract(vec2(0.37, 0.71) * k), ob = fract(vec2(0.37, 0.71) * (k + 1.0));
-  // The map is read blurred by the pixel and, in map texels, by depth (the water scatters the focus), murk and a rough sea.
-  float blur = C2_BLUR * (3.0 * smoothstep(1.2, 8.0, d) + 4.0 * murk + 2.0 * rough + 3.0 * turb);
-  float pa = fp * ${CW_RES}.0 / Sa, pb = fp * ${CW_RES}.0 / Sb;
-  float lodA = log2(max(sqrt(pa * pa + blur * blur), 1.0)), lodB = log2(max(sqrt(pb * pb + blur * blur), 1.0));
-  // Past the smallest level the net is under a pixel: it fades to the flat light it averages to.
-  float visA = 1.0 - smoothstep(3.0, 4.5, lodA), visB = 1.0 - smoothstep(3.0, 4.5, lodB);
-  // The sea is not evenly ruffled: the focus number drifts over some metres (gusts, the long waves' backs), so the
-  // net is tighter here and looser there, never one even mesh over a whole flat bed.
-  float F = C2_F * (1.0 - 0.6 * turb) * (1.0 + C2_PATCH * (valueNoise(xzS / 6.3 + 17.0) + 0.6 * valueNoise(xzS / 2.1 + 5.0) - 0.8));
-  wa *= F * visA; wb *= F * visB;
-  // One step back along the ripples' own shift (level i's centre taps).
-  // (A rung with no weight, or a net under a pixel, is not read: most of a wide view's sea.)
-  bool onA = wa > 0.004, onB = wb > 0.004;
-  {
-    float la = clamp(lodA, 0.0, 3.0), lb = clamp(lodB, 0.0, 3.0);
-    vec2 sh = vec2(0.0);
-    if (onA) sh += wa * Sa * (c2Tap(Ma * xzS / Sa + oa, int(la), fract(la)) * Ma);
-    if (onB) sh += wb * Sb * (c2Tap(Mb * xzS / Sb + ob, int(lb), fract(lb)) * Mb);
-    xzS -= C2_STEP * sh;
-  }
-  vec2 va, vb;
-  mat2 A = mat2(H.x, H.z, H.z, H.y);
-  if (onA) A += wa * (transpose(Ma) * c2Grad(Ma * xzS / Sa + oa, lodA, va) * Ma);
-  if (onB) A += wb * (transpose(Mb) * c2Grad(Mb * xzS / Sb + ob, lodB, vb) * Mb);
+  // The ripples (c2Jacobian, shared with the god rays): two rungs of the size ladder, weighted by where the depth sits between them.
+  float cell;
+  mat2 A = c2Jacobian(xzS, d, fp, H, murk, rough, turb, cell);
   float tr = A[0][0] + A[1][1], dA = A[0][0] * A[1][1] - A[0][1] * A[1][0];
   // The floor on |det|: the sun's disc, more with depth (scatter), murk, a rough sea, broken water, and the
   // pixel (a line thinner than a pixel is drawn a pixel wide and that much dimmer, not aliased).
-  float cell = min(Sa, Sb) * 0.03;
   float deepS = smoothstep(1.2, 5.0, d);
   float soft = C2_SOFT * uCausK.y * (1.0 + C2_SOFTD * min(d, 4.0) + 2.5 * murk + 1.5 * rough + 3.0 * turb) + 0.12 * deepS + 0.6 * fp / max(cell, 1e-3);
   // Dispersion: each colour's focal factor.
@@ -1928,6 +1946,7 @@ void main() {
     return info;
   }
 
+  const causRough = () => (CAUS_KNOBS.rough >= 0 ? CAUS_KNOBS.rough : info.rough || 0);
   function bindSea(program) {
     const u = (n) => gl.getUniformLocation(program, n);
     gl.activeTexture(gl.TEXTURE20);
@@ -1936,7 +1955,7 @@ void main() {
     gl.uniformMatrix4fv(u("uShVP"), false, info.vp);
     gl.uniform1f(u("uCausDay"), info.bisect > 0.5 && info.bisect < 1.5 ? 0.0 : info.day);
     gl.uniform1f(u("uCausT"), info.t || 0);
-    gl.uniform1f(u("uCausRough"), CAUS_KNOBS.rough >= 0 ? CAUS_KNOBS.rough : info.rough || 0);
+    gl.uniform1f(u("uCausRough"), causRough());
     gl.uniform4f(u("uCausK"), CAUS_KNOBS.gap, CAUS_KNOBS.soft, CAUS_KNOBS.warm, CAUS_KNOBS.ripple);
     gl.uniform2f(u("uCausMss"), info.mss[0], info.mss[1]);
     gl.uniform1f(u("uBisect"), info.bisect || 0);
@@ -1968,5 +1987,5 @@ void main() {
     return ms;
   }
 
-  return { update, bindSea, info, cwBench, tex: atlas.tex, caust: atlas.tex, shadow: atlas.tex };
+  return { update, bindSea, causRough, info, cwBench, tex: atlas.tex, caust: atlas.tex, shadow: atlas.tex };
 }
