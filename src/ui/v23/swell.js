@@ -5,7 +5,7 @@
 // and the age no longer moves it. Relock (or a double-click on a drum) hands them all back.
 import { ui } from "./core.js";
 import { writeSwellParams } from "./share.js";
-import { SHORE_ON, SWELL_SPREAD_DEFAULT, swellFromSea, swellUser, resolveSwell, swellLocked } from "../../physics/shoreWaves.js";
+import { SWELL_SPREAD_DEFAULT, swellFromSea, swellUser, resolveSwell, swellLocked } from "../../physics/shoreWaves.js";
 
 export const SWELL_C = "#3EC6D4";
 function wrap(deg) { return ((Math.round(deg) % 360) + 360) % 360; }
@@ -17,7 +17,7 @@ export function swellView() {
   const spd = Number(ui.inputs.spd.value), wdir = Number(ui.inputs.dir.value);
   const s = resolveSwell(swellFromSea(age, spd, (wdir * Math.PI) / 180), swellUser);
   const dirDeg = wrap((s.dir * 180) / Math.PI);
-  return { on: SHORE_ON && s.on, height: s.height, period: s.period, dirDeg, fromDeg: wrap(dirDeg + 180), spread: swellUser.spread !== null && swellUser.spread !== undefined ? swellUser.spread : SWELL_SPREAD_DEFAULT, spreadRad: s.spread, locked: swellLocked(swellUser), user: swellUser };
+  return { on: s.on, height: s.height, period: s.period, dirDeg, fromDeg: wrap(dirDeg + 180), spread: swellUser.spread !== null && swellUser.spread !== undefined ? swellUser.spread : SWELL_SPREAD_DEFAULT, spreadRad: s.spread, locked: swellLocked(swellUser), user: swellUser };
 }
 function writeAddress() {
   try {

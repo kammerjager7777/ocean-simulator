@@ -79,7 +79,7 @@ export function shareSettingsFromPage() {
     preset: PRESET,
     waves: globalThis.__waves === "hybrid" ? "hybrid" : "spectral",
     lod: Number.isFinite(globalThis.__detailDist) ? globalThis.__detailDist : 1,
-    // #39: the swell fields the user has taken over (null: follows the sea age). Island only.
+    // #39: the swell fields the user has taken over (null: follows the sea age). Island on or off (#65).
     swell: globalThis.__swellUser ? { ...globalThis.__swellUser } : null,
     // #42: the tide (island only) and the named preset still in force (null: Custom)
     tide: q("tide") ? Number(q("tide").value) : 0,

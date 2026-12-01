@@ -15,7 +15,7 @@ import { bfLevel, BF } from "./arrow.js";
 import { swellView, setSwellUser, setSwellUserMany, relockSwell } from "./swell.js";
 import { writeSwellParams, writeSeaParams, PRESET_NAMES } from "./share.js";
 import { isStormSky, setStormSky } from "./sky.js";
-import { SHORE_ON, SWELL_LIMITS, swellUser } from "../../physics/shoreWaves.js";
+import { SWELL_LIMITS, swellUser } from "../../physics/shoreWaves.js";
 import { GRAVITY } from "../../physics/gravity.js";
 
 const ISLAND = ui.P.get("island") === "1";
@@ -139,7 +139,7 @@ stack.innerHTML = `
 </div>`;
 ui.root.appendChild(stack);
 const $s = (sel) => stack.querySelector(sel);
-if (!SHORE_ON) { $s("#ss-swell").hidden = true; $s("#ss-div").hidden = true; }
+// #65: the Swell box shows with the island off too (the open sea draws the swell then, gpuSurface.js).
 if (!ISLAND) $s("#ss-tiderow").hidden = true;
 for (const el of stack.querySelectorAll("button, [role=slider], .ss-card")) el.addEventListener("pointerdown", (e) => e.stopPropagation());
 
@@ -152,8 +152,8 @@ note.hidden = true;
 note.setAttribute("role", "note");
 note.innerHTML = `<div class="sn-sum" id="sn-sum"></div>
   <p>Arrows on the compass stand where the waves come from and <b>point the way they travel</b>: <span class="k sea">orange</span> the wind sea, <span class="k swell">cyan</span> the swell. Hover a section to light its arrow.</p>
-  <p><b>Presets</b> set wind, sea age${SHORE_ON ? ", swell" : ""}${ISLAND ? " and tide" : ""} in one go; any edit makes the sea Custom.</p>
-  ${SHORE_ON ? "<p><b>Swell</b> follows the wind sea while locked. Touching height, period, bearing or spread unlocks it; <b>Relock</b> ties it back.</p>" : ""}
+  <p><b>Presets</b> set wind, sea age, swell${ISLAND ? " and tide" : ""} in one go; any edit makes the sea Custom.</p>
+  <p><b>Swell</b> follows the wind sea while locked. Touching height, period, bearing or spread unlocks it; <b>Relock</b> ties it back.</p>
   <p><b>Chop</b> is worked out from the sea (AUTO). Drag its grip to set your own; AUTO or a double-click hands it back.</p>
   ${ISLAND ? "<p><b>Tide</b> raises or lowers the water at the island: high covers the reef, low leaves more dry.</p>" : ""}`;
 document.body.appendChild(note);
@@ -186,11 +186,11 @@ function seaHs() {
   return Math.sqrt(v);
 }
 function summary() {
-  const hs = seaHs(), sw = SHORE_ON ? swellView() : null;
+  const hs = seaHs(), sw = swellView();
   const swH = sw && sw.on ? sw.height : 0;
   const f = (v) => (v === null ? "–" : v.toFixed(1));
   const lines = [`<p>Sea ${f(hs)} m from ${pointOf(windFrom())}</p>`];
-  if (SHORE_ON) lines.push(sw.on ? `<p>Swell ${f(swH)} m / ${Math.round(sw.period)} s from ${pointOf(sw.fromDeg)}</p>` : "<p>Swell off</p>");
+  lines.push(sw.on ? `<p>Swell ${f(swH)} m / ${Math.round(sw.period)} s from ${pointOf(sw.fromDeg)}</p>` : "<p>Swell off</p>");
   { const a = num("age"), U = num("spd"), h = seaAgeHours(a, U); lines.push(`<p>${ageWord(a)[0].toUpperCase()}${ageWord(a).slice(1)}: ${hoursText(h)} of wind over ${kmText(seaFetchKm(a, U))}</p>`); }
   lines.push(`<p class="comb">Combined ${hs === null ? "–" : Math.hypot(hs, swH).toFixed(1)} m</p>`);
   const html = lines.join("");
@@ -315,10 +315,10 @@ const swF = {
   height: { lo: SWELL_LIMITS.height[0], hi: SWELL_LIMITS.height[1], step: 0.1, big: 0.5, perPx: 0.0125, coast: { maxAbs: 1.4, ignore: 0.3, stop: 0.035 }, unit: "m" },
   period: { lo: SWELL_LIMITS.period[0], hi: SWELL_LIMITS.period[1], step: 0.5, big: 2, perPx: 0.05, coast: { maxAbs: 5.6, ignore: 1.2, stop: 0.14 }, unit: "s" },
 };
-const swDrums = SHORE_ON ? {
+const swDrums = {
   height: drum("ss-swh", { ...swF.height, get: () => swellView().height, set: (v) => setSwellUser("height", v), coastKey: "sw-height", fmt: fmt1, text: (v) => (v > 0.005 ? `${fmt1(v)} metres` : "off"), cx: 41, ruleW: 60, row: 13, small: 8, big_px: 15, unit_px: 9, hot: SWELL_C, dblclick: () => setSwellUser("height", null) }),
   period: drum("ss-swt", { ...swF.period, get: () => swellView().period, set: (v) => setSwellUser("period", v), coastKey: "sw-period", fmt: fmt1, text: (v) => `${fmt1(v)} seconds`, cx: 41, ruleW: 60, row: 13, small: 8, big_px: 15, unit_px: 9, hot: SWELL_C, dblclick: () => setSwellUser("period", null) }),
-} : null;
+};
 
 // ---------- sliders (age, spread, tide, current): click or drag along, arrow keys ----------
 function slider(id, o) {
@@ -359,7 +359,7 @@ function slider(id, o) {
 }
 const ageWord = (v) => (v > 1.001 ? "old swell" : v >= 0.995 ? "fully developed" : v >= 0.72 ? "old" : v < 0.4 ? "young" : "building");
 const ageS = slider("ss-age", { lo: 0, hi: AGE_MAX, step: 0.02, big: 0.1, get: () => num("age"), set: (v) => ui.set("age", String(v)), text: (v) => `sea age ${ageWord(v)}, ${hoursText(seaAgeHours(v, num("spd")))} of wind over ${kmText(seaFetchKm(v, num("spd")))}` });
-const sprS = SHORE_ON ? slider("ss-spr", { lo: 0, hi: 1, step: 0.05, big: 0.2, get: () => swellView().spread, set: (v) => setSwellUser("spread", v), text: (v) => `${v < 0.34 ? "clean" : v > 0.66 ? "mixed" : "some spread"}, ${Math.round((swellView().spreadRad * 180) / Math.PI)} degrees each side` }) : null;
+const sprS = slider("ss-spr", { lo: 0, hi: 1, step: 0.05, big: 0.2, get: () => swellView().spread, set: (v) => setSwellUser("spread", v), text: (v) => `${v < 0.34 ? "clean" : v > 0.66 ? "mixed" : "some spread"}, ${Math.round((swellView().spreadRad * 180) / Math.PI)} degrees each side` });
 const tideS = ISLAND ? slider("ss-tide", { lo: -0.8, hi: 0.8, step: 0.1, big: 0.4, get: () => tideNow(), set: (v) => ui.set("tide", v.toFixed(1)), text: (v) => `${tideText(v)} above still water` }) : null;
 const curS = slider("ss-cur", { lo: -3, hi: 3, step: 0.1, big: 0.5, zero: 0, get: () => num("cur"), set: (v) => ui.set("cur", String(Math.round(v * 10) / 10)), text: (v) => curWords(v) });
 ui.inputs.tide = tideEl;
@@ -380,7 +380,7 @@ function dirCtl(id, get, set) {
   el.addEventListener("wheel", (e) => { e.preventDefault(); e.stopPropagation(); set(wrap(get() + (e.deltaY < 0 ? 5 : -5))); }, { passive: false });
 }
 dirCtl("ss-wdir", windFrom, (from) => { cancel("dir"); ui.set("dir", wrap(from + 180)); });
-if (SHORE_ON) dirCtl("ss-swdir", () => swellView().fromDeg, (from) => { cancel("swelldir"); setSwellUser("dir", wrap(from + 180)); });
+dirCtl("ss-swdir", () => swellView().fromDeg, (from) => { cancel("swelldir"); setSwellUser("dir", wrap(from + 180)); });
 
 // ---------- chop: worked out, with a grip to override ----------
 const chopEl = $s("#ss-chop"), autoBtn = $s("#ss-auto");
@@ -493,7 +493,7 @@ export function applyPreset(name, load = false) {
   ui.set("dir", wrap(p.from + 180));
   ui.set("age", String(p.age));
   if (ISLAND && tideEl) ui.set("tide", p.tide.toFixed(1));
-  if (SHORE_ON) setSwellUserMany({ height: p.swell.height, period: p.swell.period, dir: wrap(p.swell.from + 180), spread: p.swell.spread }, false);
+  setSwellUserMany({ height: p.swell.height, period: p.swell.period, dir: wrap(p.swell.from + 180), spread: p.swell.spread }, false);
   applyScene(p.scene || null, load);
   sea.preset = name;
   sea.custom = false;
@@ -577,7 +577,7 @@ ui.register({
     chopEl.setAttribute("aria-valuenow", chop.toFixed(1));
     chopEl.setAttribute("aria-valuetext", `${chop.toFixed(1)}, ${over ? "set by you" : "auto"}`);
     // swell
-    if (SHORE_ON) {
+    {
       const v = swellView();
       swDrums.height.draw(1);
       swDrums.period.draw(v.on ? 1 : 0.45);
@@ -604,7 +604,7 @@ ui.register({
     tog($s("#ss-swell"), "hl", ui.arrowHover === "swell" || ui.seaHover === "swell");
     if (!note.hidden) summary();
     fitStack();
-    ui.debug.seaStack = { preset: sea.preset, stormSky: isStormSky(), custom: sea.custom, locked: SHORE_ON ? swellView().locked : null, tide: tideNow(), spread: SHORE_ON ? swellView().spread : null, chop, chopAuto: !over, ageHours: seaAgeHours(num("age"), spd), windFrom: windFrom(), force };
+    ui.debug.seaStack = { preset: sea.preset, stormSky: isStormSky(), custom: sea.custom, locked: swellView().locked, tide: tideNow(), spread: swellView().spread, chop, chopAuto: !over, ageHours: seaAgeHours(num("age"), spd), windFrom: windFrom(), force };
   },
   hide() { stack.classList.remove("on"); ui.seaHover = null; },
 });

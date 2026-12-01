@@ -8,7 +8,6 @@ import { ui } from "./core.js";
 import { showM } from "./geometry.js";
 import { skyAt } from "./sky.js";
 import { sample, release, cancel, velocity } from "./coast.js";
-import { SHORE_ON } from "../../physics/shoreWaves.js";
 import { swellView, setSwellUser, SWELL_C } from "./swell.js";
 const LO = [0, .3, 1.6, 3.4, 5.5, 8, 10.8, 13.9, 17.2, 20.8, 24.5, 28.5, 32.7, 36.9];
 export const bfLevel = (u) => { let i = 0; while (i < 12 && u >= LO[i + 1] - .05) i++; return Math.min(12, i + Math.min(.999, (u - LO[i]) / (LO[i + 1] - LO[i]))); };
@@ -72,11 +71,11 @@ function project(w) {
 
 ui.slider("Wind speed", () => [U(), `${U()} metres per second`], (e) => { if (!/Arrow(Up|Down)/.test(e.key)) return false; ui.set("spd", Math.max(0, Math.min(25, U() + (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 5 : .5)))); return true; });
 ui.slider("Wind direction", () => [D(), `${D()} degrees`], (e) => { if (!/Arrow(Left|Right)/.test(e.key)) return false; ui.set("dir", wrap(D() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 15 : 1))); return true; });
-// #39: the swell's heading (toward), the cyan arrow on the ring. Island only.
+// #39: the swell's heading (toward), the cyan arrow on the ring. With the island off too (#65).
 const SW = () => swellView().dirDeg;
 // The bearings the arrows stand on: where the waves come from.
 const FW = () => wrap(D() + 180), FS = () => wrap(SW() + 180);
-if (SHORE_ON) ui.slider("Swell direction", () => [SW(), `swell toward ${SW()} degrees`], (e) => { if (!/Arrow(Left|Right)/.test(e.key)) return false; cancel("swelldir"); setSwellUser("dir", wrap(SW() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 15 : 1))); return true; });
+ui.slider("Swell direction", () => [SW(), `swell toward ${SW()} degrees`], (e) => { if (!/Arrow(Left|Right)/.test(e.key)) return false; cancel("swelldir"); setSwellUser("dir", wrap(SW() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 15 : 1))); return true; });
 
 const HUD = ["hud-rows", "hud-sheet", "hud-head", "hb-set", "hb-pause", "hud-pl", "hud-stats", "hud-ver", "hud-cam", "sea-stack", "solar-dial"];
 function covered(x, y) {
@@ -128,7 +127,7 @@ const SW_LIFT = 16;
 function markers(radius = ringRadius()) {
   const w = outward(FW(), radius);
   let s = null;
-  if (SHORE_ON) {
+  {
     const o = outward(FS(), radius);
     if (o) {
       const d = w ? Math.hypot(o.at[0] - w.at[0], o.at[1] - w.at[1]) : Infinity;
@@ -369,7 +368,7 @@ const ring = ui.register({
     const hov = ui.hover && ui.hover.obj === ring ? ui.hover.h : null;
     // #42: a card section under the pointer (seastate.js) lights its arrow as a hover would, with a glow
     const sec = ui.seaHover || null;
-    const secW = sec === "wind" && !ringDrag && !swDrag && !hov, secS = sec === "swell" && SHORE_ON && !ringDrag && !swDrag && !hov;
+    const secW = sec === "wind" && !ringDrag && !swDrag && !hov, secS = sec === "swell" && !ringDrag && !swDrag && !hov;
     const pose = ringDrag ? "drag" : (hov && hov !== "swell" && !swDrag) || secW ? "hover" : "idle";
     const swPose = swDrag ? "drag" : (hov === "swell" && !ringDrag) || secS ? "hover" : "idle";
     const label = swDrag || (!ringDrag && hov === "swell") || secS ? "Swell" : ringDrag || hov === "mark" || secW ? "Wind" : null;
