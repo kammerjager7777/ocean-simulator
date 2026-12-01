@@ -2650,7 +2650,7 @@ void main() {
   // so slopes add). It fades out with distance, after the texture's own mip levels
   // have already averaged away what a pixel cannot hold.
   float distEye = length(eye - vWorld);
-  float chopFade = chopOn * (1.0 - smoothstep(160.0 * lodScale, 320.0 * lodScale, distEye));
+  float chopFade = min(chopOn, 1.0) * (1.0 - smoothstep(160.0 * lodScale * max(chopOn, 1.0), 320.0 * lodScale * max(chopOn, 1.0), distEye)); // #74 chopOn > 1: light-air reach
   vec2 fs = fineSlope(vWorld.xz) * chopFade;
   // The finer patch adds its slopes to the normal only (per pixel). Its mips average
   // away waves a pixel cannot hold, and it is faded out completely by FINE_FADE_FAR
@@ -5404,10 +5404,10 @@ export function createView(canvas) {
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1f(locs.chopSize, state.chopPatch ? state.chopPatch.size : 1);
     gl.uniform1f(locs.chopScale, CHOP_SCALE);
-    gl.uniform1f(locs.chopOn, state.chopPatch && !chopOff ? 1 : 0);
+    gl.uniform1f(locs.chopOn, state.chopPatch && !chopOff ? patchReach(state).chop : 0);
     gl.uniform1f(locs.fineSize, state.finePatch ? state.finePatch.size : 1);
     gl.uniform1f(locs.fineScale, FINE_SCALE);
-    gl.uniform1f(locs.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? fineReach(state) : 0);
+    gl.uniform1f(locs.fineOn, state.finePatch && state.finePatch.modes && !chopOff && !fineOff ? patchReach(state).fine : 0);
     if (locs.nearU) gl.uniform3f(locs.nearU, state.fx ? state.fx.t : 0, state.fx ? state.fx.speed : 0, chopOff ? 0 : 1);
     const rough = state.roughness || { subGrid: 0, coarse: 0, fine: 0 };
     gl.uniform1f(locs.subMss, rough.subGrid);
@@ -5746,21 +5746,23 @@ export function createView(canvas) {
   const sun = lowSun ? [0.947, 0.174, 0.267] : [0.78, 0.38, 0.22];
   // ?chop=0 in the address turns the fine chop off, for side-by-side comparison only.
   const chopOff = typeof location !== "undefined" && /[?&]chop=0\b/.test(location.search);
-  // #74 light air: fineOn is also how far the finer patch reaches (1 = its usual 20-40 m fade). When
-  // it carries most of the sea (1-2 m/s: the whole wind sea is shorter than the grid and the first
-  // patch can hold), it reaches as far as the first patch does (160-320 m, x8), so the short waves
-  // show across the sea instead of a mirror past 40 m; its mips still average away what a pixel
-  // cannot hold. With the share under 5% (every wind from about 4 m/s up) it is exactly 1, as before.
+  // #74 light air: chopOn and fineOn are also how far each ripple patch reaches (1 = their usual fades,
+  // 160-320 m and 20-40 m). When the patches carry most of the sea (1-2 m/s: the whole wind sea is
+  // shorter than the grid holds), the first reaches up to 2.5 x as far (400-800 m) and the finer as far
+  // as the first usually does (x8, 160-320 m), so the short waves show across the sea instead of a
+  // mirror; the mips still average away what a pixel cannot hold. Under a 5% share (every wind from
+  // about 4 m/s up) both are exactly 1, as before. The caustic reads min(chopOn, 1) (light.js).
   // ?subgrid=old: always 1.
   const subgridOld = typeof location !== "undefined" && /[?&]subgrid=old\b/.test(location.search);
-  function fineReach(state) {
-    if (subgridOld) return 1;
-    let total = 0;
+  function patchReach(state) {
+    if (subgridOld) return { chop: 1, fine: 1 };
+    let total = 0, chopV = 0, fineV = 0;
     for (const b of state.bands || []) total += (b.significantHeight / 4) ** 2;
-    for (const p of [state.chopPatch, state.finePatch]) if (p && p.modes) total += (p.significantHeight / 4) ** 2;
-    const share = total > 0 ? (state.finePatch.significantHeight / 4) ** 2 / total : 0;
-    const t = Math.min(1, Math.max(0, (share - 0.05) / 0.55));
-    return 1 + 7 * t * t * (3 - 2 * t);
+    if (state.chopPatch && state.chopPatch.modes) chopV = (state.chopPatch.significantHeight / 4) ** 2;
+    if (state.finePatch && state.finePatch.modes) fineV = (state.finePatch.significantHeight / 4) ** 2;
+    total += chopV + fineV;
+    const ramp = (share) => { const t = Math.min(1, Math.max(0, (share - 0.05) / 0.55)); return t * t * (3 - 2 * t); };
+    return total > 0 ? { chop: 1 + 1.5 * ramp((chopV + fineV) / total), fine: 1 + 7 * ramp(fineV / total) } : { chop: 1, fine: 1 };
   }
   // ?fine=0 turns only the finer patch off, likewise for comparison only.
   const fineOff = typeof location !== "undefined" && /[?&]fine=0\b/.test(location.search);

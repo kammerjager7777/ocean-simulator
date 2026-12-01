@@ -105,7 +105,8 @@ uniform vec4 uCausK;       // issue #24 knobs: gap, soft, warm, ripple (CAUS_KNO
 // focal length (n 1.331 / 1.343, split x CAUS_DISP_GAIN, held at least CAUS_FRINGE in the shallows), so
 // their folds sit either side of the green one.
 // The host declares fftR1, fftR2, fftL, physN, uCausPix (radians per pixel), uCausRough, and for
-// (unless ?causchop=0) also chopTex, chopSize, chopScale, chopN, chopOn and valueNoise().
+// (unless ?causchop=0) also chopTex, chopSize, chopScale, chopN, chopOn and valueNoise(). chopOn can be over 1
+// on the sea (#74: the first patch's light-air reach, view.js); the caustic reads it as min(chopOn, 1).
 // Chrome / ANGLE Metal: the sea shader with the chop and fine patch Hessians (4 taps each, and three
 // inlined copies of the caustic) could not finish its Metal pipeline compile. The FFT alone folds only
 // into blobs in the shallows, so the short waves are back as one cheap band: the chop patch's Hessian
@@ -442,7 +443,7 @@ vec3 causLiveHess(vec3 bedP, vec3 sunDir, float fpF, float fpC, out vec2 xzS, ou
 #if CAUS_CHOP
   // Its weight is 0 below 6 m: skip the 3 taps there (the open floor and the deep slope).
   float gC = uCausMss.x > 1e-6 ? clamp(sqrt(CAUS_CHOP_MSS_REF / uCausMss.x), 1.0, CAUS_CHOP_COMP_MAX) : 1.0;
-  if (d < 6.0) H += chopOn * CAUS_CHOP_GAIN * gC * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fpC);
+  if (d < 6.0) H += min(chopOn, 1.0) * CAUS_CHOP_GAIN * gC * (1.0 - smoothstep(2.0, 6.0, d)) * causChopHess(xzS, fpC);
 #endif
   return H;
 }
@@ -506,7 +507,7 @@ vec3 causWave(vec3 bedP, vec3 sunDir, float fp) {
   float a = 0.2521 * d;
   vec3 H = causFftHess(xzS, max(fp, 0.12 * d));
 #if CAUS_CHOP
-  H += chopOn * causChopHess(xzS, max(fp, 0.08 * d));
+  H += min(chopOn, 1.0) * causChopHess(xzS, max(fp, 0.08 * d));
 #endif
   H *= CW_LONG;
   float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
@@ -576,7 +577,7 @@ ${c2MapGlsl()}vec3 causWave2(vec3 bedP, vec3 sunDir, float fp) {
   float a = 0.2521 * d;
   vec3 H = causFftHess(xzS, max(fp, 0.12 * d));
 #if CAUS_CHOP
-  H += chopOn * causChopHess(xzS, max(fp, 0.08 * d));
+  H += min(chopOn, 1.0) * causChopHess(xzS, max(fp, 0.08 * d));
 #endif
 #ifdef TOUCH_RIP
   H += C2_TOUCH * rippleHess(xzS);   // #73: and their curvature focuses it, as the long waves' does
