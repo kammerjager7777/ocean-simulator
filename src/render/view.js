@@ -4758,6 +4758,7 @@ export function createView(canvas) {
   // (full pitch, the right vector from the yaw alone so the zenith and the nadir have a defined up), the wheel
   // sets the field of view (R puts back the default), and no water floor: the eye may go under the sea. It
   // stops 0.3 m over the drawn seabed / island ground inside the slice.
+  const FREE_EDGE_IN = 1, FREE_EDGE_SOFT = 6; // #79: the free camera's soft stop (m inside the edge, m to ease over)
   const FREE_SPEED = 5, FREE_SLOW = 0.8, FREE_FOV0 = Math.PI / 4, FREE_FOV_MIN = 20 * Math.PI / 180, FREE_FOV_MAX = 90 * Math.PI / 180;
   const DECK_EYE = BOAT_OLD ? [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0] : SHIP_CAM.deck; // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
   const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
@@ -4880,12 +4881,20 @@ export function createView(canvas) {
       const F = FP.free, k = FP.keys, P = F.pos;
       const d = dirOf(FP.yaw, FP.pitch), sy = Math.sin(FP.yaw), cy = Math.cos(FP.yaw), rt = [sy, 0, cy];
       const f = (k.has("f") ? 1 : 0) - (k.has("b") ? 1 : 0), r = (k.has("r") ? 1 : 0) - (k.has("l") ? 1 : 0), u = (k.has("u") ? 1 : 0) - (k.has("d") ? 1 : 0);
+      const h = (state.size || viewSize) / 2;
       if ((f || r || u) && dt > 0) {
         const v = (FP.run ? FREE_SLOW : FREE_SPEED) * dt / Math.hypot(f, r, u);
-        for (let i = 0; i < 3; i++) P[i] += (d[i] * f + rt[i] * r + (i === 1 ? u : 0)) * v;
+        const dv = [0, 1, 2].map((i) => (d[i] * f + rt[i] * r + (i === 1 ? u : 0)) * v);
+        // #79: a soft stop at the sea's edge (the live tile / block, state.size: 250 m, 1000 m for the storm, the island's
+        // own). Moving outward, x and z slow to nothing over the last FREE_EDGE_SOFT metres before FREE_EDGE_IN inside the
+        // edge; inward and along the edge stay free. An eye that starts outside (a pose from orbit far out, a URL) is not
+        // moved, it just cannot go further out.
+        for (const i of [0, 2]) if (dv[i] * P[i] > 0) dv[i] *= Math.min(1, Math.max(0, (h - FREE_EDGE_IN - Math.abs(P[i])) / FREE_EDGE_SOFT));
+        for (let i = 0; i < 3; i++) P[i] += dv[i];
       }
-      const h = (state.size || viewSize) / 2;
-      if (Math.abs(P[0]) <= h && Math.abs(P[2]) <= h) { const g = drawnFloorY(P[0], P[2], state) + 0.3; if (P[1] < g) P[1] = g; }
+      // #78 addendum: under the water the island-off slice is drawn at its true depth, so the eye stops on the true floor
+      // (the drawn cut floor stopped it at 67 m over an 80 m bed, 15 m over 40 m).
+      if (Math.abs(P[0]) <= h && Math.abs(P[2]) <= h) { const g = drawnFloorY(P[0], P[2], state) / (state.island && state.island.on ? 1 : cutOf(state.depth)) + 0.3; if (P[1] < g) P[1] = g; }
       P[1] = Math.min(P[1], 3000);
       // the drawn sea under the eye (probe slot 12, main.js), a frame or two old
       const pd = state.probe && state.probe.data, hs = pd && pd.length > 48 ? pd[48] : NaN;
@@ -5471,7 +5480,10 @@ export function createView(canvas) {
     let uw = null;
     if (fpv && fpv.free && webgl2 && fft && !topView) {
       const hS = FP.free && Number.isFinite(FP.free.sea) ? FP.free.sea : 0;
-      if (eye[1] < hS + UW_KNOBS.lens) { // above the lens every ray starts in the air: the 34.31 path, walls and all
+      // #79: and only inside the water volume: within the sea's x / z extent (state.size). Below sea level outside the
+      // block the eye is in the air (no water there): the above-water path.
+      const hE = (state.size || viewSize) / 2, inside = Math.abs(eye[0]) <= hE && Math.abs(eye[2]) <= hE;
+      if (inside && eye[1] < hS + UW_KNOBS.lens) { // above the lens every ray starts in the air: the 34.31 path, walls and all
         const sk = globalThis.__oceanSky, sa = globalThis.__oceanShadeSun || globalThis.__oceanSun || sun;
         const day = Math.max(0, Math.min(1, (sa[1] + 0.02) / 0.15)), dT = globalThis.__oceanDay;
         // #78 addendum (depth): under the water the island-off slice is drawn at its true depth (uwTrueK below), so the
