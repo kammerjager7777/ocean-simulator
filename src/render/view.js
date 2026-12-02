@@ -3676,6 +3676,7 @@ const ISLAND_PAGE = typeof location !== "undefined" && new URLSearchParams(locat
 export const CLUSTER_VS = `#version 300 es
 layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
 uniform mat4 viewProj; uniform float depth;
+uniform float uSeatK;   // #78 addendum: 1, or 1 / cutOf(D) with the eye under the water (the slice drawn at its true depth)
 out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
 void main() {
   // inst0.w is the stored height; buildClusters already fitted it to the drawn (visual) water column.
@@ -3688,7 +3689,7 @@ void main() {
   // island lift, at every depth) and sinks a few centimetres. No second
   // compression here: the old y < -4 m squash moved heads off a floor that
   // was already drawn at 38%, so shallow beds (5 m, 9 m) phased through it.
-  float fy = inst2.x;
+  float fy = inst2.x * max(uSeatK, 1.0);
   // (x, height, z). A vertex above still water is pulled back under it: a tip
   // at y > 0 is drawn at full colour on top of the sea (the floating reef).
   float y = min(fy + pos.y * h + 0.02, -0.04);
@@ -3721,6 +3722,7 @@ uniform sampler2D chopTex; uniform float chopSize, chopScale, chopN, chopOn;
 uniform sampler2D fineTex; uniform float fineSize, fineScale, fineN, fineOn;
 uniform float uCausPix; uniform vec3 uEye;
 ${UW_GLSL}
+${godRaysDeclGlsl()}${godRaysGlsl()}${uwShaftGlsl()}
 ${RIPPLE_GLSL}
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -3782,7 +3784,11 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
   if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), ${ISLAND_PAGE ? "clamp((vW.y + depth) / max(depth, 1.0), 1.0 / 255.0, 1.0)" : "clamp((vW.y + depth) / 4.0, 0.0, 1.0)"}); return; }
   float gain = SF_GAIN * mix(1.65, 1.35, rock);
   // #76 a head seen from under the water: lit at its depth, then the water between it and the eye
-  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { fragColor = vec4(uwOut(uwFog(uwBed(rho, vW, vec3(1.0), gain), vW)), 1.0); return; }
+  // #78 addendum: and the shafts in the water in front of it, as on the floor round it (uwShaft, the same ray buffer through
+  // the uLight sampler it already has). Without them a head was darker than the shaft-lit floor beside it by the whole
+  // shaft light: from near the surface, through 70+ m of water that hides the floor, the heads stood out as black
+  // floating rocks (Michael's "dark blobs"; ?uwdbg=1 shows no foam there).
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { vec3 dW = normalize(vW - uUWEye); fragColor = vec4(uwOut(uwShaft(uwFog(uwBed(rho, vW, vec3(1.0), gain), vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dW)), 1.0); return; }
   fragColor = vec4(sfEncode(${UPWELL_GLSL} * (STORM_SLATE_L(texture(seabedLut, uA).rgb) + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
 
@@ -4035,6 +4041,7 @@ export function createView(canvas) {
     clusters.program = prog;
     clusters.viewProj = gl.getUniformLocation(prog, "viewProj"); clusters.lutLoc = gl.getUniformLocation(prog, "seabedLut"); clusters.depth = gl.getUniformLocation(prog, "depth"); clusters.raw = gl.getUniformLocation(prog, "raw");
     clusters.sun = gl.getUniformLocation(prog, "uSun");
+    clusters.seatK = gl.getUniformLocation(prog, "uSeatK");
     clusters.light = gl.getUniformLocation(prog, "uLight");
     clusters.shVP = gl.getUniformLocation(prog, "uShVP");
     clusters.causDay = gl.getUniformLocation(prog, "uCausDay");
@@ -5467,7 +5474,10 @@ export function createView(canvas) {
       if (eye[1] < hS + UW_KNOBS.lens) { // above the lens every ray starts in the air: the 34.31 path, walls and all
         const sk = globalThis.__oceanSky, sa = globalThis.__oceanShadeSun || globalThis.__oceanSun || sun;
         const day = Math.max(0, Math.min(1, (sa[1] + 0.02) / 0.15)), dT = globalThis.__oceanDay;
-        const hB = Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth);
+        // #78 addendum (depth): under the water the island-off slice is drawn at its true depth (uwTrueK below), so the
+        // floor under the eye is the true one too.
+        const isl0 = !!(state.island && state.island.on), k0 = isl0 ? 1 : cutOf(state.depth);
+        const hB = (Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth)) / k0;
         uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, half: (state.size || viewSize) / 2, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
         if (!uwR) uwR = createUnderwater(gl);
       }
@@ -5499,7 +5509,12 @@ export function createView(canvas) {
     const rDepth = islandView ? state.depth : drawDepth(state.depth);
     gl.uniform1f(locs.depth, rDepth);
     { const ab = gl.getUniformLocation(program, "uAbyss"); if (ab) gl.uniform1f(ab, islandView ? 0 : abyssOf(state.depth)); }
-    { const ct = gl.getUniformLocation(program, "uCutT"); if (ct) gl.uniform1f(ct, islandView ? 0 : cutT(state.depth)); }
+    // #78 addendum (depth inversion): island off, the slice is drawn at cutOf(D) of its column (84% at 80 m, 38% to 40 m)
+    // while an eye under the water is in true metres. Near the surface the floor was only cutOf(D) x D away (seen far
+    // too clearly), and going down the eye passed under the drawn floor (67 m at 80 m) and saw the backdrop. With the eye
+    // in the water the slice is drawn at its true depth (uCutT 1); the reef heads' seats follow (uSeatK), the rays' cutK
+    // is 1. Island on is drawn at its true depth already. Above the water nothing changes.
+    { const ct = gl.getUniformLocation(program, "uCutT"); if (ct) gl.uniform1f(ct, islandView ? 0 : uw ? 1 : cutT(state.depth)); }
     if (locs.sceneOn) gl.uniform1f(locs.sceneOn, 0);
     gl.uniform1f(locs.showFlags, showFlags ? 1 : 0);
     { const af = gl.getUniformLocation(program, "uAirOn"); if (af) gl.uniform1f(af, globalThis.__airVis === 0 ? 0 : 1); }
@@ -5744,7 +5759,7 @@ export function createView(canvas) {
             const sd = globalThis.__oceanShadeSun;
             godRays.render({
               vp: vpMat, eye, cw: canvas.width, ch: canvas.height, L: fft.L, N: fft.N, depth: rDepth,
-              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : cutOf(state.depth), // #47: the island-off slice's drawn share
+              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : uw ? 1 : cutOf(state.depth), // #47: the island-off slice's drawn share (#78: true under the water)
               sun: sd && sd[1] > 0.02 ? sd : sunU, day: lightMaps.info.bisect > 0.5 && lightMaps.info.bisect < 1.5 ? 0 : lightMaps.info.day,
               kd: 1.15 * (0.06 + 0.05 * wz.t) * wz.sa + bbG, bb: bbG,
               fftR0: fft.R[0], fftR1: fft.R[1], fftR2: fft.R[2], chopTex: gpuChop ? gpuChop.slopeTex : chopTex.tex,
@@ -5819,7 +5834,7 @@ export function createView(canvas) {
           gl.disable(gl.POLYGON_OFFSET_FILL);
           if (clusters.program && clusters.count > 0) {
             gl.useProgram(clusters.program);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniform1i(clusters.lutLoc, 15); gl.uniform1f(clusters.raw, 1);
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.uniform1f(clusters.raw, 0);
@@ -5846,8 +5861,9 @@ export function createView(canvas) {
           timed("render:clusters", () => {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
             if (uwR) uwR.set(clusters.program, uw);
+            if (godRays) godRays.bindSea(clusters.program); // #78 addendum: the shafts in front of a head seen from under the water
             for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }
