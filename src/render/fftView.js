@@ -154,6 +154,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
+import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0 } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
@@ -713,7 +714,7 @@ uniform float block;     // v29: 1 = the cut-away block (tile only, physics fiel
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 uniform float uCutT;     // #47 island off: 0 = floor and wall bottoms at 38% of the column, 1 = at the true depth (seabed.js cutT)
 ${ISLAND_VERT_DECL}
-${BED_GLSL}${RIPPLE_GLSL}
+${BED_GLSL}${RIPPLE_GLSL}${SHIP_WAKE_GLSL}
 ${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
@@ -1096,7 +1097,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
   // x, z (same code path), so the wall top IS the surface edge; wall-bottom (3) and floor (4)
   // vertices sit at the floor depth. Nothing here is written back to the physics.
   vKind = meta.w > 3.5 ? 2.0 : meta.w > 1.5 ? 1.0 : 0.0;
-  if (meta.w < 2.5) vWorld.y += ripple(vWorld.xz).x; // v30.23 ripple touch / buoy wake (drawn only; not physics)
+  if (meta.w < 2.5) vWorld.y += ripple(vWorld.xz).x + shipWake(vWorld.xz).x; // v30.23 ripple touch / buoy wake; #67 the ship's Kelvin wake (drawn only; not physics)
   // v29.1: the surface never dips through the floor (a 5 cm skin of water is always left); the
   // wall top follows the same clamp. A no-op at depth (troughs never reach -depth there).
   if (block > 0.5) { float bedH = -depth + bedRelief(vWorld.xz, depth); h = max(h, bedH + 0.05); vWorld.y = max(vWorld.y, bedH + 0.05); } // v30.23 seabed relief

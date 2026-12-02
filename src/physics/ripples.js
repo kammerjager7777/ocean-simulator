@@ -16,9 +16,10 @@ const TAU = 6.0;                                    // e-fold life (s)
 const src = [];
 let lam = LAM, k0 = 2 * Math.PI / LAM, ampK = 1;
 export function setRippleScale() { ampK = 1; lam = LAM; k0 = 2 * Math.PI / lam; }
-export function addRipple(x, z, t, amp = 1) {
+// #67 (34.34): tag "ship" marks the ship's heave rings; rippleHeight(x, z, t, skip) leaves a tag out.
+export function addRipple(x, z, t, amp = 1, tag = null) {
   const a = Math.min(A_CAP, Math.min(1, Math.max(0, amp)) * A_BASE * ampK);
-  src.push({ x, z, t0: t, a }); if (src.length > MAX) src.shift();
+  src.push({ x, z, t0: t, a, tag }); if (src.length > MAX) src.shift();
 }
 export function rippleCount() { return src.length; }
 function packet(r, age, a) {
@@ -26,8 +27,8 @@ function packet(r, age, a) {
   const rc = cg * age, env = Math.exp(-((r - rc) * (r - rc)) / (w * w)) * Math.exp(-age / TAU) * Math.sqrt(lam / (lam + r)) * Math.min(1, 0.55 + age / 0.08);
   return [a * env, k0 * (r - cp * age)];
 }
-export function rippleHeight(x, z, t) {
-  let h = 0; for (const s of src) { const age = t - s.t0; if (age < 0 || age > 5 * TAU) continue; const r = Math.hypot(x - s.x, z - s.z); const [e, ph] = packet(r, age, s.a); h += e * Math.cos(ph); }
+export function rippleHeight(x, z, t, skip = null) {
+  let h = 0; for (const s of src) { if (skip && s.tag === skip) continue; const age = t - s.t0; if (age < 0 || age > 5 * TAU) continue; const r = Math.hypot(x - s.x, z - s.z); const [e, ph] = packet(r, age, s.a); h += e * Math.cos(ph); }
   return h;
 }
 export function prune(t) { for (let i = src.length - 1; i >= 0; i--) if (t - src[i].t0 > 5 * TAU) src.splice(i, 1); }

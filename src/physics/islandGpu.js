@@ -676,7 +676,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   const probePbo = [gl.createBuffer(), gl.createBuffer()];
   let probePi = 0, probeCur = null, probeFence = null;
   const probeAsk = new Float32Array(PROBE_PTS * 2); // the points of the read in flight
-  const probeOut = { data: new Float32Array(PROBE_PTS * 4), pts: new Float32Array(PROBE_PTS * 2), ready: false };
+  const probeOut = { data: new Float32Array(PROBE_PTS * 4), pts: new Float32Array(PROBE_PTS * 2), ready: false, time: -1 };
   const scratch = gl.createFramebuffer();
 
   function guard(fn) {
@@ -809,18 +809,20 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   // Once a frame, with the points to float things on (x, z pairs, up to PROBE_PTS), the sea's
   // height texture and tile, and the run-up and wave height the sea shader is given. Returns
   // { data, pts, ready }: the last finished read (a frame or two old) and the points it was for.
-  function probe(pts, oceanTex, L, physN, r2, hs) {
+  // #77 (34.34): t is the sim time of the sea texture the read is drawn from; probeOut.time is the read's.
+  let probeAskT = -1;
+  function probe(pts, oceanTex, L, physN, r2, hs, t) {
     guard(() => {
       if (probeFence && gl.clientWaitSync(probeFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probeCur);
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, probeOut.data);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.deleteSync(probeFence); probeFence = null;
-        probeOut.pts.set(probeAsk); probeOut.ready = true;
+        probeOut.pts.set(probeAsk); probeOut.ready = true; probeOut.time = probeAskT;
       }
       if (!probeFence && pts && oceanTex) {
         probeAsk.fill(0); probeAsk.set(pts.subarray(0, Math.min(pts.length, PROBE_PTS * 2)));
-        drawProbe(probeAsk, oceanTex, L, physN, r2, hs);
+        drawProbe(probeAsk, oceanTex, L, physN, r2, hs); probeAskT = Number.isFinite(t) ? t : -1;
         probeCur = probePbo[probePi]; probePi ^= 1;
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probeCur);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, PROBE_PTS * 16, gl.STREAM_READ);

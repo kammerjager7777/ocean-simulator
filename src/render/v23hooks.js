@@ -112,7 +112,7 @@ export function drawSkyDome(gl, vp) {
 const cache = new WeakMap();
 export function setV23Uniforms(gl, program, state) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uSkyHorM", "uSkyZenM", "uGlitM", "uBedS", "uRip", "uRipP", "uSunC", "uWarm", "uClarK", "uStorm"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uSkyHorM", "uSkyZenM", "uGlitM", "uBedS", "uRip", "uRipP", "uSunC", "uWarm", "uClarK", "uStorm", "uWk", "uWkA", "uWkN"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   const s = globalThis.__oceanSky;
   if (L.uSkyHorM) gl.uniform3fv(L.uSkyHorM, s ? s.reflHor : [1, 1, 1]);
   if (L.uSkyZenM) gl.uniform3fv(L.uSkyZenM, s ? s.reflZen : [1, 1, 1]);
@@ -122,6 +122,8 @@ export function setV23Uniforms(gl, program, state) {
   if (L.uSunC) gl.uniform3fv(L.uSunC, s && s.sunC ? s.sunC : [1, 1, 1]);
   if (L.uWarm) gl.uniform4fv(L.uWarm, s && s.warm ? s.warm : [1, 1, 1, 0]);
   clarK = 22.3024 / Math.min(40, Math.max(3, state.clarity ?? 22.3024)); if (L.uClarK) gl.uniform1f(L.uClarK, clarK);
+  // #67 (34.34) the ship's Kelvin wake (shipFx.js): the bow's track, its amplitudes, and how many points (0: none)
+  if (L.uWkN) { const w = globalThis.__oceanShipWake; gl.uniform1f(L.uWkN, w ? w.n : 0); if (w) { gl.uniform4fv(L.uWk, w.pack); gl.uniform1fv(L.uWkA, w.amp); } }
   if (L.uRip) { setRippleScale(state.size || 250); const r = rippleUniforms(state.fx ? state.fx.t : 0); gl.uniform4fv(L.uRip, r.pack); gl.uniform4f(L.uRipP, r.p[0], r.p[1], r.p[2], r.p[3]); }
 }
 let clarK = 1;

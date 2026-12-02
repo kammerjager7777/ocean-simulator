@@ -15,6 +15,7 @@ import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
 const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 + SHIP_RISE };
 import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
 import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
+import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
@@ -2458,7 +2459,7 @@ uniform float depth;
 uniform vec3 uSkyHorM; uniform vec3 uSkyZenM; uniform vec3 uGlitM; // v30.23 sky keys (1 at 11:00)
 ${STORM_DECL}
 uniform vec3 uSunC; uniform vec4 uWarm; uniform float uClarK; // v30.24: sun light colour / noon, warm horizon / noon + weight; clarity Kd scale for the seabed LUT
-${BED_GLSL}${RIPPLE_GLSL}
+${BED_GLSL}${RIPPLE_GLSL}${SHIP_WAKE_GLSL}
 uniform float showFlags;
 uniform vec2 travel;
 // The chop band's fine patch: slopes (dh/dx, its quarter-period partner, dh/dz, its
@@ -2645,7 +2646,7 @@ float boatShade(vec2 xz, vec3 L) {
 }
 void main() {
   vec3 nBig = normalize(vNormal);
-  { vec3 rp = ripple(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
+  { vec3 rp = ripple(vWorld.xz) + shipWake(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
   vec3 L = normalize(lightDir);
   // Fine chop shades the water per pixel on top of the big grid's normal (heights add,
   // so slopes add). It fades out with distance, after the texture's own mip levels
@@ -4569,7 +4570,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=34.33";
+    img.src = "assets/foam-lace.png?v=34.34";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a

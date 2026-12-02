@@ -14,6 +14,7 @@ import { createGpuSurface, gpuPhysicsProblem } from "./physics/gpuSurface.js";
 import { createBoat } from "./physics/boat.js";
 import { createPerf } from "./perf.js";
 import { rippleHeight, prune as pruneRipples } from "./physics/ripples.js";
+import { updateShipFx } from "./physics/shipFx.js";
 
 // ?chopSpectrum=pm (or =elfouhaily) picks the chop band's spectrum for A/B comparison.
 // It only changes that band's scenario setting; nothing else reads it.
@@ -175,7 +176,7 @@ let last = performance.now();
 let simTime = 0;
 let state = null;
 let islandProbe = null; const islandProbePts = new Float32Array(40); // the drawn surface under the boat and buoy (islandGpu.probe)
-const rippled = new WeakSet(); let pts0 = null; // v30.23 ripple heights already added to these readbacks
+let rippledT = null; let pts0 = null; // v30.23 ripple heights already added to the readback of this time
 
 function label(id, text) {
   document.querySelector(id).textContent = text;
@@ -328,13 +329,21 @@ function frame(now) {
     // Island on: the boat (texels 0-15) and the buoy (16-19) float on the surface that is drawn
     // there (faded FFT + shore waves, the solver's surface on the reef), from the island's own
     // probe, not on the raw FFT height. The ripple rings are added to the boat's, as below.
+    // #67 (34.34): the ship's own heave rings and wake ("ship") are left out of its own heights: they are
+    // the waves its motion radiates, which the buoyancy's damping already stands for.
+    let probeT = state.probe ? state.probe.time : -1;
     if (pdat && islandProbe && islandProbe.ready) {
-      for (let k = 0; k < 20; k += 1) pdat[k * 4] = islandProbe.data[k * 4] + (k < 16 && pts0 ? rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime) : 0);
-      rippled.add(pdat);
+      for (let k = 0; k < 20; k += 1) pdat[k * 4] = islandProbe.data[k * 4] + (k < 16 && pts0 ? rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime, "ship") : 0);
+      rippledT = state.probe.time; if (Number.isFinite(islandProbe.time) && islandProbe.time >= 0) probeT = islandProbe.time;
     }
-    if (pdat && !rippled.has(pdat) && pts0) { rippled.add(pdat); for (let k = 0; k < 16; k++) pdat[k * 4] += rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime); }
+    // 34.34: keyed on the readback's time: the two reused readback arrays (v30.22g) were both in the old
+    // WeakSet after the first two reads, so the rings had stopped reaching the boat.
+    if (pdat && rippledT !== state.probe.time && pts0) { rippledT = state.probe.time; for (let k = 0; k < 16; k++) pdat[k * 4] += rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime, "ship"); }
     if (!pause.checked) pruneRipples(simTime);
-    if (on && !held && !pause.checked) boat.step(dt, state.probe && state.probe.data, wind);
+    // #77: the readback's own sim time goes with it, so the boat extrapolates the sea to now
+    if (on && !held && !pause.checked) boat.step(dt, state.probe && state.probe.data, wind, probeT, simTime);
+    // #67: the ship's heave rings, waterline / bow foam and wake (shipFx.js); the sloop keeps none of it
+    updateShipFx(boat.hull && !boat.isSloop ? boat : null, simTime, on && !held && !pause.checked ? dt : 0, on && !!boat.hull && !boat.isSloop);
     if (islandOn) useIsland(scenario.size, depth);
     boat.place(scenario.size, depth, islandOn);
     pts0 = on ? boat.probePoints() : null;
@@ -422,7 +431,7 @@ function frame(now) {
       if (pts0) islandProbePts.set(pts0.subarray(0, 32));
       const up = surface.uiPts;
       if (up) islandProbePts.set(up.subarray(0, 8), 32);
-      islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0);
+      islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0, simTime);
       // The cross-section (key 3) plots the drawn height too: texels 20..83 of the surface's
       // probe readback (the FFT height along the line) are replaced by the island's section, the
       // same packing (4 heights a texel, + 1000 where breaking), the faded FFT + shore waves and the
