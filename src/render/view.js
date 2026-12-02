@@ -1105,8 +1105,25 @@ const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
 // v32-realism3 #35: ?shorecol=old is the 5e7e54f shallow water (the veil that held the shallows clear: no absorption under
 // ~1.7 m whatever the depth or the clarity). The new water is plain Beer-Lambert over the real optical path.
 const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
-// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look).
+// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look); ?crestfoam=v19 is the
+// 34.19-34.33 broken sheet without the 34.35 lace.
 const CRESTFOAM_OLD = PHYS_Q.get("crestfoam") === "old";
+const CRESTFOAM_LACE = !CRESTFOAM_OLD && PHYS_Q.get("crestfoam") !== "v19";
+// #44 (34.35): the lace for dense foam. F2 - F1 of a jittered cell grid (cell units): small along the cell walls, so
+// "edge < T" draws the walls as a connected network of foam round open holes, wider as T grows.
+const LACE44_GLSL = CRESTFOAM_LACE ? `
+float laceEdge(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  float d1 = 8.0, d2 = 8.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 g = vec2(float(x), float(y)), c = i + g;
+    vec2 r = g + vec2(hash(c), hash(c + 19.19)) - f;
+    float d = dot(r, r);
+    if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+  }
+  return sqrt(d2) - sqrt(d1);
+}
+` : "";
 // ?shorepath= the optical path through the shallow column as a multiple of its depth (down for the sun, back up for
 // the eye, slanted); ?shorelift= how much of the old dry-sand lift is taken out in 0.03-0.6 m of water (1: all of it).
 // ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
@@ -1697,7 +1714,38 @@ ${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0
     float brkF = mix(0.5, 0.6 * valueNoise(vec2(qw.x / 16.0, qw.y / 2.2) + 71.0) + 0.4 * valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0), fSf);
     FmF = FmF * mix(1.0, 0.8 + 0.6 * smoothstep(0.2, 0.8, brkF), smoothstep(0.3, 0.8, FmF));
 `}    float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
-    float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
+${CRESTFOAM_LACE ? `    // #44 (34.35, Michael's call: new shapes, not less foam): dense foam is drawn as lace, long streaks downwind with
+    // open holes and broken walls, instead of a sheet. The lace is F2 - F1 of a jittered grid of 9 x 2.2 m cells (long
+    // along the wind), warped by 0.9 cell, a second octave 2.3x finer mixed in at 0.4 while it resolves, and dashed
+    // (walls broken where a 5.5 x 2.2 m field is high). Its threshold is the field's own quantile of the coverage
+    // (a cubic fitted to 200k samples, tools/shot/lace-preview.mjs), so the lace covers the same area the foam had:
+    // the near path's mean (about 0.8 Fn) or the far path's opacity, x1.15 near and x1.3 far for the half-clear rims and bubble
+    // holes below (measured as mean luma over 6 frames of the Storm boat camera), varied +-25% over 30 x 12 m clumps.
+    // The lace fades to that plain coverage once a pixel is over ~0.3-0.7 cells (no aliasing, no crawl at range);
+    // past it the far foam is exactly as before.
+    vec2 lP = vec2(qw.x / 9.0, qw.y / 2.2);
+    float lFp = max(length(dFdx(lP)), length(dFdy(lP)));
+    float lW1 = 1.0 - smoothstep(0.3, 0.7, lFp), lW2 = 1.0 - smoothstep(0.13, 0.3, lFp);
+    float aT = mix(${PQ("lacecov", 1.15)} * ${PQ("lacenear", 0.8)} * Fn * smoothstep(0.0, 0.1, Fm), ${PQ("lacefar", 1.3)} * 0.9 * pow(FmF, 0.8), farW);
+    aT = clamp(aT * (0.75 + 0.5 * valueNoise(vec2(qw.x / 30.0, qw.y / 12.0) + 51.0)), 0.0, 0.9);
+    float lK = lW1 * smoothstep(0.08, 0.3, aT);
+    float lIn = 0.0;
+    if (lK > 0.0) {
+      vec2 lq = lP + 0.9 * (vec2(valueNoise(qw / 9.0 + vec2(3.1, 0.0)), valueNoise(qw / 9.0 + vec2(9.7, 4.2))) - 0.5);
+      float le = laceEdge(lq);
+      if (lW2 > 0.0) le = mix(le, laceEdge(lq * 2.3 + vec2(5.3, 1.7)), 0.4 * lW2);
+      le += 0.4 * max(valueNoise(vec2(qw.x / 5.5 + 21.0, qw.y / 2.2 + 7.0)) - 0.45, 0.0);
+      vec4 cQ = mix(vec4(0.0029, 0.7628, -0.8494, 0.8358), vec4(0.0532, 0.7849, -0.9584, 0.746), lW2);
+      float lT = (cQ.x + aT * (cQ.y + aT * (cQ.z + aT * cQ.w))) * smoothstep(0.0, 0.05, aT);
+      float lw = 0.6 * lFp + 0.02;
+      float aL = 1.0 - smoothstep(lT - lw, lT + lw, le);
+      lIn = smoothstep(0.0, 0.15, lT - le);   // 0 at a wall's rim, 1 deep in the foam
+      // texture: a wall's rim is a thinner, half-clear film; where the bubble raft resolves (lW2) its gaps (the lace
+      // detail low) open small holes, more toward the rims, so a wall is a raft of bubbles, not a flat decal.
+      aL *= mix(0.6, 1.0, lIn) * (1.0 - 0.55 * lW2 * (1.0 - 0.5 * lIn) * (1.0 - smoothstep(0.05, 0.35, detail)));
+      fa = mix(fa, aL, lK);
+    }
+` : ""}    float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
     // Lighting: wrap-Lambert on the wave normal plus the foam height bump (B channel), sun and sky.
     float e1 = 1.0 / 1024.0;
     float bh = t2.b, bhx = texture(foamLace, R2 * qs / 12.0 + 0.31 + vec2(e1, 0.0)).b, bhz = texture(foamLace, R2 * qs / 12.0 + 0.31 + vec2(0.0, e1)).b;
@@ -1711,7 +1759,7 @@ ${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0
     vec3 foamC = mix(vec3(0.84, 0.87, 0.89), vec3(0.98, 0.99, 1.0) * mix(vec3(1.0), uSunC, 0.45), 0.55 + 0.45 * sunT);
     foamC = mix(foamC, foamC * (0.55 + 0.9 * uWarm.rgb * vec3(0.58, 0.72, 0.83)), 0.3 * uWarm.w); // a pink/orange cast at sunset
     foamC *= 1.0 - 0.22 * t3.a * o3 * freshV;                       // 1-3 cm bubble pits
-${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
+${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}${CRESTFOAM_LACE ? "    foamC *= mix(1.0, (0.8 + 0.2 * lIn) * (0.9 + 0.1 * detail), lK); // #44 lace: the rims of the walls thinner and greyer than their cores\n" : ""}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
     // brighter (~0.85). foamC above is the lit colour at fresh albedo, in display space.
     foamWhiteG = foamC; // the surf is fresh foam
     float alb = mix(0.45, 0.85, max(freshV, tip));
@@ -3459,7 +3507,7 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
   if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
 #endif
   gl_FragColor = vec4(color, 1.0);`)
-    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
+    .replace("void main() {", PHYS_DECL + LACE44_GLSL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${UW_GLSL}
 // #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
