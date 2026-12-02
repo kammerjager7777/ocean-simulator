@@ -89,7 +89,9 @@ vec3 uwInf(vec3 dir, float y) {
   float gD = 0.30 * exp(-9.0 * dn) + 0.012;
   vec3 g = up >= 0.0 ? vec3(gU) : gD * exp(-max(uUWKd, vec3(uUWKd.g)) * 4.0 * dn);
   float cs = dot(dir, uwSunDown());
-  float ph = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);   // Henyey-Greenstein g 0.75 (0.04 at 90 degrees, 5 toward the sun)
+  // #78: Henyey-Greenstein g 0.87 (was 0.75), as the god-ray march: 0.019 at 90 degrees, ~20 toward the sun (held at 6
+  // below), on the same 0.1792 (1 - g^2) scale as before.
+  float ph = 0.04357 / pow(1.7569 - 1.74 * cs, 1.5);
   return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0) * mix(1.0, 0.3, dn));
 }
 // What lies at p, of linear colour lin, seen from the eye through the water.

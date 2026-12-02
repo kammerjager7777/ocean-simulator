@@ -19,7 +19,7 @@ import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
 import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
-import { godRaysGlsl, godRaysDeclGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
+import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
 import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater } from "./underwater.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
@@ -658,7 +658,7 @@ vec3 floorMul(vec3 bedP) {
 #define WALL_STREAK ${R3Q("wallstreak", 1.2, 0, 10)}
 #define STREAK_F ${R3Q("streakf", 3.5, 0.5, 20)}
 #define WALL_STREAK_D ${R3Q("wallstreakd", 7.0, 1, 30)}
-#define TOP_BOOST ${R3Q("topboost", 2.0, 0, 10)}
+#define TOP_BOOST ${R3Q("topboost", 1.0, 0, 10)} // #78: 2.0 -> 1 (no lift: from the air the beams are faint, as real ones)
 #define VOL_BOOST ${R3Q("volboost", 2.5, 0, 20)}
 #define WALL_VEIL ${R3Q("wallveil", 0.95, 0, 1)}
 #define WALL_VEIL_F ${R3Q("wallveilf", 0.75, 0.05, 1)}
@@ -1566,7 +1566,10 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
       // pixel's own refracted path to the bed; in the sun's shadow and under foam they go, as before.
       float RAYS_SH = 1.0 - smoothstep(4.5, 7.0, H);
       shaftW.a = RAYS_TOP > 0 ? (1.0 - RAYS_SH) * raysTap(tb, 0.0) : 0.0;
-      lin += (1.0 - FrS) * RAYS_TOP_K * RAYS_TINT * shaftW.a * 0.54 * WATER_E * mix(vec3(1.0), uSunC, 0.7) * smoothstep(0.3, 0.9, H)
+      // #78: from the air the volume shafts are not added (RAYS_AIR_K 0, ?raysair=): seen down through the surface they
+      // are back scatter, the phase's weakest lobe, and the 34.33 gain (2.5) drew them as white streaks in the water.
+      shaftW.a *= step(1e-4, RAYS_AIR_K);
+      lin += (1.0 - FrS) * RAYS_AIR_K * RAYS_TINT * shaftW.a * 0.54 * WATER_E * mix(vec3(1.0), uSunC, 0.7) * smoothstep(0.3, 0.9, H)
            * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
 #endif
       // v32-realism3: over a shallow bed (to 4.5 m, gone by 7 m) the older from-above terms stay as they
@@ -1584,7 +1587,8 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
       }
 #if SHAFT_VOL
       // v32-realism fix 4: the shafts as single scatter in the volume (shaftVol.js), toward the sun most.
-      if (deepF > 0.01 && RAYS_SH > 0.001) lin += RAYS_SH * (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+      // #78: the same additive volume term from the air: off with the rays (RAYS_AIR_K, relative to raystop's old 2.5).
+      if (RAYS_AIR_K > 0.0 && deepF > 0.01 && RAYS_SH > 0.001) lin += (RAYS_AIR_K / 2.5) * RAYS_SH * (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
 #endif
     }
 ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?hazedbg=sheen: no Fresnel sky under ~3 m\n" : ""}    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
@@ -3462,13 +3466,14 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
     .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${UW_GLSL}
+${uwShaftGlsl()}
 // #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
-vec3 uwRays(float len) { return RAYS_TOP_K * RAYS_TINT * raysTap(len, 0.0) * 0.54; }
+float uwRays(float len) { return raysTap(len, 0.0); }
 // 34.33 the surface from below: looking toward the refracted sun the view ray runs along the beams, so the march maps
 // all its samples onto one surface point and a defocusing crest there leaves no glow at all on that ray: dark holes
 // in the window (34.32's blotches, clusters up to ~300 px across). Toward the sun, the tap is filled up to most of the
 // brightest of eight taps on two rings (60 and 160 px) round it, the same buffer: no new sampler.
-vec3 uwRaysSun(float len, vec3 dir) {
+float uwRaysSun(float len, vec3 dir) {
   float r = raysTap(len, 0.0);
   float sw = smoothstep(0.62, 0.85, dot(dir, uwSunDown()));
   if (sw > 0.0) {
@@ -3479,7 +3484,7 @@ vec3 uwRaysSun(float len, vec3 dir) {
     }
     r = max(r, sw * 0.8 * m);
   }
-  return RAYS_TOP_K * RAYS_TINT * r * 0.54;
+  return r;
 }
 // #76 the floor seen directly from an eye under the water: the sand lit by the sun left at its drawn depth, with
 // the floor caustic and the sun shadow, then the water between it and the eye (uwFog), and the shafts on that path.
@@ -3581,7 +3586,9 @@ void main() {
   // #76 seen from under the water (uUW.x: the eye is in or at the water): the floor directly, through the water.
   if (vKind > 1.5 && uUW.x > 0.5 && sfRaw < 0.5 && uwWaterPx(normalize(vWorld - uUWEye)) > 0.5) {
     float dU = length(vWorld - uUWEye);
-    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU) * uwEdgeK(vWorld) * mix(1.0, 0.35, clamp((uUWEye.y - vWorld.y) / max(dU, 1e-3) * 2.5, 0.0, 1.0)); // shafts dimmer looking down
+    // #78: looking down (the sun behind) the shafts are dimmed by the march's own phase (g 0.87: back scatter), not a 0.35 floor
+    vec3 dirU = normalize(vWorld - uUWEye);
+    vec3 lin = uwShaft(uwFog(uwFloorLin(), vWorld), uwRays(dU) * uwEdgeK(vWorld), dirU);
     gl_FragColor = vec4(uwOut(lin), 1.0);
     return;
   }
@@ -3628,7 +3635,8 @@ void main() {
     float dU = length(vWorld - uUWEye);
     // the foam seen from below: soft and whitish (the daylight diffused through it), over the window and the mirror
     float fmU = smoothstep(0.05, 0.9, clamp(vFoam, 0.0, 1.0)) * 0.85;
-    vec3 lin = uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld) + uwRaysSun(dU, normalize(vWorld - uUWEye)) * uwEdgeK(vWorld);
+    vec3 dirU = normalize(vWorld - uUWEye);
+    vec3 lin = uwShaft(uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld), dirU);
     gl_FragColor = vec4(uwOut(lin), 1.0);
     if (UW_DBG > 0) gl_FragColor = vec4(fmU, uwDbgT, sqrt(raysTap(dU, 0.0) * 4.0), 1.0);
     return;
@@ -4569,7 +4577,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=34.33";
+    img.src = "assets/foam-lace.png?v=34.35-godrays";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
