@@ -337,8 +337,8 @@ ${RIPWRAP_OLD ? "" : `    // #8 (34.35) the full turn. The waves bend round both
     rwT = (1.0 - smoothstep(1.5, 8.0, h)) * (1.0 - smoothstep(uRipBank, uRipBank + 6.0, r));
     rwB = atan(travel.x * radial.y - travel.y * radial.x, -dot(travel, radial));
     lee = 0.0;
-    dir = travel;
-  }`}
+    dir = travel;`}
+  }
   if (uRipDbg > 0.5) {
     float ang = atan(dir.y, dir.x);${RIPWRAP_OLD ? "" : `
     if (rwT > 0.001) { vec2 dd = rot2(travel, floor((rwT * rwB + 0.25 * (sfNoise(sp * 0.035 + 51.0) - 0.5)) / 0.2094395 + 0.5) * 0.2094395); ang = atan(dd.y, dd.x); }`}
