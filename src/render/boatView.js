@@ -2,28 +2,23 @@
 // The hull, cabin, mast and rigging are rigid. Only sail vertices (sail.x > 0) move, in
 // the vertex shader, from the apparent wind. The buoy mesh does not set that attribute.
 // Float, drift and yaw stay in physics/boat.js.
-import { lightSampleGlsl, shadowGlsl } from "./light.js";
+import { lightSampleGlsl, shadowGlsl, SH_FS } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
 import { UW_GLSL, setUwUniforms } from "./underwater.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl } from "./godRays.js";
-const VS = `#version 300 es
-layout(location=0) in vec3 pos;
-in vec3 nrm; in vec3 col; in vec3 sail;
-in vec2 mat; // #60 material class (0 wood/paint, 1 cloth/rope, 2 metal, 3 glass) and baked AO
+// #68 the cloth and anchor motion, shared by the boat's draw (VS) and its shadow pass (SHADOW_VS), so the
+// shadow follows the flapping sails, the streaming flag and the swinging anchor the eye sees.
+const DEFORM_GLSL = `in vec3 sail;
 in vec4 clA; in vec4 clB; // #59 the ship's cloth: axis.xyz, kind (1 sail, 2 flag, 3 anchor); u, v, height, seed
-uniform mat4 vp; uniform mat4 model;
 uniform vec4 uSail; // cross m/s (+starboard), apparent speed, fill 0..1, camber metres
 uniform float uSailT; uniform float uFlap;
 uniform vec2 uWind2; // #59 apparent wind in the body frame (along +bow, cross +starboard), m/s
 uniform vec3 uFlagP; uniform vec3 uAnchorP; uniform vec2 uAnchorA;
-out vec3 vN; out vec3 vC; out vec3 vW; out vec2 vMat;
 mat3 rotX(float a) { float c = cos(a), s = sin(a); return mat3(1.0, 0.0, 0.0, 0.0, c, s, 0.0, -s, c); }
 mat3 rotZ(float a) { float c = cos(a), s = sin(a); return mat3(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0); }
-void main() {
-  vec3 p = pos; vec3 n = nrm;
-  vMat = mat;
+void deform(inout vec3 p, inout vec3 n) {
   float kind = clA.w;
   if (kind > 0.5) {
     float ws = length(uWind2), wk = clamp(ws / 14.0, 0.0, 1.0), t = uSailT;
@@ -77,9 +72,28 @@ void main() {
     p.z += lee * uFlap * (0.012 + 0.02 * clamp(aw / 12.0, 0.0, 1.0)) * breeze * leech * sin(uSailT * (4.5 + 0.45 * aw) + v * 9.0 - u * 6.0 + sail.x * 2.1);
     n = normalize(n);
   }
+}`;
+const VS = `#version 300 es
+layout(location=0) in vec3 pos;
+in vec3 nrm; in vec3 col;
+in vec2 mat; // #60 material class (0 wood/paint, 1 cloth/rope, 2 metal, 3 glass) and baked AO
+uniform mat4 vp; uniform mat4 model;
+${DEFORM_GLSL}
+out vec3 vN; out vec3 vC; out vec3 vW; out vec2 vMat;
+void main() {
+  vec3 p = pos; vec3 n = nrm;
+  vMat = mat;
+  deform(p, n);
   vec4 w = model * vec4(p, 1.0);
   vW = w.xyz; vN = mat3(model) * n; vC = col; gl_Position = vp * w;
 }`;
+// #68 the boat's own shadow caster: the same motion, then light.js's depth encoding (SH_FS, no samplers).
+const SHADOW_VS = `#version 300 es
+layout(location=0) in vec3 pos;
+in vec3 nrm;
+uniform mat4 uMVP;
+${DEFORM_GLSL}
+void main() { vec3 p = pos; vec3 n = nrm; deform(p, n); gl_Position = uMVP * vec4(p, 1.0); }`;
 const FS = `#version 300 es
 precision highp float;
 in vec3 vN; in vec3 vC; in vec3 vW;
@@ -207,6 +221,9 @@ export function sailPose(boat, fx) {
   const camber = fill * (0.18 + 0.62 * Math.min(1, aw / 14)) * (0.62 + 0.38 * reach);
   return { cross, along, aw, fill, camber, t: fx && Number.isFinite(fx.t) ? fx.t : 0, off };
 }
+// #68 the sloop's pennant: hoisted at FLAG_P (the staff above the masthead), L long, H deep at the hoist
+const SLOOP_FLAG = typeof location === "undefined" || new URLSearchParams(location.search).get("sloopflag") !== "0";
+const SLOOP_FLAG_P = [0.27, 7.42, 0], SLOOP_FLAG_L = 1.25, SLOOP_FLAG_H = 0.36;
 function buildMesh() {
   const P = [], N = [], C = [], S = [];
   const push = (p, n, col, sail) => { P.push(...p); N.push(...n); C.push(...col); S.push(...sail); };
@@ -272,14 +289,40 @@ function buildMesh() {
   };
   sheet(1, 7, 8, [0.26, 1.28, 0], [0.26, 6.95, 0], [-2.4, 1.2, 0], [-0.05, 6.7, 0]); // main
   sheet(2, 6, 7, [3.45, 0.95, 0], [0.4, 6.55, 0], [0.85, 1.15, 0], [0.4, 6.55, 0]); // jib
+  // #68 a masthead pennant on a short staff, the pirate ship's flag motion (kind 2: streams downwind about
+  // FLAG_P, droops in a calm, a wave runs out along the fly): drawn at rest in the x = 0.27 plane flying to +z,
+  // both windings, cloth. ?sloopflag=0 leaves it off.
+  let flag0 = -1, flag1 = -1;
+  if (SLOOP_FLAG) {
+    box(0.255, 0.285, 7.15, 7.62, -0.015, 0.015, spar); // staff
+    flag0 = P.length / 3;
+    const red = [0.78, 0.07, 0.06], NU = 10;
+    const at = (u, v) => [0.27, SLOOP_FLAG_P[1] + (v - 0.5) * SLOOP_FLAG_H * (1 - 0.85 * u), u * SLOOP_FLAG_L + 0.016];
+    for (let i = 0; i < NU; i++) {
+      const u0 = i / NU, u1 = (i + 1) / NU;
+      const a = at(u0, 0), b = at(u1, 0), c = at(u1, 1), d = at(u0, 1);
+      tri(a, b, c, red); tri(a, c, d, red); tri(a, c, b, red); tri(a, d, c, red);
+    }
+    flag1 = P.length / 3;
+  }
   // #60 classes: the sails cloth, the spars and the keel metal, the rest painted wood; then the AO bake
   const PF = new Float32Array(P), NF = new Float32Array(N), M = new Float32Array(P.length / 3 * 2);
   for (let i = 0; i < P.length / 3; i++) {
     const r = C[i * 3], g = C[i * 3 + 1], b = C[i * 3 + 2];
     M[i * 2] = S[i * 3] > 0.5 ? 1 : (r === 0.72 && g === 0.73) || (r === 0.12 && g === 0.13) || (r === 0.2 && g === 0.21) ? 2 : 0;
   }
+  let A = null, B = null;
+  if (flag1 > flag0) {
+    A = new Float32Array(P.length / 3 * 4); B = new Float32Array(P.length / 3 * 4);
+    for (let i = flag0; i < flag1; i++) {
+      M[i * 2] = 1;
+      A[i * 4] = 1; A[i * 4 + 3] = 2;
+      const u = Math.max(0, (P[i * 3 + 2] - 0.016) / SLOOP_FLAG_L);
+      B[i * 4] = u; B[i * 4 + 1] = 0.5 - (P[i * 3 + 1] - SLOOP_FLAG_P[1]) / SLOOP_FLAG_H; B[i * 4 + 2] = SLOOP_FLAG_L; B[i * 4 + 3] = 1.3;
+    }
+  }
   bakeAO(PF, NF, M, 0.25);
-  return { P: PF, N: NF, C: new Float32Array(C), S: new Float32Array(S), M, count: P.length / 3, lit: true };
+  return { P: PF, N: NF, C: new Float32Array(C), S: new Float32Array(S), M, A, B, flagP: A ? SLOOP_FLAG_P : null, count: P.length / 3, lit: true };
 }
 // #60 cheap AO, baked once at load: the mesh is splatted into a 3D occupancy grid (cell `cell` m), then each
 // vertex casts 14 fixed rays over its normal's hemisphere out to ~3.2 m (sloop: x0.5); the share that hit is
@@ -535,6 +578,8 @@ export function shipMask(prims) {
   return { P: new Float32Array(out), count: out.length / 3 };
 }
 const buildShip = () => { loadShip(); return shipMesh; };
+// #68 ?boatshadow=old: the boat's shadow from its rest pose (light.js's shared caster), as before #68
+const BOAT_SHADOW_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("boatshadow") === "old";
 export function createBuoyView(gl) { return createBoatView(gl, buildBuoyMesh); }
 export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("boat shader: " + gl.getShaderInfoLog(o)); return o; };
@@ -542,6 +587,17 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "boat link failed");
   const uwCache = new Map(); // #76 the underwater uniforms' locations
   assertFragmentSamplers(gl, prog, FS, "boat");
+  // #68 the shadow caster: its attributes at the draw program's locations, so it shares the boat's VAO
+  let shP = null;
+  if (!BOAT_SHADOW_OLD) {
+    const p2 = gl.createProgram(); gl.attachShader(p2, sh(gl.VERTEX_SHADER, SHADOW_VS)); gl.attachShader(p2, sh(gl.FRAGMENT_SHADER, SH_FS));
+    for (const a of ["pos", "nrm", "sail", "clA", "clB"]) { const l = gl.getAttribLocation(prog, a); if (l >= 0) gl.bindAttribLocation(p2, l, a); }
+    gl.linkProgram(p2);
+    if (!gl.getProgramParameter(p2, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p2) || "boat shadow link failed");
+    assertFragmentSamplers(gl, p2, SH_FS, "boat shadow");
+    const u = (n) => gl.getUniformLocation(p2, n);
+    shP = { prog: p2, mvp: u("uMVP"), sail: u("uSail"), sailT: u("uSailT"), flap: u("uFlap"), wind2: u("uWind2"), flagP: u("uFlagP"), anchorP: u("uAnchorP"), anchorA: u("uAnchorA") };
+  }
   // The ship's mesh arrives with the fetch: until then draw and castShadow skip it.
   let m = null, vao = null;
   const ready = () => {
@@ -581,6 +637,16 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     if (AL.clA >= 0 && !m.A) gl.vertexAttrib4f(AL.clA, 0, 0, 0, 0);
     if (AL.clB >= 0 && !m.B) gl.vertexAttrib4f(AL.clB, 0, 0, 0, 0);
   };
+  // the motion's uniforms (U: the draw's locations or shP's), one pose for the draw and the shadow
+  const motion = (L, pose) => {
+    if (L.wind2) gl.uniform2f(L.wind2, pose.along, pose.cross);
+    if (m.flagP && L.flagP) gl.uniform3fv(L.flagP, m.flagP);
+    if (m.anchorP && L.anchorP) { gl.uniform3fv(L.anchorP, m.anchorP); gl.uniform2f(L.anchorA, anc.x, anc.z); }
+    if (L.sail) gl.uniform4f(L.sail, pose.cross, pose.aw, pose.fill, pose.camber);
+    if (L.sailT) gl.uniform1f(L.sailT, pose.t);
+    if (L.flap) gl.uniform1f(L.flap, reduce ? 0 : 1);
+  };
+  let lastPose = null;
   // #59 the anchor: a pendulum from its ring in the body frame, two angles (about the body's x: athwartships,
   // about z: fore and aft). It hangs toward the gravity the tilted hull feels, its frame's angular
   // acceleration kicks it, it is damped, and the hull stops it from swinging inboard (restitution 0.3: a light
@@ -638,14 +704,15 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       const sk = globalThis.__oceanSky, hor = sk && sk.hor || [0.578, 0.723, 0.831], zen = sk && sk.zen || [0.054, 0.188, 0.462], sc = sk && sk.sunC || [1, 1, 1];
       gl.uniform3fv(U.skyHor, hor); gl.uniform3fv(U.skyZen, zen); gl.uniform3fv(U.sunC, sc);
       if (eye) gl.uniform3f(U.eye, eye[0], eye[1], eye[2]);
-      if (U.wind2) gl.uniform2f(U.wind2, pose.along, pose.cross);
-      if (m.flagP && U.flagP) gl.uniform3fv(U.flagP, m.flagP);
-      if (m.anchorP && U.anchorP) { anchorStep(boat, fx && fx.t); gl.uniform3fv(U.anchorP, m.anchorP); gl.uniform2f(U.anchorA, anc.x, anc.z); }
+      if (m.anchorP && U.anchorP) anchorStep(boat, fx && fx.t);
+      motion(U, pose);
+    } else {
+      if (U.sail) gl.uniform4f(U.sail, pose.cross, pose.aw, pose.fill, pose.camber);
+      if (U.sailT) gl.uniform1f(U.sailT, pose.t);
+      if (U.flap) gl.uniform1f(U.flap, reduce ? 0 : 1);
     }
+    lastPose = pose;
     gl.uniformMatrix4fv(U.vp, false, vp); gl.uniformMatrix4fv(U.model, false, boat.matrix()); gl.uniform3f(U.lightDir, sun[0], sun[1], sun[2]);
-    if (U.sail) gl.uniform4f(U.sail, pose.cross, pose.aw, pose.fill, pose.camber);
-    if (U.sailT) gl.uniform1f(U.sailT, pose.t);
-    if (U.flap) gl.uniform1f(U.flap, reduce ? 0 : 1);
     const light = globalThis.__lightMaps;
     if (light && U.light) {
       gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, light.tex);
@@ -665,6 +732,17 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   },
   castShadow(prog, mvpLoc, mvp) {
     if (!ready()) return;
+    // #68 the posed caster: the pose the last draw used (sim time, the wind, the anchor's swing); before the
+    // first draw there is none and the rest pose is cast as before
+    if (shP && lastPose) {
+      gl.useProgram(shP.prog); gl.bindVertexArray(vao); attribGen();
+      motion(shP, lastPose);
+      gl.uniformMatrix4fv(shP.mvp, false, mvp);
+      gl.drawArrays(gl.TRIANGLES, 0, m.count);
+      gl.bindVertexArray(null);
+      gl.useProgram(prog);
+      return;
+    }
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
     gl.uniformMatrix4fv(mvpLoc, false, mvp);
