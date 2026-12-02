@@ -3,6 +3,20 @@
 // moon opposite it by night) and __oceanDay (the v30.22b sea tint). 11:00 is the approved look: identity.
 const LAT = (20 * Math.PI) / 180, D2R = Math.PI / 180;
 export const elevAt = (min) => Math.asin(Math.cos(LAT) * Math.cos(((min / 60 - 12) * 15) * D2R)); // equinox (radians)
+// The geometric sun (unit vector toward it) at clock min: latitude LAT, equinox, in the
+// compass ring's world frame (arrow.js: N = +X, E = +Z, S = -X, W = -Z). In local south / east /
+// up terms the hour angle h gives (sin LAT cos h, -sin h, cos LAT cos h), so it rises due east,
+// culminates toward the south at 90 - LAT degrees and sets due west, a great circle with no
+// azimuth seam at midnight. (Issue #27: it used to be a linear 180 degree azimuth sweep around
+// noon at -Z, compass W: it rose in the north, set in the south, and the linear sweep pulled the
+// whole path toward the -Z side: at 09:00 45 degrees from the noon azimuth, where the real sun
+// is 71, 19 from due east.) Its elevation is elevAt.
+// Shadows, the dome disc, the dial and (refracted) the caustics and light shafts all use it; the
+// shading light __oceanSun keeps its azimuth with the art-directed lower elevation.
+export function sunVector(min) {
+  const h = ((min / 60 - 12) * 15) * D2R, c = Math.cos(h);
+  return [-Math.sin(LAT) * c, Math.cos(LAT) * c, -Math.sin(h)];
+}
 export const azAt = (min) => { const h = ((min / 60 - 12) * 15) * D2R; return Math.atan2(Math.sin(h), Math.cos(h) * Math.sin(LAT)); };
 const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
 const lin = (c) => c.map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
@@ -14,6 +28,14 @@ const K = {
   night: { zen: "#060B18", hor: "#1A2740", disc: "#F2EEDF", glit: "#CFDAEA", gi: 0.08 },
 };
 for (const k of Object.values(K)) for (const c of ["zen", "hor", "disc", "glit"]) k[c] = lin(hex(k[c]));
+// #11 the storm sky (?sky=storm at load; the Storm preset switches it at run time through setStormSky): overcast,
+// no sun disc, no moon, no stars, no glitter, no warm low-sun tint. The colours are view.js's storm sky
+// (display sRGB #70747F horizon, #5C5E69 zenith); the clock still runs and still dims the day.
+const STORM_DISP = { hor: [0.439, 0.455, 0.498], zen: [0.36, 0.37, 0.41] };
+const STORM_SKY = { hor: lin(STORM_DISP.hor), zen: lin(STORM_DISP.zen), disp: STORM_DISP };
+let stormSky = typeof location !== "undefined" && new URLSearchParams(location.search).get("sky") === "storm";
+export const isStormSky = () => stormSky;
+export function setStormSky(on) { stormSky = !!on; }
 const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 // v30.22b sea tint, kept (approved): identity at or above the 11:00 elevation
@@ -86,17 +108,13 @@ export function rayDir(x, y, V, VI) { // screen px -> unit world view-ray direct
 // and by the time the sky is the night key. 11:00 and midnight both stay at 0.
 export const warmW = (e) => (e >= 6 ? 1 - sm(6, 24, e) : e >= -4 ? 1 : e <= -9 ? 0 : sm(-9, -4, e));
 let V0 = null;
-// World azimuth of the sun at clock min. Noon is the block's -Z face normal, not the
-// default orbit heading. view.js yaw 0.75 looks at the near corner (about 43 degrees
-// off -Z), so tying noon to that heading put the crest over the diagonal: you had to
-// turn onto the corner to center it. yaw 0 looks along -Z and now centers the crest.
-// The hour sweep is unchanged, so sunrise stays on the same side of that axis.
-// The ?sunarc=screen fallback keeps the v30.23 screen-relative azimuths.
-const A_NOON = -Math.PI / 2;
-// Continuous equinox equatorial sweep. The old hour-angle azimuth flipped
-// as it crossed the south pole at midnight, so the background dome had a seam.
-const azW = (min) => (SUNARC === "world" ? A_NOON - (min-720) * Math.PI / 720 : V0 ? Math.atan2(V0[2], V0[0]) - ((min-660)*Math.PI/720) : 0);
-export function trueDir(min) { if (!V0) return null; const e = elevAt(min), a = azW(min); return [Math.cos(e) * Math.cos(a), Math.sin(e), Math.cos(e) * Math.sin(a)]; }
+// World azimuth of the sun at clock min: atan2(z, x) of sunVector. Noon is compass south, the
+// block's -X face normal (issue #27; it was -Z, which the compass ring labels W). The default
+// orbit (yaw 0.75) looks toward bearing 227, so the noon sun is 47 degrees to its left (it was
+// 43 to the right). The ?sunarc=screen fallback keeps the v30.23 screen-relative azimuths.
+const A_NOON = Math.PI;
+const azW = (min) => (SUNARC === "world" ? (([x, , z]) => Math.atan2(z, x))(sunVector(min)) : V0 ? Math.atan2(V0[2], V0[0]) - ((min-660)*Math.PI/720) : 0);
+export function trueDir(min) { if (!V0) return null; if (SUNARC === "world") return sunVector(min); const e = elevAt(min), a = azW(min); return [Math.cos(e) * Math.cos(a), Math.sin(e), Math.cos(e) * Math.sin(a)]; }
 export function publish(m, enabled = true, VI = null) {
   if (!enabled) m = 660;
   const { e, key, night } = skyAt(m);
@@ -113,7 +131,8 @@ export function publish(m, enabled = true, VI = null) {
     const lm = night ? m + 720 : m; // full moon opposite the sun
     // the dome draws the true sky position (the light keeps the art-directed lower elevation)
     const de = elevAt(m), da = azW(m), me = elevAt(m + 720), ma = azW(m + 720);
-    Ldir = { sun: [Math.cos(de) * Math.cos(da), Math.sin(de), Math.cos(de) * Math.sin(da)], moon: [Math.cos(me) * Math.cos(ma), Math.sin(me), Math.cos(me) * Math.sin(ma)], sunOn: de > -0.02 ? 1 : 0, moonOn: me > -0.02 && de <= -0.02 ? 1 : 0, distant: true };
+    const pos = (e, a, min) => (SUNARC === "world" ? sunVector(min) : [Math.cos(e) * Math.cos(a), Math.sin(e), Math.cos(e) * Math.sin(a)]);
+    Ldir = { sun: pos(de, da, m), moon: pos(me, ma, m + 720), sunOn: de > -0.02 ? 1 : 0, moonOn: me > -0.02 && de <= -0.02 ? 1 : 0, distant: true };
     let a = azW(lm); // the light keeps the sundial azimuth, same clock as the disc
     if (scr) { // explicit fallback: pin the disc to a screen arc. Not the default.
       const p = arcScreen(arcH(m), V.cw, V.ch), d = rayDir(p[0], p[1], V, VI); a = Math.atan2(d[2], d[0]);
@@ -124,6 +143,20 @@ export function publish(m, enabled = true, VI = null) {
     L = [Math.cos(el) * Math.cos(a) * l, Math.sin(el) * l, Math.cos(el) * Math.sin(a) * l];
   }
   globalThis.__oceanSun = L;
+  if (stormSky) {
+    // Overcast: the storm grey, dimmed with the clock by the clear sky's own horizon brightness (1 by day, dark at
+    // night). Reflection keys: the storm sky over the reflection's own clear colours (REFL_HORIZON #A9CBE0,
+    // REFL_ZENITH #4F8FC4, the same units), over the sea tint the shader applies after, like refl() below.
+    const Y = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2], b = Math.min(1, Y(key.hor) / Y(noon.hor));
+    const RH = [0.6627, 0.7961, 0.8784], RZ = [0.3098, 0.5608, 0.7686];
+    if (Ldir) { Ldir.sunOn = 0; Ldir.moonOn = 0; }
+    globalThis.__oceanSky = {
+      t: m, e, night, storm: 1, zen: STORM_SKY.zen.map((v) => v * b), hor: STORM_SKY.hor.map((v) => v * b), disc: STORM_SKY.hor, dirs: Ldir, stars: 0, moonDisc: STORM_SKY.hor,
+      reflHor: STORM_SKY.disp.hor.map((v, i) => (v / RH[i]) * b / t3[i]), reflZen: STORM_SKY.disp.zen.map((v, i) => (v / RZ[i]) * b / t3[i]), glit: [0, 0, 0],
+      sunC: [1, 1, 1], warm: [1, 1, 1, 0], arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" },
+    };
+    return e;
+  }
   globalThis.__oceanSky = {
     t: m, e, night, zen: key.zen, hor: key.hor, disc: key.disc,
     reflHor: ident ? [1, 1, 1] : refl(key.hor, noon.hor), reflZen: ident ? [1, 1, 1] : refl(key.zen, noon.zen),
@@ -132,7 +165,7 @@ export function publish(m, enabled = true, VI = null) {
     // warm: the horizon sky colour relative to noon and its weight, which the sea mixes into its body and reflection.
     sunC: ident ? [1, 1, 1] : night ? [0.75, 0.82, 1.0] : key.disc.map((v, i) => Math.min(1.6, v / noon.disc[i])),
     warm: [...key.hor.map((v, i) => Math.min(3, v / noon.hor[i])), warmW(e)],
-    arc: { noonAz: A_NOON, axis: "-Z", worldFixed: SUNARC !== "screen" },
+    arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" },
   };
   return e;
 }

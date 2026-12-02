@@ -61,9 +61,6 @@
 .sheet-off * { pointer-events: none !important; }
 .rows-left { opacity: 0; transform: translateX(-8px); pointer-events: none !important; }
 .rows-left * { pointer-events: none !important; }
-#hud-pl { position: absolute; right: 70px; top: 28px; text-align: right; pointer-events: none; }
-#hud-pl .l1 { display: block; } #hud-pl .n4 { display: block; margin-top: 1px; }
-.paused #hud-pl .l1 { color: var(--ink-ac); }
 #hb-pause .play { fill: var(--hud-text); opacity: 0; transition: opacity 120ms var(--ease); } #hb-pause .bars { stroke: var(--hud-text); stroke-width: 1.6; stroke-linecap: round; transition: opacity 120ms var(--ease); }
 .paused #hb-pause .play { opacity: 1; } .paused #hb-pause .bars { opacity: 0; } .paused #hb-pause .ring { stroke: var(--ink-ac); stroke-width: 1.5; stroke-opacity: 1; }
 #hud-stats { position: absolute; left: 30px; bottom: 20px; white-space: nowrap; pointer-events: none; }
@@ -107,6 +104,7 @@
 .ink-diff #v23-hud, .ink-diff #onsea-ui { mix-blend-mode: difference; isolation: auto; }
 .ink-diff #v23-hud, .ink-diff #onsea-ui .v23c { --hud-text: #FFFFFF; --hud-muted: #FFFFFF; --ink-ac: #FFFFFF; color: #FFFFFF; text-shadow: none; }
 /* hover shine on the HUD rows (item 9: only a very slight light under the cursor) */
+.hrow.waves-soon { opacity: 0.42; pointer-events: none; }
 .hrow { position: relative; } .hrow::after { content: ""; position: absolute; inset: 2px -6px 2px 0; border-radius: 3px; background: radial-gradient(closest-side, rgba(255,255,255,0.16), rgba(255,255,255,0)); opacity: 0; transition: opacity 160ms var(--ease); pointer-events: none; }
 .hrow:hover::after { opacity: 1; }
 .ink-dark .hrow::after { background: radial-gradient(closest-side, rgba(255,255,255,0.4), rgba(255,255,255,0)); }
@@ -138,6 +136,12 @@
 #wind-inst { bottom: 512px; height: 112px; cursor: ns-resize; }
 #wind-inst canvas { height: 112px; }
 #onsea-ui.clean .sea-inst { opacity: 0; pointer-events: none; }
+/* #39: the Swell box (swell.js), island only: two drums, height left and period right */
+#swell-inst { height: 88px; }
+#swell-inst .sw-half { position: absolute; top: 0; bottom: 0; width: 50%; cursor: ns-resize; touch-action: none; outline: none; border-radius: 18px; }
+#swell-inst .sw-height { left: 0; }
+#swell-inst .sw-period { left: 50%; }
+#swell-inst .sw-half:focus-visible { box-shadow: inset 0 0 0 1px #F5F7FB; }
 #solar-dial { --solar-sky: #000; position: absolute; right: 28px; bottom: 58px; width: 200px; height: 156px; overflow: hidden; border-radius: 42px; border: 1px solid rgba(255,255,255,.22); background: #000; color: #F6F8FF; pointer-events: none; opacity: 0; cursor: ew-resize; touch-action: none; transition: opacity 140ms var(--ease); z-index: 8; }
 #solar-dial.on { opacity: 1; pointer-events: auto; }
 #solar-dial canvas { position: absolute; inset: 0; width: 200px; height: 156px; }
@@ -171,8 +175,6 @@
 .tg::after { width: 10px; height: 10px; top: 2px; left: 2px; }
 .on .tg::after { transform: translateX(16px); }
 .hb { box-sizing: border-box; background: rgba(15, 20, 28, 0.85); border: 1.5px solid #F5F7FB; border-radius: 50%; }
-#hud-pl { background: rgba(8, 16, 28, 0.8); border-radius: 12px; padding: 6px 10px 7px; right: 72px; top: 18px; }
-#hud-pl .l1 { font-size: 13px; line-height: 16px; text-transform: none; letter-spacing: 0.12px; }
 #hud-stats, #hud-ver { background: rgba(8, 16, 28, 0.8); border-radius: 10px; padding: 5px 8px; }
 #hud-stats { font-size: 13px; }
 #hud-ver { font-size: 11px; }
@@ -182,7 +184,7 @@
 /* v30.36: settings, stats, pause and the buoy card share the instrument panels.
    Black fill, a fine light edge, compact sans labels, mono values, a sky tick.
    The title stays Instrument Serif. No blur and no text outline. */
-#hud-head, #hud-rows, #hud-sheet, #hud-pl, #hud-stats, #hud-ver, #hud-toast, .v23-card {
+#hud-head, #hud-rows, #hud-sheet, #hud-stats, #hud-ver, #hud-toast, .v23-card {
   background: #000;
   border: 1px solid rgba(246, 248, 255, 0.62);
   color: #F6F8FF;
@@ -212,6 +214,16 @@
 #v23-hud .tg::after { width: 8px; height: 8px; top: 3px; left: 3px; border-radius: 50%; border: 0; background: rgba(246, 248, 255, 0.85); }
 #v23-hud .on .tg::before { border-color: var(--accent); }
 #v23-hud .on .tg::after { transform: translateX(12px); background: var(--accent); }
+/* Island type: two hairline choices, the active one in the accent with a 1px rule under it. */
+#v23-hud .hrow .ity { margin-right: 10px; padding: 1px 0; border-bottom: 1px solid transparent; opacity: 0.6; cursor: pointer; transition: opacity 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease); }
+#v23-hud .hrow .ity:hover { opacity: 0.9; }
+#v23-hud .hrow .ity.on { opacity: 1; color: var(--accent); border-bottom-color: var(--accent); }
+#v23-hud .hrow .ity:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+/* #21 (b) Camera row: the name on its own line, the five picks wrapped under it */
+#v23-hud .hrow.hcam { flex-wrap: wrap; height: auto; min-height: 32px; padding-top: 8px; padding-bottom: 6px; }
+#v23-hud .hrow.hcam .nm { flex: 1 0 100%; margin-bottom: 3px; }
+#v23-hud .hrow.hcam .cms { display: flex; flex-wrap: wrap; row-gap: 3px; }
+#v23-hud .hrow.hcam .ity[hidden] { display: none; }
 .hb {
   background: #000;
   border: 1px solid rgba(246, 248, 255, 0.85);
@@ -221,9 +233,6 @@
 .hb .ic, #hb-pause .bars { stroke: #F6F8FF; stroke-width: 1.35; }
 .hb .dot, #hb-pause .play { fill: #F6F8FF; }
 .paused #hb-pause { box-shadow: none; border-color: var(--accent); }
-#hud-pl { border-radius: 14px; padding: 7px 10px 8px; }
-#hud-pl .l1, #hud-pl .n4 { display: inline; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
-#hud-pl .n4 { margin-left: 8px; font-family: var(--mono); letter-spacing: 0.04em; }
 #hud-stats, #hud-ver { border-radius: 12px; }
 #hud-stats { font-size: 12px; }
 #hud-stats .l1 { font: 500 10px/14px var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: rgba(220, 224, 230, 0.78); }
@@ -286,9 +295,8 @@
 #v23-hud,
 #v23-hud .tx, #v23-hud .mu, #v23-hud .ac,
 #v23-hud .l1, #v23-hud .l2, #v23-hud .t1, #v23-hud .n3, #v23-hud .n4,
-#hud-title, #hud-head #hud-ver, #hud-pl, #hud-pl .l1, #hud-pl .n4,
+#hud-title, #hud-head #hud-ver,
 #hud-stats, #hud-stats .l1, #hud-stats .n3,
-.paused #hud-pl .l1,
 #solar-dial .solar-clock, #solar-dial .solar-phase {
   color: var(--hud-face, #F6F8FF);
   text-shadow: var(--hud-glow, none);
@@ -303,7 +311,8 @@
 }
 .chop-info:hover, .chop-info.on { border-color: var(--accent); color: var(--accent); }
 #chop-note {
-  position: fixed; z-index: 8; width: 280px; max-width: 36vw; box-sizing: border-box;
+  position: fixed; z-index: 8; width: 280px; max-width: min(280px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px); overflow: auto; box-sizing: border-box;
   margin: 0; padding: 12px 14px 10px; pointer-events: auto;
   background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 14px;
   border-top: 1.5px solid var(--accent);
@@ -312,6 +321,289 @@
 }
 #chop-note p { margin: 0 0 8px; }
 #chop-note p:last-child { margin-bottom: 0; }
+#chop-note .k { font-weight: 600; }
+#chop-note .k.sea { color: #E8943A; }
+#chop-note .k.swell { color: #3EC6D4; }
+#chop-note .k.mean { color: #B0B4BC; }
+#chop-card-info {
+  position: absolute; z-index: 2; top: 8px; left: 42px;
+  width: 13px; height: 13px; margin: 0; padding: 0; box-sizing: border-box;
+  display: grid; place-items: center; border-radius: 50%;
+  border: 1px solid rgba(246, 248, 255, 0.75); background: #000;
+  color: #F6F8FF; font: 600 9px/1 Barlow, sans-serif; cursor: pointer;
+}
+#chop-card-info:hover, #chop-card-info.on { border-color: #E8943A; color: #E8943A; }
+/* Right-hand cards are one bottom-anchored stack. bottom moves when a card leaves. */
+.sea-inst.slot, #solar-dial.slot { transition: bottom 250ms cubic-bezier(0.22, 0.7, 0.2, 1); }
+.slot.slot-hold { opacity: 0 !important; pointer-events: none !important; transform: scale(0.84); }
+.slot.slot-gone { opacity: 0 !important; pointer-events: none !important; visibility: hidden; }
+.slot.slot-pop-out { pointer-events: none !important; animation: slot-pop-out 180ms ease forwards; }
+.slot.slot-pop-in { animation: slot-pop-in 200ms cubic-bezier(0.22, 0.8, 0.2, 1) forwards; }
+@keyframes slot-pop-out {
+  0% { transform: scale(1); opacity: 1; }
+  30% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(0.8); opacity: 0; }
+}
+@keyframes slot-pop-in {
+  0% { transform: scale(0.8); opacity: 0; }
+  65% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sea-inst.slot, #solar-dial.slot, .slot.slot-pop-out, .slot.slot-pop-in {
+    animation: none !important;
+    transition: none !important;
+  }
+}
 #v23-hud .chev path, #v23-hud .hrow:hover .chev path { stroke: var(--hud-face, #F6F8FF); }
 #v23-hud .hb .ic, #hb-pause .bars { stroke: var(--hud-face, #F6F8FF); }
 #v23-hud .hb .dot, #hb-pause .play { fill: var(--hud-face, #F6F8FF); }
+
+/* Swell rows (hud.js): a value at the right of the row, dragged left and right like the age and current boxes */
+#v23-hud .hrow.hsl { cursor: ew-resize; touch-action: none; user-select: none; -webkit-user-select: none; }
+#v23-hud .hrow .val { margin-right: 10px; text-transform: none; }
+#v23-hud .hrow.hsl.off { opacity: 0.42; }
+
+/* #31: clean view leaves the chrome faint (0.35) so the sea reads first; hovering a piece lifts it to 0.6.
+   Only the top-level HUD pieces fade (the version rides inside #hud-head), so nothing doubles up.
+   The settings column and the layers sheet lift as a whole; the buttons, title and stats lift one by one
+   (title and stats take no pointer, so hud.js gives them .lift while the pointer is over them).
+   Keyboard focus counts as hover, and an open keys list sits at 0.6 so it reads.
+   A closed or slid-off column keeps its own opacity 0. Turning clean view off restores 1. */
+#hb-set, #hb-pause, #hud-head, #hud-stats, #hud-keys { transition: opacity 200ms var(--ease); }
+#v23-hud.clean #hud-rows, #v23-hud.clean #hud-sheet { transition: opacity 200ms var(--ease), transform 160ms linear; }
+#v23-hud.clean #hb-set, #v23-hud.clean #hb-pause, #v23-hud.clean #hud-head, #v23-hud.clean #hud-stats,
+#v23-hud.clean #hud-rows:not(.hidden-col):not(.rows-left), #v23-hud.clean #hud-sheet:not(.sheet-off),
+#v23-hud.clean #hud-toast.on { opacity: 0.35; }
+#v23-hud.clean #hb-set:hover, #v23-hud.clean #hb-set:focus-visible,
+#v23-hud.clean #hb-pause:hover, #v23-hud.clean #hb-pause:focus-visible,
+#v23-hud.clean #hud-head.lift, #v23-hud.clean #hud-stats.lift,
+#v23-hud.clean #hud-rows:not(.hidden-col):not(.rows-left):is(:hover, :has(:focus-visible)),
+#v23-hud.clean #hud-sheet:not(.sheet-off):is(:hover, :has(:focus-visible)),
+#v23-hud.clean #hud-keys { opacity: 0.6; }
+
+/* #33: the keyboard-controls list. The same plate as the settings column (dark fill, fine light edge,
+   18 px corners, the sky tick), opened just to the right of it. Keys are mono caps, words the row sans. */
+#hud-keys {
+  position: absolute; left: 256px; top: 88px; width: 304px; max-height: calc(100vh - 112px); overflow: auto;
+  box-sizing: border-box; padding: 18px 14px 12px; pointer-events: auto; outline: none;
+  background: rgba(8, 16, 28, 0.96); border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 18px;
+  color: var(--hud-face, #F6F8FF); text-shadow: var(--hud-glow, none);
+}
+#hud-keys[hidden] { display: none; }
+#hud-keys::before { content: ""; position: absolute; left: 14px; top: 10px; width: 22px; border-top: 1.5px solid var(--accent); }
+#hud-keys .hk-head { display: flex; align-items: baseline; justify-content: space-between; margin: 2px 0 8px; }
+#hud-keys .hk-head .l1 { font: 600 13px/18px var(--sans); letter-spacing: 0.02em; }
+#hud-keys .hk-esc { font: 400 10px/14px var(--mono); letter-spacing: 0.04em; color: rgba(220, 224, 230, 0.78); }
+#hud-keys .hk-sec + .hk-sec { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(246, 248, 255, 0.16); }
+#hud-keys .hk-t { margin: 0 0 4px; font: 500 10px/14px var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: rgba(220, 224, 230, 0.78); }
+#hud-keys .hk-row { display: grid; grid-template-columns: 58px 1fr; align-items: center; column-gap: 10px; min-height: 22px; }
+#hud-keys .hk-k { display: flex; gap: 4px; }
+#hud-keys kbd {
+  display: inline-block; min-width: 20px; box-sizing: border-box; padding: 1px 5px; text-align: center;
+  border: 1px solid rgba(246, 248, 255, 0.45); border-radius: 6px; background: rgba(255, 255, 255, 0.04);
+  font: 400 11px/16px var(--mono); letter-spacing: 0.02em; text-transform: none; color: var(--hud-face, #F6F8FF);
+}
+#hud-keys .hk-d { font: 500 12px/16px var(--sans); letter-spacing: 0.02em; text-transform: none; }
+#hud-keys .hk-note { margin: 6px 0 0; font: 400 11px/15px var(--sans); letter-spacing: 0.01em; color: rgba(220, 224, 230, 0.78); }
+@media (max-width: 599px) { #hud-keys { left: 12px; right: 12px; width: auto; top: 76px; } }
+/* #42 the sea-state stack (seastate.js): PRESETS, SEA STATE, WATER, Later. 200 px cards, #000, the
+   hairline and 18 px corners of the other instruments; orange the wind sea, cyan the swell. */
+#sea-stack { position: absolute; right: 28px; bottom: 226px; width: 200px; z-index: 9; display: flex; flex-direction: column; gap: 6px;
+  color: #F6F8FF; pointer-events: none; opacity: 0; touch-action: none; transform-origin: 100% 100%; transition: opacity 140ms var(--ease);
+  --ss-wind: #E8943A; --ss-swell: #3EC6D4; --ss-face: #F6F8FF; --ss-muted: rgba(201, 211, 221, 0.82); --ss-soft: rgba(246, 248, 255, 0.14); }
+#sea-stack.on { opacity: 1; pointer-events: auto; }
+#sea-stack.slot { transition: bottom 250ms cubic-bezier(0.22, 0.7, 0.2, 1), opacity 140ms var(--ease); }
+#onsea-ui.clean #sea-stack { opacity: 0; pointer-events: none; }
+#sea-stack [hidden] { display: none !important; }
+#sea-stack .ss-card { background: #000; border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 18px; }
+#sea-stack button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
+#sea-stack [role=slider]:focus-visible, #sea-stack button:focus-visible { outline: 1px solid #F5F7FB; outline-offset: 2px; }
+#sea-stack .ss-ico { width: 12px; height: 12px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; color: var(--ss-muted); }
+#sea-stack .ss-ico.wind { color: var(--ss-wind); }
+#sea-stack .ss-ico.swell { color: var(--ss-swell); }
+/* presets */
+#sea-stack .ss-presets { padding: 8px 7px 7px; }
+#sea-stack .ss-phead { display: flex; align-items: baseline; justify-content: space-between; padding: 0 4px 6px; }
+#sea-stack .ss-kicker { font: 500 10px/12px var(--sans); letter-spacing: 1.8px; text-transform: uppercase; }
+#sea-stack .ss-custom { font: 500 9px/11px var(--sans); letter-spacing: 1.3px; text-transform: uppercase; color: rgba(201, 211, 221, 0.48); border: 1px solid transparent; border-radius: 5px; padding: 1px 5px 0; margin: -2px -5px -1px 0; }
+#sea-stack .ss-custom.on { color: var(--ss-face); border-color: rgba(246, 248, 255, 0.5); background: rgba(246, 248, 255, 0.10); }
+#sea-stack .ss-prow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+#sea-stack .ss-preset { height: 27px; border-radius: 8px; border: 1px solid var(--ss-soft); color: rgba(201, 211, 221, 0.72); display: flex; flex-direction: column; align-items: center; justify-content: center;
+  font: 500 8px/9px var(--sans); letter-spacing: 0.8px; text-transform: uppercase; padding: 0 1px; transition: border-color 120ms, background 120ms, color 120ms; }
+#sea-stack .ss-preset .sub { display: block; font: 500 7px/8px var(--sans); letter-spacing: 0.7px; opacity: 0.85; }
+#sea-stack .ss-preset:hover { border-color: rgba(246, 248, 255, 0.34); color: var(--ss-face); }
+#sea-stack .ss-preset.on { border-color: rgba(246, 248, 255, 0.5); background: rgba(246, 248, 255, 0.10); color: var(--ss-face); }
+/* cards' titles */
+#sea-stack .ss-sea { padding: 8px 10px 8px; }
+#sea-stack .ss-water { padding: 8px 10px 7px; }
+#sea-stack .ss-title { display: flex; align-items: center; justify-content: space-between; font: 500 11px/13px var(--sans); letter-spacing: 1.8px; text-transform: uppercase; margin: 0 2px 6px; }
+#sea-stack .ss-info { width: 13px; height: 13px; box-sizing: border-box; display: grid; place-items: center; border-radius: 50%; border: 1px solid rgba(246, 248, 255, 0.75); background: #000; color: #F6F8FF;
+  font: 600 9px/1 Barlow, sans-serif; letter-spacing: 0; text-transform: none; }
+#sea-stack .ss-info:hover, #sea-stack .ss-info.on { border-color: var(--ss-swell); color: var(--ss-swell); }
+/* sections */
+#sea-stack .ss-sec { margin: 0 -5px; padding: 2px 5px 1px; border-radius: 10px; transition: background 140ms, box-shadow 140ms; }
+#sea-stack #ss-wind.hl { background: rgba(232, 148, 58, 0.10); box-shadow: inset 0 0 0 1px rgba(232, 148, 58, 0.35); }
+#sea-stack #ss-swell.hl { background: rgba(62, 198, 212, 0.10); box-shadow: inset 0 0 0 1px rgba(62, 198, 212, 0.35); }
+#sea-stack .ss-shead { display: flex; align-items: center; gap: 6px; min-height: 15px; margin: 0 0 3px; }
+#sea-stack .ss-sp { flex: 1; }
+#sea-stack .ss-rule { width: 16px; height: 2px; border-radius: 1px; }
+#sea-stack .ss-rule.wind { background: var(--ss-wind); }
+#sea-stack .ss-rule.swell { background: var(--ss-swell); }
+#sea-stack .ss-name { font: 500 10px/12px var(--sans); letter-spacing: 1.6px; text-transform: uppercase; }
+#sea-stack .ss-name.wind { color: var(--ss-wind); }
+#sea-stack .ss-name.swell { color: var(--ss-swell); }
+/* wind: the drum (its F badge on its upper right), and where it comes from */
+#sea-stack .ss-windrow { display: grid; grid-template-columns: 88px 1fr; gap: 4px; align-items: center; margin-bottom: 3px; }
+#sea-stack .ss-wheel { position: relative; width: 88px; height: 46px; cursor: ns-resize; touch-action: none; border-radius: 6px; }
+#sea-stack .ss-wheel canvas { position: absolute; left: 0; top: 0; width: 88px; height: 46px; }
+#sea-stack .ss-bf { position: absolute; right: 0; top: 1px; font: 600 8px/10px var(--mono); letter-spacing: 0.3px; color: var(--ss-wind); border: 1px solid rgba(232, 148, 58, 0.6); border-radius: 3px; padding: 1px 3px 0; background: #000; pointer-events: none; }
+#sea-stack .ss-wmeta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+#sea-stack .ss-from { font: 400 11px/14px var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; border-radius: 3px; }
+#sea-stack .ss-bfname { font: 500 8px/10px var(--sans); letter-spacing: 1px; text-transform: uppercase; color: var(--ss-muted); }
+/* rows: icon, label, control, value */
+#sea-stack .ss-row { display: grid; grid-template-columns: 12px 46px 1fr 34px; align-items: center; gap: 5px; height: 19px; margin-bottom: 1px; }
+#sea-stack .ss-lab { font: 500 8px/10px var(--sans); letter-spacing: 1.1px; text-transform: uppercase; color: var(--ss-muted); white-space: nowrap; }
+#sea-stack .ss-val { font: 400 11px/13px var(--mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+#sea-stack .ss-track { position: relative; height: 13px; cursor: pointer; touch-action: none; }
+#sea-stack .ss-track::before { content: ""; position: absolute; left: 0; right: 0; top: 5px; height: 3px; border-radius: 2px; background: rgba(246, 248, 255, 0.14); }
+#sea-stack .ss-fill { position: absolute; top: 5px; height: 3px; border-radius: 2px; left: 0; width: 0; }
+#sea-stack .ss-thumb { position: absolute; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--ss-face); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4); }
+#sea-stack .ss-track.age .ss-fill { background: var(--ss-wind); }
+#sea-stack .ss-track.spr .ss-fill { background: var(--ss-swell); }
+#sea-stack .ss-track.tide .ss-fill { background: #7EB3C9; }
+#sea-stack .ss-track.cur .ss-fill { background: #8AA0B4; }
+#sea-stack .ss-track.age::after { content: ""; position: absolute; left: 76.92%; top: 3px; width: 1px; height: 7px; background: rgba(246, 248, 255, 0.45); } /* #11 fully developed (age 1 of 1.3) */
+#sea-stack .ss-track.cur::after { content: ""; position: absolute; left: 50%; top: 3px; width: 1px; height: 7px; background: rgba(246, 248, 255, 0.35); }
+/* chop: a worked-out bar with a grip */
+#sea-stack .ss-chopbar { position: relative; height: 14px; cursor: ew-resize; touch-action: none; --v: 50%; }
+#sea-stack .ss-chopbar::before { content: ""; position: absolute; left: 0; right: 0; top: 4px; height: 6px; border-radius: 2px; background: rgba(246, 248, 255, 0.10); }
+#sea-stack .ss-chopbar .ss-fill { top: 4px; height: 6px; width: var(--v); background: linear-gradient(90deg, rgba(232, 148, 58, 0.45), rgba(232, 148, 58, 0.9)); }
+#sea-stack .ss-chopbar.over .ss-fill { background: linear-gradient(90deg, rgba(246, 248, 255, 0.35), rgba(246, 248, 255, 0.8)); }
+#sea-stack .ss-grab { position: absolute; left: var(--v); top: 50%; width: 11px; height: 14px; margin: -7px 0 0 -6px; border-radius: 3px; background: var(--ss-face); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.5px; }
+#sea-stack .ss-grab i { display: block; width: 7px; height: 1px; background: rgba(12, 16, 24, 0.7); }
+#sea-stack .ss-choprow .ss-val { line-height: 11px; }
+#sea-stack .ss-auto { display: block; margin-left: auto; font: 500 7px/8px var(--sans) !important; letter-spacing: 0.8px; text-transform: uppercase; color: rgba(201, 211, 221, 0.5) !important; cursor: default !important; white-space: nowrap; }
+#sea-stack .ss-auto.over { color: var(--ss-wind) !important; cursor: pointer !important; }
+#sea-stack .ss-auto.over:hover { text-decoration: underline; }
+#sea-stack .ss-div { border-top: 1px solid var(--ss-soft); margin: 4px 0 4px; }
+/* swell */
+#sea-stack .ss-lock, #sea-stack .ss-relock { display: flex; align-items: center; gap: 4px; font: 500 8px/10px var(--sans); letter-spacing: 1px; text-transform: uppercase; color: var(--ss-swell); white-space: nowrap; }
+#sea-stack .ss-lock svg, #sea-stack .ss-relock svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+#sea-stack .ss-relock { border: 1px solid rgba(62, 198, 212, 0.65); background: rgba(62, 198, 212, 0.10); border-radius: 6px; padding: 2px 6px 1px 4px; margin: -2px 0; }
+#sea-stack .ss-relock:hover { background: rgba(62, 198, 212, 0.22); }
+#sea-stack .ss-drums { display: grid; grid-template-columns: 1fr 1fr; position: relative; }
+#sea-stack .ss-drums::after { content: ""; position: absolute; left: 50%; top: 10px; bottom: 4px; width: 1px; background: rgba(246, 248, 255, 0.28); }
+#sea-stack .ss-drum { display: flex; flex-direction: column; align-items: center; }
+#sea-stack .ss-dlab { font: 500 8px/10px var(--sans); letter-spacing: 1.2px; text-transform: uppercase; color: var(--ss-muted); }
+#sea-stack .ss-dwheel { position: relative; width: 82px; height: 38px; cursor: ns-resize; touch-action: none; border-radius: 6px; }
+#sea-stack .ss-dwheel canvas { position: absolute; left: 0; top: 0; width: 82px; height: 38px; }
+#sea-stack .ss-swdir { display: flex; align-items: center; justify-content: center; gap: 6px; font: 400 11px/13px var(--mono); font-variant-numeric: tabular-nums; margin: 3px 0 4px; white-space: nowrap; border-radius: 3px; }
+#sea-stack .ss-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ss-swell); box-shadow: 0 0 0 2px rgba(62, 198, 212, 0.18); }
+#sea-stack #ss-swell.off .ss-dot { opacity: 0.45; }
+#sea-stack .ss-spread { display: grid; grid-template-columns: 12px 30px 1fr 30px; gap: 5px; align-items: center; height: 15px; margin-bottom: 1px; }
+#sea-stack .ss-end { font: 500 7.5px/9px var(--sans); letter-spacing: 0.9px; text-transform: uppercase; color: var(--ss-muted); }
+#sea-stack .ss-end.r { text-align: right; }
+/* water rows */
+#sea-stack .ss-wrow { display: grid; grid-template-columns: 12px 46px 1fr 50px; align-items: center; gap: 5px; height: 20px; }
+#sea-stack .ss-wrow .ss-val { font-size: 10.5px; }
+#sea-stack .ss-tiderow { grid-template-columns: 12px 26px 1fr 42px; }
+#sea-stack .ss-tb { display: grid; grid-template-columns: 17px 1fr 20px; align-items: center; gap: 3px; }
+#sea-stack .ss-tb .ss-end { font-size: 7px; letter-spacing: 0.6px; }
+#sea-stack .ss-ret { justify-self: center; width: 18px; height: 18px; cursor: ns-resize; touch-action: none; border-radius: 3px; }
+#sea-stack .ss-ret svg { width: 18px; height: 18px; display: block; }
+/* later */
+#sea-stack .ss-later { display: flex; flex-direction: column; gap: 3px; }
+#sea-stack .ss-laterrow { height: 17px; border-radius: 9px; border: 1px solid rgba(246, 248, 255, 0.12); background: #000; color: rgba(201, 211, 221, 0.42); display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  font: 500 9px/11px var(--sans); letter-spacing: 1.1px; text-transform: uppercase; cursor: default; }
+#sea-stack .ss-laterrow .tag { margin-left: auto; font: 500 7px/9px var(--sans); letter-spacing: 1.2px; color: rgba(201, 211, 221, 0.32); }
+/* the (i) popover, #chop-note's look */
+#sea-note {
+  position: fixed; z-index: 10; width: 268px; max-width: min(268px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow: auto; box-sizing: border-box;
+  margin: 0; padding: 12px 14px 10px; pointer-events: auto; background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 14px; border-top: 1.5px solid #3EC6D4;
+  color: #F6F8FF; font: 400 12px/17px var(--sans); letter-spacing: 0.01em;
+}
+#sea-note[hidden] { display: none; }
+#sea-note p { margin: 0 0 8px; }
+#sea-note p:last-child { margin-bottom: 0; }
+#sea-note b { font-weight: 600; }
+#sea-note .k { font-weight: 600; }
+#sea-note .k.sea { color: #E8943A; }
+#sea-note .k.swell { color: #3EC6D4; }
+#sea-note .sn-sum { margin: 0 0 10px; padding: 0 0 8px; border-bottom: 1px solid rgba(246, 248, 255, 0.18); }
+#sea-note .sn-sum p { margin: 0; font: 400 11px/15px var(--mono); font-variant-numeric: tabular-nums; color: rgba(220, 226, 234, 0.9); }
+#sea-note .sn-sum p.comb { margin-top: 2px; font-size: 12px; color: #F6F8FF; }
+
+/* #51 camera dock: bottom centre, the instrument plate (black, fine light edge), #hb-set's glyph family.
+   The lit camera carries the accent, like a paused #hb-pause. Hidden in clean view; the keys still work. */
+#hud-cam { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 2px; padding: 3px;
+  background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 14px; pointer-events: auto;
+  transition: opacity 200ms var(--ease); }
+#hud-cam .hc { width: 36px; height: 34px; display: grid; place-items: center; padding: 0; margin: 0; border: 0; border-radius: 10px;
+  background: transparent; color: #F6F8FF; cursor: pointer; font: inherit; transition: background 120ms var(--ease), box-shadow 120ms var(--ease); }
+#hud-cam .hc[hidden] { display: none; }
+#hud-cam .hc svg { width: 20px; height: 20px; }
+#hud-cam .hc .ic { fill: none; stroke: #F6F8FF; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: stroke 120ms var(--ease); }
+#hud-cam .hc:hover { background: rgba(246, 248, 255, 0.10); }
+#hud-cam .hc.on { background: rgba(var(--accent-rgb), 0.16); box-shadow: inset 0 0 0 1.5px #D7ECFF; }
+#hud-cam .hc.on .ic { stroke: var(--accent); }
+#hud-cam .hc:focus-visible { outline: 1px solid #F5F7FB; outline-offset: 2px; }
+#v23-hud.clean #hud-cam { opacity: 0; pointer-events: none; }
+
+/* #52 grouped settings: the group list and each group's panel share #hud-rows, one shown at a time */
+#hud-rows [hidden] { display: none !important; }
+#v23-hud .hrow .sum { margin-right: 8px; max-width: 104px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.78; }
+#v23-hud .hg-back { margin-bottom: 2px; }
+#v23-hud .hg-back .nm .plate { display: inline-flex; align-items: center; }
+
+/* #53 photo mode: nothing but the sea and a small chrome (Exit, Save image, Slow orbit) at the bottom centre */
+body.photo > :not(#sea):not(#v23-hud), body.photo #v23-hud > :not(#photo-chrome) { visibility: hidden !important; }
+#photo-chrome { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px;
+  padding: 3px 10px; box-sizing: border-box; pointer-events: auto; background: #000; border: 1px solid rgba(246, 248, 255, 0.62); border-radius: 18px;
+  opacity: 0.7; transition: opacity 200ms var(--ease); }
+#photo-chrome:hover, #photo-chrome:focus-within { opacity: 1; }
+#photo-chrome[hidden] { display: none; }
+#v23-hud #photo-chrome .hrow { margin: 0; padding: 0 8px; height: 32px; white-space: nowrap; }
+#v23-hud #photo-chrome .hrow .nm { flex: none; margin-right: 8px; }
+#v23-hud #photo-chrome .hrow .nm .plate { display: inline-flex; align-items: center; }
+#v23-hud #photo-chrome .hrow.off { opacity: 0.42; cursor: default; }
+
+/* #54 saved scenes (Info group): the name field, then one row per scene with its thumbnail */
+#v23-hud .hsc-new input { flex: 1; min-width: 0; margin-right: 8px; padding: 2px 0; background: transparent; border: 0; border-bottom: 1px solid rgba(246, 248, 255, 0.45);
+  color: #F6F8FF; font: 500 12px/16px var(--sans); letter-spacing: 0.02em; outline: none; pointer-events: auto; }
+#v23-hud .hsc-new input:focus { border-bottom-color: var(--accent); }
+#v23-hud .hsc-ok, #v23-hud .hsc-del { margin-right: 6px; padding: 1px 2px; cursor: pointer; opacity: 0.8; }
+#v23-hud .hsc-ok:hover, #v23-hud .hsc-del:hover { opacity: 1; }
+#v23-hud .hsc-del.arm { color: var(--accent); opacity: 1; }
+#v23-hud .hsc-ok:focus-visible, #v23-hud .hsc-del:focus-visible, #v23-hud .hsc-nm:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+#hsc-list { max-height: calc(100vh - 420px); overflow-y: auto; overflow-x: hidden; }
+#hsc-list:empty { display: none; }
+#v23-hud .hrow.hsc { height: 40px; cursor: default; box-sizing: border-box; width: 100%; padding-right: 4px; }
+/* #61 the hover outline stays on the row (the base .hrow::after reaches 6px past its right edge, and the list's
+   overflow-x clip cut that border and the × off); the name takes what is left and ellipsizes */
+#v23-hud #hsc-list .hrow::after { inset: 2px 0; }
+#v23-hud .hsc-nm { flex: 1 1 0; }
+#v23-hud .hsc-nm .plate { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v23-hud .hsc-del, #v23-hud .hsc-sh { flex: none; }
+/* #62 Share on each scene row, and the banner a shared scene link opens with */
+#v23-hud .hsc-sh { margin: 0 6px 0 4px; padding: 1px 2px; cursor: pointer; opacity: 0.8; }
+#v23-hud .hsc-sh:hover { opacity: 1; }
+#v23-hud .hsc-sh:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+#hud-scene-banner { position: absolute; left: 50%; top: 76px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; max-width: min(520px, calc(100vw - 48px));
+  box-sizing: border-box; padding: 6px 8px 6px 14px; border-radius: 12px; background: #000; border: 1px solid rgba(246, 248, 255, 0.62); color: #F6F8FF; pointer-events: auto; z-index: 3; }
+#hud-scene-banner[hidden] { display: none; }
+#hud-scene-banner .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 12px/16px var(--sans); letter-spacing: 0.02em; }
+#hud-scene-banner button { flex: none; background: transparent; color: #F6F8FF; border: 1px solid rgba(246, 248, 255, 0.45); border-radius: 8px; padding: 3px 8px; font: 400 11px/14px var(--mono); cursor: pointer; }
+#hud-scene-banner button:hover { border-color: var(--accent); }
+#hud-scene-banner .x { border: 0; padding: 3px 4px; opacity: 0.8; }
+#v23-hud .hsc-th { flex: none; width: 52px; height: 32px; object-fit: cover; margin-right: 8px; border-radius: 4px; border: 1px solid rgba(246, 248, 255, 0.3); }
+#v23-hud .hsc-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+
+/* #55 Solo on each layer row of the Layers sheet; the Show all row appears while one is soloed */
+#v23-hud #hud-sheet .solo { margin-right: 10px; padding: 1px 0; border-bottom: 1px solid transparent; opacity: 0.55; cursor: pointer; }
+#v23-hud #hud-sheet .solo:hover { opacity: 0.9; }
+#v23-hud #hud-sheet .solo.on { opacity: 1; color: var(--accent); border-bottom-color: var(--accent); }
+#v23-hud #hud-sheet .solo:focus-visible { outline: 1px solid var(--hud-text); outline-offset: 2px; }
+#v23-hud #hs-all #hs-solo-n { margin-right: 4px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent); }
+#hud-sheet [hidden] { display: none !important; }

@@ -1,19 +1,22 @@
 // v30.23 render hooks (kept out of view.js so the v30.22g rebase stays small): the sky dome backdrop,
 // and the per-frame uniforms for the sky-keyed reflection/glitter, the ripples and the seabed relief.
-import { rippleUniforms, setRippleScale } from "../physics/ripples.js?v=30.29";
+import { rippleUniforms, setRippleScale } from "../physics/ripples.js";
+import { revzOf } from "./depth.js";
 const SKY_VS = `#version 300 es
 out vec2 vNdc;
-void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, 0.9999, 1.0); }`;
+uniform vec3 uZ; // v33: (quad depth, near ndc z, far ndc z): standard (0.9999, -1, 1), reversed-Z (0.0001, 1, 0)
+void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, uZ.x, 1.0); }`;
 const SKY_FS = `#version 300 es
 precision highp float;
 in vec2 vNdc; out vec4 o;
+uniform vec3 uZ;
 uniform mat4 uInv; uniform vec3 uZen, uHor, uDisc, uMoon, uSunD, uMoonD; uniform float uStars, uSunOn, uMoonOn, uT, uAsp; uniform vec2 uDrift;
 vec3 toS(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
 float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { s += a * vn(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p + 3.1; a *= 0.5; } return s; }
 void main() {
-  vec4 a = uInv * vec4(vNdc, -1.0, 1.0), b = uInv * vec4(vNdc, 1.0, 1.0);
+  vec4 a = uInv * vec4(vNdc, uZ.y, 1.0), b = uInv * vec4(vNdc, uZ.z, 1.0);
   vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
   float y = d.y;
   vec3 c = y >= 0.0 ? mix(uHor, uZen, pow(clamp(y, 0.0, 1.0), 0.55)) : mix(uHor, uHor * 0.55 + uZen * 0.15, smoothstep(0.0, 0.35, -y));
@@ -39,8 +42,10 @@ void main() {
   }
   // v30.24: soft drifting clouds (cheap 4-octave value noise on the view direction), tinted by the time of day:
   // lit by the sky colour, warm near the sun, dark grey-blue at night (they hide the stars behind them)
+  // #48: the pattern is read at the drift subtracted, so a cloud moves +uDrift: the way the wind blows (uDrift is
+  // the wind's travel heading, core.js). Adding it made the clouds sail upwind, against the arrows and the waves.
   {
-    vec2 cp = d.xz / (0.35 + abs(y)) * 1.6 + uDrift;
+    vec2 cp = d.xz / (0.35 + abs(y)) * 1.6 - uDrift;
     float n = fbm(cp + 0.25 * vec2(fbm(cp * 0.7 + 5.0), fbm(cp * 0.7 + 9.0)));
     float cov = smoothstep(0.52, 0.8, n) * (0.55 + 0.45 * smoothstep(-0.9, -0.2, y));
     vec3 lit = mix(uHor * 1.08 + 0.05, vec3(0.92, 0.94, 0.97), 0.35 * (1.0 - night));
@@ -78,7 +83,7 @@ let sky = null;
 function mk(gl) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("sky: " + gl.getShaderInfoLog(o)); return o; };
   const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, SKY_VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, SKY_FS)); gl.linkProgram(p);
-  const U = {}; for (const n of ["uInv", "uZen", "uHor", "uDisc", "uMoon", "uSunD", "uMoonD", "uStars", "uSunOn", "uMoonOn", "uT", "uAsp", "uDrift"]) U[n] = gl.getUniformLocation(p, n);
+  const U = {}; for (const n of ["uZ", "uInv", "uZen", "uHor", "uDisc", "uMoon", "uSunD", "uMoonD", "uStars", "uSunOn", "uMoonOn", "uT", "uAsp", "uDrift"]) U[n] = gl.getUniformLocation(p, n);
   return { p, U, vao: gl.createVertexArray() };
 }
 const SKY_OFF = typeof location !== "undefined" && new URLSearchParams(location.search).get("dome") === "0";
@@ -90,6 +95,7 @@ export function drawSkyDome(gl, vp) {
   gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(false);
   gl.useProgram(sky.p); gl.bindVertexArray(sky.vao);
   gl.uniformMatrix4fv(sky.U.uInv, false, inv4(vp));
+  if (revzOf(gl)) gl.uniform3f(sky.U.uZ, 0.0001, 1, 0); else gl.uniform3f(sky.U.uZ, 0.9999, -1, 1);
   gl.uniform3fv(sky.U.uZen, s.zen); gl.uniform3fv(sky.U.uHor, s.hor); gl.uniform3fv(sky.U.uDisc, s.disc); gl.uniform3fv(sky.U.uMoon, s.moonDisc);
   const d = s.dirs || { sun: [0.4, 0.9, 0.2], moon: [-0.4, -0.9, -0.2] };
   gl.uniform3fv(sky.U.uSunD, d.sun); gl.uniform3fv(sky.U.uMoonD, d.moon); gl.uniform1f(sky.U.uStars, s.stars);
@@ -106,16 +112,17 @@ export function drawSkyDome(gl, vp) {
 const cache = new WeakMap();
 export function setV23Uniforms(gl, program, state) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uSkyHorM", "uSkyZenM", "uGlitM", "uBedS", "uRip", "uRipP", "uSunC", "uWarm", "uClarK"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uSkyHorM", "uSkyZenM", "uGlitM", "uBedS", "uRip", "uRipP", "uSunC", "uWarm", "uClarK", "uStorm"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   const s = globalThis.__oceanSky;
   if (L.uSkyHorM) gl.uniform3fv(L.uSkyHorM, s ? s.reflHor : [1, 1, 1]);
   if (L.uSkyZenM) gl.uniform3fv(L.uSkyZenM, s ? s.reflZen : [1, 1, 1]);
   if (L.uGlitM) gl.uniform3fv(L.uGlitM, s ? s.glit : [1, 1, 1]);
   if (L.uBedS) gl.uniform1f(L.uBedS, state.size || 250);
+  if (L.uStorm) gl.uniform1f(L.uStorm, s && s.storm ? 1 : 0); // #11 the storm sky (sky.js), a runtime switch
   if (L.uSunC) gl.uniform3fv(L.uSunC, s && s.sunC ? s.sunC : [1, 1, 1]);
   if (L.uWarm) gl.uniform4fv(L.uWarm, s && s.warm ? s.warm : [1, 1, 1, 0]);
   clarK = 22.3024 / Math.min(40, Math.max(3, state.clarity ?? 22.3024)); if (L.uClarK) gl.uniform1f(L.uClarK, clarK);
   if (L.uRip) { setRippleScale(state.size || 250); const r = rippleUniforms(state.fx ? state.fx.t : 0); gl.uniform4fv(L.uRip, r.pack); gl.uniform4f(L.uRipP, r.p[0], r.p[1], r.p[2], r.p[3]); }
 }
 let clarK = 1;
-export function setBedOnly(gl, program, size) { let L = cache.get(program); if (!L) { L = { uBedS: gl.getUniformLocation(program, "uBedS"), uClarK: gl.getUniformLocation(program, "uClarK") }; cache.set(program, L); } if (L.uBedS) gl.uniform1f(L.uBedS, size || 250); if (L.uClarK) gl.uniform1f(L.uClarK, clarK); }
+export function setBedOnly(gl, program, size) { let L = cache.get(program); if (!L) { L = { uBedS: gl.getUniformLocation(program, "uBedS"), uClarK: gl.getUniformLocation(program, "uClarK"), uStorm: gl.getUniformLocation(program, "uStorm") }; cache.set(program, L); } if (L.uBedS) gl.uniform1f(L.uBedS, size || 250); if (L.uClarK) gl.uniform1f(L.uClarK, clarK); if (L.uStorm) { const s = globalThis.__oceanSky; gl.uniform1f(L.uStorm, s && s.storm ? 1 : 0); } }

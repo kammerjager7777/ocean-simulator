@@ -13,12 +13,12 @@
 //            outside that corner, with a small display-metre gap, and it still
 //            runs the full depth.
 //
-// Glyphs are sized in display metres (S / 250). The eye already backs up with
-// the domain, so a display length keeps its apparent size. The size edge and
+// Glyphs are sized in display metres (showM: follows the zoom, 1 at the 460 m
+// opening distance, not the Size). The size edge and
 // the depth column stay in raw metres: they are the thing being measured.
 // The visibility disk does not. A shallow bed must not shrink that gauge.
-import { ui } from "./core.js?v=32.10";
-import { plane, showM } from "./geometry.js?v=30.29";
+import { ui } from "./core.js";
+import { plane, showM } from "./geometry.js";
 
 const LMAX = 18 + 25 * 3.5;
 const BAR0 = 76;
@@ -26,9 +26,8 @@ const BAR0 = 76;
 const WDIR = [-1, 0];
 const CHOP_FACE = [1, 0];
 // Apparent size of the arrow, as a fraction of the old 105 m ruler on a 250 m sea.
-// Multiplied by S/250 so a larger sea does not shrink the glyph and a smaller
-// sea does not grow it.
-export const windScale = (S) => 0.48 * (S / 250);
+// In display metres (v33): a bigger Size no longer grows the ring on screen.
+export const windScale = (S) => 0.48 * showM(S);
 // Illustrative Secchi gauge, in display metres. Not the ocean depth. The column
 // is at least this long, and the quartered disk at least this radius, so a 2 m
 // bed does not collapse them. A deeper bed may lengthen the column; the seabed
@@ -58,7 +57,7 @@ function windRadius(S, D = 40) {
     return d >= reach + 8;
   });
   const from = (px, pz, extra) => gap((x, z) => Math.hypot(x - px, z - pz) >= reach + extra);
-  const m = S / 250, g = 0.1 * S, label = 0.12 * S;
+  const m = showM(S), g = 0.1 * S, label = 0.12 * S;
   const planes = sizePlanes(S);
   const sizeClear = gap((x, z) => {
     const t = Math.max(-planes.sizeHalf, Math.min(planes.sizeHalf, x));

@@ -1,11 +1,12 @@
 // Measurement handles. Chop is only the wave glyph: dragging that stroke changes choppiness live.
 // Clarity and depth stay on the two different corners arrange() assigned.
-import { ui } from "./core.js?v=32.10";
-import { arrange } from "./controls.js?v=30.29";
-import { textRow, inside, seaHides, showM } from "./geometry.js?v=30.29";
-import { cancel } from "./coast.js?v=30.29";
-import { bedY } from "../../render/seabed.js?v=30.29";
-import { rippleHeight } from "../../physics/ripples.js?v=30.29";
+import { ui } from "./core.js";
+import { arrange } from "./controls.js";
+import { textRow, inside, seaHides, showM, mppAt } from "./geometry.js";
+import { cancel } from "./coast.js";
+import { useIsland, currentIsland, stepOpenDepth } from "../../physics/island.js";
+import { DEPTH_STEP, DEPTH_TAU, DEPTH_SETTLE, ARROW_HEADS_MIN, snapDepth, depthMax, depthLabel, depthAxis, depthFromPixel, bedFor, cornerBed, depthArrow } from "./depthDrag.js";
+import { rippleHeight } from "../../physics/ripples.js";
 const num = (k) => Number(ui.inputs[k].value), clamp = (v) => Math.min(1, Math.max(0, v)), T = ui.theme;
 export const zsdBand = (z) => z < 6 ? "Murky" : z < 15 ? "Coastal" : z < 30 ? "Open ocean" : "Clear tropical";
 export const zsdOfV = (v) => 3 * Math.pow(40 / 3, v), vOfZsd = (z) => Math.log(z / 3) / Math.log(40 / 3);
@@ -148,16 +149,27 @@ function diskParts(r, y) {
 
 // v31.8: the size and depth grooves are gone. The four top edges of the domain are the
 // size affordance (a corner sets the one square size, 100..1000 m). The four vertical
-// corners are the depth affordance (2..80 m). Both follow the displaced surface.
+// corners are the depth affordance (0.5..80 m; #11: to 4000 m with the island off). Both follow the displaced surface.
 const EDGE_N = 32;
 const PROBE_EDGE = 84;
 let edgeCache = null, edgeFrame = -1;
+// During a size drag the overlay leads the sim: domain edges paint at this
+// displayed size (metres). Null means use the drawn / input size as usual.
+let paintSize = null;
+// The same lead for a depth drag: the eased shown depth (metres), or null.
+let paintDepth = null;
 function cornerPx() { return ui.HIT > 18 ? 26 : 16; }
 function shaftPx() { return ui.HIT > 18 ? 18 : 11; }
 function domainEdges() {
-  if (edgeCache && edgeFrame === ui.now) return edgeCache;
+  const S = paintSize != null ? paintSize : ui.S(), D = paintDepth != null ? paintDepth : ui.D(), h = S / 2;
+  if (edgeCache && edgeFrame === ui.now && edgeCache.S === S && edgeCache.D === D) return edgeCache;
   edgeFrame = ui.now;
-  const S = ui.S(), D = ui.D(), h = S / 2;
+  // A depth drag paints at the shown depth without moving the live island the sim reads.
+  // Each corner has the real bed (physics: metres, surface clamp) and the drawn one (the
+  // wall's sand line: the shaft, arrow and hit test).
+  const islandOn = ui.P.get("island") === "1";
+  const bedAt2 = paintDepth != null ? bedFor(S, D, islandOn, currentIsland().type) : cornerBed(S, D, islandOn ? useIsland(S, D) : null);
+  const bedAt = (x, z) => bedAt2(x, z).real;
   const st = globalThis.__oceanState;
   const pd = st && st.probe && st.probe.data;
   const have = pd && pd.length >= PROBE_EDGE * 4 + 4 * EDGE_N;
@@ -166,7 +178,7 @@ function domainEdges() {
     let y = 0;
     if (have) y = pd[PROBE_EDGE * 4 + edge * EDGE_N + i];
     y += rippleHeight(x, z, t);
-    return Math.max(y, bedY(x, z, S, D) + 0.05);
+    return Math.max(y, bedAt(x, z) + 0.05);
   };
   const place = (edge, i) => {
     const u = i / (EDGE_N - 1);
@@ -184,11 +196,11 @@ function domainEdges() {
   const corners = [[0, 0, -1, 1], [0, EDGE_N - 1, 1, 1], [1, 0, 1, -1], [1, EDGE_N - 1, -1, -1]]
     .map(([edge, i, sx, sz]) => ({ ...pick(edge, i), sx, sz }));
   const verts = corners.map((c) => {
-    const bed = bedY(c.x, c.z, S, D);
-    const w = [c.x, bed, c.z];
+    const { real: bed, drawn } = bedAt2(c.x, c.z);
+    const w = [c.x, drawn, c.z];
     // The bed point sits inside the water column, so the hull test hides every
     // wall. If the surface corner is on screen, the wall under it is the one to drag.
-    return { top: c, bed, bot: c.p ? ui.proj(c.x, bed, c.z) : null, w };
+    return { top: c, bed, drawn, bot: c.p ? ui.proj(c.x, drawn, c.z) : null, w };
   });
   edgeCache = { tops, corners, verts, S, D };
   ui.debug.edges = { have: !!have, corners: corners.map((c) => c.p), S, D };
@@ -217,6 +229,61 @@ const SIZE_MIN = 100, SIZE_MAX = 1000;
 function snapSize(v, step) {
   return Math.max(SIZE_MIN, Math.min(SIZE_MAX, Math.round(v / step) * step));
 }
+// Plane mode is only locked when the grab ray hits y=0 steeply enough that
+// the intersection cannot race (0.12 was ~7° and still inverted on shrink).
+const PLANE_LOCK = 0.35;
+const PLANE_KEEP = 0.18;
+// Critically-damped follow of displayed size toward the cursor target, ~100 ms.
+const SIZE_TAU = 0.1;
+const SIZE_SETTLE = 180;
+
+// Visual outward axis at grab: screen vector from the box centre (or the
+// opposite corner) to this corner. Frozen for the whole drag so a perspective
+// flip of world-outward cannot invert the mapping mid-gesture. Metres-per-pixel
+// is 1:1 along that axis (no 0.35 fudge, no ±140 m clamp).
+function sizeAxis(sign, half, grabX, grabY) {
+  const corner = ui.proj(sign[0] * half, 0, sign[1] * half);
+  const center = ui.proj(0, 0, 0);
+  const opposite = ui.proj(-sign[0] * half, 0, -sign[1] * half);
+  const origin = (center && corner) ? center : (opposite && corner) ? opposite : null;
+  const dest = corner || [grabX, grabY];
+  let ux = 1, uy = 0;
+  if (origin) {
+    const dx = dest[0] - origin[0], dy = dest[1] - origin[1], l = Math.hypot(dx, dy);
+    if (l >= 4) { ux = dx / l; uy = dy / l; }
+  }
+  let mPerPx = 0.8;
+  const p1 = ui.proj(sign[0] * (half + 40), 0, sign[1] * (half + 40));
+  if (corner && p1) {
+    const along = (p1[0] - corner[0]) * ux + (p1[1] - corner[1]) * uy;
+    if (along > 2) mPerPx = 40 / along;
+    else if (origin) {
+      const L = Math.hypot(dest[0] - origin[0], dest[1] - origin[1]);
+      if (L > 4) mPerPx = (2 * half) / L;
+    }
+  } else if (origin) {
+    const L = Math.hypot(dest[0] - origin[0], dest[1] - origin[1]);
+    if (L > 4) mPerPx = (2 * half) / L;
+  }
+  return { screen: [ux, uy], mPerPx };
+}
+function sizeFromPlane(st, hit) {
+  const g = st.grabHit;
+  return st.grabSize + st.sign[0] * (hit.p[0] - g[0]) + st.sign[1] * (hit.p[2] - g[2]);
+}
+function sizeFromPixel(st, x, y) {
+  const along = (x - st.grabX) * st.screen[0] + (y - st.grabY) * st.screen[1];
+  return st.grabSize + along * st.mPerPx;
+}
+// Exact critically-damped step. tau is the time to close ~80% of the gap
+// ((1 + 3s) e^{-3s} at t = tau, s = t/tau). Stable at any dt, no oscillation.
+function critDamp(pos, vel, target, dt, tau) {
+  const w = 3 / Math.max(tau, 1e-4);
+  const x = pos - target;
+  const e = Math.exp(-w * dt);
+  const j = (vel + w * x) * dt;
+  return [target + (x + j) * e, (vel - w * j) * e];
+}
 function rayOnPlane(sx, sy, level = 0) {
   if (!ui.VI || !ui.V) return null;
   const nx = (sx / ui.V.cw) * 2 - 1, ny = 1 - (sy / ui.V.ch) * 2, m = ui.VI;
@@ -235,27 +302,35 @@ function rayOnPlane(sx, sy, level = 0) {
 function paintDoubleArrow(ctx, a, b) {
   if (!a || !b) return;
   const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
-  if (l < 8) return;
+  if (l < 1) return;
   const ux = dx / l, uy = dy / l;
+  // Both heads (7 px long, 6 px inset) on any shaft of 14 px or more. A shorter one, such
+  // as the drawn column of a 20 m sea seen from far off, keeps both heads scaled to fit;
+  // only a shaft under ARROW_HEADS_MIN (the head inset) draws as a bare stroke.
+  const heads = l >= ARROW_HEADS_MIN;
+  const k = Math.min(1, l / 14);
+  const inset = heads ? 6 * k : 0, hl = 7 * k, hw = Math.max(1.6, 3.1 * k);
   ctx.save();
   ctx.strokeStyle = "rgba(226, 230, 234, 0.92)";
   ctx.fillStyle = "rgba(226, 230, 234, 0.92)";
   ctx.lineWidth = 1.35;
   ctx.beginPath();
-  ctx.moveTo(a[0] + ux * 6, a[1] + uy * 6);
-  ctx.lineTo(b[0] - ux * 6, b[1] - uy * 6);
+  ctx.moveTo(a[0] + ux * inset, a[1] + uy * inset);
+  ctx.lineTo(b[0] - ux * inset, b[1] - uy * inset);
   ctx.stroke();
   const head = (tip, dirx, diry) => {
     const px = -diry, py = dirx;
     ctx.beginPath();
     ctx.moveTo(tip[0], tip[1]);
-    ctx.lineTo(tip[0] - dirx * 7 + px * 3.1, tip[1] - diry * 7 + py * 3.1);
-    ctx.lineTo(tip[0] - dirx * 7 - px * 3.1, tip[1] - diry * 7 - py * 3.1);
+    ctx.lineTo(tip[0] - dirx * hl + px * hw, tip[1] - diry * hl + py * hw);
+    ctx.lineTo(tip[0] - dirx * hl - px * hw, tip[1] - diry * hl - py * hw);
     ctx.closePath();
     ctx.fill();
   };
-  head(b, ux, uy);
-  head(a, -ux, -uy);
+  if (heads) {
+    head(b, ux, uy);
+    head(a, -ux, -uy);
+  }
   ctx.restore();
 }
 function sizeCursor(sign) {
@@ -266,8 +341,10 @@ function sizeCursor(sign) {
   return (p1[0] - p0[0]) * (p1[1] - p0[1]) >= 0 ? "nwse-resize" : "nesw-resize";
 }
 function diagArrow(ctx, sign, half, y) {
-  const m = showM();
-  const reach = 16 * m;
+  // 16 display metres (today's look at the opening view), held between 18 and 56 px at that
+  // corner (v33): a close view keeps a small screen-space grip, never a 64 m world arrow.
+  const mpp = mppAt([sign[0] * half, y, sign[1] * half]) || 1;
+  const reach = Math.max(18 * mpp, Math.min(56 * mpp, 16 * showM()));
   const a = ui.proj(sign[0] * half - sign[0] * reach, y, sign[1] * half - sign[1] * reach);
   const b = ui.proj(sign[0] * half + sign[0] * reach, y, sign[1] * half + sign[1] * reach);
   paintDoubleArrow(ctx, a, b);
@@ -294,6 +371,11 @@ function make(o) {
   const kb = ui.slider(o.aria, () => [o.get(), o.vt(o.get())], (e) => {
     const v = o.keys(e); if (v == null) return false; o.set(v); return true;
   });
+  // The aria value follows every change, not only this slider's own keys and drags: the depth
+  // on each re-clamp or edit (main.js applyDepthCap fires ocean:depthcap, after the size moved
+  // the cap too), the size on its input.
+  if (o.key === "depth") globalThis.addEventListener("ocean:depthcap", kb.upd);
+  else if (ui.inputs[o.key]) ui.inputs[o.key].addEventListener("input", kb.upd);
   const obj = ui.register({
     layer: "tools",
     key: o.key,
@@ -311,9 +393,15 @@ function make(o) {
       for (let i = 0; i < g.verts.length; i++) {
         const v = g.verts[i];
         if (!v.top.p || !v.bot) continue;
-        if (ui.segDist([x, y], v.top.p, v.bot) > shaftPx()) continue;
-        const t = Math.min(1, Math.max(0, ui.segT([x, y], v.top.p, v.bot)));
-        if (t < 0.22 && Math.hypot(x - v.top.p[0], y - v.top.p[1]) <= cornerPx()) continue;
+        // v33: a shallow column seen from far off can be a few pixels long. The drawn shaft
+        // stays the real column; only the hit segment reaches at least SHAFT_HIT_MIN px down it.
+        let bot = v.bot;
+        const sx = bot[0] - v.top.p[0], sy = bot[1] - v.top.p[1], sl = Math.hypot(sx, sy), need = cornerPx() + 2 * shaftPx();
+        const short = sl < need;
+        if (short) bot = sl > 0.5 ? [v.top.p[0] + sx / sl * need, v.top.p[1] + sy / sl * need] : [v.top.p[0], v.top.p[1] + need];
+        if (ui.segDist([x, y], v.top.p, bot) > shaftPx()) continue;
+        const t = Math.min(1, Math.max(0, ui.segT([x, y], v.top.p, bot)));
+        if ((short || t < 0.22) && Math.hypot(x - v.top.p[0], y - v.top.p[1]) <= cornerPx()) continue;
         return "v" + i;
       }
       return null;
@@ -328,28 +416,35 @@ function make(o) {
         st.shown = o.get();
         st.target = o.get();
         st.grabSize = o.get();
+        st.vel = 0;
         st.grabX = x; st.grabY = y;
+        st.fine = false;
+        st.settleAt = ui.now;
+        st.lastSet = num("size");
         const half = o.get() / 2;
-        const p0 = ui.proj(st.sign[0] * half, 0, st.sign[1] * half);
-        const p1 = ui.proj(st.sign[0] * (half + 40), 0, st.sign[1] * (half + 40));
-        let ux = 1, uy = 0, mPerPx = 0.8;
-        if (p0 && p1) {
-          const dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy) || 1;
-          ux = dx / l; uy = dy / l; mPerPx = 40 / l;
-        }
-        st.screen = [ux, uy];
-        st.mPerPx = mPerPx;
+        const axis = sizeAxis(st.sign, half, x, y);
+        st.screen = axis.screen;
+        st.mPerPx = axis.mPerPx;
         const hit = rayOnPlane(x, y, 0);
-        st.mode = hit && hit.p && hit.slope >= 0.12 ? "plane" : "pixel";
+        st.grabHit = hit && hit.p ? hit.p : null;
+        // Lock the mode for the whole drag. Plane only when the grab ray is steep.
+        st.mode = hit && hit.p && st.grabHit && hit.slope >= PLANE_LOCK ? "plane" : "pixel";
+        st.lastRaw = st.grabSize;
+        paintSize = st.shown;
       } else if (o.key === "depth") {
         const i = Number(String(h).slice(1));
         const v = g.verts[i];
-        st.axis = null;
-        if (v && v.top.p && v.bot) {
-          const dx = v.bot[0] - v.top.p[0], dy = v.bot[1] - v.top.p[1];
-          const span = Math.hypot(dx, dy);
-          st.axis = { ux: span >= 4 ? dx / span : 0, uy: span >= 4 ? dy / span : 1, px: Math.max(span, 78) / Math.max(st.value, 2) };
-        }
+        st.grabDepth = o.get();
+        st.shown = st.grabDepth;
+        st.target = st.grabDepth;
+        st.request = null; // set by a move: the depth pulled to, past the cap if need be (#20)
+        st.vel = 0;
+        st.grabX = x; st.grabY = y;
+        st.settleAt = ui.now;
+        // Locked for the whole drag: the vertical at this corner, surface toward the drawn
+        // sand line, with that visible column mapped onto the real one reached there.
+        st.axis = v ? depthAxis(ui.proj, v.top.x, v.top.z, -v.bed, v.drawn) : depthAxis(() => null, 0, 0, 0, 0);
+        paintDepth = st.shown;
       }
     },
     move(h, x, y, e) {
@@ -358,29 +453,49 @@ function make(o) {
         st.fine = step === 1;
         const hit = rayOnPlane(x, y, 0);
         let raw;
-        if (hit && hit.p && hit.slope >= 0.12) {
-          const half = (st.sign[0] * hit.p[0] + st.sign[1] * hit.p[2]) / 2;
-          raw = half * 2;
-          st.mode = "plane";
+        if (st.mode === "plane" && st.grabHit && hit && hit.p && hit.slope >= PLANE_KEEP) {
+          raw = sizeFromPlane(st, hit);
         } else {
-          const along = (x - st.grabX) * st.screen[0] + (y - st.grabY) * st.screen[1];
-          const delta = Math.max(-140, Math.min(140, along * st.mPerPx * 0.35));
-          raw = st.grabSize + delta;
-          st.mode = "pixel";
+          if (st.mode === "plane") {
+            // Ray went grazing: rebase the pixel anchor on the last plane size
+            // so switching formulas does not jump.
+            st.grabSize = st.lastRaw != null ? st.lastRaw : st.grabSize;
+            st.grabX = x;
+            st.grabY = y;
+            st.mode = "pixel";
+          }
+          raw = sizeFromPixel(st, x, y);
         }
-        st.target = snapSize(raw, step);
+        st.lastRaw = raw;
+        const next = snapSize(raw, step);
+        if (next !== st.target) st.settleAt = ui.now;
+        st.target = next;
       } else if (o.key === "depth" && st.axis) {
-        const along = (x - st.x) * st.axis.ux + (y - st.y) * st.axis.uy;
-        const next = st.value + along / st.axis.px;
-        ui.set("depth", Math.max(2, Math.min(80, Math.round(next))));
+        const raw = depthFromPixel(st.axis, st.grabDepth, st.grabX, st.grabY, x, y);
+        const next = snapDepth(raw, DEPTH_STEP, depthCap());
+        const req = snapDepth(raw, DEPTH_STEP);
+        if (next !== st.target || req !== st.request) st.settleAt = ui.now;
+        st.target = next;
+        st.request = req;
       }
       kb.upd();
     },
     up() {
       if (o.key === "size" && st.target != null) {
-        ui.set("size", snapSize(st.target, st.fine ? 1 : 10));
-        st.shown = st.target;
+        const applied = snapSize(st.target, st.fine ? 1 : 10);
+        if (applied !== num("size")) ui.set("size", applied);
+        st.shown = applied;
+        st.vel = 0;
+        st.lastSet = applied;
       }
+      if (o.key === "depth" && st.target != null && st.axis) {
+        if (st.request != null && st.request !== depthAsked()) askDepth(st.request);
+        const applied = num("depth");
+        st.shown = applied;
+        st.vel = 0;
+      }
+      if (o.key === "size") paintSize = null;
+      if (o.key === "depth") { paintDepth = null; st.axis = null; }
       if (o.key === "size" || o.key === "depth") cancel(o.key);
       if (st.dragging) st.fade = 1;
       st.dragging = null;
@@ -395,6 +510,17 @@ function make(o) {
     },
     draw() {
       if (o.key !== "size" && o.key !== "depth") { delete ui.debug[o.key]; return; }
+      if (o.key === "depth" && st.dragging && st.target != null && st.axis) {
+        if (ui.reduced) { st.shown = st.target; st.vel = 0; }
+        else {
+          const step = critDamp(st.shown, st.vel || 0, st.target, ui.dt || 0.016, DEPTH_TAU);
+          st.shown = step[0];
+          st.vel = step[1];
+        }
+        paintDepth = st.shown;
+        // The sim rebuilds only once the cursor has settled, or on pointerup.
+        if (ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.request != null && st.request !== depthAsked()) askDepth(st.request);
+      }
       const g = domainEdges();
       const live = st.dragging ? "drag" : (ui.hover && ui.hover.obj === obj) ? "hover" : "idle";
       if (live === "drag") st.fade = 1;
@@ -404,26 +530,36 @@ function make(o) {
       const ctx = ui.ctx;
       if (o.key === "size" && st.dragging && st.target != null) {
         const dt = ui.dt || 0.016;
-        if (ui.reduced) st.shown = st.target;
-        else st.shown += (st.target - st.shown) * (1 - Math.exp(-dt / 0.05));
-        const applied = snapSize(st.shown, st.fine ? 1 : 10);
-        if (applied !== num("size")) ui.set("size", applied);
+        if (ui.reduced) { st.shown = st.target; st.vel = 0; }
+        else {
+          const step = critDamp(st.shown, st.vel || 0, st.target, dt, SIZE_TAU);
+          st.shown = step[0];
+          st.vel = step[1];
+        }
+        paintSize = st.shown;
+        // Heavy FFT rebuild only when the cursor has settled, or on pointerup.
+        if (ui.now - (st.settleAt || 0) >= SIZE_SETTLE) {
+          const applied = snapSize(st.target, st.fine ? 1 : 10);
+          if (applied !== num("size")) { ui.set("size", applied); st.lastSet = applied; }
+        }
       }
       if (o.key === "size") {
+        const gDraw = domainEdges();
         const base = live === "drag" ? 0.34 : 0.16;
-        for (const chain of g.tops) paintChain(ctx, chain, cursor, base, live === "drag" ? 0.78 : 0.72, 1.15);
+        for (const chain of gDraw.tops) paintChain(ctx, chain, cursor, base, live === "drag" ? 0.78 : 0.72, 1.15);
         let idx = null;
         if (st.dragging && String(st.dragging)[0] === "c") idx = Number(String(st.dragging).slice(1));
         else if (live === "hover" && ui.hover && ui.hover.h && ui.hover.h[0] === "c") idx = Number(ui.hover.h.slice(1));
-        if (idx != null && g.corners[idx]) {
-          const c = g.corners[idx];
-          diagArrow(ctx, [c.sx, c.sz], num("size") / 2, c.y || 0);
+        if (idx != null && gDraw.corners[idx]) {
+          const c = gDraw.corners[idx];
+          const half = (st.dragging && st.shown != null ? st.shown : num("size")) / 2;
+          diagArrow(ctx, [c.sx, c.sz], half, c.y || 0);
         }
         if (st.dragging && st.target != null) {
           ghostSquare(ctx, st.target / 2);
           if (cursor) dragValue(ctx, cursor[0], cursor[1], `${Math.round(st.target)} m`, 1);
         }
-        const half = num("size") / 2;
+        const half = (st.dragging && st.shown != null ? st.shown : num("size")) / 2;
         const cp = st.sign ? ui.proj(st.sign[0] * half, 0, st.sign[1] * half) : null;
         const err = cp && cursor ? Math.hypot(cursor[0] - cp[0], cursor[1] - cp[1]) : null;
         ui.debug.sizeDrag = { mode: st.mode || "idle", target: st.target, shown: st.shown, err, step: st.fine ? 1 : 10, live };
@@ -445,17 +581,27 @@ function make(o) {
           ctx.stroke();
           ctx.restore();
           if (mine) {
-            const my = (v.top.y + v.bed) / 2;
-            const span = 7 * showM();
-            paintDoubleArrow(ctx, ui.proj(v.top.x, my + span, v.top.z), ui.proj(v.top.x, my - span, v.top.z));
+            // Still water down to the sand line drawn on this wall face, the same vertex the
+            // wall renders (live with the shown depth while dragging); its metres are the
+            // real column reached here, not the slider value.
+            const arrow = depthArrow(ui.proj, v.top.x, v.top.z, v.bed, v.drawn);
+            if (arrow) paintDoubleArrow(ctx, arrow.a, arrow.b);
+            if (st.dragging === "v" + i) ui.debug.depthDrag = { target: st.target, shown: st.shown, reached: arrow ? arrow.reached : 0 };
           }
         });
       }
-      if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
+      if (o.key === "depth" && st.dragging && st.target != null && cursor) dragValue(ctx, cursor[0], cursor[1], depthText(st.target), 1);
+      else if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
       ui.debug[o.key] = { v: o.get(), live, mode: o.key === "size" ? (st.mode || "edge") : "edge" };
     },
   });
   return obj;
 }
 make({ key: "size", label: "Size", aria: "Ocean size", get: () => num("size"), vt: (v) => `${v} metres`, val: () => `${num("size")} m`, set: (v) => ui.set("size", Math.min(1000, Math.max(100, v))), keys: (e) => /Arrow(Left|Right)/.test(e.key) ? num("size") + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 100 : 10) : null });
-make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => `${v} metres`, val: () => `${num("depth")} m`, set: (v) => ui.set("depth", Math.min(80, Math.max(2, v))), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? num("depth") + (e.key === "ArrowDown" ? 1 : -1) * (e.shiftKey ? 10 : 1) : null });
+// The top of the depth range for the size and type now (maxShelfDepth with the island on).
+function depthCap() { return depthMax(num("size"), ui.P.get("island") === "1", currentIsland().type); }
+// #20: an edit sets the requested depth (main.js keeps it, and shows min(request, cap)).
+function depthAsked() { const r = globalThis.__depthRequest; return r ? r.request : num("depth"); }
+function askDepth(v) { const r = globalThis.__depthRequest; if (r) r.set(v); else ui.set("depth", snapDepth(v, DEPTH_STEP, depthCap())); }
+function depthText(v) { return depthLabel(v, num("size"), ui.P.get("island") === "1", currentIsland().type); }
+make({ key: "depth", label: "Depth", aria: "Seabed depth", get: () => num("depth"), vt: (v) => { const t = depthText(v); return t === `${v} m` ? `${v} metres` : `${v} metres, the most this ocean size allows`; }, val: () => depthText(num("depth")), set: (v) => askDepth(snapDepth(v, DEPTH_STEP)), keys: (e) => /Arrow(Up|Down)/.test(e.key) ? stepOpenDepth(num("depth"), e.key === "ArrowDown" ? 1 : -1, e.shiftKey ? 10 : 1) : null });

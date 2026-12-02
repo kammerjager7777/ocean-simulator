@@ -5,13 +5,15 @@
 // 2x hull-radius ring on the water), and a click opens the §7.3 card (208 x 128, leader 28 px; shifts sideways off
 // the HUD regions, then flips below). A drag leaves wake ripples;
 // a fast drag (> 2 m/s) also lays a foam trail into the drawn foam field (gpuSurface foam-trail pass).
-import { ui, $ } from "./core.js?v=32.10";
-import { bedRelief } from "../../render/seabed.js?v=30.29";
-import { rippleHeight, addRipple } from "../../physics/ripples.js?v=30.29";
-import { elevAt } from "./sky.js?v=30.29";
+import { ui, $ } from "./core.js";
+import { clampToWater, stillDepth, useIsland } from "../../physics/island.js";
+import { bedRelief } from "../../render/seabed.js";
+import { rippleHeight, addRipple } from "../../physics/ripples.js";
+import { elevAt } from "./sky.js";
+import { BOAT_REACH } from "../../physics/boat.js";
 const T = ui.theme, D2R = Math.PI / 180;
 const SCALE = Number(ui.P.get("buoyx") || 1.45), MASTH = 4.8, HULL_R = 1.5; // mesh: 3 m hull, 4.8 m mast; displayed hull ~4.4 m
-const pos = (() => { try { const j = JSON.parse(ui.store.get("ocean.ui.buoy", "")); if (j && Number.isFinite(j.x) && Number.isFinite(j.z)) return [j.x, j.z]; } catch { /* default */ } return [38, -26]; })();
+const pos = (() => { try { const j = JSON.parse(ui.store.get("ocean.ui.buoy", "")); if (j && Number.isFinite(j.x) && Number.isFinite(j.z)) return [j.x, j.z]; } catch { /* default */ } return [72, -48]; })();
 const tgt = pos.slice(), vel = [0, 0];
 const b = { s: SCALE, y: 0, vy: 0, pitch: 0, vp: 0, roll: 0, vr: 0, lastT: -1, ring: new Float32Array(7200), rt: new Float64Array(7200), n: 0, i: 0, Hs: NaN, Tz: NaN, Tp: NaN, shown: {}, nextStat: 0, open: false };
 const trail = []; let lastWake = 0, lastDragT = 0, lastDragP = null, dragSpeed = 0;
@@ -28,21 +30,41 @@ pop.addEventListener("pointerdown", (e) => e.stopPropagation());
 let hudR = [], hudT = -1e9;
 function hudRegions() {
   if (ui.now - hudT < 500) return hudR; hudT = ui.now; hudR = [];
-  for (const id of ["hb-set", "hud-title", "hud-rows", "hud-sheet", "hb-pause", "hud-pl", "hud-toast"]) { const el = document.getElementById(id); if (!el) continue; const r = el.getBoundingClientRect(); if (r.width && getComputedStyle(el).opacity !== "0") hudR.push([r.left - 8, r.top - 8, r.right + 8, r.bottom + 8]); }
+  for (const id of ["hb-set", "hud-title", "hud-rows", "hud-sheet", "hb-pause", "hud-pl", "hud-toast", "hud-cam"]) { const el = document.getElementById(id); if (!el) continue; const r = el.getBoundingClientRect(); if (r.width && getComputedStyle(el).opacity !== "0") hudR.push([r.left - 8, r.top - 8, r.right + 8, r.bottom + 8]); }
   return hudR;
 }
 const hitsHud = (x, y, w, h) => hudRegions().some((r) => x < r[2] && x + w > r[0] && y < r[3] && y + h > r[1]);
 const q = (s) => pop.querySelector(s);
-// v30.24 (Michael item 5): kept on the block AND clear of the boat (the 8 m boat's swing radius + the buoy hull + 3 m)
-const BOAT_CLEAR = 4.2 + 3;
+// v30.24 (Michael item 5): kept on the block AND clear of the boat (the boat's swing radius + the buoy hull + 3 m).
+// #58 the swing radius is the boat's: 4.2 m for the sloop, 22 m for the pirate ship. clampPos runs every frame
+// against the live boat, so a saved or default buoy that a new home overlaps slides out (its saved point is kept).
+const BOAT_CLEAR = BOAT_REACH + 3;
 function clampPos(p) {
   const S = ui.S(), m = S / 2 - (HULL_R * b.s + 2); let x = Math.max(-m, Math.min(m, p[0])), z = Math.max(-m, Math.min(m, p[1]));
   const bt = globalThis.__oceanState && globalThis.__oceanState.boat;
   if (bt) { const R = BOAT_CLEAR + HULL_R * b.s, dx = x - bt.x, dz = z - bt.z, d = Math.hypot(dx, dz); if (d < R) { const ux = d > 1e-3 ? dx / d : 0.6, uz = d > 1e-3 ? dz / d : -0.8; x = bt.x + ux * R; z = bt.z + uz * R; x = Math.max(-m, Math.min(m, x)); z = Math.max(-m, Math.min(m, z)); } }
+  // Draft about a metre: on land, or in water shallower than that, slide out
+  // to the nearest contour that can float the hull.
+  if (ui.P.get("island") === "1") {
+    useIsland(ui.S(), ui.D());
+    const w = clampToWater(x, z, ui.D(), 1.2);
+    x = Math.max(-m, Math.min(m, w[0]));
+    z = Math.max(-m, Math.min(m, w[1]));
+  }
   return [x, z];
 }
+// Spawn and a restored position (local storage; the share link has no buoy
+// point) go through the same clamp as a drag, before the first frame.
+{
+  const c0 = clampPos(pos);
+  pos[0] = c0[0]; pos[1] = c0[1];
+  tgt[0] = c0[0]; tgt[1] = c0[1];
+}
 let lastS = 0;
-function depthAt(x, z) { return ui.D() - bedRelief(x, z, ui.S(), ui.D()); }
+function depthAt(x, z) {
+  if (ui.P.get("island") === "1") return stillDepth(x, z, ui.D(), useIsland(ui.S(), ui.D()));
+  return ui.D() - bedRelief(x, z, ui.S(), ui.D());
+}
 function stats() {
   const n = b.n; if (n < 32) return; const idx = (k) => (b.i - n + k + 7200) % 7200;
   const t0 = b.rt[idx(0)], t1 = b.rt[idx(n - 1)]; if (t1 - t0 < 30) { b.Hs = NaN; return; }

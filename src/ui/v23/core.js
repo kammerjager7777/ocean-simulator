@@ -1,10 +1,10 @@
 // v30.23 on-sea UI core (behaviour; the look comes from theme.js). Layers v4 + migration, keys 1-7 / U /
 // Space, clean view, the pause button, the overlay canvas, world<->screen geometry, the pointer router
 // (on-object hits first, misses fall through to the camera) and the per-frame loop the objects hang on.
-import { theme, inkForLum } from "./theme.js?v=31.9";
-import { publish as publishSky } from "./sky.js?v=31.9";
-import { addRipple, publishSplash } from "../../physics/ripples.js?v=30.29";
-import { tick as coastTick, cancelAll } from "./coast.js?v=30.29";
+import { theme, inkForLum } from "./theme.js";
+import { publish as publishSky } from "./sky.js";
+import { addRipple, publishSplash } from "../../physics/ripples.js";
+import { tick as coastTick, cancelAll } from "./coast.js";
 export const P = new URLSearchParams(location.search);
 export const $ = (s) => document.querySelector(s);
 export const store = {
@@ -30,7 +30,8 @@ const UI_OFF = P.get("ui") === "0";
 const layers = migrateLayers(store.get("ocean.ui.layers", ""));
 const LAYER_URL = P.get("layers"); // ?layers=all|none|wind,tod,... (timing and review only; not saved)
 if (LAYER_URL) { const want = LAYER_URL === "all" ? LAYERS.map((l) => l[0]) : LAYER_URL === "none" ? [] : LAYER_URL.split(","); for (const [k] of LAYERS) layers[k] = want.includes(k); }
-const saveLayers = () => { if (!LAYER_URL) store.set("ocean.ui.layers", JSON.stringify({ v: 6, ...layers })); };
+let solo = null, soloSaved = null; // #55 the soloed layer, and the set it stands in for (never saved)
+const saveLayers = () => { if (!LAYER_URL && !solo) store.set("ocean.ui.layers", JSON.stringify({ v: 6, ...layers })); };
 saveLayers();
 let clean = store.get("ocean.ui.clean", "off") === "on";
 const vis = {}; for (const [k] of LAYERS) vis[k] = layers[k] && !clean ? 1 : 0;
@@ -63,7 +64,7 @@ export const ui = {
   toPlane(sx, sy, level = 0) { // screen px -> the point on the plane y = level
     if (!ui.VI) return null; const nx = (sx / ui.V.cw) * 2 - 1, ny = 1 - (sy / ui.V.ch) * 2, m = ui.VI;
     const un = (z) => { const x = m[0] * nx + m[4] * ny + m[8] * z + m[12], y = m[1] * nx + m[5] * ny + m[9] * z + m[13], zz = m[2] * nx + m[6] * ny + m[10] * z + m[14], w = m[3] * nx + m[7] * ny + m[11] * z + m[15]; return [x / w, y / w, zz / w]; };
-    const a = un(-1), b = un(1), dy = b[1] - a[1]; if (Math.abs(dy) < 1e-9) return null; const t = (level - a[1]) / dy; if (t < 0) return null;
+    const rz = ui.V.revz, a = un(rz ? 1 : -1), b = un(rz ? 0 : 1), dy = b[1] - a[1]; if (Math.abs(dy) < 1e-9) return null; const t = (level - a[1]) / dy; if (t < 0) return null; // v33: near, far (reversed-Z: 1, 0)
     return [a[0] + (b[0] - a[0]) * t, level, a[2] + (b[2] - a[2]) * t];
   },
   // block corners (Michael's camera looks from +x,+z): N near, A left, R right, F back; y = 0 top or -D bottom
@@ -131,8 +132,22 @@ ui.toast = () => {}; ui.syncHud = () => {}; // the HUD module (hud.js) replaces 
 const LNAME = Object.fromEntries(LAYERS.map(([k, n]) => [k, n]));
 ui.LNAME = LNAME;
 function syncLayerUI() { ui.root.classList.toggle("clean", clean); ui.syncHud(); }
-function setLayer(k, on) { if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on; saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
+// A widget with no layer stays up whenever the HUD is showing. Sky & time
+// must not blank the chop card just because they share a file.
+function layerAlpha(o) {
+  if (!o.layer) return clean || UI_OFF || ui.photo ? 0 : 1; // #53 photo mode hides every on-sea widget
+  return vis[o.layer] || 0;
+}
+// A layer key or switch while soloed goes back to the saved set first, then toggles that layer in it.
+function setLayer(k, on) { if (solo) { Object.assign(layers, soloSaved); solo = null; soloSaved = null; } if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on; saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
 function setClean(on) { clean = on; store.set("ocean.ui.clean", on ? "on" : "off"); syncLayerUI(); ui.toast("Clean view", on); }
+// #55 Solo: show only layer k (null puts the set back as it was). Clean view stays its own switch.
+function soloLayer(k) {
+  if (k && LNAME[k]) { if (!solo) soloSaved = { ...layers }; for (const [j] of LAYERS) layers[j] = j === k; solo = k; }
+  else if (solo) { Object.assign(layers, soloSaved); solo = null; soloSaved = null; }
+  syncLayerUI();
+}
+ui.soloLayer = soloLayer; Object.defineProperty(ui, "solo", { get: () => solo });
 ui.setLayer = setLayer; ui.setClean = setClean; ui.syncLayerUI = syncLayerUI;
 ui.togglePause = () => { inputs.pause.checked = !inputs.pause.checked; inputs.pause.dispatchEvent(new Event("change", { bubbles: true })); ui.syncHud(); };
 
@@ -149,8 +164,10 @@ addEventListener("keydown", (e) => {
     ui.togglePause(); e.preventDefault(); return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const m = /^(?:Digit|Numpad)([1-7])$/.exec(e.code);
+  // #51: Shift+1..6 toggle the layers (by e.code, so Shift+1 is not "!"); bare 1..5 are the cameras (hud.js).
+  const m = e.shiftKey && /^(?:Digit|Numpad)([1-6])$/.exec(e.code);
   if (m) { const k = DIGIT[Number(m[1])]; if (k) setLayer(k, !layers[k]); e.preventDefault(); return; } // in clean view: exit clean view first, then toggle
+  if (ui.photo && /^[uUhH]$/.test(e.key)) { e.preventDefault(); return; } // #53 photo mode owns the chrome: U and H wait until it ends
   if (e.key === "u" || e.key === "U") { setClean(!clean); e.preventDefault(); return; }
   if (e.key === "h" || e.key === "H") { ui.hudH && ui.hudH(); e.preventDefault(); e.stopImmediatePropagation(); return; }
   if (e.key === "Escape") { if (ui.hudEsc && ui.hudEsc()) return; for (const o of ui.objs) o.escape && o.escape(); }
@@ -171,6 +188,8 @@ function hitAny(x, y) {
 sea.addEventListener("pointerdown", (e) => {
   if (!ui.V || UI_OFF) return; if (e.pointerType === "touch" && !e.isPrimary) return;
   cancelAll();
+  // v33: right and middle presses pan the camera; the handles only take the left button.
+  if (e.button !== 0) { down = null; return; }
   const [x, y] = pos(e); const hit = hitAny(x, y);
   if (!hit) { down = { kind: "click", x, y, t: performance.now() }; return; } // the camera keeps the event
   ui.drag = { ...hit, x0: x, y0: y, moved: false }; down = { kind: "obj" };
@@ -190,7 +209,7 @@ const up = (e) => {
   if (!down) return; const d = down; down = null; const [x, y] = pos(e);
   if (d.kind === "obj" && ui.drag) { const g = ui.drag; ui.drag = null; if (!g.moved && g.obj.click) g.obj.click(g.h, x, y, e); g.obj.up && g.obj.up(g.h, x, y, e); e.stopImmediatePropagation(); return; }
   if (Math.hypot(x - d.x, y - d.y) >= 4) return;
-  if (vis.ripple > 0.5) { const p = onWater(d.x, d.y); if (p) { addRipple(p[0], p[2], ui.simT(), 1); ui.lastRipple = p; ui.rippleFlash = ui.now; } }
+  if (vis.ripple > 0.5) { const p = onWater(d.x, d.y); if (p) { addRipple(p[0], p[2], ui.simT(), 1); ui.lastRipple = p; ui.rippleFlash = ui.now; e.__oceanUsed = true; } } // a ripple touch is not also a click-to-look
 };
 sea.addEventListener("pointerup", up, { capture: true });
 sea.addEventListener("pointerleave", () => { if (!down) ui.hover = null; });
@@ -213,7 +232,7 @@ function frame(t) {
   ui.dt = last ? Math.min(0.1, (t - last) / 1000) : 1 / 60; last = t; ui.now = t;
   ui.V = globalThis.__oceanView || null; ui.dpr = devicePixelRatio || 1;
   const step = reduced ? 1 : ui.dt / 0.2;
-  for (const [k] of LAYERS) { const tg = layers[k] && !clean && !UI_OFF ? 1 : 0; vis[k] = vis[k] < tg ? Math.min(tg, vis[k] + step) : Math.max(tg, vis[k] - step); }
+  for (const [k] of LAYERS) { const tg = layers[k] && !clean && !UI_OFF && !ui.photo ? 1 : 0; vis[k] = vis[k] < tg ? Math.min(tg, vis[k] + step) : Math.max(tg, vis[k] - step); }
   { const m = Math.round(ui.todMin ?? 660); if (m !== ui.themeTod) { ui.themeTod = m; theme.applyTod(m); } } // only when t changes
   const ctx = ui.ctx;
   if (ui.V) { const w = Math.round(ui.V.cw * ui.dpr), h = Math.round(ui.V.ch * ui.dpr); if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; } ui.VI = inv4(ui.V.vp); }
@@ -254,7 +273,7 @@ function frame(t) {
   if (ui.V) { const P = []; for (const n of ["N", "A", "R", "F"]) { P.push(ui.P3(ui.corner(n))); P.push(ui.P3(ui.corner(n, true))); } ui.hull = hullOf(P); ui.debug.hull = ui.hull; }
   { const S = globalThis.__oceanSky; if (S) { const u = Number(inputs.spd.value), th = (Number(inputs.dir.value) * Math.PI) / 180, k = 0.0025 * (0.4 + u / 10); S.wind = [Math.cos(th) * k, Math.sin(th) * k]; } } // v30.24 cloud drift
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, ov.width, ov.height);
-  for (const o of ui.objs) if (o.update) o.update(vis[o.layer] || 0);
+  for (const o of ui.objs) if (o.update) o.update(layerAlpha(o));
   if (ui.doLayout) ui.doLayout();
   { // UI height probes (async readback in gpuSurface: buoy rim k16-19, the 256-sample section): only while needed
     ui.probe.edges = !UI_OFF;
@@ -263,7 +282,7 @@ function frame(t) {
     const st = globalThis.__oceanState; const pd = st && st.probe && st.probe.data && st.probe.data.length >= 84 * 4 ? st.probe.data : null;
     ui.probeData = need ? pd : null;
   }
-  if (ui.V && !UI_OFF) { ctx.setTransform(ui.dpr, 0, 0, ui.dpr, 0, 0); for (const o of ui.objs) { const a = vis[o.layer] || 0; if (a > 0.004 && o.draw) { ctx.save(); ctx.globalAlpha = a; o.draw(a); ctx.restore(); } else if (o.hide) o.hide(); } }
+  if (ui.V && !UI_OFF) { ctx.setTransform(ui.dpr, 0, 0, ui.dpr, 0, 0); for (const o of ui.objs) { const a = layerAlpha(o); if (a > 0.004 && o.draw) { ctx.save(); ctx.globalAlpha = a; o.draw(a); ctx.restore(); } else if (o.hide) o.hide(); } }
   const dt = performance.now() - t0; ui.timing.n++; ui.timing.sum += dt; ui.timing.last = dt;
   ui.timing.buf = ui.timing.buf || []; ui.timing.buf.push(dt); if (ui.timing.buf.length > 600) ui.timing.buf.shift();
   if (!(ui.timing.n % 30)) { const q = ui.timing.buf.slice().sort((x, y) => x - y); ui.timing.med = q[q.length >> 1]; ui.timing.p99 = q[Math.floor(0.99 * (q.length - 1))]; }

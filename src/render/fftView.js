@@ -60,7 +60,9 @@ float foamNear(vec2 p) {
   float sp = fftL / float(physN);
   ivec2 c = ivec2(floor((p + 0.5 * fftL) / sp + 0.5));
   float m = 0.0;
-  for (int j = -1; j <= 1; j += 1) for (int i = -1; i <= 1; i += 1) m = max(m, max(fpG(c + 3 * ivec2(i, j)).z, fpG(c + 3 * ivec2(i, j)).w));
+  // (.z: the break flag field's 'recent', or the v32 coverage's birth channel when physK is bound
+  // here; .w is not read, it is the fold gate in the coverage texture)
+  for (int j = -1; j <= 1; j += 1) for (int i = -1; i <= 1; i += 1) m = max(m, fpG(c + 3 * ivec2(i, j)).z);
   return m;
 }
 void foamPix(vec2 p, out vec4 F, out vec4 G) {
@@ -128,7 +130,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
   float ang = TAUF * (0.45 * q.x + 0.31 * q.y) + 2.0 * sin(TAUF * (0.19 * q.x - 0.37 * q.y) + 0.7);
   vec3 w = max(vec3(cos(ang), cos(ang - TAUF / 3.0), cos(ang + TAUF / 3.0)), 0.0) + 1e-3;
   w = mix(vec3(1.0, 0.0, 0.0), w, ramp); w /= length(w);
-  float one = oneCopyFar * smoothstep(550.0, 650.0, length(eye - vWorld));
+  float one = oneCopyFar * smoothstep(550.0 * lodScale, 650.0 * lodScale, length(eye - vWorld)); // #34: Detail distance scales both
   if (one > 0.0) { w = mix(w, vec3(1.0, 0.0, 0.0), one); w /= length(w); if (one >= 1.0) w = vec3(1.0, 0.0, 0.0); }
   vec3 drift = TAUF * vec3(ramp * dot(q, vec2(0.26, -0.24)), dot(q, vec2(0.23, 0.27)), dot(q, vec2(-0.27, 0.21)));
   vec2 offs[3] = vec2[3](vec2(0.0), vec2(0.37, 0.71), vec2(0.83, 0.19));
@@ -149,9 +151,530 @@ vec3 seaNormalPix(vec2 p, float lod) {
 }
 `;
 
-import { BED_GLSL } from "./seabed.js?v=30.29";
-import { RIPPLE_GLSL } from "../physics/ripples.js?v=30.29";
-export const VERT_FFT = `#version 300 es
+import { BED_GLSL } from "./seabed.js";
+import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
+import { RIPPLE_GLSL } from "../physics/ripples.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0 } from "../physics/shoreWaves.js";
+// The sea fragment shader is already at the 16 texture-unit minimum. The island
+// state is sampled here, in the vertex shader, and only when ?island=1, then
+// passed down as vCoast. The default ocean declares no extra sampler.
+const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
+// A0: draw the existing SWE η on the reef (D < 2 m, blend 2–6 m). ?refract=0 restores the
+// film-only path. ?crestdir=1 colours the water by surface slope direction (bending debug).
+// ?circdbg=2 (v32-circle diagnosis): the vertex stage hands view.js the drawn solver's weights in vSwS.
+const CIRC_DBG = Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("circdbg")) || 0);
+// ?surfgate=old (#41): the wind bands switched on and off per vertex (wF < 0.9999, B.y < 0.004) and each
+// train's k its amplitude-weighted mean however little of it there was: the surf gate's stair-steps.
+export const SURFGATE_OLD = new URLSearchParams(globalThis.location?.search ?? "").get("surfgate") === "old";
+const REFRACT_A0 = FFT_ISLAND && (typeof location === "undefined" || new URLSearchParams(location.search).get("refract") !== "0");
+export const CREST_DIR = typeof location !== "undefined" && new URLSearchParams(location.search).get("crestdir") === "1";
+// ?hazedbg=surf,aer,wet,rip,sheen,film,fog (or all): shoreline grey-band bisect. Each named layer is
+// turned off; unknown names are ignored. With no hazedbg every hazeOff() is false and no shader text changes.
+const HAZE_OFF = new Set(typeof location !== "undefined" ? (new URLSearchParams(location.search).get("hazedbg") ?? "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean) : []);
+export const hazeOff = (name) => HAZE_OFF.has("all") || HAZE_OFF.has(name);
+// The painted shore ring around the sand (the dark damp band, the blobby surf foam and its milky
+// aeration skirt) is off for now: it read as a smudge around the island. ?smudge=1 draws it again.
+// The sand, the water and the solver's moving swash sheet are not part of it.
+export const SHORE_SMUDGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("smudge") === "1";
+const ISLAND_VERT_DECL = FFT_ISLAND ? `
+uniform float uIsland;
+uniform vec2 uMapOrigin;
+uniform float uMapSpan;
+uniform float uHm;
+uniform float uAtlasH;
+uniform float uAtlasW;
+uniform float uR2;
+uniform float uDLo;
+uniform float uDHi;
+uniform float uSweN;
+uniform vec2 uSweOrigin;
+uniform float uSweSpan;
+uniform float uHs;
+uniform highp sampler2D coastState; // highp: the fragment stage reads it too (view.js, sweSmooth), and the two must agree
+out vec4 vCoast;
+out vec2 vBedG;
+out float vFloorGrid;
+out float vEta;
+out float vWet;
+// islandBed (the physics bed) and islandFloorV (the drawn bank) come from
+// ISLAND_VIS_GLSL in island.js, included after BED_GLSL below. The heightmap is
+// only the shadow; a texel step there was a stair in the waterline and a flat
+// decal wherever the sample missed the mound.
+// Shallow-water state sits under the heightmap in the same atlas.
+// h, wetness, and 1 when this point is inside the solver grid.
+// textureLod: a vertex-shader texture() has no derivatives. On a Mac that
+// fetch is undefined and came back huge, which is what shot the sheet up.
+// Manual bilinear. The atlas is nearest on a Mac without float-linear,
+// and a nearest film cell was a square of foam and a stair in the damp band.
+vec3 sweCell(ivec2 c) {
+  if (c.x < 0 || c.y < 0 || float(c.x) > uSweN - 1.0 || float(c.y) > uSweN - 1.0) return vec3(0.0);
+  vec2 uv = vec2((float(c.x) + 1.0) / max(uAtlasW, 1.0), (uHm + float(c.y) + 1.0) / max(uAtlasH, 1.0));
+  vec4 s = textureLod(coastState, uv, 0.0);
+  // Finite, whatever the solver holds: a NaN fails both tests and reads as dry, an
+  // infinity as the 1 km limit, so the bilinear mix below can never make a NaN of them.
+  float h = s.r > 0.0 ? (s.r < 1.0e3 ? s.r : 1.0e3) : 0.0;
+  float wt = s.a > 0.0 ? (s.a < 1.0 ? s.a : 1.0) : 0.0;
+  return vec3(h, wt, 1.0);
+}
+vec3 sweBlur(vec2 world) {
+  vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN - 0.5;
+  vec2 f = fract(g);
+  f = f * f * (3.0 - 2.0 * f);
+  ivec2 i0 = ivec2(floor(g));
+  vec3 a = sweCell(i0);
+  vec3 b = sweCell(i0 + ivec2(1, 0));
+  vec3 c = sweCell(i0 + ivec2(0, 1));
+  vec3 d = sweCell(i0 + ivec2(1, 1));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+${SHORE_ON ? `// The solver's depth in the cell nearest a point (the surf's taps, below).
+float sweNear(vec2 world) { return sweCell(ivec2(floor((world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN))).x; }
+` : ""}// Shadow lives in the heightmap (.g), the top rows of the atlas. The rows
+// under that are the shallow-water state. A tap one texel past the heightmap
+// reads a water column (tens of metres, or a NaN once a wet cell blew up)
+// and that value was written out as a varying. On the Mac a NaN varying
+// tears the triangle off the surface.
+float coastShadow(vec2 p) {
+  vec2 uv = (p - uMapOrigin) / uMapSpan;
+  if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 1.0;
+  float inset = 0.5 / max(uAtlasW, 1.0);
+  float yMax = (uHm - 0.5) / max(uAtlasH, 1.0);
+  float xMax = (uHm - 0.5) / max(uAtlasW, 1.0);
+  vec2 a = vec2(clamp((uv.x * (uHm - 1.0) + 0.5) / uAtlasW, inset, xMax), clamp((uv.y * (uHm - 1.0) + 0.5) / uAtlasH, inset, yMax));
+  return clamp(textureLod(coastState, a, 0.0).g, 0.0, 1.0);
+}` : "";
+// The rocky island's cliff (island.js) drops 2.8-4 m over 0.7-1.6 m of run, inside one mesh cell. On
+// the plain grid each vertex landed on the crown or the bench by chance, so the face was a staircase of
+// slanted triangles (curtain drips and teeth along its foot). Here a vertex within about a cell of the
+// cliff is slid along its ray onto the nearer of the two rings, the crown edge (Rberm, uIsA.x) or the
+// cliff foot (Rshore, uIsA.y): every triangle across the cliff then runs from the top ring to the foot
+// ring, a clean wall. rockXZ fades the chop's sideways shift to 0 over the bench next to the foot, so a
+// foot vertex is not pushed back up the face. Built into the rocky page's shader only: on the other types
+// rockXZ is the constant 1 and nothing of this is in the program.
+const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
+// The beach page's surf reads the swell's depth-limited height (view.js, surfLine): its own varying.
+const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// ?seamdbg=1..11 (beach page only; compiled out otherwise): see SEAM_DBG_V below and view.js.
+const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("seamdbg")) || 0))) : 0;
+const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float rockXZ = 1.0;
+  {
+    vec2 rel = p - uIslandC;
+    float rw = length(rel);
+    float th = atan(rel.y, rel.x);
+    float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
+    float r = rw / kL;
+    float hS = 1.06 * spacing / kL;
+    if (rw > 1e-3 && r > uIsA.x - hS && r < uIsA.y + hS) {
+      r = r < 0.5 * (uIsA.x + uIsA.y) ? uIsA.x : uIsA.y;
+      p = uIslandC + rel * (r * kL / rw);
+    }
+    rockXZ = smoothstep(uIsA.y, uIsA.y + 2.0 + 2.0 * spacing / kL, r);
+  }
+`;
+const ISLAND_VERT_MAIN = FFT_ISLAND ? `
+  vCoast = vec4(-depth, 0.0, 1.0, 0.0);
+  vBedG = vec2(0.0);
+  vFloorGrid = meta.w > 5.5 ? 1.0 : 0.0;
+  vEta = 0.0;
+  vWet = 0.0;
+${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coast fetch. The fetch is what was
+  // corrupting this value on the Mac.
+  float yWave0 = vWorld.y;
+  vec2 xzWave = vWorld.xz;
+  float shad = 1.0;
+  // Analytic bed, not the heightmap. The map sample was a flat 0 wherever
+  // the float texture missed, so the fragment painted a disc on the live
+  // waves and the outer contour stepped with the mesh.
+  float yBed = islandBed(p);
+  float D = max(0.0, -yBed);
+  float tw = clamp((D - uDLo) / 10.0, 0.0, 1.0);
+  float sw = tw * tw * (3.0 - 2.0 * tw);
+  vec2 uvH = (p - uMapOrigin) / uMapSpan;
+  float edge = smoothstep(0.0, 0.08, min(min(uvH.x, 1.0 - uvH.x), min(uvH.y, 1.0 - uvH.y)));
+  float wI = (uvH.x > 0.0 && uvH.x < 1.0 && uvH.y > 0.0 && uvH.y < 1.0) ? (1.0 - sw) * edge : 0.0;
+  // meta.w 2 is the wall top. It stays the wave at the cut, the same height
+  // the surface edge already has. Sampling the atlas there is what pulled
+  // the side faces up into wedges.
+  if (meta.w < 1.5) {
+    // Ease the chop to zero across the waterline. A hard hold tore a gap
+    // between the FFT surface and the sheet.
+    float join = smoothstep(0.02, 0.7, D);
+    vec2 xz = mix(p, xzWave, join * rockXZ);
+    yBed = islandBed(xz);
+    D = max(0.0, -yBed);
+    join = smoothstep(0.02, 0.7, D);
+    xz = mix(p, xzWave, join * rockXZ);
+    yBed = islandBed(xz);
+    float yWave = yWave0 * join;
+    float cap = max(uR2, 0.15);
+    float film = 0.0;
+    vec3 sws = vec3(0.0);
+    // A0: sample the solver across its domain (full weight D < uDLo, blend to uDHi),
+    // not only the 0.7 m film strip. ?refract=0 keeps the old film-only path.
+    bool wantSwe = ${REFRACT_A0 ? "true" : "false"} || (yBed > -0.7 && yBed < cap + 0.08);
+    if (wantSwe && (D < uDHi + 0.5 || (yBed > -0.7 && yBed < cap + 0.08))) {
+      sws = sweBlur(xz);
+    }
+    // The drawn solver surface never stands higher above still water than the solver's own
+    // physics allows: its crest cap on the shelf (0.45 D, D <= uDHi) or the run-up limit,
+    // plus the sea state and a metre of margin (4.8 m at 12 m/s). It does not bind on a
+    // healthy solver. It is what keeps a blown-up cell (1e24 m after a backwards first step,
+    // before the frame clock was fixed) on the sea instead of a column into the sky.
+    float sweTop = max(0.45 * uDHi, uR2) + uHs + 1.0;
+    float sweH = (sws.z > 0.5) ? min(max(sws.x, 0.0), max(0.0, sweTop - yBed)) : 0.0;
+    float sweOk = (sws.z > 0.5) ? 1.0 : 0.0;
+    if (yBed > -0.7 && yBed < cap + 0.08) {
+      film = sweOk * sweH;
+      if (yBed > cap) film = 0.0;
+      vWet = yBed > cap ? 0.0 : sws.y;
+${hazeOff("film") ? "      film = 0.0; vWet = 0.0; // ?hazedbg=film\n" : ""}      shad = coastShadow(xz);
+    }
+    float ySea = max(yWave, yBed + 0.02);
+    float ySheet = yBed + min(film, max(0.0, cap - yBed));
+    float tS = clamp((D - uDLo) / max(uDHi - uDLo, 0.01), 0.0, 1.0);
+    // A0b: the solver grid is a square that ends in ~1.6 m of water on the reef flat, where
+    // the depth weight is still 1, so the square printed through as straight seams. Fade the
+    // drawn SWE to 0 on a circle well inside the square (0.80 -> 0.96 of the half span): the
+    // swash and the inner flat keep the solver, the rim of the grid is the FFT sea again.
+    // (#41: not a circle any more; island.js, sweEdgeW.)
+    float wDs = 1.0 - tS * tS * (3.0 - 2.0 * tS);
+    float sweEdge = sweEdgeW(xz - (uSweOrigin + 0.5 * uSweSpan), 0.5 * uSweSpan, wDs);
+    float sweWgt = ${REFRACT_A0 ? "sweOk * sweEdge * wDs" : "0.0"};
+${CIRC_DBG === 2 ? "    vSwS = vec3(sweEdge, sweWgt, 1.0 - tS * tS * (3.0 - 2.0 * tS)); // (?circdbg=2)\n" : ""}    float yReef = mix(ySea, yBed + sweH, sweWgt);
+    // Through the waterline the capped sheet becomes the reef (SWE) / FFT blend. No step.
+    float y = mix(ySheet, ${REFRACT_A0 ? "yReef" : "ySea"}, smoothstep(-0.06, 0.4, D));
+    // (x, height, z). vec3(xz, y) is (x, z, height) and stood the sheet on end.
+    vWorld = vec3(xz.x, y, xz.y);
+    // Waterline level for the painted shore (sand cover, damp, surf band): the live free
+    // surface measured from still water, with the dry bed taken out. In the water it is η.
+    // On the beach face the sheet lies on the bed (y = yBed + film), which is not a water
+    // level, so there it is the film thickness alone: 0 on dry sand, a bore's depth under a
+    // bore. Still sea: 0 on both sides of the waterline, so the shore is the still-water
+    // contour. Done per vertex: across a triangle that straddles the waterline both ends
+    // are 0, where an interpolated y minus an interpolated bed would not be.
+    vEta = y - max(yBed, 0.0);
+    vCoast = vec4(yBed, wI, shad, film);
+    // Rocky: 1 where this vertex is the rock itself (out of the water, on the bed), so the land paint
+    // covers the whole cliff face between the top ring and the water at its foot (view.js).
+${ROCKY_PAGE ? "    vBedG.x = (yBed > 0.0 && yBed + 0.02 >= yWave) ? 1.0 : 0.0;\n" : ""}    // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
+    // A0b: central differences over 3 m of the solver's own surface (bed + h). The one-sided
+    // 1 m step against the blended y picked up cell-scale steps and drew the reef in blotches.
+    float nS = sweWgt * smoothstep(-0.06, 0.4, D);
+    if (nS > 0.02) {
+      float eS = 1.5;
+      vec3 sxp = sweBlur(xz + vec2(eS, 0.0));
+      vec3 sxm = sweBlur(xz - vec2(eS, 0.0));
+      vec3 szp = sweBlur(xz + vec2(0.0, eS));
+      vec3 szm = sweBlur(xz - vec2(0.0, eS));
+      float okN = step(3.5, sxp.z + sxm.z + szp.z + szm.z);
+      // The same bound as the drawn height, on each tap.
+      float bxp = islandBed(xz + vec2(eS, 0.0)), bxm = islandBed(xz - vec2(eS, 0.0));
+      float bzp = islandBed(xz + vec2(0.0, eS)), bzm = islandBed(xz - vec2(0.0, eS));
+      float gx = (bxp + min(sxp.x, max(0.0, sweTop - bxp))) - (bxm + min(sxm.x, max(0.0, sweTop - bxm)));
+      float gz = (bzp + min(szp.x, max(0.0, sweTop - bzp))) - (bzm + min(szm.x, max(0.0, sweTop - bzm)));
+      vec3 nSwe = normalize(vec3(-gx, 2.0 * eS, -gz));
+      vNormal = normalize(mix(vNormal, nSwe, clamp(nS * okN, 0.0, 1.0)));
+${ISLAND_PAGE_TYPE === "reef" ? `      // Issue #6: soften a reef-flat bore's face. The solver carries the bore as a shock, a ~0.5 m
+      // step over one or two 0.35 m cells, and the mesh drew that as a vertical ledge; seen from
+      // seaward it hid the thin water behind it and read as a sandy step. Where the solver's surface
+      // is steep (over 4 cm a metre), the drawn height eases halfway to the mean of the four taps
+      // above (1.5 m either side): the jump keeps its height and the foam, but its face spreads over
+      // ~3 m instead of ~0.7. It never goes under the bed, and the fragment's waterline (vEta) and
+      // cover follow the softened surface. Reef page only: the beach's surf reads the raw solver.
+      {
+        float eC = yBed + sweH;
+        float eM = 0.25 * ((bxp + min(sxp.x, max(0.0, sweTop - bxp))) + (bxm + min(sxm.x, max(0.0, sweTop - bxm)))
+                         + (bzp + min(szp.x, max(0.0, sweTop - bzp))) + (bzm + min(szm.x, max(0.0, sweTop - bzm))));
+        float kF = 0.5 * clamp(nS * okN, 0.0, 1.0) * smoothstep(0.04, 0.16, length(vec2(gx, gz)) / (2.0 * eS));
+        y = max(y + kF * (eM - eC), min(y, yBed + 0.02));
+        vWorld.y = y;
+        vEta = y - max(yBed, 0.0);
+      }
+` : ""}${SHORE_ON ? `      // The surf's read of the solver's water (view.js, surf). x: how steeply its surface falls
+      // toward the shore here, the face of a bore running in. y: the same face found up to
+      // 11 m further in, counted for less the further it is: a bore that is there now passed here
+      // one to four seconds ago, and this is the foam it left. z: the weight of the solver's water.
+      // The surf only reads it in under 1.7 m of water.
+      if (D < 1.8) { vec2 bg = vec2(bxp - bxm, bzp - bzm);
+        float bl = max(length(bg), 1e-4);
+        vec2 dS = bg / bl;
+        float bs = bl / (2.0 * eS);
+        // (the solver's nearest cell, 0.35 m: one fetch a tap, and the 4 m stretches smooth it)
+        float t0 = sweNear(xz + dS) + bs, t1 = sweNear(xz + 3.0 * dS) + 3.0 * bs, t2 = sweNear(xz + 5.0 * dS) + 5.0 * bs;
+        float t3 = sweNear(xz + 7.0 * dS) + 7.0 * bs, t4 = sweNear(xz + 9.0 * dS) + 9.0 * bs, t5 = sweNear(xz + 11.0 * dS) + 11.0 * bs;
+        // A face counts by its steepness against the depth: a 10 cm bore is surf in ankle-deep
+        // water, and the smooth face of an unbroken wave in a metre of it is not. Each is looked
+        // for over 4 m, and the stretches overlap, so the foam has no gaps.
+        float f0 = 0.08 * max(D, 0.25), f1 = 2.0 * f0;
+        float tr = max(max(0.9 * smoothstep(f0, f1, 0.25 * (t0 - t2)), 0.7 * smoothstep(f0, f1, 0.25 * (t1 - t3))),
+                       max(0.5 * smoothstep(f0, f1, 0.25 * (t2 - t4)), 0.32 * smoothstep(f0, f1, 0.25 * (t3 - t5))));
+        // Past TILE_THIN_D1 from the camera the mesh is drawn at half density (2 m), and a face
+        // read over 3 m comes out in saw-teeth on it: there it is read over 6 m, as the drop it
+        // would show over 3.
+        float fN = -dot(vec2(gx, gz), dS) / (2.0 * eS);
+        float fW = ((sweNear(xz - 3.0 * dS) - 3.0 * bs) - t1) / 3.0;
+        float fF = mix(fN, fW, tileThin * smoothstep(TILE_THIN_D0 * lodScale, TILE_THIN_D1 * lodScale, length(eye.xz - p)));
+${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec3(fF, tr, 1.0); }"}
+` : ""}    }
+    // Smooth onto the bed normal through the waterline. A hard yBed test
+    // switched the normal per vertex and drew the mesh along the join.
+    float nK = smoothstep(-0.4, -0.02, yBed) * (1.0 - join);
+    if (nK > 0.001) {
+      float eN = 1.6;
+      float bx = islandBed(xz + vec2(eN, 0.0)) - islandBed(xz - vec2(eN, 0.0));
+      float bz = islandBed(xz + vec2(0.0, eN)) - islandBed(xz - vec2(0.0, eN));
+      vec3 nBed = normalize(vec3(-bx, 2.0 * eN, -bz));
+      vNormal = normalize(mix(vNormal, nBed, clamp(nK, 0.0, 1.0)));
+      vSea.w *= 1.0 - clamp(nK, 0.0, 1.0);
+    }
+  } else if (meta.w > 5.5) {
+    // Floor grid. The drawn bank is the physics bed through the visual map
+    // (islandFloorV): real height in the shallows; squeezed onto the drawn 38%
+    // floor only when the whole wall is on the shelf, the real bed otherwise.
+    // A slope that has not reached the shelf inside the box stays a slope.
+    // Under the free surface at the waterline.
+    // (#41) The spur-and-groove fades out of the drawn floor as its 7.5 m spacing nears a pixel (about
+    // 0.36 m to 0.73 m a pixel, 350 m to 700 m away): a comb at the 1000 m sea's distance otherwise.
+    gSpurK = 1.0 - smoothstep(350.0, 700.0, length(eye - vec3(p.x, 0.0, p.y)));
+    vWorld.y = islandFloorV(p);
+    // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
+    // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
+    // Its dry part is kept under the sea instead, out of sight under the crown.
+${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
+  } else if (meta.w > 2.5 && meta.w < 3.5) {
+    // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
+    // floor's edge also lies on, so the cut shows the profile with no step.
+    gSpurK = 1.0 - smoothstep(350.0, 700.0, length(eye - vec3(vWorld.x, 0.0, vWorld.z)));
+    vWorld.y = islandFloorV(vWorld.xz);
+    vCoast = vec4(-depth, wI, 1.0, 0.0);
+  } else {
+    vCoast = vec4(-depth, wI, 1.0, 0.0);
+  }
+${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = vec2(uShoreDbg.x * dot(uShoreDbg.yz, p) + Bd.x, Bd.y); }
+` : ""}` : "";
+// The shore-wave layer (shoreBake.js, shoreWaves.js): ?island=1 only, off with ?shore=0. With it
+// off every string below is empty and VERT_FFT is the text it was.
+//  - The FFT sea is faded with depth from where the wind sea's longest waves start to feel the
+//    bed (half their wavelength), with the square of the depth, measured against the open floor
+//    (weight exactly 1 at the floor's own depth and outside the island map), down to
+//    uShoreAtlas.w of its height in the shallowest water.
+//  - What it loses comes back, energy for energy (wShore = sqrt(1 - wF^2)), as a dozen analytic
+//    waves whose phase is the open-sea plane wave plus the baked psi: their crests turn with the
+//    depth contours, bunch on the lumps and wrap into the lee, and their height follows the baked
+//    amplitude (shoaling x refraction), capped at a significant height of 0.78 h.
+//  - The swell (shoreWaves.js), when it is on, is a fourth band of the same kind with its own
+//    direction and period, added at full weight over the whole map: it is not in the FFT sea.
+//  - What is left of the FFT sea in the shallows (its fine chop, the sparkle, the foam) is turned
+//    to face the shore, continuously: the FFT slope field is read through one smooth conformal
+//    map of the sea round the island (shoreWrap, shoreWaves.js), which turns the read by the
+//    point's own bearing from the upwind side, and the read is turned back by the same angle. One
+//    read, any angle, no steps; the map only turns and scales, so nothing is sheared. It is
+//    cross-faded with the unturned sea by how far the FFT has faded (all wind in deep water, all
+//    shore in the shallows), and with its own second sheet across the cut straight downwind. The
+//    same weight goes to the fragment stage (vRot) for the foam. Only the shading slope and the
+//    foam turn; the faded FFT's own height and shift (a quarter to a third of the open sea's,
+//    under the shore waves) keep their heading. ?shorerot=0 turns it off.
+// The bake is read from extra rows of the coastState atlas (the unit the vertex stage already
+// samples): no new sampler in either stage.
+const SHORE_ROT_GLSL = SHORE_ROT ? `
+uniform vec2 uShoreWind; // the wind's heading, cos and sin
+out float vRot;
+float gShoreRot = 0.0; // the turned read's weight shoreMod last worked out (this vertex's, or on a thinned vertex its neighbour's a cell away)
+${SHORE_WRAP_GLSL}
+// The weight of the shore-facing read of the chop and foam at p: 0 in the open sea, 1 once the
+// FFT sea is most of the way to its floor.
+float shoreTurn(vec2 p, float wF) {
+  float wR = clamp((1.0 - wF) / max(1.0 - uShoreAtlas.w, 1e-3), 0.0, 1.0);
+  // Seen at a grazing angle (the side view) the heading of the chop and the foam does not show,
+  // only their roughness: the turn is eased out there (gone under about 5 degrees above the
+  // water) and its reads, in both stages, are saved.
+  float graze = smoothstep(0.08, 0.2, eye.y / max(length(eye - vec3(p.x, 0.0, p.y)), 1e-3));
+  return smoothstep(0.3, 0.85, wR) * graze;
+}
+// The FFT sea's shading slope at p read through the map (one of its two sheets), turned back.
+vec2 shoreSlopeAt(vec2 p, float sheet, float lod, out float seam) {
+  vec2 rc; float sc;
+  vec2 q = shoreWrap(p, uMapOrigin + 0.5 * uMapSpan, uShoreWind, ${SHORE_WRAP_L.toFixed(4)} * fftL, sheet, rc, sc, seam);
+  vec2 uv = (q + 0.5 * fftL) / fftL + 0.5 / float(physN);
+  vec2 sl = clamp(sc, 0.75, 1.5) * vec2(textureLod(fftR1, uv, lod).z, textureLod(fftR2, uv, lod).x);
+  return vec2(rc.x * sl.x - rc.y * sl.y, rc.y * sl.x + rc.x * sl.y);
+}
+vec2 shoreTurnSlope(vec2 p, vec2 slope, float w) {
+  if (w < 0.004) return slope;
+  float dE = length(eye - vec3(p.x, 0.0, p.y));
+  float gz = max(eye.y / max(dE, 1e-3), 0.05);
+  float lod = clamp(max(log2(max(lodBias * dE * pixAngle / (fftL / float(physN) * sqrt(gz)), 1.0)), minLod), 0.0, fftLevels - 1.0);
+  float seam, s2;
+  vec2 sT = shoreSlopeAt(p, 0.0, lod, seam);
+  // two different fields cross-faded lose height half-way; give half of that back
+  if (seam > 0.0) sT = mix(sT, shoreSlopeAt(p, 1.0, lod, s2), seam) / pow(seam * seam + (1.0 - seam) * (1.0 - seam), 0.25);
+  return mix(slope, sT, w) / pow(w * w + (1.0 - w) * (1.0 - w), 0.25);
+}
+` : "";
+const SHORE_VERT_GLSL = SHORE_ON ? `
+uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
+uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
+uniform float uShoreSw;   // the swell's weight: 0 off, 1 on (its four components are the last four)
+float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out
+// The swell alone at this vertex, in metres, before the depth cap: its height, and the same sum a
+// quarter of a cycle on. Their length is the swell's envelope here (half the height of the wave
+// passing now) and their angle its phase. z: its wavenumber here, rad/m (the mean of its
+// components', by amplitude). What the fragment stage needs to draw the surf where a
+// swell crest is higher than the water under it can carry (view.js, the island's surf).
+out vec3 vSwB;
+// The same three numbers for the wind sea's own two longer bands (its peak and the band below
+// it), whose waves break in the shallows too.
+out vec3 vWsB;
+// And for its shortest band (b0, the chop that shows in the shallows): the small surf.
+out vec3 vWcB;
+// The solver's water, for the same surf: the face of a bore here, the foam left by one further
+// in, and the solver's weight in the drawn sea (set in the island block of main).
+out vec3 vSwS;
+vec3 gSwB = vec3(0.0);    // as shoreMod last worked it out (z: the sum of amplitude x wavenumber, then their mean)
+float gSwA = 0.0;
+vec3 gWsB = vec3(0.0);
+float gWsA = 0.0;
+vec3 gWcB = vec3(0.0);
+float gWcA = 0.0;
+// Where each of those three trains is on its way in, in whole waves: its phase here with the time
+// taken out (the bake's phase runs on without a break, so this does too: it is not wrapped). x: the
+// swell, y: the wind sea's longer bands, z: its chop. Taken from the band's first arrival (the
+// second, where the first is in shadow), by amplitude. With the time put back it counts the waves
+// that have passed, so the surf can tell one wave from the next and break each in its own places.
+out vec3 vSwU;
+vec3 gSwU = vec3(0.0);${BEACH_SURF ? `
+// (Beach.) The count takes in each component's own starting phase and the second arrival's lead
+// (shoreWaves.js, shorePhase0 and shoreArrivalPhase), so it follows the phase the surf reads off the
+// summed sea: without them the two parted by more than a third of a wave on a fifth of a sandbar
+// crest (a third of the 1000 m sea's), and no surf is drawn where they part (view.js, surfCount).
+const float SHORE_PH0[${SHORE_COMPS}] = float[${SHORE_COMPS}](${Array.from({ length: SHORE_COMPS }, (_, i) => shorePhase0(i >> 2, i & 3).toFixed(6)).join(", ")});
+// The swell's rms envelope here, m (the root of its components' summed squared amplitudes, before the
+// depth cap): the significant height over 2 sqrt 2. The beach's surf reads how far into breaking the
+// swell is from it (view.js, surfLine), the bake having broken it down to what the depth holds.
+out float vSwR;
+float gSwR = 0.0;
+// The FFT sea's weight here (shoreFade): over the shallows its slopes are drawn at this share, and the
+// glint's lobe takes the rest of their variance back (view.js, mss).
+out float vShW;` : ""}${SEAM_DBG ? "\nout vec4 vSeamDbg; // (?seamdbg: fftView.js, SEAM_DBG_V)\nfloat gSwPick = 0.0; // (?seamdbg) which arrival the swell's wave count took: 1 the first" : ""}
+// How much the swell's height here lifts or lowers the wind sea riding on it, per metre of swell
+// (shoreWaves.js, swMod; 0 with no swell).
+uniform highp float uSwMod;
+uniform vec4 sw0[${SHORE_COMPS}]; // amplitude (m), open-sea k (rad/m), phase now (rad), k / its band's k
+uniform vec4 sw1[${SHORE_COMPS}]; // heading cos, sin of the first arrival, then of the second
+// One baked tile at p, bilinear by hand (the atlas is nearest on a Mac without float-linear):
+// psi, amplitude, d psi / dx, d psi / dz.
+vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
+  float nT = uShoreAtlas.y;
+  vec2 g = clamp((p - uMapOrigin) / uMapSpan * nT - 0.5, vec2(0.0), vec2(nT - 1.0));
+  ivec2 i0 = ivec2(floor(g));
+  vec2 f = g - vec2(i0);
+  int n = int(nT);
+  ivec2 i1 = min(i0 + ivec2(1), ivec2(n - 1));
+  ivec2 o = ivec2((b & 1) * n, int(uShoreAtlas.x) + (b >> 1) * n);
+  vec4 a = texelFetch(coastState, o + i0, 0);
+  vec4 bb = texelFetch(coastState, o + ivec2(i1.x, i0.y), 0);
+  vec4 c = texelFetch(coastState, o + ivec2(i0.x, i1.y), 0);
+  vec4 d = texelFetch(coastState, o + i1, 0);
+  return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
+}
+${SHORE_FADE_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
+float shoreFade(vec2 p, out float hh) {
+  hh = 0.0; gShoreEdge = 0.0;
+  vec2 uv = (p - uMapOrigin) / uMapSpan;
+  float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  if (e <= 0.0 || uShoreMix <= 0.0) return 1.0;
+  hh = max(-islandBed(p), 0.0);
+  float wD = shoreFadeW(hh);
+  gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);
+  return mix(1.0, wD, gShoreEdge);
+}
+${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
+  float hh;
+  gSwB = vec3(0.0); gSwA = 0.0; gWsB = vec3(0.0); gWsA = 0.0; gWcB = vec3(0.0); gWcA = 0.0; gSwU = vec3(0.0);${BEACH_SURF ? " gSwR = 0.0;" : ""}
+  vec3 uA = vec3(0.0), uB = vec3(0.0), aA = vec3(0.0), aB = vec3(0.0);
+  float wF = shoreFade(p, hh);
+  // The swell is not in the FFT sea: all of it is drawn here, at full weight wherever the map is,
+  // whatever the FFT's fade. The wind sea's three bands are only what the FFT has lost.
+  float wW = uShoreSw * gShoreEdge;
+  bool wind = wF < 0.9999;
+  if (!wind && wW <= 0.0) return;
+  float wS = sqrt(max(0.0, 1.0 - wF * wF))${SURFGATE_OLD ? "" : " * (1.0 - smoothstep(0.995, 0.9999, wF))"};
+  // (S: the wind sea's three bands. Q: the swell.)
+  float hS = 0.0, hQ = 0.0, var = 0.0;
+  vec2 shS = vec2(0.0), slS = vec2(0.0), shQ = vec2(0.0), slQ = vec2(0.0);
+  for (int b = 0; b < 4; b += 1) {
+    if (b < 3 ? !wind : wW <= 0.0) continue;
+    float wB = b < 3 ? wS : wW;
+    // the band's two arrivals (tiles 2 b and 2 b + 1): the two sides of the sea's spread of
+    // directions, each bent by the bed on its own; behind the island they cross
+    for (int r = 0; r < 2; r += 1) {
+      vec4 B = shoreTile(2 * b + r, p);
+      if (B.y < ${SURFGATE_OLD ? "0.004" : "0.002"}) continue; // this arrival's shadow
+${SURFGATE_OLD ? "" : `      // (#41) faded out over 0.006 -> 0.002 of the open sea's amplitude, not switched off at 0.004: the
+      // bands come and go smoothly between two vertices, so the surf gate drawn from them has no steps.
+      float bS = smoothstep(0.002, 0.006, B.y);
+`}      for (int j = 0; j < 4; j += 1) {
+        vec4 a = sw0[4 * b + j];
+        vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
+        float amp = a.x * B.y * wB${SURFGATE_OLD ? "" : " * bS"};
+        float phX = a.y * dot(d, p) + a.w * B.x;
+        float ph = phX + a.z + float(r) * (1.9 + 2.4 * float(j));
+        { vec3 tr = amp * (b == 3 ? vec3(1.0, 0.0, 0.0) : b == 0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0));
+${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1.9 + 2.4 * float(j));
+          if (r == 0) { uA += phU * tr; aA += tr; } else { uB += phU * tr; aB += tr; } }` : "          if (r == 0) { uA += phX * tr; aA += tr; } else { uB += phX * tr; aB += tr; } }"}
+        vec2 kv = a.y * d + a.w * B.zw; // the local wavevector: the plane wave's, bent by the bed
+        float s = sin(ph), c = cos(ph);
+        float kl = max(length(kv), 1e-5);
+        var += 0.5 * amp * amp;
+        if (b < 3) {
+          hS += amp * s; shS += amp * c * kv / kl; slS += amp * c * kv;
+          if (b > 0) { gWsB += amp * vec3(s, c, kl); gWsA += amp; } else { gWcB += amp * vec3(s, c, kl); gWcA += amp; }
+        } else {
+          // the swell's slope is lit SWELL_SHADE times over (shoreWaves.js): shading only
+          hQ += amp * s; shQ += amp * c * kv / kl; slQ += ${SWELL_SHADE.toFixed(3)} * amp * c * kv;
+          gSwB += amp * vec3(s, c, kl); gSwA += amp;${BEACH_SURF ? " gSwR += amp * amp;" : ""}
+        }
+      }
+    }
+  }
+  // Depth-limited: the layer's significant height (4 sigma) is at most 0.78 h, so its
+  // significant amplitude is at most 0.39 h and it dies to nothing at the waterline.
+  // Each train's k is its amplitude-weighted mean. (#41) Over at least 1 cm of amplitude: where a train
+  // fades out its k goes to 0 with it, so k (and e k, the gate's steepness) does not jump from 0 to the
+  // train's full k between two vertices.
+  { float aR = ${SURFGATE_OLD ? "1e-5" : "0.01"}; gSwB.z /= max(gSwA, aR); gWsB.z /= max(gWsA, aR); gWcB.z /= max(gWcA, aR); }${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
+  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;
+${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
+  // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
+  // the back of a long one are squeezed and stand higher on its crest, and are drawn out and
+  // lie lower in its trough (Longuet-Higgins and Stewart), so the wind sea's height, shift and
+  // slope, the FFT's and the layer's alike, are scaled by the swell's own height here: up to
+  // half as much again on a crest, half in a trough. The swell's shift moves them with it.
+  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
+  h = mQ * wF * h + cap * (mQ * hS + hQ);
+  sh = mQ * wF * sh + cap * (mQ * shS + shQ);
+  vec2 slF = -n.xz / max(n.y, 1e-3);
+${SHORE_ROT ? "  gShoreRot = shoreTurn(p, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = mQ * wF * slF + cap * (mQ * slS + slQ);
+  n = normalize(vec3(-sl.x, 1.0, -sl.y));
+  sx += cap * (mQ * slS + slQ);
+}
+${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, the arrival's heading cos, sin, its tile
+out vec2 vShoreDbg;` : ""}
+` : "";
+const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
+const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
+const SHORE_PIXW = SHORE_ON ? "  { float hSh; float wSh = shoreFade(p, hSh); vSea.w *= wSh * wSh;" + (SHORE_ROT ? " vRot = gShoreRot;" : "") + " vSwB = gSwB; vWsB = gWsB; vWcB = gWcB; vSwU = gSwU;" + (BEACH_SURF ? " vSwR = gSwR; vShW = wSh;" : "") + " }\n" : "";
+// ?seamdbg=1..11 (beach page, compiled out otherwise): the mesh, tile and bake boundaries under the surf,
+// for view.js's tints. x: 1 on a vertex off the 2-cell lattice (a half-density tile chunk has none),
+// y: the tile thinning's morph (mt), z: the shore bake's bilinear cell, checkered (0.5 off the map),
+// w: which arrival the swell's wave count took (shoreMod, gSwPick: 1 the first, 0 the second).
+const SEAM_DBG_V = SEAM_DBG ? `  { vec2 qO = (xz + half_) / spacing; vec2 eO = abs(mod(qO + 1.0, 2.0) - 1.0);
+    vec2 gB = floor((xz - uMapOrigin) / uMapSpan * uShoreAtlas.y - 0.5);
+    vec2 uvB = (xz - uMapOrigin) / uMapSpan;
+    float inB = step(0.0, min(min(uvB.x, 1.0 - uvB.x), min(uvB.y, 1.0 - uvB.y)));
+    vSeamDbg = vec4(max(eO.x, eO.y) > 0.25 ? 1.0 : 0.0, mt, mix(0.5, mod(gB.x + gB.y, 2.0), inB), gSwPick); }
+` : "";
+const VERT_FFT_SRC = `#version 300 es
 #define FOAM_LIFT ${Number(new URLSearchParams(globalThis.location?.search ?? "").get("foamlift") ?? 0).toFixed(3)}
 #define MAXX 64
 in vec2 xz;
@@ -173,11 +696,7 @@ uniform highp float fftL;
 uniform highp sampler2DArray physS;
 uniform float crestLift;
 uniform vec2 foamDrift; // v30.19 lean direction (downwind)
-uniform float curlU;     // v30.22b: wind speed (m/s) for the mesh curl gate
-uniform highp sampler2D physC; // v30.22c curl field (physics grid)
-#define CURL_ON ${(() => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search) : null; return q && (q.get("curl") === "0" || q.get("curl") === "lip") ? "false" : "true"; })()}
-out vec3 vCurl;          // v30.22b: (curl weight, lip-tip weight, cavity weight under the lip)
-#define LEAN_ON ${typeof location !== "undefined" && new URLSearchParams(location.search).get("lean") === "0" ? "false" : "true"}
+out vec3 vCurl;          // kept at 0: the plunging lip sheet and mesh hollow are gone
 uniform highp float choppiness;
 uniform vec3 eye;
 uniform float pixAngle;  // radians per pixel
@@ -187,14 +706,18 @@ uniform float ringLodAdd; // v28-lod: 1 = the half-density rings sample a level 
 uniform float tileThin; // v28-lod (GAD 01:08): 1 = tile mesh at half density past TILE_THIN_D1 from the camera
 const float TILE_THIN_D0 = 60.0;  // odd tile vertices start to morph (horizontal metres from the camera)
 const float TILE_THIN_D1 = 75.0; // fully morphed; chunks wholly past this draw at half density
+uniform float lodScale; // #34 Detail distance: every camera-distance detail threshold is multiplied by it (1 = as before)
 uniform float minLod;    // shading detail never finer than this level (near-Nyquist waves blink on the mesh)   // footprint multiplier (> 1 fades sooner)
 uniform float antiTile;  // 1: mixed copies away from the tile; 0: plain repeat (review only)
 uniform float block;     // v29: 1 = the cut-away block (tile only, physics fields to the very edge, walls and floor)
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
+uniform float uCutT;     // #47 island off: 0 = floor and wall bottoms at 38% of the column, 1 = at the true depth (seabed.js cutT)
+${ISLAND_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}
+${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
-uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band
+uniform vec4 x1[MAXX];   // phase at the origin in turns, 1 for the chop band, extra shading-slope gain (the open swell, #65; else 0)
 out float vBroken;
 out float vLip;
 out float vFoam;
@@ -222,6 +745,11 @@ float levelVar(float lod) {
   float b = texelFetch(fftStats, ivec2(int(min(l0 + 1.0, fftLevels - 1.0)), 0), 0).x;
   return mix(a, b, lod - l0);
 }
+// #74 perf: XZ_KEEP is exactly 0 (k is never 1e30), so the slope sums stay #72's true slopes. It keeps the
+// loops reading x1[i].z, as 34.29's (wrong) "+ b.z" did: without that read ANGLE's Metal build of this vertex
+// shader ran ~13% slower on ?island=1&lod=1 (56.5 -> 48.5 mean FPS at 1280x800, A/B interleaved, #74
+// REPORT). A literal 0.0 * b.z is folded away and does not help.
+#define XZ_KEEP (b.z * step(1e30, a.y))
 // Explicit waves at p: height, shift (before choppiness), shading slope, squeeze xx zz xz.
 // GAD ring edge: each explicit wave is filtered like the FFT mips at this lod (box of one
 // texel, spacing 2^lod: Gaussian equivalent exp(-(k texel)^2 / 24)); unfiltered, its
@@ -239,9 +767,28 @@ void explicitAt(vec2 p, float lod, inout float h, inout vec2 sh, inout vec2 sl, 
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + XZ_KEEP;
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
+}
+// #65 the open swell's extra shading slope (x1.z, OPEN_SWELL_SHADE - 1) on a normal read from the physics
+// tile, which holds the swell at its true slope only. The swell's waves come first in the list, so with no
+// swell (or the island on) the loop stops at once.
+// It is the only place x1.z is read: the explicit sums (explicitAt, explicitAt2) keep every wave at its
+// true slope (#72: 34.28 also added x1.z, a gain, to those slope sums as if it were a slope).
+vec3 swellShade(vec2 p, float lod, vec3 n) {
+  if (xCount < 1 || x1[0].z <= 0.0) return n;
+  float texel = fftL / float(physN) * exp2(lod);
+  vec2 g = vec2(0.0);
+  for (int i = 0; i < MAXX; i += 1) {
+    if (i >= xCount || x1[i].z <= 0.0) break;
+    vec4 a = x0[i];
+    float kt = a.y * texel;
+    float t = fract(a.y * (a.z * p.x + a.w * p.y) / TAU + x1[i].x);
+    g += x1[i].z * a.x * exp(-kt * kt / 24.0) * a.y * cos(TAU * t) * a.zw;
+  }
+  vec2 slope = -n.xz / max(n.y, 1e-3) + g;
+  return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 // v28 perf: the same waves at a second lod (lodB, the per-pixel lod) in the same loop: one
 // sin/cos per wave instead of two. The lod-A sums are the same operations as explicitAt.
@@ -260,12 +807,12 @@ void explicitAt2(vec2 p, float lod, float lodB, inout float h, inout vec2 sh, in
     h += a.x * s;
     sh += a.x * c * a.zw;
     vec2 g = a.x * a.y * c * a.zw;
-    sl += g * (b.y > 0.5 ? 2.0 : 1.0);
+    sl += g * (b.y > 0.5 ? 2.0 : 1.0) + XZ_KEEP;
     sq += a.x * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
     float ktB = a.y * texelB;
     float aB = amp * exp(-ktB * ktB / 24.0);
     vec2 gB = aB * a.y * c * a.zw;
-    slB += gB * (b.y > 0.5 ? 2.0 : 1.0);
+    slB += gB * (b.y > 0.5 ? 2.0 : 1.0) + XZ_KEEP;
     sqB += aB * a.y * s * vec3(a.z * a.z, a.w * a.w, a.z * a.w);
   }
 }
@@ -338,7 +885,7 @@ void tileVert(vec2 p, out float h, out vec2 sh, out vec3 n, out vec4 L, out vec4
   float foot = lodBias * d * pixAngle / (spacing * sqrt(graze));
   float c = max(abs(p.x), abs(p.y)) / half_;
   float ringLod = log2(max(c, 1.0)) + 2.0 * clamp((c - 0.1) / 2.9, 0.0, 1.0);
-  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0) / 2.0, 0.0, 1.0));
+  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0 * lodScale) / (2.0 * lodScale), 0.0, 1.0));
   float lod = clamp(max(max(ringLod, log2(max(foot, 1.0))), minLod), 0.0, fftLevels - 1.0);
   float lodPix = clamp(max(log2(max(foot, 1.0)), minLod), 0.0, fftLevels - 1.0);
   edgeW = block > 0.5 ? 0.0 : clamp((max(abs(p.x), abs(p.y)) - 10.0) / (half_ - 10.0 - spacing), 0.0, 1.0);
@@ -370,12 +917,12 @@ void tileVert(vec2 p, out float h, out vec2 sh, out vec3 n, out vec4 L, out vec4
   L = texelFetch(physL, cell, 0);
   F = texelFetch(physF, cell, 0);
   G = texelFetch(physG, cell, 0);
-}
+${SHORE_TILEVERT}}
 void main() {
   float spacing = fftL / float(physN);
   float half_ = 0.5 * fftL;
   vec2 p = xz;
-  // footprint lod (the same function of position on both sides of every seam)
+${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of position on both sides of every seam)
   float d = length(eye - vec3(p.x, 0.0, p.y));
   float graze = max(eye.y / max(d, 1e-3), 0.05);
   float foot = lodBias * d * pixAngle / (spacing * sqrt(graze));
@@ -387,7 +934,7 @@ void main() {
   float ringLod = log2(max(c, 1.0)) + 2.0 * clamp((c - 0.1) / 2.9, 0.0, 1.0);
   // v28-lod: rings at half density (a quarter past 840 m with farHalve): the vertex samples a
   // level coarser again, ramped over the first part of the ring so the lod stays continuous.
-  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0) / 2.0, 0.0, 1.0));
+  ringLod += ringLodAdd * (clamp((c - 1.0) / 0.5, 0.0, 1.0) + farHalve * clamp((c - 4.0 * lodScale) / (2.0 * lodScale), 0.0, 1.0));
   float lod = clamp(max(max(ringLod, log2(max(foot, 1.0))), minLod), 0.0, fftLevels - 1.0);
   // v29 block: no rings to hand over to, so the physics fields run to the very edge (the far edge
   // row wraps to cell 0: the physics is periodic) and the walls read exactly the same vertices.
@@ -412,16 +959,19 @@ void main() {
   float lost = max(levelVar(0.0) - levelVar(PIXN ? lodPix : lod), 0.0);
   bool thinDone = false;
   vec4 tL = vec4(0.0), tF = vec4(0.0), tG = vec4(0.0);
-  float mt = tileThin * smoothstep(TILE_THIN_D0, TILE_THIN_D1, length(eye.xz - p));
+  float mt = tileThin * smoothstep(TILE_THIN_D0 * lodScale, TILE_THIN_D1 * lodScale, length(eye.xz - p));
+  // The far reef was halved into flat facets. Those read as stair-stepped
+  // streaks once the view grazes the shallows. Keep the full mesh there.
+  ${FFT_ISLAND ? `{ float ySh = islandBed(p); if (ySh > -6.0) mt *= smoothstep(-2.0, -6.0, ySh); }` : ""}
   vec2 oddT = mod(floor((p + half_) / spacing + 0.5), 2.0);
   if (tile && mYZ.x == 0.0 && mYZ.y == 0.0 && mt > 0.0 && oddT.x + oddT.y > 0.5) {
     // both odd: the half-density quad's diagonal is b-c, (+1,-1) (a,b,c / b,d,c split)
     vec2 dv = (oddT.x > 0.5 && oddT.y > 0.5) ? vec2(spacing, -spacing) : oddT * spacing;
     float h0, h1, h2, e0, e1, e2; vec2 a0, a1, a2, x0, x1, x2; vec3 n0, n1, n2, q0, q1, q2;
     vec4 L0, L1, L2, F0, F1, F2, G0, G1, G2;
-    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);
-    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);
-    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);
+    tileVert(p, h0, a0, n0, L0, F0, G0, x0, q0, e0);${SHORE_ON ? " vec3 sb0 = gSwB, wb0 = gWsB, cb0 = gWcB, ub0 = gSwU;" : ""}${BEACH_SURF ? " float rb0 = gSwR;" : ""}
+    tileVert(p - dv, h1, a1, n1, L1, F1, G1, x1, q1, e1);${SHORE_ON ? " vec3 sb1 = gSwB, wb1 = gWsB, cb1 = gWcB, ub1 = gSwU;" : ""}${BEACH_SURF ? " float rb1 = gSwR;" : ""}
+    tileVert(p + dv, h2, a2, n2, L2, F2, G2, x2, q2, e2);${SHORE_ON ? " gSwB = mix(sb0, 0.5 * (sb1 + gSwB), mt); gWsB = mix(wb0, 0.5 * (wb1 + gWsB), mt); gWcB = mix(cb0, 0.5 * (cb1 + gWcB), mt); gSwU = mix(ub0, 0.5 * (ub1 + gSwU), mt);" : ""}${BEACH_SURF ? " gSwR = mix(rb0, 0.5 * (rb1 + gSwR), mt);" : ""}
     h = mix(h0, 0.5 * (h1 + h2), mt); sh = mix(a0, 0.5 * (a1 + a2), mt);
     n = normalize(mix(n0, normalize(n1 + n2), mt));
     slx = mix(x0, 0.5 * (x1 + x2), mt); sqx = mix(q0, 0.5 * (q1 + q2), mt);
@@ -454,7 +1004,7 @@ void main() {
       sh = mix(sh, sh2, edgeW);
       if (!PIXN) n = normalize(mix(n, normalFrom(sl2, sq2), edgeW));
     }
-  } else if (mYZ.x != 0.0 || mYZ.y != 0.0) {
+${SHORE_TILE}  } else if (mYZ.x != 0.0 || mYZ.y != 0.0) {
     // odd vertex on a finer region's outer edge: the average of its two neighbours
     vec2 m = mYZ;
     float h1, h2; vec2 a1, a2, s1, s2; vec3 q1, q2;
@@ -510,12 +1060,13 @@ void main() {
     vFoamKeep = keep;
     vThin *= keep; vBroken *= keep; vLip *= keep; vFoam *= keep; vFade *= keep; vFlag *= keep; vRecent *= keep;
   }
+  if (tile && mYZ.x == 0.0 && mYZ.y == 0.0) n = swellShade(p, lodPix, n);
   vNormal = n;
   { float hx = 0.0; vec2 shx = vec2(0.0);
     if (PIXN && !pixDone) explicitAt(p, lodPix, hx, shx, slx, sqx);
     vXs = vec4(slx, sqx.xy); vXq = sqx.z; }
   vSea = vec4(p, PIXN ? lodPix : lod, tile && mYZ.x == 0.0 && mYZ.y == 0.0 ? edgeW : 1.0);
-  // v29.1 fix2: edge vertices move with the full chop shift again, so the outline stretches with
+${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop shift again, so the outline stretches with
   // the waves. (fix1 zeroed the shift across the wall and clamped xz to the block: every vertex
   // whose shift reached past a wall was pinned onto the wall plane, stacking vertices of different
   // heights at one x, z -> the tall thin fins and the "stuck" edge at high choppiness.) The wall-top
@@ -538,38 +1089,9 @@ void main() {
   // v30b foam volume: foam stands a little above the water (up to FOAM_LIFT m on fresh, dense foam).
   h += FOAM_LIFT * clamp(vFoam, 0.0, 1.0) * (1.0 - 0.6 * clamp(vAge, 0.0, 1.0));
   vWorld = vec3(p.x + choppiness * sh.x, h, p.y + choppiness * sh.y);
-  // v30.19 leaning crest: where the crest is about to break / breaking (physL break + lip detector), the
-  // top of the wave is pushed forward (downwind) in proportion to its height, so the front face steepens
-  // and leans before the lip throws. Smooth in h and capped at 1.2 cells, so the mesh never folds.
-  if (LEAN_ON && meta.w > 0.5 && meta.w < 2.5) {
-    float lipS = clamp(max(4.0 * vBroken, vLip), 0.0, 1.0);
-    float lean = smoothstep(0.1, 0.6, lipS);
-    vec2 wd = length(foamDrift) > 1e-4 ? normalize(foamDrift) : vec2(1.0, 0.0);
-    vWorld.xz += wd * lean * min(0.35 * max(h, 0.0), 1.2 * fftL / float(physN));
-    vWorld.y += 0.08 * lean * max(h, 0.0);
-  }
-  // v30.22c curl: the lip itself is its own finely tessellated sheet (view.js createCurl), driven by the
-  // physics curl field (physC). The sea only darkens and hollows a little under an overhanging lip:
-  // physC.x = -1 - cavity on front-face cells (a smooth field, so no facets or wedges).
+  // Spectral heightfield only. The leaning crest, the lip hollow, and the crest bump
+  // were scripted crash geometry. Foam still marks real breaking.
   vCurl = vec3(0.0);
-  if (CURL_ON && meta.w > 0.5 && meta.w < 2.5 && curlU > 11.5) {
-    float sp = fftL / float(physN);
-    vec2 u = (p + 0.5 * fftL) / sp - 0.5; vec2 i0 = floor(u), f = u - i0; ivec2 c0 = ivec2(i0);
-    #define CAV(o) max(-1.0 - texelFetch(physC, ((c0 + o) % physN + physN) % physN, 0).x, 0.0)
-    float cav = mix(mix(CAV(ivec2(0, 0)), CAV(ivec2(1, 0)), f.x), mix(CAV(ivec2(0, 1)), CAV(ivec2(1, 1)), f.x), f.y);
-    if (block > 0.5) cav *= smoothstep(4.0, 14.0, 0.5 * fftL - max(abs(p.x), abs(p.y))); // it19: same wall fade as the lip sheet (no shadow without a lip)
-    if (cav > 0.0) {
-      vec2 wd = length(foamDrift) > 1e-4 ? normalize(foamDrift) : vec2(1.0, 0.0);
-      if (${typeof location !== "undefined" && new URLSearchParams(location.search).get("curlhol") === "0" ? "false" : "true"}) vWorld.xz -= wd * 0.35 * sp * cav; // the face under the lip steepens / hollows slightly (< 0.35 cell); ?curlhol=0 off (debug)
-      vCurl = vec3(0.0, 0.0, cav);
-    }
-  }
-  // v30.19.2: the flat crest lift (crestLift, up to 0.8 m) is gone: foam sits on the water. Only the
-  // actively breaking front of a crest gets a small smooth bump (<= 0.12 m, follows the lip detector, no plateau).
-  if (crestLift > 0.0 && meta.w < 2.5) {
-    float lipB = smoothstep(0.15, 0.8, clamp(max(4.0 * vBroken, vLip), 0.0, 1.0));
-    vWorld.y += 0.12 * lipB * lipB * smoothstep(0.0, 1.5, max(h, 0.0));
-  }
   // v29: wall-top vertices (meta.w 2) are computed exactly like the surface vertex at the same
   // x, z (same code path), so the wall top IS the surface edge; wall-bottom (3) and floor (4)
   // vertices sit at the floor depth. Nothing here is written back to the physics.
@@ -582,7 +1104,14 @@ void main() {
   // v29.1 fix2: the wall bottom (3) keeps the same horizontal shift as its wall-top vertex, so the
   // walls stay vertical under the stretched outline and the floor (a fan to those bottom vertices,
   // see buildBlockMesh) follows it: no gap, no sky under the water. The floor centre (4) stays put.
-  if (meta.w > 2.5) vWorld = (meta.w > 3.5 && meta.w < 4.5) ? vec3(p.x, -depth + bedRelief(p, depth), p.y) : vec3(vWorld.x, -depth + bedRelief(vWorld.xz, depth), vWorld.z); // v30.23 relief
+  if (meta.w > 2.5) {
+    // Visual cut only. Physics depth and the buoy HUD stay on the real depth.
+    // The drawn floor and the wall bottom sit at 38% of the real column so
+    // the side is not a 40 m slab. The island lift below puts the shallows back.
+    vec2 bxz = (meta.w > 5.5 || (meta.w > 3.5 && meta.w < 4.5)) ? p : vWorld.xz;
+    float yBedV = mix(0.0, -depth + bedRelief(bxz, depth), mix(0.38, 1.0, uCutT));
+    vWorld = (meta.w > 5.5 || (meta.w > 3.5 && meta.w < 4.5)) ? vec3(p.x, yBedV, p.y) : vec3(vWorld.x, yBedV, vWorld.z);
+  }
   if (meta.w < -0.5 && block < 0.5) {
     // skirt (see buildFftMesh): reaches outward under the coarser ring and a little down, so
     // the T-junction slivers are covered seen from above too (a vertical skirt has no area
@@ -592,9 +1121,14 @@ void main() {
     vWorld.xz += out_ * 2.0 * spacing * exp2(rr + 1.0);
     vWorld.y -= 0.3 + 0.0005 * d;
   }
+  ${ISLAND_VERT_MAIN}
   gl_Position = viewProj * vec4(vWorld, 1.0);
 }
 `;
+// Beach page: the vertex's own bed at p, asked for by shoreFade (twice: shoreMod and the pixel weight),
+// the far-tile thinning and the island block, is one (island.js, islandBedOnce).
+export const VERT_FFT = SHORE_ON && ISLAND_PAGE_TYPE === "beach" && VERT_FFT_SRC.includes("float islandBed(vec2 xz)")
+  ? islandBedOnce(VERT_FFT_SRC, ["hh = max(-islandBed(p), 0.0);", "{ float ySh = islandBed(p);", "float yBed = islandBed(p);"]) : VERT_FFT_SRC;
 
 // The mesh: positions (x, z) and meta (ring lod, morph dx, morph dz, tile flag).
 export function buildFftMesh(N, L, reach = FFT_RINGS_TO, farHalve = false) {
@@ -642,11 +1176,60 @@ export function buildFftMesh(N, L, reach = FFT_RINGS_TO, farHalve = false) {
       meta.push(l, mx, mz, tile ? 1 : 0);
       return id[k];
     };
+    const islandMesh = tile && typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
+    const shoreI = currentIsland();
+    const shoreR = shoreI.shoreRefine;
+    const shore = (x, z) => { const dx = x - shoreI.cx, dz = z - shoreI.cz; return dx * dx + dz * dz < shoreR * shoreR; };
+    const mids = new Map();
+    const edgeKey = (i0, j0, i1, j1) => (i0 < i1 || (i0 === i1 && j0 <= j1) ? `${i0},${j0},${i1},${j1}` : `${i1},${j1},${i0},${j0}`);
+    const at = (i, j) => [-h + i * s, -h + j * s];
+    const extra = (i, j) => {
+      const [x, z] = at(i, j);
+      const idv = pos.length / 2;
+      pos.push(x, z);
+      meta.push(Math.log2(s / s0), 0, 0, tile ? 1 : 0);
+      return idv;
+    };
+    const mid = (i0, j0, i1, j1) => {
+      const key = edgeKey(i0, j0, i1, j1);
+      if (mids.has(key)) return mids.get(key);
+      const idv = extra((i0 + i1) / 2, (j0 + j1) / 2);
+      mids.set(key, idv);
+      return idv;
+    };
+    const refined = islandMesh ? new Uint8Array(cells * cells) : null;
+    if (refined) for (let j = 0; j < cells; j += 1) for (let i = 0; i < cells; i += 1) {
+      if (inner > 0 && inside(i, j)) continue;
+      const [x, z] = at(i + 0.5, j + 0.5);
+      if (shore(x, z)) refined[j * cells + i] = 1;
+    }
+    if (refined) for (let j = 0; j < cells; j += 1) for (let i = 0; i < cells; i += 1) {
+      if (!refined[j * cells + i]) continue;
+      mid(i, j, i + 1, j); mid(i, j + 1, i + 1, j + 1); mid(i, j, i, j + 1); mid(i + 1, j, i + 1, j + 1);
+    }
     for (let j = 0; j < cells; j += 1) for (let i = 0; i < cells; i += 1) {
       if (inner > 0 && inside(i, j)) continue;
       const a = vert(i, j), b = vert(i + 1, j), c = vert(i, j + 1), d = vert(i + 1, j + 1);
       const key = lod + ":" + Math.floor(i * CHUNKS / cells) + ":" + Math.floor(j * CHUNKS / cells);
-      put(key, lod, 0, [a, b, c, b, d, c]);
+      const putTri = (tri) => put(key, lod, 0, tri);
+      if (!refined || !refined[j * cells + i]) {
+        const mb = mids.get(edgeKey(i, j, i + 1, j));
+        const mt = mids.get(edgeKey(i, j + 1, i + 1, j + 1));
+        const ml = mids.get(edgeKey(i, j, i, j + 1));
+        const mr = mids.get(edgeKey(i + 1, j, i + 1, j + 1));
+        if (!mb && !mt && !ml && !mr) { putTri([a, b, c, b, d, c]); continue; }
+        const cen = extra(i + 0.5, j + 0.5);
+        const edge = (p, q, m) => { if (m === undefined) putTri([cen, p, q]); else { putTri([cen, p, m]); putTri([cen, m, q]); } };
+        edge(a, b, mb); edge(b, d, mr); edge(d, c, mt); edge(c, a, ml);
+        continue;
+      }
+      const mb = mid(i, j, i + 1, j), mt = mid(i, j + 1, i + 1, j + 1);
+      const ml = mid(i, j, i, j + 1), mr = mid(i + 1, j, i + 1, j + 1);
+      const cen = extra(i + 0.5, j + 0.5);
+      putTri([a, mb, ml, mb, cen, ml]);
+      putTri([mb, b, cen, b, mr, cen]);
+      putTri([ml, cen, c, cen, mt, c]);
+      putTri([cen, mr, mt, mr, d, mt]);
     }
     // v28-lod tile thinning: each tile chunk also gets a half-density triangle list over its
     // even vertices (same vertex ids), drawn when the chunk lies wholly past TILE_THIN_D1.

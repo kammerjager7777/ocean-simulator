@@ -18,13 +18,15 @@
 // The renderer reads the textures directly; nothing per point comes back to the CPU.
 // readFields() reads the whole field back, for parity tests only.
 import { GRAVITY } from "./gravity.js";
-import { createBand, retuneBand, bandVariance } from "./band.js?v=30.22";
-import { createGpuChopPatch } from "./gpuPatch.js?v=30.22";
-import { initPassTimer, timed, passTimes, timeEmpty } from "./passTimer.js?v=30.22";
-import { slopeBudget } from "./roughness.js?v=30.22";
-import { SEA_RATE, createFftSea, fftSeaProblem, bandSetup, latticeIntegrals, fftShare } from "./fftSea.js?v=30.22";
-import { travelDirection, NO_FOAM_AHEAD, TRANSLUCENCY, crestReachAt, breakRuleAt, foamWindowAt, faceStepsAt, FACE_MAX } from "./surface.js?v=32.10";
-import { foamGain } from "./steepness.js";
+import { createBand, retuneBand, bandVariance } from "./band.js";
+import { wavenumber } from "./spectrum.js";
+import { createGpuChopPatch } from "./gpuPatch.js";
+import { initPassTimer, timed, passTimes, timeEmpty } from "./passTimer.js";
+import { slopeBudget } from "./roughness.js";
+import { SEA_RATE, createFftSea, fftSeaProblem, bandSetup, latticeIntegrals, fftShare, deepVariance, bandWindow } from "./fftSea.js";
+import { travelDirection, NO_FOAM_AHEAD, TRANSLUCENCY, crestReachAt, breakRuleAt, foamWindowAt, faceStepsAt, FACE_MAX } from "./surface.js";
+import { foamGain, peakScale } from "./steepness.js";
+import { openSwellComponents, OPEN_SWELL_COMPS, OPEN_SWELL_SHADE } from "./shoreWaves.js";
 
 let simTimeCover = 0; // v30.6: clock for the cover pass eddy field
 const TAU = Math.PI * 2;
@@ -33,14 +35,47 @@ const NEVER = 1e30;
 const BLOCK = 16;
 // v30c foam coverage constants (URL overrides for tuning: ?ftd= ?ftr= ?ffeed= ?fsrc=)
 const FQ = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+const SUBGRID_OLD = FQ.get("subgrid") === "old"; // #74: the patches hold the chop band alone, as 34.30
 const EN_CREF = Number(FQ.get("ecr") || 6.0).toFixed(3); // v30.19 reference crest speed (m/s) for the break-energy scale
 const EN_K = Number(FQ.get("ek") || 4.0).toFixed(3);    // v30.19 coverage calibration (Monahan & O'Muircheartaigh 1980)
-const FOAM_TAU_DENSE = Number(FQ.get("ftd") || 2.2); // whitewater fades over 1-2 s
-const FOAM_TAU_RESID_K = Number(FQ.get("ftr") || 1.0); // residual film: 2 s at 5 m/s rising to 6 s at 25 m/s (x this)
-const FOAM_FEED = Number(FQ.get("ffeed") || 0.5);
-const FOAM_SRC = Number(FQ.get("fsrc") || 12.0);
+// v32 foam sim (COVER_FS): fixed 30 Hz step; half-lives in seconds (?fhf= fresh, ?fhr0= / ?fhr1= residual
+// at 8 / 20 m/s, ?fhb= birth); eddy diffusivity of the blur at >= 12 m/s (?fdiff=, m^2/s; it scales with
+// U below 12, down to x0.6, since eddy diffusivity goes as u*); seed mip (?flod=); cap (?fmax=).
+// Residual was 4 s at 8 m/s rising to 8 s at 20, which piled trails up to ~17% of the sea at 20 m/s
+// (Monahan ~10%). It now falls with the wind (4 s -> 3 s): a strong breeze's trails soften and die.
+const COVER_HZ = Number(FQ.get("fhz") || 30);
+const FOAM_HL = { fresh: Number(FQ.get("fhf") || 1.0), r0: Number(FQ.get("fhr0") || 4.0), r1: Number(FQ.get("fhr1") || 3.0), birth: Number(FQ.get("fhb") || 0.3) };
+const FOAM_DIFF = Number(FQ.get("fdiff") || 0.2);
+const FOAM_LOD = Number(FQ.get("flod") ?? 0.5);
+const FOAM_MAXF = Number(FQ.get("fmax") || 0.9);
+const FOAM_EPS = Number(FQ.get("feps") ?? 0.002);
+// F2 targets for lambda_min's low tail: 1% of the surface at ~0.075 (close to a cusp), 0.1% >= 0.02
+const CHOP_Q01 = Number(FQ.get("fq01") ?? 0.075), CHOP_Q001 = Number(FQ.get("fq001") ?? 0.02);
+// Monahan & O'Muircheartaigh 1980 whitecap cover, and Tessendorf 2020 Algorithm 1's instantaneous
+// fold share for it: CDF(lT) = W (1 - a) / (1 - a W), a = e^-0.15.
+export function monahanW(U) { return U < 4 ? 0 : 3.84e-6 * Math.pow(U, 3.41); }
+export function foldShare(W) { const a = Math.exp(-0.15); return W * (1 - a) / (1 - a * W); }
+// The sim keeps less than the fold share in a light breeze (small breaks, the blur eats the specks)
+// and more in a strong one, so the trim used to start at 1 and spend the first ~10 s ramping (8 m/s
+// measured 0.1% vs 0.45% at 10.5 s). The trim now multiplies a wind prior, log-linear in log U
+// through ?fpri8= at 8 m/s (3.5), ?fpri12= at 12 (1.25) and ?fpri20= at 20 (0.8), clamped to
+// 8..20 m/s (?fprior=0 off).
+const FOAM_PRIOR = { lo: Number(FQ.get("fpri8") || 3.5), mid: Number(FQ.get("fpri12") || 1.25), hi: Number(FQ.get("fpri20") || 0.8) };
+export function trimPrior(U) {
+  if (FQ.get("fprior") === "0" || !(U > 0)) return 1;
+  const x = Math.log(Math.min(20, Math.max(8, U)) / 12);
+  const lm = Math.log(FOAM_PRIOR.mid);
+  return x < 0 ? Math.exp(lm + (Math.log(FOAM_PRIOR.lo) - lm) * x / Math.log(8 / 12))
+               : Math.exp(lm + (Math.log(FOAM_PRIOR.hi) - lm) * x / Math.log(20 / 12));
+}
+// Seed ramp width: a fold injects smoothstep(lT, lT - w, lambda_min). In a light breeze the folds
+// that pass lT barely pass it, so with w = 0.15 they were (most likely) born weak, under the 0.4
+// visibility gate, and the blur ate them: 8 m/s stayed at ~0.1% whatever the trim did. w now
+// grows with the wind, ?flw8= at 8 m/s (0.04) to ?flw20= at 20 (0.15, as before), linear in U, so
+// a light-wind crest that folds is born as dense, visible foam.
+const FOAM_LW = { lo: Number(FQ.get("flw8") || 0.04), hi: Number(FQ.get("flw20") || 0.15) };
+const seedRamp = (U) => FOAM_LW.lo + (FOAM_LW.hi - FOAM_LW.lo) * Math.min(1, Math.max(0, (U - 8) / 12));
 const FOAM_VIS = Number(FQ.get("foamvis") || 0.3); // v30.20: FOAM SEA counts cells at or above this foam strength
-const FOAM_SL = Number(FQ.get("fsl") ?? (FQ.get("fcov") === "0" ? 1 : 0.11)); // v30.22h: fit to top-down pale cover at 10/15/25 m/s // v30.22f FOAM SEA: weight of lace-only cells
 const FOAM_JTH = Number(FQ.get("fjth") || 0.75); // Jacobian below this = surface folding at the tip
 // v30.22f whitecap coverage vs wind (Monahan-style: ~1% at 10 m/s, 3-5% at 15, 8-15% at 20-25). ?fcov=0 restores
 // v30.22e. The dense white phase of released foam (the flat pale patches) is shortened, most at low wind
@@ -177,7 +212,7 @@ void main() {
   float len = length(vec3(nx, ny, nz));
   if (len == 0.0) len = 1.0;
   float slope = length(vec2(bdx, bdz));
-  bool depthLimited = bh > 0.0 && bh >= uDepthLimit;
+  bool depthLimited = bh > 0.0 && 2.0 * bh >= uDepthLimit; // bh is elevation (~H/2); McCowan H/d = 0.78 is on the full height
   float steep = (slope >= uBreakSlope || depthLimited) ? 1.0 : 0.0;
   oA = vec4(height, uChop * shiftX, uChop * shiftZ, ny);
   oB = vec4(nx / len, ny / len, nz / len, steep);
@@ -616,134 +651,136 @@ void main() {
   oS = st;
 }`;
 
-// v30c physics foam: continuous coverage on the physics grid (ping-pong tK).
-//   .x dense whitewater (0..1), .y residual bubble film (0..1), .z age-weighted dense (for the bubble-cloud glow)
-// Grid cells are the FFT sea's undisplaced (Lagrangian) positions, so the orbital motion is already
-// carried by the displacement: a foam parcel stays on its cell while the cell is swept and squeezed by
-// the waves, and its surface density is coverage / Jacobian (the renderer divides), which gathers foam
-// where the surface converges (negative divergence of the orbital velocity) and thins it where it spreads.
-// What is left to advect here is the mean drift (wind drift ~3% of U10 + Stokes drift), semi-Lagrangian.
-// Sources: the break test's painted front (grade 0..1, same Jacobian/steepness test and wind-eased
-// threshold as v30b). Decay in two stages: dense e-fold uTauD (~3 s) feeding a residual film that
-// e-folds over uTauR (~30 s); a share of the dense loss becomes residual.
-const COVER_FS = HEADER + `
-#define ECR ${EN_CREF}
-#define EK ${EN_K}
-
-uniform sampler2D tP; uniform sampler2D tL; // v30.18.3
-uniform sampler2D tCU; // v30.22c curl field (.y landing foam)
-uniform sampler2D tK;
-uniform sampler2D tA;
-uniform float uJth;
-uniform vec2 uShift;   // drift this step, in cells
-uniform float uDt;
-uniform float uTauD;
-uniform float uTauR;
-uniform float uTauA;
-uniform float uFeed;   // share of dense loss that becomes residual film
-uniform float uSrc;    // source rate (1/s) toward the painted grade
-uniform vec2 uCrest;  // unit vector along the crest (across travel), in cells
-uniform float uSrcK;   // breaking-strength gain, rising with wind (whitecap coverage ~ U^3)
-uniform float uTime;
+// v32 foam (Tessendorf 2020, Sea of Thieves, Crest): one coverage texture K on the foam grid
+// (M x M over the tile, the FFT sea's undisplaced, Lagrangian positions), stepped at a fixed
+// 30 Hz, not per video frame.
+//   .x fresh whitewater (half-life ~1 s, the bright active crest)
+//   .y residual foam (half-life 4-8 s)
+//   .z birth (half-life ~0.3 s, the crest tip while it is still folding)
+//   .w last step's lambda_min at this texel (for the rising-fold gate; not foam)
+// Seed: the visible FFT surface's own fold. The Jacobian of the choppy map from the squeeze
+// terms (fft R2.zw, R3.x, the same terms seaNormalPix uses), read at a small mip (uLod) so the
+// shortest waves on the grid do not seed (Crest "Filter Waves"; the ripple patches are not in
+// these textures at all). Its minimum eigenvalue (Tessendorf 2004) is the onset of folding, and
+// its eigenvector is the horizontal direction of the fold.
+//   inject = smoothstep(lT, lT - w, lambda_min) (w = seedRamp(U), 0.04 .. 0.15), only while the crest is sharpening
+//            (lambda_min fell since the last step), stretched along the crest (perpendicular to
+//            the eigenvector) and pushed half a texel forward on the leading lip.
+// lT is solved on the CPU from the live lambda_min distribution (LAMCDF_FS) against Monahan W(U).
+// Depth-limited surf (H/d > 0.78) and the curl landings stay as extra sources.
+// Decay: F = max(inject, decay * blur3x3(F at x - drift)). The blur is the dissipation: a
+// lone speck is divided by ~9 within a few steps and dies, a wide break persists and softens
+// into a trail. Drift = wind drift + Stokes drift (semi-Lagrangian). Clamped to FOAM_MAX
+// (Crest "Maximum") so repeated breaks do not go flat white.
+const LAM_GLSL = `
+uniform sampler2D tR2; uniform sampler2D tR3; // FFT squeeze: R2.zw = xx, zz; R3.x = xz (half float, mipmapped, repeat)
+uniform float uChop;  // Tessendorf choppiness (the same value the renderer uses)
+uniform float uLod;   // seed low-pass: mip level of the squeeze read
+vec3 jacAt(vec2 uv) {
+  vec4 r2 = textureLod(tR2, uv, uLod);
+  float xz = textureLod(tR3, uv, uLod).x;
+  return vec3(1.0 - uChop * r2.z, 1.0 - uChop * r2.w, -uChop * xz);
+}
+float lamMin(vec3 j) { return 0.5 * (j.x + j.y) - sqrt(0.25 * (j.x - j.y) * (j.x - j.y) + j.z * j.z); }
+// eigenvector of lambda_min (the horizontal direction the surface folds in), unnormalised:
+// the larger of its two equivalent forms; zero where the squeeze is isotropic
+vec2 foldVec(vec3 j, float l) { vec2 e1 = vec2(j.z, l - j.x), e2 = vec2(l - j.y, j.z); return dot(e1, e1) > dot(e2, e2) ? e1 : e2; }
+`;
+const COVER_FS = HEADER + LAM_GLSL + `
+uniform sampler2D tK;   // last step (RGBA16F, linear, repeat)
+uniform sampler2D tA;   // physics wave fields (.x height) for the depth-limited surf seed
+uniform sampler2D tCU;  // v30.22c curl field (.y landing foam)
+uniform int uM;         // foam grid size
+uniform vec2 uShift;    // drift this step, in foam texels
+uniform float uBlur;    // share of the 3x3 binomial blur per step (eddy diffusivity x dt / texel^2)
+uniform vec3 uDecay;    // per-step decay of fresh, residual, birth
+uniform float uLamT;    // fold threshold (from the CDF solver); < -0.5 = no wind foam
+uniform float uLamW;    // seed ramp width below uLamT (narrower in a light breeze)
+uniform float uEps;     // rising-fold gate: lambda_min must fall by this much per step
+uniform vec2 uTravel;   // wave travel direction (picks the forward sign of the fold vector)
+uniform float uDepth;
+uniform float uMaxF;    // cap (Crest "Maximum")
 out vec4 o;
-uniform float uDepth; uniform float uSp; uniform vec2 uWind; uniform sampler2D tHL; uniform float uLp; // v30.8b: depth (m), physics cell (m), wind unit vector
-uniform int uM;        // v30.8: foam grid size (2x the physics grid: 512 at N=256)
-vec4 kAt(ivec2 c) { return texelFetch(tK, (c % uM + uM) % uM, 0); }
-// physics fields sampled bilinearly at a coarse-grid position (index space, wraps)
-float bilHL(vec2 p) { vec2 i0 = floor(p), f = p - i0; ivec2 c = ivec2(i0);
-  #define TH(o) texelFetch(tHL, ((c + o) % 64 + 64) % 64, 0).x
-  return mix(mix(TH(ivec2(0, 0)), TH(ivec2(1, 0)), f.x), mix(TH(ivec2(0, 1)), TH(ivec2(1, 1)), f.x), f.y); }
 vec4 bilA(sampler2D t, vec2 p) { vec2 i0 = floor(p), f = p - i0; ivec2 c = ivec2(i0);
   #define TW(o) texelFetch(t, ((c + o) % uN + uN) % uN, 0)
   return mix(mix(TW(ivec2(0, 0)), TW(ivec2(1, 0)), f.x), mix(TW(ivec2(0, 1)), TW(ivec2(1, 1)), f.x), f.y); }
-float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vn(vec2 p) { vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
-// v30.18.1 passive drift: eddy swirl in METRES (scale 18 m / 7 m), speed capped at SWIRL_MAX m/s, so foam
-// left behind drifts with the surface current (uShift, ~3% of wind) and never outruns it or runs backward.
-vec2 swirlM(vec2 m, float turb) { float e = 0.5;
-  #define PSM(q) (vn((q) / 18.0 + vec2(0.0, uTime * 0.05)) + 0.5 * vn((q) / 7.0 + vec2(uTime * 0.08, 17.0)))
-  vec2 c = vec2(PSM(m + vec2(0.0, e)) - PSM(m - vec2(0.0, e)), -(PSM(m + vec2(e, 0.0)) - PSM(m - vec2(e, 0.0)))) / (2.0 * e) * 18.0;
-  vec2 v = c * 0.08 * (0.4 + turb); float l = length(v); return l > 0.15 ? v * (0.15 / l) : v; }
-float psi(vec2 p) { return vn(p / 9.0 + vec2(0.0, uTime * 0.05)) + 0.5 * vn(p / 4.0 + vec2(uTime * 0.08, 17.0)); }
 void main() {
-  // v30.6 step 4: the turbulence a break leaves behind stirs the foam. A divergence-free (curl-noise,
-  // Bridson 2007) eddy velocity, strongest where the bubble plume (air) says the water was just
-  // churned, slowly evolving; it shears and swirls the patches and tears their ends.
-  float rM = float(uM) / float(uN);           // fine cells per physics cell
-  vec2 pc0 = (gl_FragCoord.xy - 0.5) / rM;    // physics-grid position
-  // v31.3: the cell does not advect. A multiply by 0 still executes swirlM, psi and the
-  // Langmuir noise on every coverage texel (GLSL does not drop those calls), which is
-  // the same class of work that already set the Mac splat budget. The step is the
-  // texel itself. Orbital motion stays in the mesh.
-  vec2 x = gl_FragCoord.xy - 0.5;
-  vec2 i0 = floor(x); vec2 f = x - i0; ivec2 c = ivec2(i0);
-  vec4 k = mix(mix(kAt(c), kAt(c + ivec2(1, 0)), f.x), mix(kAt(c + ivec2(0, 1)), kAt(c + ivec2(1, 1)), f.x), f.y);
-  // v30c.3 whitewater seed: only the crest tip. A cell seeds when the break test flags it (paint.x,
-  // same Jacobian/steepness test and wind-eased threshold), the surface is folding there (Jacobian
-  // below uJth) and it is a local height maximum along the travel direction (within 2 cells).
-  // Smoothed along the crest only (5 taps): a thin line 1-2 cells across lying along the crest. The
-  // cells then move with the water, so the crest runs ahead and leaves a band trailing behind it.
-  // v30.7 whole-crest seed (foam-realism-2 rank 1): breaking happens along the whole segment that
-  // passes the limit, so the seed is a soft test on the cell itself (folding Jacobian, painted grade
-  // as a boost, raised above the local mean height), no local-maximum test. It is smoothed along the
-  // crest's OWN direction (perpendicular to the local height gradient), not one global vector.
-  vec2 gh = vec2(bilA(tA, pc0 + vec2(1, 0)).x - bilA(tA, pc0 - vec2(1, 0)).x, bilA(tA, pc0 + vec2(0, 1)).x - bilA(tA, pc0 - vec2(0, 1)).x);
-  vec2 cr = length(gh) > 1e-5 ? vec2(-gh.y, gh.x) / length(gh) : uCrest;
-  // v30.8b whitecap size follows its wave: local wavelength from curvature/elevation (L = 2pi/k,
-  // k^2 ~ |lap h| / |h|); the seed is joined along ~0.4 L of that crest (9 taps).
-  // v30.8.2: crest line and size from the LONG wave (peak band): one breaker -> one band ~0.3 lambda_p
-  // long, joined along that crest; seeds only on its upper part (hl / local envelope).
-  float sH = float(uN) / 64.0;  // physics cells per long-grid texel
-  #define HLAT(p) bilHL((p) / sH)
-  float hl = HLAT(pc0);
-  vec2 ghl = vec2(HLAT(pc0 + vec2(sH, 0.0)) - HLAT(pc0 - vec2(sH, 0.0)), HLAT(pc0 + vec2(0.0, sH)) - HLAT(pc0 - vec2(0.0, sH)));
-  float env = 1e-3; float rr0 = 0.5 * uLp / uSp;
-  for (int a = 0; a < 8; a++) { float an = 0.785 * float(a); env = max(env, abs(HLAT(pc0 + rr0 * vec2(cos(an), sin(an))))); }
-  env = max(env, abs(hl));
-  float tstep = clamp(0.3 * uLp / (8.0 * uSp), 0.5, 8.0);
-  if (length(ghl) > 1e-5) cr = vec2(-ghl.y, ghl.x) / length(ghl);
-  float src = 0.0, ws = 0.0, eng = 0.0;
-  for (int i = -4; i <= 4; i++) {
-    float w = exp(-0.5 * float(i * i) / 10.0);
-    vec2 pc = pc0 + tstep * float(i) * cr;
-    vec4 aq = bilA(tA, pc);
-    float g = bilA(tP, pc).y;
-    float fold = 1.0 - smoothstep(uJth - 0.3, uJth + 0.05, aq.w);
-    float tip = max(fold * (0.45 + 0.55 * smoothstep(0.2, 0.8, g)), 0.7 * smoothstep(0.5, 0.95, g)); // soft OR: folding, or the break test's steep face
-    tip *= smoothstep(-0.15, 0.35, aq.x);                                         // on the raised crest/forward face, not the trough
-    tip *= smoothstep(0.3, 0.7, HLAT(pc) / env);                                   // only on the long wave's crest
-    { vec4 lq = bilA(tL, pc); float bS = smoothstep(0.45, 1.0, clamp(max(4.0 * lq.x, lq.y), 0.0, 1.0)); tip *= min(1.0, EK * bS * pow(sqrt(17.4 * max(aq.x, 0.0)) / ECR, 5.0)); } // v30.19 energy // v30.18.3: only under a breaking lip
-    tip = max(tip, smoothstep(0.7, 0.9, 2.0 * max(aq.x, 0.0) / max(uDepth, 0.5))); // depth-limited breaking, H/d > 0.78 (surf)
-    src = max(src, mix(0.6, 1.0, w) * tip);  // v30.8.3: dilate along the long crest (~0.3 lambda_p) so neighbours merge
-    eng = max(eng, tip); // continuous break intensity (lip energy already in tip), before the spawn threshold
+  float M = float(uM);
+  float rM = M / float(uN);                     // foam texels per physics cell
+  vec2 pc0 = (gl_FragCoord.xy - 0.5) / rM;       // physics-grid index of this texel
+  // FFT texel centres: field sample n at index n, uv = (n + 0.5) / N
+  #define UV(pc) (((pc) + 0.5) / float(uN))
+  // --- advect (semi-Lagrangian drift) and blur: 4 bilinear taps at +-0.5 texel = 3x3 binomial ---
+  vec2 src = gl_FragCoord.xy - uShift;
+  vec4 c0 = textureLod(tK, src / M, 0.0);
+  vec4 bl = 0.25 * (textureLod(tK, (src + vec2(-0.5, -0.5)) / M, 0.0) + textureLod(tK, (src + vec2(0.5, -0.5)) / M, 0.0)
+                  + textureLod(tK, (src + vec2(-0.5, 0.5)) / M, 0.0) + textureLod(tK, (src + vec2(0.5, 0.5)) / M, 0.0));
+  vec3 F = mix(c0.xyz, bl.xyz, uBlur) * uDecay;
+  // --- fold seed on the visible surface ---
+  vec3 j0 = jacAt(UV(pc0));
+  float lam = lamMin(j0);
+  float lamPrev = texelFetch(tK, ivec2(gl_FragCoord.xy), 0).w; // this texel's own, not advected
+  float inject = 0.0;
+  if (uLamT > -0.5) {
+    vec2 e = foldVec(j0, lam);
+    e = dot(e, e) > 1e-10 ? normalize(e) : uTravel;
+    e *= dot(e, uTravel) < 0.0 ? -1.0 : 1.0;    // forward = with the waves
+    vec2 cr = vec2(-e.y, e.x);                  // along the crest
+    // rising fold: only while the crest is still sharpening here (soft over one eps)
+    float rising = smoothstep(lamPrev - 0.5 * uEps, lamPrev - 1.5 * uEps, lam);
+    if (rising > 0.0) {
+      // F4: stretched along the crest (7 taps over ~+-1 m at 512 / 250 m) and taken half a texel
+      // behind, so the foam is born on the leading lip. A tap only joins when its own fold
+      // direction lines up with this one: the same crest, not a crossing fold next to it.
+      float s = 0.0;
+      for (int i = -3; i <= 3; i++) {
+        vec2 q = pc0 + (0.75 * float(i) * cr - 0.5 * e) / rM;
+        vec3 jq = jacAt(UV(q));
+        float lq = lamMin(jq);
+        vec2 eq = foldVec(jq, lq);
+        float al = dot(eq, eq) > 1e-10 ? abs(dot(normalize(eq), e)) : 1.0;
+        s = max(s, exp(-0.12 * float(i * i)) * smoothstep(0.6, 0.9, al) * smoothstep(uLamT, uLamT - uLamW, lq));
+      }
+      inject = rising * s;
+    }
   }
-  src = min(1.0, uSrcK * smoothstep(0.3, 0.6, src)); // v30.8.3: weak isolated seeds (fragments) die
-  { ivec2 cq = (ivec2(floor(pc0 + 0.5)) % uN + uN) % uN; vec4 cu = texelFetch(tCU, cq, 0); if (cu.x < -0.5) src = max(src, clamp(cu.y, 0.0, 1.0)); } // v30.22c: whitewater where a curl's lip lands
-  // slow turbulent spreading of the patch (~0.05 m^2/s eddy diffusion)
-  vec4 nb = 0.25 * (kAt(c + ivec2(-1, 0)) + kAt(c + ivec2(2, 0)) + kAt(c + ivec2(0, -1)) + kAt(c + ivec2(0, 2)));
-  k = mix(k, nb, 0.04 * rM * rM); // same eddy diffusivity on the finer grid
-  float d0 = k.x;
-  float dense = d0 * exp(-uDt / uTauD);
-  float resid = k.y * exp(-uDt / uTauR) + uFeed * (d0 - dense);
-  float fresh = k.z * exp(-uDt / 0.8);
-  if (src > 0.0) { float a = 1.0 - exp(-uSrc * uDt); dense = max(dense, dense + (src - dense) * a); fresh = max(fresh, fresh + (src - fresh) * a); } // v30.7: persistence, max-accumulate
-  // Bubble water, not surface foam. eng is the 9-tap lip-energy intensity above,
-  // gated by the breaking lip and read before the spawn threshold. Proxy, not a
-  // CFD dissipation. Air integrates that dose (0.45 per second at eng = 1), spreads
-  // with the existing neighbour mix, then decays with the bubble lifetime. A weaker
-  // lip deposits less. The store is not set equal to eng, and dying surface foam
-  // is not a source. Foam births (src) are unchanged.
-  float held = mix(k.w, nb.w, min(0.6, 0.25 * rM * rM));
-  float airN = held * exp(-uDt / uTauA) + eng * uDt * 0.45;
-  o = vec4(clamp(dense, 0.0, 1.0), clamp(resid, 0.0, 1.0), clamp(fresh, 0.0, 1.0), clamp(airN, 0.0, 1.0));
+  // --- extra sources: depth-limited surf (McCowan H/d > 0.78) and curl landings ---
+  float hq = bilA(tA, pc0).x;
+  inject = max(inject, smoothstep(0.7, 0.9, 2.0 * max(hq, 0.0) / max(uDepth, 0.5)));
+  { ivec2 cq = (ivec2(floor(pc0 + 0.5)) % uN + uN) % uN; vec4 cu = texelFetch(tCU, cq, 0); if (cu.x < -0.5) inject = max(inject, clamp(cu.y, 0.0, 1.0)); }
+  inject *= uMaxF;
+  // birth is immediate (no fill-in ramp): the crest tears open as it folds and the texel keeps it
+  F = clamp(max(F, vec3(inject)), 0.0, uMaxF);
+  o = vec4(F, lam);
 }`;
 
-// v30.7 coverage stats for the controller: 16x16 blocks of the coverage grid -> (active share,
-// visible share). Read back asynchronously like the boat probe.
+// v32 coverage solver input: the cumulative distribution of the live lambda_min (the same read
+// as the seed), on a 256 x 256 sample grid. Fragment (b, r) counts, over sample rows
+// r*16 .. r*16+15, the samples with 0 <= lambda_min < edge_b (edge_b = (b + 1) LAM_BIN) and the
+// samples with lambda_min >= 0 (negative lambda_min, a self-intersecting surface, is excluded,
+// Tessendorf 2020). The CPU sums the rows and solves CDF(lT) = W (1 - a) / (1 - a W).
+const LAM_BINS = 64, LAM_BIN = 1.2 / LAM_BINS;
+const LAMCDF_FS = HEADER + LAM_GLSL + `
+out vec4 o;
+void main() {
+  int b = int(gl_FragCoord.x), r = int(gl_FragCoord.y);
+  float edge = float(b + 1) * ${LAM_BIN.toFixed(6)};
+  float cnt = 0.0, pos = 0.0;
+  for (int j = 0; j < 16; j++) for (int i = 0; i < 256; i++) {
+    vec2 uv = (vec2(float(i), float(r * 16 + j)) + 0.5) / 256.0;
+    float l = lamMin(jacAt(uv));
+    if (l >= 0.0) { pos += 1.0; cnt += l < edge ? 1.0 : 0.0; }
+  }
+  o = vec4(cnt, pos, 0.0, 1.0);
+}`;
+
+// v32 coverage stats (HUD FOAM SEA and the coverage trim): 16x16 blocks of the coverage grid ->
+// (active share: fresh >= 0.3, visible share: max(fresh, residual) >= FOAM_VIS_K). v32: the gate is
+// 0.4 (was 0.25): below it residual draws as barely-there lace and is not counted as cover, so the
+// number agrees with what is drawn.
+const FOAM_VIS_K = Number(FQ.get("fvis") || 0.4);
 const COVSTAT_FS = HEADER + `
 uniform sampler2D tK;
-uniform highp sampler2DArray tS2; uniform vec2 uWc; uniform float uWs; // v30.22f: drawn strand foam in a window (uv) around the camera
 uniform int uM;
 out vec4 o;
 void main() {
@@ -751,21 +788,9 @@ void main() {
   float a = 0.0, v = 0.0;
   for (int j = 0; j < 64; j += 2) { if (j >= B) break; for (int i = 0; i < 64; i += 2) { if (i >= B) break;
     vec4 k = texelFetch(tK, base + ivec2(i, j), 0);
-    a += step(0.5, k.x); v += step(0.12, max(k.x, k.y)); } }
+    a += step(0.3, k.x); v += step(${FOAM_VIS_K.toFixed(3)}, max(k.x, k.y)); } }
   float nn = float(B * B) / 4.0;
-  // v30.22f FOAM SEA: share of the sea showing foam as the water shader draws it (whitecap: 4 x young strands
-  // at lod 2-3 >= foamvis; lace: 1 - exp(-2.5 (old + 0.5 young)) >= foamvis), 8 x 8 samples per block
-  float f = 0.0, fl = 0.0;
-  for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
-    vec2 uv = uWc + uWs * ((gl_FragCoord.xy - 0.5 + (vec2(i, j) + 0.5) / 8.0) / 16.0 - 0.5);
-    vec4 sb = 0.5 * (textureLod(tS2, vec3(uv, 0.0), 2.0) + textureLod(tS2, vec3(uv, 0.0), 3.0));
-    float sd = textureLod(tS2, vec3(uv, 0.0), 1.8).r;
-    float dW = clamp(4.0 * sb.g, 0.0, 1.0), aR = 1.0 - exp(-2.5 * (sd + 0.5 * sb.g));
-    // the water shader breaks lace up with its lace mask (v30.22f: also at medium range): only ~1/3 of a
-    // lace-covered area shows foam (?fsl=), saturated whitecap (riding) counts in full
-    bool wcFull = dW >= ${FOAM_SL < 1 ? "0.9" : FOAM_VIS.toFixed(3)}; f += wcFull ? 1.0 : 0.0; fl += !wcFull && max(dW, aR) >= ${FOAM_VIS.toFixed(3)} ? 1.0 : 0.0; // v30.22g: whitecap and lace shares apart (FOAM SEA = wc + fsl x lace on the CPU) // v30.22f: only saturated whitecap counts in full (released dense foam is lace-masked too)
-  }
-  o = vec4(a / nn, v / nn, f / 64.0, fl / 64.0);
+  o = vec4(a / nn, v / nn, 0.0, 0.0);
 }`;
 
 // v30.8.2 long-wave surface (Concept): the height band-limited to the energetic bands near the
@@ -777,7 +802,7 @@ const STRAND_ROWS = STRAND_CHAINS / 16;
 const STRAND_BOOST = Number(FQ.get("sboost") ?? 1.5); // v30.19.3: high-wind extra spawn (15->25 m/s)
 const STRAND_RATE = Number(new URLSearchParams(globalThis.location ? location.search : "").get("srate") ?? 0.12);
 const SPLATS = new URLSearchParams(globalThis.location ? location.search : "").get("splat") !== "0"; // v30.18.4 soft bubble splats
-const STRAND_TRAIL = Number(new URLSearchParams(globalThis.location ? location.search : "").get("strail") ?? 0.25);
+const STRAND_TRAIL = Number(new URLSearchParams(globalThis.location ? location.search : "").get("strail") ?? 1.6);
 const FINE = new URLSearchParams(globalThis.location ? location.search : "").get("ffine") !== "0";
 const FILAMENTS = Math.max(1, Number(new URLSearchParams(globalThis.location ? location.search : "").get("ffil") ?? 7)); // v30.14 fine-layer filaments per strand
 const LONGH_FS = HEADER + `
@@ -855,15 +880,16 @@ void main() {
     if (fold > 0.0 && h21(seed + 5.1) < uRate * EK * min(qE, 1.0)) {
       float sq = sqrt(qE);
       r += uWind * (0.8 * max(aq.x, 0.0)) / uSp;
-      vec2 uv = r / float(uN), eh = vec2(1.0 / 64.0, 0.0);   // crest direction from the LONG wave (one breaker -> one straight band)
+      vec2 uv = r / float(uN), eh = vec2(1.0 / 64.0, 0.0);
       vec2 g = vec2(texture(tHL, uv + eh.xy).x - texture(tHL, uv - eh.xy).x, texture(tHL, uv + eh.yx).x - texture(tHL, uv - eh.yx).x);
       vec2 cr = length(g) > 1e-5 ? vec2(-g.y, g.x) / length(g) : vec2(-uWind.y, uWind.x);
       vec2 ac = vec2(-cr.y, cr.x);
       float t = (float(j) - 7.5) / 15.0;
-      float L = uLen * (0.6 + 0.8 * h21(seed + 2.2)) * clamp(0.2 + 0.8 * sq, 0.2, 1.4);
-      float bow = (1.0 - 4.0 * t * t) * 0.08 * L * (h21(seed + 3.3) - 0.5);   // crests are slightly curved
-      vec2 pos = r + (cr * t * L + ac * (bow + 3.0 * clamp(sq, 0.15, 1.2) * (h21(seed + 4.4) - 0.5) + 0.25 * (h21(seed + float(j) * 1.7) - 0.5))) / uSp;
-      p = vec4(mod(pos * rM, float(uM)), uTime, 1000.0 + uLife * (0.6 + 0.8 * h21(seed + 9.1)) * clamp(0.25 + 0.75 * sq, 0.25, 1.3)); // born ACTIVE (riding its crest)
+      float L = uLen * (0.42 + 0.38 * h21(seed + 2.2)) * clamp(0.35 + 0.45 * sq, 0.3, 1.0);
+      float sgn = h21(seed + 3.3) > 0.5 ? 1.0 : -1.0;
+      float bow = (1.0 - 4.0 * t * t) * 0.42 * L * sgn;
+      vec2 pos = r + (cr * t * L + ac * (bow + 0.85 * clamp(sq, 0.2, 1.0) * (h21(seed + 4.4) - 0.5))) / uSp;
+      p = vec4(mod(pos * rM, float(uM)), uTime, 1000.0 + uLife * (0.6 + 0.8 * h21(seed + 9.1)) * clamp(0.25 + 0.75 * sq, 0.25, 1.3));
     } else p = vec4(p.xy, 0.0, 0.0);
   } else if (act) {
     // v31.1: an active node stays with its breaking lip only. The previous ride stepped every
@@ -895,7 +921,7 @@ void main() {
         if ((1.0 - smoothstep(uJth - 0.3, uJth + 0.05, ae.w)) > 0.2 && lipHere > 0.45) pc0 = ext;
       }
     }
-    float actMax = 0.35 + 0.45 * h21(vec2(cid, 7.7));
+    float actMax = 0.7 + 0.5 * h21(vec2(cid, 7.7));
     bool keep = (uTime - p.z) < actMax && lipHere > 0.35;
     p.xy = mod(pc0 * rM, M);
     p.w = keep ? p.w : life;
@@ -955,8 +981,8 @@ void main() {
   // over the last 0.8 s of its ride.
   float fade = smoothstep(lifeA, 0.6 * lifeA, age) * smoothstep(0.0, 1.2, age) * (1.0 - smoothstep(0.6 * uSeg, uSeg, length(d)));
   float young = actA && actB ? 1.0 : 0.0;
-  float actMax = 0.35 + 0.45 * h21v(vec2(float(chain), 7.7)); // v31.1 matches the short lip ride in STRAND_UPD
-  float gy = smoothstep(0.0, 0.4, age) * (1.0 - smoothstep(actMax - 0.8, actMax, age));
+  float actMax = 0.7 + 0.5 * h21v(vec2(float(chain), 7.7));
+  float gy = smoothstep(0.0, 0.8, age) * (1.0 - smoothstep(actMax - 0.35, actMax, age));
   float thin = clamp(0.25 * uSeg / max(length(d), 1e-3), 0.3, 1.0); // stretched strands thin
   // v30.18.2 three-phase life after release (Michael's drone video): DENSE white 4-6 s (drawn into G, the
   // whitecap channel), then MOTTLED bubbles over 5 s (opacity 0.6 -> 0.3), then LACE 0.3 -> 0 over the rest of life.
@@ -984,14 +1010,14 @@ void main() {
   float dD = max(0.8, uDk * min(4.0 + 2.0 * h21v(vec2(float(chain), 3.1)), max(1.2, 0.2 * life))); // v30.19: small breaks: short dense phase; v30.22f x uDk
   float g = 0.0, r = 0.0, rad = 0.0;
   if (life > 0.0 && age >= 0.0 && age < life) {
-    if (act) { g = smoothstep(0.0, 0.3, age); rad = 1.2; }
+    if (act) { g = smoothstep(0.0, 0.8, age); rad = 1.5; }
     else { float dn = 1.0 - smoothstep(dD - 1.0, dD, age), mo = smoothstep(dD - 1.0, dD, age) * (1.0 - smoothstep(dD + 3.0, dD + 6.0, age));
       g = dn; r = 0.45 * mo * (0.5 + hv); rad = mix(1.3, 2.0, smoothstep(0.0, dD + 5.0, age)); // spreads as it ages
       // v30.22g: released foam is no longer drawn as whitecap (G: a solid white disc for the whole dense phase,
       // the medium-range 'pale patches'): G only for ~0.5 s after release, the dense phase goes to the lace (R)
       if (uFc > 0.5) { r += 0.35 * dn * (0.5 + hv); g = dn * (1.0 - smoothstep(0.2, 0.6, age)); } }
   }
-  rad *= (0.6 + 0.8 * hv) * clamp(life / 25.0, 0.4, 1.2) * (1.0 + 1.6 * uWk * uWk); // v30.19.1: whitecaps widen with wind (Monahan coverage rises ~U^3.4) // v30.19: patch width follows the break energy (life)
+  rad *= (0.6 + 0.8 * hv) * clamp(life / 25.0, 0.4, 1.2) * (1.0 + 0.85 * uWk * uWk); // storm splats stay streaks; 1.6 fused them into a sheet when the camera backed off. 12 m/s (uWk ~ 0.13) is unchanged.
   vec2 q = p.xy / M; bool ok = rad > 0.0;
   if (uFine > 0.5) { vec2 da = p.xy - uCam; da -= M * floor(da / M + 0.5); q = fract((uCam + da) / uWin); ok = ok && max(abs(da.x), abs(da.y)) < 0.47 * uWin; }
   gl_Position = ok ? vec4(q * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
@@ -1045,7 +1071,8 @@ float vCell(vec2 p) { vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f);
   return mix(mix(hCell(i), hCell(i + vec2(1.0, 0.0)), f.x), mix(hCell(i + vec2(0.0, 1.0)), hCell(i + vec2(1.0, 1.0)), f.x), f.y); }
 void main() {
   float r = 2.0 * length(gl_PointCoord - 0.5);
-  float disk = exp(-3.0 * r * r) * (1.0 - smoothstep(0.85, 1.0, r));
+  float disk = exp(-2.2 * r * r) * (1.0 - smoothstep(0.62, 1.0, r));
+  disk *= mix(0.2, 1.0, smoothstep(1.1, 3.0, max(vPs, 1.0)));
   // Holes are locked to the foam map, so they stay put and widen as the sample ages.
   vec2 w = vW + (gl_PointCoord - 0.5) * vPs * uCell;
   // Open after the dense phase, slowly. The old ramp (from 1.2 s over 13 s, threshold
@@ -1275,7 +1302,7 @@ void main() {
   } else if (brk) clock = 0.0;
   o = vec4(1.0, clock, quiet, 0.0);
 }`;
-const CURL_PASSES = FQ.get("curl") !== "0"; // v30.22g perf: ?curl=0 skips the curl passes
+const CURL_PASSES = false; // plunging-curl field removed; breaking foam does not use it
 let curlIdle = false;
 const CURL_SRC_FS = HEADER + CURL_COMMON + `
 uniform sampler2D tA; uniform sampler2D tT;
@@ -1505,7 +1532,14 @@ export function createGpuSurface(gl, scenario, wind) {
   const bands = scenario.bands.map(createBand);
   const patches = bands.map((band) => (band.spec.patch ? createGpuChopPatch(gl, band.spec) : null));
   const finePatches = bands.map((band) => (band.spec.patch && band.spec.finePatch ? createGpuChopPatch(gl, band.spec, band.spec.finePatch) : null));
-  const maxC = Math.max(1, bands.reduce((sum, band) => sum + band.components.length, 0));
+  // v32-godrays (#64): a second copy of the fine patch, only for the floor caustic's ray-shift tile (light.js c2Pass).
+  // The floor draws that tile M times its own size (M = the depth's tile width / 13.5 m), and a wave drawn M times
+  // longer runs 1 / sqrt(M) as fast (deep water, w = sqrt(g k)): light.js sets the rate each frame
+  // (globalThis.__causFineRate) and this copy's phases advance at dt x rate, so the drawn net moves as waves of its
+  // drawn size do, at sim time. Same modes and starting phases as the surface's own patch (unchanged).
+  const causFinePatches = bands.map((band) => (band.spec.patch && band.spec.finePatch ? createGpuChopPatch(gl, band.spec, band.spec.finePatch) : null));
+  // #65: room for the open-ocean swell's explicit components (shoreWaves.js openSwellComponents).
+  const maxC = Math.max(1, bands.reduce((sum, band) => sum + band.components.length, 0) + OPEN_SWELL_COMPS);
   const w0 = new Float32Array(maxC * 4);
   const w1 = new Float32Array(maxC * 4);
   const w2 = new Float32Array(maxC * 4);
@@ -1523,6 +1557,7 @@ export function createGpuSurface(gl, scenario, wind) {
     cover: makeProgram(gl, COVER_FS, "cover"),
     probe: makeProgram(gl, PROBE_FS, "probe"),
     covstat: makeProgram(gl, COVSTAT_FS, "covstat"),
+    lamcdf: makeProgram(gl, LAMCDF_FS, "lamcdf"),
     longh: makeProgram(gl, LONGH_FS, "longh"),
     strandUpd: makeProgram(gl, STRAND_UPD_FS, "strandUpd"),
     strandDraw: makeProgram(gl, STRAND_FS, "strandDraw", STRAND_VS),
@@ -1554,6 +1589,22 @@ export function createGpuSurface(gl, scenario, wind) {
     if (data) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RGBA, gl.FLOAT, data);
     return tex;
   }
+  // v32 foam coverage: half float (filterable) with linear, repeating reads, so the 30 Hz step
+  // advects and blurs with hardware bilinear taps across the periodic tile, and a full mip chain
+  // (rebuilt after every step) that the sea reads as the soft under-foam halo and the far
+  // coverage. Shaders that want exact cells still use texelFetch.
+  function foamTexture(size) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, Math.round(Math.log2(size)) + 1, gl.RGBA16F, size, size);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RGBA, gl.FLOAT, new Float32Array(size * size * 4).map((v, i) => (i % 4 === 3 ? -10 : 0))); // .w: no previous fold, so the first step does not burst
+    gl.generateMipmap(gl.TEXTURE_2D);
+    return t;
+  }
   function layerTarget(t, layer) {
     const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, layer); gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
@@ -1578,7 +1629,7 @@ export function createGpuSurface(gl, scenario, wind) {
     A: texture(n), B: texture(n), C: texture(n), L: texture(n), J: texture(n), P: texture(n),
     S: [texture(n, start), texture(n, start)],
     F: texture(n), G: texture(n), X: texture(n),
-    K: [texture(M), texture(M)],
+    K: [foamTexture(M), foamTexture(M)],
     HL: (() => { const t = texture(64); gl.bindTexture(gl.TEXTURE_2D, t); gl.getExtension("OES_texture_float_linear");
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT); return t; })(),
@@ -1655,18 +1706,40 @@ export function createGpuSurface(gl, scenario, wind) {
   gl.bindTexture(gl.TEXTURE_2D, probeTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, PROBE_W, 1);
   for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
   const probeFb = target([probeTex]);
-  const probePack = gl.createBuffer();
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probePack); gl.bufferData(gl.PIXEL_PACK_BUFFER, PROBE_W * 4 * 4, gl.STREAM_READ); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  // v32 async readbacks (probe, COVSTAT, lambda_min CDF): each has two PIXEL_PACK buffers used in
+  // turn, one read in flight at a time. A buffer gets fresh storage (orphan) right before its
+  // readPixels and is only written again after its fence has signalled and it has been read back,
+  // so Chrome keeps its shadow copy instead of logging "READ-usage buffer was written, then fenced,
+  // but written again before being read back" (and falling back to a synchronous read). The
+  // poll / solve cadence and the data are unchanged.
+  const packRing = (bytes) => {
+    const r = { bufs: [gl.createBuffer(), gl.createBuffer()], i: 0, cur: null, bytes };
+    for (const b of r.bufs) { gl.bindBuffer(gl.PIXEL_PACK_BUFFER, b); gl.bufferData(gl.PIXEL_PACK_BUFFER, bytes, gl.STREAM_READ); }
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    return r;
+  };
+  // bind the next buffer of the ring with fresh storage, for a readPixels (caller unbinds)
+  const packBegin = (r) => { r.cur = r.bufs[r.i]; r.i ^= 1; gl.bindBuffer(gl.PIXEL_PACK_BUFFER, r.cur); gl.bufferData(gl.PIXEL_PACK_BUFFER, r.bytes, gl.STREAM_READ); };
+  // read back the buffer the last readPixels went to (only after its fence has signalled)
+  const packRead = (r, dst) => { gl.bindBuffer(gl.PIXEL_PACK_BUFFER, r.cur); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, dst); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); };
+  const probePack = packRing(PROBE_W * 4 * 4);
   // v30.7 coverage controller state
   const covTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, covTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 16, 16);
   for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
   const covFb = target([covTex]);
-  const covPack = gl.createBuffer();
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, covPack); gl.bufferData(gl.PIXEL_PACK_BUFFER, 256 * 16, gl.STREAM_READ); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-  let covFence = null, covT = 0, covLastT = 0; const cov = { gain: Number(FQ.get("fgain") || 2.0), active: 0, visible: 0, target: 0 };
+  const covPack = packRing(256 * 16);
+  let covFence = null, covT = 0, covLastT = 0; const cov = { active: 0, visible: 0, target: 0, lamT: -1, trim: 1, foldTarget: 0, foamSea: 0 };
+  // v32 lambda_min CDF readback (LAM_BINS x 16), solved about twice a second
+  const lamTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, lamTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, LAM_BINS, 16);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+  const lamFb = target([lamTex]);
+  const lamPack = packRing(LAM_BINS * 16 * 16);
+  const lamBuf = new Float32Array(LAM_BINS * 16 * 4);
+  let lamFence = null, lamT = -1e9, coverAcc = 0, lamChopK = 1, lamChopBase = 0;
   const probeBufs = [new Float32Array(PROBE_W * 4), new Float32Array(PROBE_W * 4)]; let probeBi = 0; const covBuf = new Float32Array(1024); // v30.22g perf: reused readback arrays (no per-frame garbage)
-  let probeFence = null; let probePts = null; let uiPts = new Float32Array(32); let uiSec = [0, 0, 0, 0]; let uiOn = false; const probeOut = { data: null, time: -1 }; let probeTime = 0;
+  let probeFence = null; let probePts = null; let uiPts = new Float32Array(32); let uiSec = [0, 0, 0, 0]; let uiSecOn = false; let uiOn = false; const probeOut = { data: null, time: -1 }; let probeTime = 0;
   let current = 0; // tex.S[current] holds the latest foam state
   let curlAxis = { x: 1, ax: [1, 0], bx: [0, 1] }; let ctCur = 0;
 
@@ -1774,7 +1847,10 @@ export function createGpuSurface(gl, scenario, wind) {
   let ampScale = 1;
   // v29.1: shallow water cannot carry deep-water horizontal chop without folding: the choppiness
   // eases to 40% between 10 m and 4 m depth (unchanged at 10 m and deeper).
-  const chopFor = (d) => scenario.choppiness * Math.min(1, Math.max(0.4, d / 10));
+  // v32 (F2): chopK scales the user's choppiness so the crests come close to a cusp without
+  // folding through (see the lambda_min solve below). 1 in parity runs and with ?fchop=0.
+  let chopK = 1;
+  const chopFor = (d) => scenario.choppiness * Math.min(1, Math.max(0.4, d / 10)) * chopK;
   let lastDepth = 40;
   let last = null;
 
@@ -1796,7 +1872,7 @@ export function createGpuSurface(gl, scenario, wind) {
       gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.SRC_COLOR); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disable(gl.BLEND); gl.useProgram(P.program); }
     gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, tex.SP[spCur]); gl.uniform1i(P.uniforms.tS, 4); gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(P.uniforms.uM, M); gl.uniform1f(P.uniforms.uTime, simTimeCover || 0);
-    gl.uniform1f(P.uniforms.uSeg, 4.0 * (0.03 * wind.speed * wind.speed / 15) / strandSp * (M / n)); // tear at 4x rest length (fine cells)
+    gl.uniform1f(P.uniforms.uSeg, 4.0 * (0.016 * wind.speed * wind.speed / 15) / strandSp * (M / n)); // tear at 4x rest length (fine cells)
     gl.uniform1f(P.uniforms.uYoung, 1.3); gl.uniform1f(P.uniforms.uDk, foamDenseK(wind.speed, scenario.size)); gl.uniform1f(P.uniforms.uFc, FCOV ? 1 : 0);
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
     gl.drawArraysInstanced(gl.LINES, 0, STRAND_CHAINS * 15 * 2, fine ? FILAMENTS : 1);
@@ -1832,31 +1908,57 @@ export function createGpuSurface(gl, scenario, wind) {
     }
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex.STR); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
   }
-  function step(time, dt, depth) {
+  // openSwell (#65): the resolved swell (main.js swellOpen) when the island is off; null otherwise,
+  // and then nothing here differs from 34.27.
+  function subGridDensity(setup, ci) {
+    const c = setup[ci];
+    const others = setup.filter((b, j) => j !== ci && b.on);
+    return (w) => {
+      let s = c.on ? c.spectrum.density(w) * bandWindow(w, c.lo, Infinity, true) : 0;
+      for (const b of others) s += b.spectrum.density(w) * bandWindow(w, b.lo, b.hi, b.hiHard);
+      return s;
+    };
+  }
+  function step(time, dt, depth, openSwell = null) {
     timeEmpty();
     lastDepth = depth;
-    const winds = bands.map((band) => wind.sample(band.spec, time, dt));
+    const winds = bands.map((band) => Object.assign(wind.sample(band.spec, time, dt), { seaAge: scenario.seaAge }));
     testLast.bands = bands; testLast.winds = winds; testLast.comps = [];
     const L = scenario.size;
-    bands.forEach((band, i) => retuneBand(band, winds[i], depth, GRAVITY, dt, L / n));
+    // #74 the explicit share of each component's whole cell of the spectrum (band.js exShare), not of
+    // its own frequency alone: the split from lattice to explicit (3 to 5 dk) is narrower than a cell.
+    const exWeight = (w) => 1 - fftShare(wavenumber(w, depth, GRAVITY), TAU / L);
+    bands.forEach((band, i) => retuneBand(band, winds[i], depth, GRAVITY, dt, L / n, exWeight));
+    // #65: the open-ocean swell, its own sea of explicit waves (phases from the sim time).
+    const swellComps = openSwellComponents(openSwell, depth, time);
     const setup = bandSetup(bands, winds, depth, GRAVITY, L, n);
-    // v29.1 depth-limited waves: the drawn sea's Hs is capped at the breaker index x depth
-    // (scenario.depthBreakRatio, 0.78) by one amplitude scale on every wave (grid, explicit waves,
-    // ripple patches); the finite-depth dispersion and shoaling are unchanged. The break test keeps
-    // the unscaled heights, so where the cap bites the depth-limited breaking (bh >= 0.78 d) rises.
-    // Deep water (Hs below the limit, e.g. ~12.6 m at 25 m/s vs 15.6 m at 20 m depth) is scale 1.
+    // v29.1 depth-limited waves: the drawn sea's Hs is capped at the random-sea saturation ratio
+    // x depth (scenario.hsDepthRatio, 0.55; Thornton & Guza, Nelson) by one amplitude scale on every
+    // wave (grid, explicit waves, ripple patches); the finite-depth dispersion and shoaling are
+    // unchanged. The single-wave McCowan index (depthBreakRatio, 0.78) stays on the break test,
+    // which keeps the unscaled heights, so where the cap bites the depth-limited breaking
+    // (2 bh >= 0.78 d) rises. Deep water (Hs below 0.55 d: ~12.6 m at 25 m/s needs d > 23 m) is scale 1.
     {
       const lat0 = latticeIntegrals(setup, depth, GRAVITY, L);
       const dk0 = TAU / L;
       let v = lat0.reduce((s0, b) => s0 + b.variance, 0);
-      bands.forEach((band) => band.components.forEach((c) => { v += (c.amplitude * c.amplitude / 2) * Math.max(0, 1 - fftShare(c.k, dk0)); }));
-      const hs = 4 * Math.sqrt(v), lim = scenario.depthBreakRatio * depth;
+      bands.forEach((band) => band.components.forEach((c) => { v += (c.amplitude * c.amplitude / 2) * (c.exShare ?? Math.max(0, 1 - fftShare(c.k, dk0))); }));
+      // the open swell is never on the lattice (no band carries it): all of it is explicit, at any tile size
+      swellComps.forEach((c) => { v += (c.amplitude * c.amplitude) / 2; });
+      const hs = 4 * Math.sqrt(v), lim = scenario.hsDepthRatio * depth;
       ampScale = hs > lim ? lim / hs : 1;
       setup.ampScale = ampScale;
       bands.forEach((band) => { band.ampScale = ampScale; });
     }
     // The ripple patches start exactly where the grid's chop stops.
     bands.forEach((band, i) => { if (band.spec.patch) band.heldOmegaEdge = setup[i].hi; });
+    // #74 light air: what the patches hold is every band's sea past the grid's cut, as the lattice
+    // takes it (each band's spectrum through its own soft window; the chop band open above, as the
+    // patches always ran it), not the chop band's spectrum alone. From about 3 m/s up the grid's cut
+    // is inside the chop band and this is the chop band's spectrum, exactly as before; below that
+    // the swell and wind-sea bands' short waves (the whole sea at 1-2 m/s) are no longer dropped.
+    // ?subgrid=old: the chop band's spectrum alone (34.30).
+    bands.forEach((band, i) => { band.patchDensity = band.spec.patch && !SUBGRID_OLD ? subGridDensity(setup, i) : null; });
     const depthTest = gl.isEnabled(gl.DEPTH_TEST);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
@@ -1865,6 +1967,9 @@ export function createGpuSurface(gl, scenario, wind) {
     const chopPatch = patchStates.find((p) => p) || null;
     const fineStates = finePatches.map((patch, i) => (patch ? patch.step(bands[i], winds[i], depth, GRAVITY, dt, patchStates[i].kCut) : null));
     const finePatch = fineStates.find((p) => p) || null;
+    const causRateQ = globalThis.__causFineRate;
+    const causRate = Number.isFinite(causRateQ) && causRateQ > 0 ? Math.min(causRateQ, 1) : 1;
+    const causFine = causFinePatches.map((patch, i) => (patch ? patch.step(bands[i], winds[i], depth, GRAVITY, dt * causRate, patchStates[i].kCut) : null)).find((p) => p) || null;
     const chopIndex = bands.findIndex((band) => band.spec.patch);
     const half = L / 2;
     const spacing = L / n;
@@ -1873,12 +1978,14 @@ export function createGpuSurface(gl, scenario, wind) {
     // Explicit long waves: the components the tile cannot hold, with energy share 1 - wFft.
     let explicitMss = 0;
     const explicitVar = bands.map(() => 0);
-    const share = (c) => Math.sqrt(Math.max(0, 1 - fftShare(c.k, dk)));
+    const share = (c) => Math.sqrt(c.exShare ?? Math.max(0, 1 - fftShare(c.k, dk)));
     bands.forEach((band, i) => band.components.forEach((c) => {
       const a = c.amplitude * share(c);
       explicitMss += (a * c.k) ** 2 / 2;
       explicitVar[i] += (a * a) / 2;
     }));
+    let swellVar = 0;
+    swellComps.forEach((c) => { const a = c.amplitude; explicitMss += (a * c.k) ** 2 / 2; swellVar += (a * a) / 2; });
     const gridMss = explicitMss + lattice.reduce((sum, b) => sum + b.mss, 0);
     const roughness = slopeBudget(bands, chopPatch, finePatch, chopIndex >= 0 ? winds[chopIndex].speed : wind.speed, gridMss);
     // GAD perf: the big (far) cascade's FFT runs at most SEA_RATE times a second; between runs its
@@ -1892,10 +1999,15 @@ export function createGpuSurface(gl, scenario, wind) {
     // The components, in double precision here, then as float32 uniforms. Waves with no
     // amplitude are left out (surface.js skips them too).
     let count = 0;
-    for (const band of bands) {
-      const isChop = band.spec.id === "chop" ? 1 : 0;
-      for (const c of band.components) {
-        const sh = share(c);
+    // #65: the open swell's components go first, so the renderer's 64-wave cap can never drop them. Their
+    // extra shading gain (x1.z) is whole up to a 6 m/s wind and gone by 14 m/s: under a strong wind sea the
+    // boosted tilt only tipped the steepest wind-sea facets past the horizon (dark hairlines), and a swell
+    // there does not read from above anyway.
+    const groups = [{ isChop: 0, extraShade: (OPEN_SWELL_SHADE - 1) * Math.min(1, Math.max(0, (14 - wind.speed) / 8)), whole: true, comps: swellComps }, ...bands.map((band) => ({ isChop: band.spec.id === "chop" ? 1 : 0, extraShade: 0, whole: false, comps: band.components }))];
+    for (const group of groups) {
+      const isChop = group.isChop;
+      for (const c of group.comps) {
+        const sh = group.whole ? 1 : share(c);
         if (c.amplitude === 0 || sh === 0) continue;
         const cx = Math.cos(c.direction);
         const cz = Math.sin(c.direction);
@@ -1911,7 +2023,7 @@ export function createGpuSurface(gl, scenario, wind) {
         xw0.set([c.amplitude * sh, c.k, cx, cz], count * 4);
         let ph = c.phase / TAU;
         ph -= Math.floor(ph);
-        xw1.set([ph, isChop, 0, 0], count * 4);
+        xw1.set([ph, isChop, group.extraShade, 0], count * 4);
         w1.set([cx, cz, axH, azH], count * 4);
         w2.set([ax - axH, az - azH, b0, 0], count * 4);
         count += 1;
@@ -1952,7 +2064,7 @@ export function createGpuSurface(gl, scenario, wind) {
       setOffsets(u);
       gl.uniform1i(u.uReach, reach);
       gl.uniform1i(u.uR, r);
-      if (u.uDepthEta) gl.uniform1f(u.uDepthEta, ampScale < 1 ? 0.06 * lastDepth : 1e9 /* TUNED: short-wave crest elevation >= 0.06 d (0.3 m at 6 m gave 169 breaking, 0.6 m 12, 1.5 m 0) */);
+      if (u.uDepthEta) gl.uniform1f(u.uDepthEta, ampScale < 1 ? 0.06 * lastDepth : 1e9 /* TUNED: short-wave crest elevation >= 0.06 d (0.3 m at 6 m gave 169 breaking, 0.6 m 12, 1.5 m 0, under the old 1.56 d McCowan test). Kept at 0.06 d with the 2 bh McCowan test and the 0.55 d Hs cap: it reads the drawn (capped) heights, so against drawn Hs it is now 0.11 Hs rather than 0.077 Hs and backs off as McCowan takes over */);
       gl.uniform4f(u.uBrk, brk.mode, brk.ak, brk.rb, brk.ts); gl.uniform1f(u.uBrkLg, brk.lg ?? 1); gl.uniform2f(u.uBrkMod, brk.M || 0, brk.kL || 0);
       gl.uniform1f(u.uSpacing, spacing);
       gl.uniform4f(u.uTransl, TRANSLUCENCY.skin, TRANSLUCENCY.length, TRANSLUCENCY.maxThickness, Number(FQ.get("wgC") ?? 0));
@@ -2004,28 +2116,39 @@ export function createGpuSurface(gl, scenario, wind) {
       gl.uniform1f(u.uNoAhead, NO_FOAM_AHEAD);
     });
     current = 1 - current;
-    { // v30c coverage (see COVER_FS)
+    { // v32 foam coverage (see COVER_FS): fixed 30 Hz steps, not one per video frame
       const drift = 0.03 * wind.speed + 0.25; // m/s: wind drift ~3% of U10 plus a little Stokes drift
       const wd = wind.direction;
-      const lpEff = Math.min(0.877 * wind.speed * wind.speed, 0.5 * L); // peak wavelength, capped by the box
-      run(programs.longh, fbs.longh, 64, { tA: tex.A }, (u) => gl.uniform1f(u.uSig, 0.12 * lpEff / spacing));
-      run(programs.cover, fbs.cover[kCur], M, { tP: tex.P, tK: tex.K[kCur], tA: tex.A, tHL: tex.HL, tL: tex.L, tCU: tex.CU }, (u) => {
-        gl.uniform1f(u.uLp, lpEff);
-        gl.uniform2f(u.uShift, drift * Math.cos(wd) * dt / spacing, drift * Math.sin(wd) * dt / spacing);
-        gl.uniform1f(u.uDt, Math.max(dt, 0)); gl.uniform1i(u.uM, M);
-        gl.uniform1f(u.uDepth, depth); gl.uniform1f(u.uSp, spacing); gl.uniform2f(u.uWind, Math.cos(wd), Math.sin(wd));
-        gl.uniform1f(u.uTauD, FOAM_TAU_DENSE);
-        gl.uniform1f(u.uTauR, FOAM_TAU_RESID_K * (wind.speed < 15 ? 3.0 + 3.0 * Math.max(0, (wind.speed - 5) / 10) : 6.0 + 9.0 * Math.min(1, (wind.speed - 15) / 10)) * Math.min(1, Math.max(0.45, depth / 6))); // v30.7: residual 6 s at 15 m/s -> 15 s at 25
-        gl.uniform1f(u.uTauD, FOAM_TAU_DENSE * Math.min(1, Math.max(0.5, depth / 4))); // v30.7: only shortened in really shallow water // bubbles hit the bed and degas sooner
-        gl.uniform1f(u.uFeed, FOAM_FEED);
-        gl.uniform1f(u.uTime, simTimeCover = (simTimeCover || 0) + dt);
-        gl.uniform1f(u.uTauA, 15.0 + 15.0 * Math.min(1, Math.max(0, (wind.speed - 10) / 15))); // v30.7: bubble cloud 15-30 s
-        gl.uniform1f(u.uSrc, FOAM_SRC);
-        gl.uniform2f(u.uCrest, -tz, tx);
-        gl.uniform1f(u.uJth, FOAM_JTH);
-        gl.uniform1f(u.uSrcK, (wind.speed < 4 ? 0 : cov.gain) * foamGain(scenario.steepnessS));
-      });
-      kCur = 1 - kCur;
+      const pk = peakScale(scenario.seaAge);
+      const lpEff = Math.min(0.877 * wind.speed * wind.speed / (pk * pk), 0.5 * L); // peak wavelength, shorter while the sea is young
+      run(programs.longh, fbs.longh, 64, { tA: tex.A }, (u) => gl.uniform1f(u.uSig, 0.12 * lpEff / spacing)); // strands' long-wave crest
+      const cdt = 1 / COVER_HZ, tx2 = L / M; // step (s), foam texel (m)
+      coverAcc = Math.min(coverAcc + Math.max(dt, 0), 4 * cdt);
+      const Ur = Math.min(1, Math.max(0, (wind.speed - 8) / 12));
+      const hlR = (FOAM_HL.r0 + (FOAM_HL.r1 - FOAM_HL.r0) * Ur) * Math.min(1, Math.max(0.5, depth / 4)); // bubbles hit the bed and degas sooner in very shallow water
+      const dec = [Math.pow(0.5, cdt / FOAM_HL.fresh), Math.pow(0.5, cdt / hlR), Math.pow(0.5, cdt / FOAM_HL.birth)];
+      const blur = Math.min(1, 4 * FOAM_DIFF * Math.min(1, Math.max(0.6, wind.speed / 12)) * cdt / (tx2 * tx2)); // binomial 3x3 adds 0.5 texel^2 per axis at weight 1
+      for (let k = 0; k < 2 && coverAcc >= cdt; k++) {
+        coverAcc -= cdt;
+        simTimeCover = (simTimeCover || 0) + cdt;
+        run(programs.cover, fbs.cover[kCur], M, { tK: tex.K[kCur], tR2: fft.R[2], tR3: fft.R[3], tA: tex.A, tCU: tex.CU }, (u) => {
+          gl.uniform1i(u.uM, M);
+          gl.uniform2f(u.uShift, drift * Math.cos(wd) * cdt / tx2, drift * Math.sin(wd) * cdt / tx2);
+          gl.uniform1f(u.uBlur, blur);
+          gl.uniform3f(u.uDecay, dec[0], dec[1], dec[2]);
+          gl.uniform1f(u.uLamT, wind.speed < 4 ? -1 : cov.lamT);
+          gl.uniform1f(u.uLamW, seedRamp(wind.speed));
+          gl.uniform1f(u.uEps, FOAM_EPS);
+          gl.uniform2f(u.uTravel, tx, tz);
+          gl.uniform1f(u.uDepth, depth);
+          gl.uniform1f(u.uMaxF, FOAM_MAXF);
+          gl.uniform1f(u.uChop, chopFor(depth));
+          gl.uniform1f(u.uLod, FOAM_LOD);
+        });
+        kCur = 1 - kCur;
+        // A2: the mips of the step just written are the halo / far coverage the sea reads
+        timed("coverMip", () => { gl.bindTexture(gl.TEXTURE_2D, tex.K[kCur]); gl.generateMipmap(gl.TEXTURE_2D); gl.bindTexture(gl.TEXTURE_2D, null); });
+      }
       if (globalThis.__airPts && globalThis.__airPts.length) {
         const fb = fbs.cover[1 - kCur].fb;
         const prev = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
@@ -2038,7 +2161,7 @@ export function createGpuSurface(gl, scenario, wind) {
           const u = ((q.x / L + 0.5) % 1 + 1) % 1, v = ((q.z / L + 0.5) % 1 + 1) % 1;
           const px = Math.min(M - 1, Math.max(0, Math.floor(u * M))), py = Math.min(M - 1, Math.max(0, Math.floor(v * M)));
           gl.readPixels(px, py, 1, 1, gl.RGBA, gl.FLOAT, buf);
-          out.push({ x: q.x, z: q.z, dense: buf[0], resid: buf[1], fresh: buf[2], air: buf[3] });
+          out.push({ x: q.x, z: q.z, fresh: buf[0], resid: buf[1], birth: buf[2], lam: buf[3] }); // v32 K layout
         }
         // Same cells on the lip field (broken, lip). Developer probe only.
         try {
@@ -2060,13 +2183,19 @@ export function createGpuSurface(gl, scenario, wind) {
         strandSp = spacing; strandDt = dt;
         run(programs.strandUpd, fbs.strandUpd[spCur], 256, { tS: tex.SP[spCur], tA: tex.A, tK: tex.K[kCur], tHL: tex.HL, tL: tex.L }, (u) => {
           gl.uniform1i(u.uM, M); gl.uniform1f(u.uTime, simTimeCover); gl.uniform1f(u.uDt, Math.max(dt, 0)); gl.uniform1f(u.uSp, spacing);
-          gl.uniform1f(u.uLen, 0.03 * wind.speed * wind.speed);
+          gl.uniform1f(u.uLen, 0.016 * wind.speed * wind.speed);
           { const lp = Math.min(0.877 * wind.speed * wind.speed, 0.5 * L); gl.uniform1f(u.uC, Math.sqrt(9.81 * lp / (2 * Math.PI))); gl.uniform1f(u.uGrow, 0.15 * wind.speed); gl.uniform1f(u.uRideAll, L >= 500 ? 1 : 0); } gl.uniform1f(u.uJth, FOAM_JTH);
-          gl.uniform1f(u.uRate, (wind.speed < 4 ? 0 : STRAND_RATE * (4096 / STRAND_CHAINS + (1 - 4096 / STRAND_CHAINS) * Math.min(1, Math.max(0, (wind.speed - 11) / 6))) * (1 + STRAND_BOOST * Math.min(1, Math.max(0, (wind.speed - 15) / 10))) * foamRateK(wind.speed)) * foamGain(scenario.steepnessS)); // v30.22f x foamRateK // steepness scales the spawn; the fold test itself is unchanged
-          { // v30.16.1: the chain budget is fixed, so in oceans bigger than ~300 m most spawns go to a ~300 m
-            // window around the camera (same foam density per m² there as in a 250 m ocean)
-            const Ls = scenario.size, cam = globalThis.__oceanCam || [0, 0], win = Math.min(Ls, 300);
-            gl.uniform1f(u.uBias, Ls > 350 ? 1 - (win * win) / (Ls * Ls) * 1.0 - 0.1 : 0);
+          // A young sea shortens the peak, so more crests break on the same tile.
+          // Birth was already saturated at storm steepness, and the extra crests
+          // filled the strand budget (the HUD then read ~50%). An old sea
+          // (peakScale 1) keeps the rate it had.
+          const crestK = 1 / peakScale(scenario.seaAge) ** 2;
+          gl.uniform1f(u.uRate, (wind.speed < 4 ? 0 : STRAND_RATE * (4096 / STRAND_CHAINS + (1 - 4096 / STRAND_CHAINS) * Math.min(1, Math.max(0, (wind.speed - 11) / 6))) * (1 + STRAND_BOOST * Math.min(1, Math.max(0, (wind.speed - 15) / 10))) * foamRateK(wind.speed)) * foamGain(scenario.steepnessS) * crestK); // v30.22f x foamRateK // steepness scales the spawn; the fold test itself is unchanged
+          { // Whole-tank views keep the 4096 chains spread over the sea. A camera
+            // window left the far quadrants bare. uBias stays 0; the uniforms remain
+            // so an old shader override can still aim a window.
+            const Ls = scenario.size, cam = globalThis.__oceanCam || [0, 0], win = Ls;
+            gl.uniform1f(u.uBias, 0);
             gl.uniform1f(u.uWinN, win / Ls * n);
             gl.uniform2f(u.uCamN, (((cam[0] / Ls + 0.5) % 1 + 1) % 1) * n, (((cam[1] / Ls + 0.5) % 1 + 1) % 1) * n); }
           gl.uniform1f(u.uLife, 20.0 + 12.0 * Math.min(1, Math.max(0, (wind.speed - 8) / 17))); // v30.18.2: lace lasts tens of seconds (12-45 s)
@@ -2076,43 +2205,93 @@ export function createGpuSurface(gl, scenario, wind) {
         spCur = 1 - spCur;
       }
     }
-    // v30.7 coverage controller (foam-realism-2 rank 1.4): hold the ACTIVE whitecap share to
-    // W_A(U) = 0.4% (U/10)^2.65 (between Monahan 1980 and Callaghan 2008, active ~1/4-1/3 of total).
-    // Measured on the grid, every ~0.25 s, slow (5 s) log-proportional gain change, clamped.
+    // v32 coverage. (1) Tessendorf 2020 Algorithm 1: lT is where the CDF of the live lambda_min
+    // (negative lambda_min excluded) reaches W (1 - a) / (1 - a W), W = Monahan 3.84e-6 U^3.41
+    // (8 m/s ~0.45%, 12 m/s ~1.8%, 20 m/s ~10.5%), solved about twice a second. (2) The seed is
+    // gated to rising folds and the blur eats small specks, so the share the sim keeps is not
+    // exactly the fold share: a wind prior (trimPrior) and a bounded trim on top of it (x0.25..4,
+    // ~3 s, ?ftrim=0 off) scale the CDF target so the measured visible cover tracks W. HUD FOAM SEA
+    // is that measured cover.
+    if (lamFence && gl.clientWaitSync(lamFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
+      const d = lamBuf; packRead(lamPack, d);
+      gl.deleteSync(lamFence); lamFence = null;
+      let pos = 0; const cnt = new Float64Array(LAM_BINS);
+      for (let r = 0; r < 16; r++) { pos += d[r * LAM_BINS * 4 + 1]; for (let b2 = 0; b2 < LAM_BINS; b2++) cnt[b2] += d[(r * LAM_BINS + b2) * 4]; }
+      // F2 (Tessendorf choppiness, "steeper crests instead of crashing"): lambda_min is linear in
+      // the choppiness c (lambda = 1 - c mu, mu the squeeze's larger eigenvalue), so the quantiles
+      // read at c give the c that puts them anywhere. The 1% tail goes to CHOP_Q01 (~0.075, near
+      // a cusp) and the 0.1% tail must stay >= CHOP_Q001 (no self-intersection), within x0.75..1.35
+      // of the user's choppiness, eased over a few seconds. The breaking rules are untouched.
+      {
+        const total = 16 * 256 * 16, neg = Math.max(0, total - pos);
+        const quant = (q) => {
+          const want = q * total;
+          if (neg >= want) return null;
+          let pc2 = neg, pe2 = 0;
+          for (let b2 = 0; b2 < LAM_BINS; b2++) {
+            const c2 = neg + cnt[b2], e2 = (b2 + 1) * LAM_BIN;
+            if (c2 >= want) return pe2 + (e2 - pe2) * (want - pc2) / Math.max(c2 - pc2, 1e-9);
+            pc2 = c2; pe2 = e2;
+          }
+          return LAM_BINS * LAM_BIN;
+        };
+        const base = lamChopBase, c = base * lamChopK;
+        if (FQ.get("fchop") !== "0" && scenario.paritySpeed === undefined && wind.speed >= 4 && base > 1e-3) {
+          const q01 = quant(0.01), q001 = quant(0.001);
+          const cWant = q01 === null ? c * 0.9 : c * (1 - CHOP_Q01) / Math.max(1 - q01, 1e-3);
+          const cMax = q001 === null ? c * 0.9 : c * (1 - CHOP_Q001) / Math.max(1 - q001, 1e-3);
+          const kNew = Math.max(0.75, Math.min(1.35, Math.min(cWant, cMax) / base));
+          chopK += 0.25 * (kNew - chopK);
+        } else chopK = 1;
+        cov.chopK = chopK; cov.lamNeg = neg / total;
+      }
+      const W = monahanW(wind.speed);
+      const p = Math.min(0.5, foldShare(W) * trimPrior(wind.speed) * cov.trim);
+      cov.foldTarget = p;
+      if (W <= 0 || pos < 1) cov.lamT = -1;
+      else {
+        let lt = 1.0, pc = 0, pe = 0;
+        for (let b2 = 0; b2 < LAM_BINS; b2++) {
+          const C = cnt[b2] / pos, e = (b2 + 1) * LAM_BIN;
+          if (C >= p) { lt = pe + (e - pe) * (p - pc) / Math.max(C - pc, 1e-9); break; }
+          pc = C; pe = e;
+        }
+        lt = Math.min(lt, 1.0);
+        cov.lamT = cov.lamT < -0.5 ? lt : cov.lamT + 0.5 * (lt - cov.lamT);
+      }
+    }
+    if (!lamFence && time - lamT >= 0.5) {
+      lamChopK = chopK; lamChopBase = chopFor(depth) / chopK; // the choppiness this readback is taken at
+      run(programs.lamcdf, lamFb, LAM_BINS, { tR2: fft.R[2], tR3: fft.R[3] }, (u) => { gl.uniform1f(u.uChop, chopFor(depth)); gl.uniform1f(u.uLod, FOAM_LOD); }, 16);
+      packBegin(lamPack); gl.readPixels(0, 0, LAM_BINS, 16, gl.RGBA, gl.FLOAT, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      lamFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); lamT = time;
+    }
     if (covFence && gl.clientWaitSync(covFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
-      const d = covBuf; gl.bindBuffer(gl.PIXEL_PACK_BUFFER, covPack); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, d); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      const d = covBuf; packRead(covPack, d);
       gl.deleteSync(covFence); covFence = null;
-      let a = 0, v = 0, fs = 0, fl = 0; for (let i = 0; i < 256; i++) { a += d[i * 4]; v += d[i * 4 + 1]; fs += d[i * 4 + 2]; fl += d[i * 4 + 3]; }
-      cov.active = a / 256; cov.visible = v / 256; cov.foamWc = fs / 256; cov.foamLace = fl / 256; cov.foamSea = cov.foamWc + FOAM_SL * cov.foamLace; // v30.22f: drawn foam share (FOAM SEA)
-      const U = wind.speed; cov.target = U < 4 ? 0 : 0.002 * Math.pow(U / 10, 3.5); // v30.8.1: steeper (rendered/grid share ~2 at low wind) // grid share; ~2x the rendered active share (partial cells)
+      let a = 0, v = 0; for (let i = 0; i < 256; i++) { a += d[i * 4]; v += d[i * 4 + 1]; }
+      cov.active = a / 256; cov.visible = v / 256; cov.foamSea = cov.visible; // HUD FOAM SEA: the foam the sim holds now
+      const W = monahanW(wind.speed);
+      cov.target = W;
       const el = Math.min(1, Math.max(0, covT - covLastT)); covLastT = covT;
-      // v30.8b (Concept): calibration only. It sets the breaking gain for this wind in the first ~25 s
-      // after a wind change, then drifts only very slowly (tau ~ 100 s); foam still only comes from breaking cells.
-      if (cov.wind !== U) { cov.wind = U; cov.since = covT; }
-      const calib = covT - cov.since < 25 ? 1 : 0.05;
-      if (cov.target > 0 && FQ.get("fctrl") !== "0") cov.gain *= Math.exp(Math.max(-1, Math.min(1, Math.log((cov.target + 1e-5) / (cov.active + 1e-5)))) * el * calib / 5);
-      cov.gain = Math.max(0.05, Math.min(3, cov.gain));
+      if (W > 0 && FQ.get("ftrim") !== "0") cov.trim *= Math.exp(Math.max(-1, Math.min(1, Math.log((W + 1e-4) / (cov.visible + 1e-4)))) * el / 3);
+      cov.trim = Math.max(0.25, Math.min(4, cov.trim));
       globalThis.__foamCov = cov;
     }
     if (!covFence && time - covT >= 0.25) {
-      run(programs.covstat, covFb, 16, { tK: tex.K[kCur] }, (u) => { gl.uniform1i(u.uM, M);
-        const Ls = scenario.size, cam = globalThis.__oceanCam || [0, 0];
-        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex.STR); gl.uniform1i(u.tS2, 5); gl.activeTexture(gl.TEXTURE0);
-        gl.uniform2f(u.uWc, Ls > 350 ? cam[0] / Ls + 0.5 : 0.5, Ls > 350 ? cam[1] / Ls + 0.5 : 0.5); gl.uniform1f(u.uWs, Math.min(Ls, 300) / Ls); });
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D_ARRAY, null); gl.activeTexture(gl.TEXTURE0);
-      gl.viewport(0, 0, 16, 16);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, covPack); gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.FLOAT, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      run(programs.covstat, covFb, 16, { tK: tex.K[kCur] }, (u) => gl.uniform1i(u.uM, M));
+      packBegin(covPack); gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.FLOAT, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       covFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); covT = time;
     }
     if (probeFence && gl.clientWaitSync(probeFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
-      const d = probeBufs[probeBi]; probeBi ^= 1; gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probePack); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, d); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      const d = probeBufs[probeBi]; probeBi ^= 1; packRead(probePack, d);
       gl.deleteSync(probeFence); probeFence = null; probeOut.data = d; probeOut.time = probeTime;
     }
     if ((probePts || uiOn) && !probeFence) {
       const pw = uiOn ? PROBE_W : 16;
       run(programs.probe, probeFb, pw, { tA: tex.A, tG: tex.G }, (u) => { gl.uniform2fv(u["uPts[0]"] || u.uPts, probePts || uiPts); if (u["uPts2[0]"] || u.uPts2) gl.uniform2fv(u["uPts2[0]"] || u.uPts2, uiPts); if (u.uSec) gl.uniform4f(u.uSec, uiSec[0], uiSec[1], uiSec[2], uiSec[3]); gl.uniform1f(u.uTile, L); });
       gl.viewport(0, 0, pw, 1);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probePack); gl.readPixels(0, 0, pw, 1, gl.RGBA, gl.FLOAT, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      packBegin(probePack); gl.readPixels(0, 0, pw, 1, gl.RGBA, gl.FLOAT, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       probeFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); probeTime = time;
     }
     run(programs.reduce, fbs.reduce, blocks, { tL: tex.L, tC: tex.C, tF: tex.F, tG: tex.G });
@@ -2133,6 +2312,8 @@ export function createGpuSurface(gl, scenario, wind) {
         fft: { R: fft.R, stats: fft.statsTex, levels: fft.levels, N: n, L, spacing, choppiness: chopFor(depth), ampScale,
           explicitCount: count, explicit0: xw0.slice(0, Math.max(count, 1) * 4), explicit1: xw1.slice(0, Math.max(count, 1) * 4) } },
       explicitWaves: count,
+      // #65: the open-ocean swell as drawn (0 with the island on, off, or at 0 m).
+      openSwell: { components: swellComps.length, significantHeight: 4 * ampScale * Math.sqrt(swellVar), period: openSwell && swellComps.length ? openSwell.period : 0, dir: openSwell && swellComps.length ? openSwell.dir : 0 },
       probe: probeOut,
       ...countsView(),
       countsStep: counts.step,
@@ -2146,7 +2327,12 @@ export function createGpuSurface(gl, scenario, wind) {
       depth,
       chopPatch,
       finePatch,
+      causFine, // #64: the caustic tile's copy of the fine patch, on the drawn size's clock
       roughness,
+      // Stockdon forcing (main.js): deep-water Hs of the swell and wind sea (no chop, shoaling or
+      // cap) and the wind sea's spectral peak period. The bands below are the drawn sea.
+      stockdonH0: 4 * Math.sqrt(setup.reduce((s0, b) => s0 + (b.id === "swell" || b.id === "wind-sea" ? deepVariance(b) : 0), 0)),
+      windSeaTp: (() => { const w = bands.find((band) => band.spec.id === "wind-sea"); return w && w.omegaPeak > 0 ? TAU / w.omegaPeak : NaN; })(),
       bands: bands.map((band, i) => ({
         id: band.spec.id,
         label: band.spec.label,
@@ -2154,15 +2340,16 @@ export function createGpuSurface(gl, scenario, wind) {
         latticeVariance: lattice[i].variance,
         explicitVariance: explicitVar[i],
         spectrum: band.spectrum ? band.spectrum.model : "pm",
+        omegaPeak: band.omegaPeak,
       })),
     };
     return last;
   }
   function countsView() {
     const { breakingCount, freshCount, foamCount, lingerCount, recentCount, maxSlope, visibleCount } = counts;
-    // v30.22f: FOAM SEA (visibleCount / samples) is the foam the water shader draws (strands, cov.foamSea);
+    // v32: FOAM SEA (visibleCount / samples) is the measured cover of the foam sim (cov.foamSea, COVSTAT_FS);
     // the break-test field's visible count (v30.20, never drawn since v30c) stays as brkVisibleCount (?foamsea=brk)
-    const drawn = STRANDS && FQ.get("foamsea") !== "brk" && cov.foamSea != null;
+    const drawn = FQ.get("foamsea") !== "brk" && cov.foamSea != null;
     return { breakingCount, freshCount, foamCount, lingerCount, recentCount, maxSlope, visibleCount: drawn ? Math.round(cov.foamSea * n * n) : visibleCount, brkVisibleCount: visibleCount };
   }
   // Between steps (paused, or the counts' fence signalled late): pick up finished counts.
@@ -2252,7 +2439,7 @@ export function createGpuSurface(gl, scenario, wind) {
     const out = new Float32Array(n * n * 4); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbs.curlField.fb); gl.readBuffer(gl.COLOR_ATTACHMENT0);
     gl.readPixels(0, 0, n, n, gl.RGBA, gl.FLOAT, out); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); return out; }
   globalThis.__oceanCurl = readCurl;
-  const api = { readCurl, testState, N: n, joinBlocks, passTimes, takeLags, backlog, readSea, readPatches, step, refresh, countsNow, readFields, kind: "gpu", onCounts: null, setProbe(pts) { probePts = pts; }, setUiProbe(pts, sec, edges) { uiOn = !!(pts || sec || edges); if (pts) uiPts = pts; if (sec) uiSec = sec; } };
+  const api = { readCurl, testState, N: n, joinBlocks, passTimes, takeLags, backlog, readSea, readPatches, step, refresh, countsNow, readFields, kind: "gpu", onCounts: null, setProbe(pts) { probePts = pts; }, get uiPts() { return uiOn ? uiPts : null; }, get uiSec() { return uiOn && uiSecOn ? uiSec : null; }, setUiProbe(pts, sec, edges) { uiOn = !!(pts || sec || edges); uiSecOn = !!sec; if (pts) uiPts = pts; if (sec) uiSec = sec; } };
   globalThis.__oceanGpu = api;
   return api;
 }

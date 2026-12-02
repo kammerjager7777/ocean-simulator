@@ -31,9 +31,9 @@
 // sxN, szN are the shading slopes (the chop band's slope counted twice, as surface.js).
 // sq.. are the squeeze terms of the Jacobian (sum a k cicj sin). Real pairs are packed two
 // to a transform (Hermitian spectra), one-sided fields one to a transform.
-import { shoal } from "./band.js?v=30.22";
-import { timed } from "./passTimer.js?v=30.22";
-import { elfouhailyParams, spectrumFor, wavenumber } from "./spectrum.js?v=30.22";
+import { shoal } from "./band.js";
+import { timed } from "./passTimer.js";
+import { elfouhailyParams, spectrumFor, wavenumber } from "./spectrum.js";
 
 const TAU = Math.PI * 2;
 export const BAND_EDGE = 0.03; // soft band edges, +-3% of omega
@@ -88,13 +88,21 @@ uniform vec4 uB1[${MAXB}];   // direction, half spread, soft width, 1 / spread
 uniform vec4 uB2[${MAXB}];   // model (0 PM, 1 Elfouhaily), break rule (0 none, 1 same, 2 PM), long scale, on
 uniform vec4 uE0[${MAXB}];   // Elfouhaily kp, cp, alphaP, gamma
 uniform vec4 uE1[${MAXB}];   // sigma, alphaM, Omega, km
-uniform vec4 uE2[${MAXB}];   // cm
+uniform vec4 uE2[${MAXB}];   // cm, wind-sea alpha, gamma (#74 JONSWAP; 0.0081, 1 = PM)
 ivec2 latticeOf(ivec2 p) { return ivec2(p.x < uN / 2 ? p.x : p.x - uN, p.y < uN / 2 ? p.y : p.y - uN); }
 float omegaOf(float k) { return sqrt(uG * k * tanh(min(k * uDepth, 20.0))); }
-float pm(float w, float wp) {
+// #74 the band's wind-sea spectrum (spectrum.js jonswap): PM times gamma^exp(-d^2/2), d = (w - wp) / (sigma wp).
+float pm(float w, int b) {
+  float wp = uB0[b].x;
   float ww = max(w, 0.05);
   float r = wp / ww;
-  return 0.0081 * uG * uG / (ww * ww * ww * ww * ww) * exp(-1.25 * r * r * r * r);
+  float s = uE2[b].y * uG * uG / (ww * ww * ww * ww * ww) * exp(-1.25 * r * r * r * r);
+  float gam = uE2[b].z;
+  if (gam > 1.0) {
+    float d = (ww - wp) / ((ww <= wp ? 0.07 : 0.09) * wp);
+    s *= pow(gam, exp(-0.5 * d * d));
+  }
+  return s;
 }
 float elf(float w, int b) {
   float ww = max(w, 0.05);
@@ -151,11 +159,11 @@ void waveAt(ivec2 p, out float a, out float ac, out float ab, out vec2 khat, out
     off = atan(sin(off), cos(off));
     float dir = b1.w * (1.0 - smoothstep(b1.y - b1.z, b1.y + b1.z, abs(off)));
     if (dir <= 0.0) continue;
-    float s = b2.x > 0.5 ? elf(w, b) : pm(w, b0.x);
+    float s = b2.x > 0.5 ? elf(w, b) : pm(w, b) * b2.z;
     float shared = win * wFft * cg * dir / k * uDk * uDk;
     e += s * shared;
     if (b == uChop) ec += s * shared;
-    if (b2.y > 1.5) eb += pm(w, b0.x) * shared;
+    if (b2.y > 1.5) eb += pm(w, b) * shared;
     else if (b2.y > 0.5) eb += s * shared;
   }
   float g = gain(w, k);
@@ -253,7 +261,7 @@ ${body}
 }`;
 }
 // Half-float copies for the renderer (filterable, mipmapped): R0 = Zh, Zdx; R1 = Zdz, ZsxN;
-// R2 = ZszN, sqXX, sqZZ; R3 = sqXZ.
+// R2 = ZszN, sqXX, sqZZ; R3 = sqXZ (R3.yzw: the shaft fields, SHAFT_FS).
 const COPY_FS = HEAD + `
 uniform sampler2D t0; uniform sampler2D t1; uniform sampler2D t2; uniform sampler2D t3;
 layout(location = 0) out vec4 r0;
@@ -268,6 +276,63 @@ void main() {
   r1 = texelFetch(t1, p, 0);
   r2 = vec4(a.xy, b.xy);
   r3 = vec4(b.z, 0.0, 0.0, 1.0);
+}`;
+// Issue #14 / #23: the in-water light-shaft fields, written into the free R3.yzw after the copies are
+// mipmapped (R3 is then mipmapped again; R3.x, sqXZ, is left alone by the colour mask). For each surface
+// texel, the focusing of the refracted sun under the live FFT surface, exactly as causLive does for the
+// floor caustic (det(I + a H), Evan Wallace's area ratio, the same fold: 0.22 (1/|det| - 1) + 1.5 ridge,
+// CAUS_LINE 4.5, the deep-water CAUS_FFT_GAIN 4 and its Hessian at mip 0.5), at three focal factors:
+// y = 3 m, z = 6 m, w = 12 m (CAUS_FOCAL_MAX, what the floor caustic uses under any bed deeper than
+// 2.2 m). A crest is a lens: just under the surface its light is a broad gather (y), deeper it narrows
+// (z) and near the focus it is the floor's own thin filaments (w). The renderer blends the three by each
+// sample's depth (shaftScatter in view.js), so a beam narrows on the way down and lands on the caustic
+// line it makes. The focus is nonlinear in H, so it is baked first and then mipmapped: a tap at any mip
+// is the beam pattern averaged over that footprint (averaging the Hessian instead would lose the folds).
+// Stored soft-compressed, 2.5 f / (1 + 2.5 |f|), troughs at half.
+// Issue #29: the focus is the floor caustic's own #24 shape (causShape / causTone in light.js): the
+// sun-disk-softened 1 / |det|, sqrt((1 + s^2) / (det^2 + s^2)), at the floor's contrast exponent and soft
+// knee, minus 1. Every converging part of the surface lights its sheet, as on the floor, so the column
+// carries the whole caustic net (many sheets and filaments, broad near the top, narrowing toward the
+// focus) and not only the few crests that reach a fold (the old 0.22 (1/|det| - 1) + 1.5 ridge^6,
+// which at 3 and 6 m focal left about one beam per crest). ?shaftshape=old bakes the old fold.
+// v32-realism fix 1: the shafts are curtains again. Under the true 67 deg sun at 11:17 (#26, kept) the #29
+// net, extruded nearly straight down, cut by a wall read as a barcode of even upright stripes. The old fold
+// lights a sheet only under the crests that focus (a few broad, uneven beams that branch where their folds
+// meet), so it is the shafts' default again; the floor keeps the #24 net (causLive). ?shaftshape=net bakes
+// the #29 net for the shafts, for A/B; ?shaftlook=net all of the #29 shafts (light.js SHAFT_LOOK29).
+const SHAFT_OLD = !(typeof location !== "undefined" && (new URLSearchParams(location.search).get("shaftshape") === "net" || new URLSearchParams(location.search).get("shaftlook") === "net"));
+const SHAFT_SOFT = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("shaftsoft")) : NaN; return Number.isFinite(v) && v > 0.02 ? v : 0.3; })();
+const SHAFT_FS = HEAD + `
+uniform sampler2D tR1; uniform sampler2D tR2;
+uniform float uL;
+out vec4 o;
+#define SHAFT_FFT_GAIN 4.0
+#define SHAFT_OLD ${SHAFT_OLD ? 1 : 0}
+#define SHAFT_SOFT ${SHAFT_SOFT.toFixed(3)}
+float shaftFold(vec3 H, float focal) {
+  float a = 0.2521 * focal;
+  float det = (1.0 + a * H.x) * (1.0 + a * H.y) - a * a * H.z * H.z;
+#if SHAFT_OLD
+  float g = min(1.0 / max(abs(det), 0.1), 5.0);
+  float ridge = pow(max(1.0 - abs(det) * 4.5, 0.0), 6.0);
+  float f = clamp(0.22 * (g - 1.0) + 1.5 * ridge, -0.6, 3.0);
+#else
+  float g = pow(sqrt((1.0 + SHAFT_SOFT * SHAFT_SOFT) / (det * det + SHAFT_SOFT * SHAFT_SOFT)), 1.7);
+  float over = max(g - 2.2, 0.0);
+  float f = min(g, 2.2) + over / (1.0 + over / 2.2) - 1.0;
+#endif
+  f = 2.5 * f / (1.0 + 2.5 * abs(f));
+  return f > 0.0 ? f : 0.5 * f;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / float(uN);
+  float e = 1.41421356 * uL / float(uN);
+  vec2 du = vec2(1.41421356 / float(uN), 0.0);
+  float hxx = textureLod(tR1, uv + du, 0.5).z - textureLod(tR1, uv - du, 0.5).z;
+  float hxz = textureLod(tR2, uv + du, 0.5).x - textureLod(tR2, uv - du, 0.5).x;
+  float hzz = textureLod(tR2, uv + du.yx, 0.5).x - textureLod(tR2, uv - du.yx, 0.5).x;
+  vec3 H = SHAFT_FFT_GAIN * vec3(hxx, hzz, hxz) / (2.0 * e);
+  o = vec4(0.0, shaftFold(H, 3.0), shaftFold(H, 6.0), shaftFold(H, 12.0));
 }`;
 // Shading-slope variance (sxN^2 + szN^2, real parts) of each mip level of the copies:
 // rows summed in 16 chunks per level, then the chunks.
@@ -384,7 +449,7 @@ export function bandSetup(bands, winds, depth, gravity, L, N) {
   return bands.map((band, i) => {
     const spec = band.spec;
     const w = winds[i];
-    const spectrum = band.spectrum || spectrumFor(spec, w.speed, gravity);
+    const spectrum = band.spectrum || spectrumFor(spec, w.speed, gravity, w.seaAge);
     const wp = spectrum.omegaPeak;
     const lo = spec.omegaMin * wp;
     let hi = spec.omegaMax * wp;
@@ -397,7 +462,8 @@ export function bandSetup(bands, winds, depth, gravity, L, N) {
       soft: Math.min(0.05, spec.spread / 4), invSpread: 1 / spec.spread,
       model: spectrum.model === "elfouhaily" ? 1 : 0,
       breakRule: spec.breakTest === false ? 0 : spec.breakTest === "pm" && spectrum.model !== "pm" ? 2 : 1,
-      longScale: spectrum.longScale || 1, on: w.speed >= 0.05 ? 1 : 0, p, spectrum, dk, kCut, omegaCut,
+      longScale: Number.isFinite(spectrum.longScale) ? spectrum.longScale : 1, on: w.speed >= 0.05 ? 1 : 0, p, spectrum, dk, kCut, omegaCut,
+      alpha: Number.isFinite(spectrum.alpha) ? spectrum.alpha : 0.0081, gamma: Number.isFinite(spectrum.gamma) ? spectrum.gamma : 1,
     };
   });
 }
@@ -426,6 +492,22 @@ export function latticeIntegrals(setup, depth, gravity, L, pmFor) {
   });
   return out;
 }
+// A band's whole deep-water variance: the lattice's frequency window and soft edges, but no
+// FFT share, tile cut, shoaling or Hs cap. Stockdon's H0 is the incident deep-water sea.
+export function deepVariance(b) {
+  if (!b.on) return 0;
+  const w0 = Math.max(b.lo * (1 - BAND_EDGE), 0.05);
+  const w1 = b.hiHard ? b.hi : b.hi * (1 + BAND_EDGE);
+  if (!(w1 > w0)) return 0;
+  const n = 160;
+  let v = 0;
+  for (let j = 0; j <= n; j += 1) {
+    const w = w0 + ((w1 - w0) * j) / n;
+    const wt = (j === 0 || j === n ? 1 : j % 2 ? 4 : 2) * ((w1 - w0) / n) / 3;
+    v += wt * b.spectrum.density(w) * bandWindow(w, b.lo, b.hi, b.hiHard);
+  }
+  return v;
+}
 
 export function fftSeaProblem(gl) {
   if (gl.getParameter(gl.MAX_DRAW_BUFFERS) < 4) return "fewer than 4 draw buffers";
@@ -445,6 +527,7 @@ export function createFftSea(gl, N) {
     fft4: program(gl, fftFS(4), "fft"),
     fft1: program(gl, fftFS(1), "fft"),
     copy: program(gl, COPY_FS, "copy"),
+    shaft: program(gl, SHAFT_FS, "shaft"),
     statsA: program(gl, STATS_A_FS, "stats"),
     statsB: program(gl, STATS_B_FS, "stats"),
     ex4: program(gl, EXTRAP4_FS, "extrap"),
@@ -488,7 +571,23 @@ export function createFftSea(gl, N) {
   const fbOf = (set) => ({ fb4: target(set.slice(0, 4)), fb1: target([set[4]]) });
   const fbs = new Map([Tc, Tp, Tx].map((set) => [set, fbOf(set)]));
   const R = Array.from({ length: 4 }, () => tex(N, N, gl.RGBA16F, gl.LINEAR, levels, gl.REPEAT));
+  // Issue #23: the shaft march reads R3.yzw with textureGrad, averaged along each sample's stretch of the
+  // view ray (its path over the surface field) and only a pixel across it: anisotropic, so a beam it
+  // crosses between two samples still counts and is not blurred sideways. (Every other R3 read is a
+  // textureLod, which this does not touch.)
+  const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+  if (aniso) { gl.bindTexture(gl.TEXTURE_2D, R[3]); gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(16, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)); }
   const copyFb = target(R);
+  const shaftFb = target([R[3]]);
+  // The mip chain of the copies, then the shaft fields into R3.yzw (issues #14, #23) and R3's chain again.
+  function mipmapR() {
+    timed("sea:mipmap", () => { for (const t of R.slice(0, 3)) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
+    gl.colorMask(false, true, true, true);
+    run(progs.shaft, shaftFb, N, N, [["tR1", R[1]], ["tR2", R[2]]], (u) => gl.uniform1f(u.uL, lastL));
+    gl.colorMask(true, true, true, true);
+    timed("sea:mipmap", () => { gl.bindTexture(gl.TEXTURE_2D, R[3]); gl.generateMipmap(gl.TEXTURE_2D); });
+  }
+  let lastL = 250;
   const statsATex = tex(16, levels, gl.RGBA32F);
   const statsAFb = target([statsATex]);
   const statsTex = tex(16, 1, gl.RGBA32F);
@@ -531,7 +630,7 @@ export function createFftSea(gl, N) {
       b2.set([b.model, b.breakRule, b.longScale, b.on], i * 4);
       e0.set([b.p.kp, b.p.cp, b.p.alphaP, b.p.gamma], i * 4);
       e1.set([b.p.sigma, b.p.alphaM, b.p.Om, b.p.km], i * 4);
-      e2.set([b.p.cm, 0, 0, 0], i * 4);
+      e2.set([b.p.cm, b.alpha, b.gamma, 0], i * 4);
     });
     gl.uniform4fv(u.uB0, b0); gl.uniform4fv(u.uB1, b1); gl.uniform4fv(u.uB2, b2);
     gl.uniform4fv(u.uE0, e0); gl.uniform4fv(u.uE1, e1); gl.uniform4fv(u.uE2, e2);
@@ -552,7 +651,7 @@ export function createFftSea(gl, N) {
       const w = Math.min(sinceFft / lastInterval, 1.5);
       extrap(Tx, sets.Tc, sets.Tp, w);
       run(progs.copy, copyFb, N, N, [["t0", Tx[0]], ["t1", Tx[1]], ["t2", Tx[2]], ["t3", Tx[3]]]);
-      timed("sea:mipmap", () => { for (const t of R) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
+      mipmapR();
       return { T: Tx, R, statsTex, levels, N, L, extrapolated: true };
     }
     const out = fullStep(setup, depth, gravity, L, dt);
@@ -564,6 +663,7 @@ export function createFftSea(gl, N) {
     return out;
   }
   function fullStep(setup, depth, gravity, L, dt) {
+    lastL = L;
     lastArgs = [setup, depth, gravity, L];
     run(progs.phase, phaseFb[1 - phaseCur], N, N, [["tPhase", phase[phaseCur]]], (u) => {
       modeUniforms(u, setup, depth, gravity, L);
@@ -584,7 +684,7 @@ export function createFftSea(gl, N) {
     }
     final = src;
     run(progs.copy, copyFb, N, N, [["t0", T[src][0]], ["t1", T[src][1]], ["t2", T[src][2]], ["t3", T[src][3]]]);
-    timed("sea:mipmap", () => { for (const t of R) { gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); } });
+    mipmapR();
     run(progs.statsA, statsAFb, 16, levels, [["tR1", R[1]], ["tR2", R[2]]]);
     run(progs.statsB, statsFb, levels, 1, [["tA", statsATex]]);
     return { T: T[final], R, statsTex, levels, N, L };

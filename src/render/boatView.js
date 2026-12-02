@@ -2,14 +2,62 @@
 // The hull, cabin, mast and rigging are rigid. Only sail vertices (sail.x > 0) move, in
 // the vertex shader, from the apparent wind. The buoy mesh does not set that attribute.
 // Float, drift and yaw stay in physics/boat.js.
+import { lightSampleGlsl, shadowGlsl } from "./light.js";
+import { assertFragmentSamplers } from "./samplerBudget.js";
+import { parseGLB } from "./glb.js";
+import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
+import { UW_GLSL, setUwUniforms } from "./underwater.js";
+import { godRaysGlsl, godRaysDeclGlsl } from "./godRays.js";
 const VS = `#version 300 es
-in vec3 pos; in vec3 nrm; in vec3 col; in vec3 sail;
+layout(location=0) in vec3 pos;
+in vec3 nrm; in vec3 col; in vec3 sail;
+in vec2 mat; // #60 material class (0 wood/paint, 1 cloth/rope, 2 metal, 3 glass) and baked AO
+in vec4 clA; in vec4 clB; // #59 the ship's cloth: axis.xyz, kind (1 sail, 2 flag, 3 anchor); u, v, height, seed
 uniform mat4 vp; uniform mat4 model;
 uniform vec4 uSail; // cross m/s (+starboard), apparent speed, fill 0..1, camber metres
 uniform float uSailT; uniform float uFlap;
-out vec3 vN; out vec3 vC;
+uniform vec2 uWind2; // #59 apparent wind in the body frame (along +bow, cross +starboard), m/s
+uniform vec3 uFlagP; uniform vec3 uAnchorP; uniform vec2 uAnchorA;
+out vec3 vN; out vec3 vC; out vec3 vW; out vec2 vMat;
+mat3 rotX(float a) { float c = cos(a), s = sin(a); return mat3(1.0, 0.0, 0.0, 0.0, c, s, 0.0, -s, c); }
+mat3 rotZ(float a) { float c = cos(a), s = sin(a); return mat3(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0); }
 void main() {
   vec3 p = pos; vec3 n = nrm;
+  vMat = mat;
+  float kind = clA.w;
+  if (kind > 0.5) {
+    float ws = length(uWind2), wk = clamp(ws / 14.0, 0.0, 1.0), t = uSailT;
+    vec3 wdir = ws > 1e-3 ? vec3(uWind2.x, 0.0, uWind2.y) / ws : vec3(0.0);
+    if (kind < 1.5) {
+      // #59 a sail: pinned along its yard (v = 0) and sheeted at the clews, so the belly is sin(pi u) sin(pi v / 2),
+      // pushed to leeward along the sail's own axis by the wind's share across it. The flutter grows down the sail
+      // (v^2) and with the wind; a bigger sail (heavier canvas) is slower (1/sqrt(height)) and moves less per metre.
+      float u = clB.x, v = clB.y, h = max(clB.z, 0.5), sd = clB.w;
+      float belly = sin(3.14159265 * u) * sin(1.5707963 * v);
+      float push = dot(clA.xyz, wdir);
+      float w = (1.3 + 0.2 * ws) * inversesqrt(h / 4.0);
+      float flap = uFlap * h * (0.25 + wk) * (0.010 * v * v * (0.6 + 0.4 * sin(3.14159265 * u)) * sin(w * t + 5.0 * u + 2.0 * v + sd)
+        + 0.004 * v * sin(1.7 * w * t - 7.0 * u + 1.3 * sd));
+      p += clA.xyz * (push * 0.075 * h * wk * belly + flap);
+    } else if (kind < 2.5) {
+      // #59 the flag (light bunting): turned about the mast to stream downwind, drooping in a calm, with a fast
+      // wave running out along the fly (u) that grows toward the free end.
+      vec3 q = p - uFlagP;
+      float u = clB.x, L = max(clB.z, 0.5), sd = clB.w;
+      float droop = (1.0 - smoothstep(1.0, 7.0, ws)) * 1.2;
+      float f = q.z * cos(droop), y = q.y - q.z * sin(droop);
+      float w = 6.0 + 1.1 * ws;
+      float side = q.x + uFlap * L * (0.05 + 0.07 * wk) * pow(u, 1.5) * sin(9.0 * u - w * t + sd);
+      y += uFlap * L * 0.03 * u * sin(7.0 * u - 0.8 * w * t + 2.0 * sd);
+      vec2 d = ws > 0.3 ? normalize(vec2(uWind2.x, uWind2.y)) : vec2(0.0, 1.0); // body (x, z) the fly points along
+      p = uFlagP + vec3(side * d.y + f * d.x, y, -side * d.x + f * d.y);
+      n = normalize(vec3(n.x * d.y + n.z * d.x, n.y, -n.x * d.x + n.z * d.y));
+    } else {
+      // #59 the anchor, a pendulum from its ring (CPU, boatView.anchorStep): swung about the body's x then z axes
+      mat3 R = rotZ(uAnchorA.y) * rotX(uAnchorA.x);
+      p = uAnchorP + R * (p - uAnchorP); n = R * n;
+    }
+  }
   if (sail.x > 0.5) {
     float u = clamp(sail.y, 0.0, 1.0), v = clamp(sail.z, 0.0, 1.0);
     float crossW = uSail.x, aw = max(uSail.y, 0.0), fill = clamp(uSail.z, 0.0, 1.0), camber = max(uSail.w, 0.0);
@@ -24,16 +72,116 @@ void main() {
     p.z += lee * (camber * sin(3.14159265 * u) * (0.28 + 0.72 * v) + amp * wave * leech);
     p.y -= 0.04 * leech + luff * 0.2 * leech * (0.3 + 0.7 * v);
     n.z += lee * camber * 3.14159265 * cos(3.14159265 * u) * 0.35;
+    // #59 a light cloth ripple over the trim above, always on in a breeze: deterministic in sim time, seeded by
+    // the sail (main 1, jib 2), largest at the leech; the trim (camber, luff, fill) is unchanged under it
+    p.z += lee * uFlap * (0.012 + 0.02 * clamp(aw / 12.0, 0.0, 1.0)) * breeze * leech * sin(uSailT * (4.5 + 0.45 * aw) + v * 9.0 - u * 6.0 + sail.x * 2.1);
     n = normalize(n);
   }
-  vN = mat3(model) * n; vC = col; gl_Position = vp * model * vec4(p, 1.0);
+  vec4 w = model * vec4(p, 1.0);
+  vW = w.xyz; vN = mat3(model) * n; vC = col; gl_Position = vp * w;
 }`;
 const FS = `#version 300 es
 precision highp float;
-in vec3 vN; in vec3 vC; uniform vec3 lightDir; out vec4 o;
-void main() { vec3 n = normalize(vN); float d = max(dot(n, normalize(lightDir)), 0.0);
-  float sky = 0.5 + 0.5 * n.y; vec3 c = vC * (0.32 * sky + 0.78 * d);
-  o = vec4(pow(c, vec3(1.0 / 2.2)), 1.0); }`;
+in vec3 vN; in vec3 vC; in vec3 vW;
+uniform vec3 lightDir;
+${lightSampleGlsl()}
+${godRaysDeclGlsl()}${godRaysGlsl()}
+uniform mat4 uShVP;
+uniform float uCausDay;
+${shadowGlsl()}
+uniform float uCausDeep;
+uniform float uSeaL;
+uniform vec2 uCaustO;
+uniform float uCaustTile;
+uniform float uClarK;
+uniform float uTwoSide;
+in vec2 vMat;
+uniform float uLit; uniform vec3 uEye; uniform vec3 uSkyHor; uniform vec3 uSkyZen; uniform vec3 uSunC;
+${UW_GLSL}
+out vec4 o;
+// #60 the sky the boat reflects: the sky keys (sky.js __oceanSky, linear) from horizon to zenith, the sea below
+vec3 envAt(vec3 r) {
+  if (r.y >= 0.0) return mix(uSkyHor, uSkyZen, sqrt(clamp(r.y, 0.0, 1.0)));
+  return mix(uSkyHor * 0.35, vec3(0.012, 0.045, 0.06), clamp(-r.y * 4.0, 0.0, 1.0));
+}
+void main() {
+  vec3 n = normalize(vN);
+  if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;
+  vec3 Ld = normalize(lightDir);
+  float d = max(dot(n, Ld), 0.0);
+  float sky = 0.5 + 0.5 * n.y;
+  vec3 c = vC * (0.32 * sky + 0.78 * d);
+  vec3 add = vec3(0.0);
+  if (uLit > 0.5) {
+    // #60 per material: wood/paint a soft sheen, cloth matte (wrapped, a little light through), metal a tight
+    // tinted highlight, glass a Fresnel mirror of the sky with a sun glint. Ambient carries the baked AO; faces
+    // turned down pick up a blue-green bounce off the water; the wet hull near the waterline reflects the sky.
+    float cls = vMat.x, ao = vMat.y;
+    vec3 V = normalize(uEye - vW), H = normalize(Ld + V), R = reflect(-V, n);
+    float ndv = max(dot(n, V), 0.0), nh = max(dot(n, H), 0.0), fr = pow(1.0 - ndv, 5.0);
+    float day = clamp(Ld.y * 4.0 + 0.2, 0.0, 1.0);
+    float cloth = cls > 0.5 && cls < 1.5 ? 1.0 : 0.0, metal = cls > 1.5 && cls < 2.5 ? 1.0 : 0.0, glass = cls > 2.5 ? 1.0 : 0.0;
+    float dif = mix(d, max(dot(n, Ld) * 0.55 + 0.45, 0.0) * 0.8 + 0.2 * max(-dot(n, Ld), 0.0), cloth);
+    c = vC * (0.32 * sky * mix(1.0, ao, 0.85) + 0.78 * dif * mix(1.0, ao, 0.25));
+    vec3 bounceC = mix(vec3(0.55, 1.0, 0.95), uSkyHor * 1.2, 0.4);                        // the sea's blue-green, with the sky in it
+    add += vC * bounceC * 0.30 * max(-n.y, 0.0) * day * ao;                               // water bounce
+    add += (1.0 - cloth) * bounceC * 0.011 * max(-n.y, 0.0) * day * ao;                   // the same on near-black paint
+    float lit = d > 0.0 ? 1.0 : 0.0;
+    float wood = 1.0 - cloth - metal - glass;
+    float wet = wood * (1.0 - smoothstep(0.2, 1.1, vW.y)) * step(-0.25, vW.y);
+    add += uSunC * lit * (wood * (0.05 + 0.35 * wet) * pow(nh, mix(24.0, 160.0, wet)) + metal * 0.9 * pow(nh, 90.0) * mix(vec3(1.0), clamp(vC * 6.0, 0.0, 1.0), 0.5));
+    float F = mix(0.03, 0.08, glass) + (1.0 - mix(0.03, 0.08, glass)) * fr;
+    vec3 env = envAt(R);
+    float glint = pow(max(dot(R, Ld), 0.0), 500.0) * 5.0 * lit;
+    add += (glass * F + wet * 0.6 * F + metal * 0.12 * F) * (env + uSunC * glint) * mix(1.0, ao, 0.5);
+    c *= 1.0 - glass * F;
+  }
+  // Offset along the normal so a hull face is not shadowed by its own
+  // 0.7 m shadow texel. Faces turned from the sun are already dark.
+  float sh = d > 0.0 ? shadowFactorFast(vW + n * 0.35) : 1.0;
+  if (vW.y < -0.05 && uCausDay > 0.01) {
+    float col = max(0.05, -vW.y);
+    vec2 uv = (vW.xz - uCaustO) / max(uCaustTile, 1.0);
+    float cau = lightCau(uv) * cauEdge(uv);
+    float clar = max(uClarK, 0.35);
+    float k = exp(-col * clar / 5.0) * uCausDay * cau * sh;
+    c += c * vec3(1.02, 0.94, 0.78) * k * 0.8;
+    c *= mix(0.5, 1.0, sh);
+  } else if (vW.y < 0.4) {
+    c *= mix(0.72, 1.0, sh);
+  }
+  c += add * (uLit > 0.5 ? mix(0.45, 1.0, sh) : 1.0);
+  // #76 seen from under the water (the free camera): the water between the hull and the eye
+  // 34.32 polish: the water's own light on the hull (what reaches it from where the face points: dim on the flat
+  // bottom, brighter up the sides) and a faint lit rim on edges that turn up toward the light, then the fog.
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) {
+    vec3 Vu = normalize(uUWEye - vW);
+    vec3 wl = uwInf(n, vW.y) + 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) * clamp(0.5 + 0.5 * n.y, 0.0, 1.0);
+    float rimU = pow(1.0 - clamp(abs(dot(n, Vu)), 0.0, 1.0), 3.0) * smoothstep(-0.6, 0.4, n.y);
+    vec3 hc = c + vC * 1.4 * wl + rimU * 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+    // 34.33: the water's scattered light all round the hull (it was a flat dark cutout), and a veil of the water
+    // behind it along the view (the same path light as the fog's), heavier where the face turns away, so the
+    // silhouette's edge dissolves into the water instead of a hard black line.
+    hc += vC * 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) + 0.12 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+    vec3 dV = -Vu;
+    vec3 bg = uwInf(dV, uUWEye.y + dV.y * 4.0);
+    float edgeV = pow(1.0 - clamp(abs(dot(n, Vu)), 0.0, 1.0), 1.5);
+    // and the god-ray shafts in the water between (the sea's own buffer, through the uLight atlas the hull already
+    // samples): the surface round the hull carries them, so without them the hull read as a dark cutout.
+    vec3 sh = RAYS_TOP_K * RAYS_TINT * raysTap(length(vW - uUWEye), 0.0) * 0.54 * uwEdgeK(vW);
+    o = vec4(uwOut(mix(uwFog(hc, vW), bg, 0.3 + 0.6 * edgeV) + sh), 1.0); return;
+  }
+  o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+// #58 the dry-hull mask's shaders: position only, a near-black hold (no samplers).
+const MASK_VS = `#version 300 es
+layout(location=0) in vec3 pos;
+uniform mat4 vp; uniform mat4 model;
+void main() { gl_Position = vp * model * vec4(pos, 1.0); }`;
+const MASK_FS = `#version 300 es
+precision mediump float;
+out vec4 o;
+void main() { o = vec4(0.035, 0.028, 0.024, 1.0); }`;
 const smooth01 = (x) => { const t = Math.min(1, Math.max(0, x)); return t * t * (3 - 2 * t); };
 // Apparent wind in the boat frame. fill is 0 head-to-wind and in a calm, and rises once
 // the wind is far enough off the bow to hold a sail. camber is the billow in metres.
@@ -123,7 +271,49 @@ function buildMesh() {
   };
   sheet(1, 7, 8, [0.26, 1.28, 0], [0.26, 6.95, 0], [-2.4, 1.2, 0], [-0.05, 6.7, 0]); // main
   sheet(2, 6, 7, [3.45, 0.95, 0], [0.4, 6.55, 0], [0.85, 1.15, 0], [0.4, 6.55, 0]); // jib
-  return { P: new Float32Array(P), N: new Float32Array(N), C: new Float32Array(C), S: new Float32Array(S), count: P.length / 3 };
+  // #60 classes: the sails cloth, the spars and the keel metal, the rest painted wood; then the AO bake
+  const PF = new Float32Array(P), NF = new Float32Array(N), M = new Float32Array(P.length / 3 * 2);
+  for (let i = 0; i < P.length / 3; i++) {
+    const r = C[i * 3], g = C[i * 3 + 1], b = C[i * 3 + 2];
+    M[i * 2] = S[i * 3] > 0.5 ? 1 : (r === 0.72 && g === 0.73) || (r === 0.12 && g === 0.13) || (r === 0.2 && g === 0.21) ? 2 : 0;
+  }
+  bakeAO(PF, NF, M, 0.25);
+  return { P: PF, N: NF, C: new Float32Array(C), S: new Float32Array(S), M, count: P.length / 3, lit: true };
+}
+// #60 cheap AO, baked once at load: the mesh is splatted into a 3D occupancy grid (cell `cell` m), then each
+// vertex casts 14 fixed rays over its normal's hemisphere out to ~3.2 m (sloop: x0.5); the share that hit is
+// its occlusion. Cloth is left at 1 (sails are thin and lit through). Deterministic: no random numbers.
+const AO_DIRS = (() => { const a = []; for (let k = 0; k < 14; k++) { const z = 0.15 + 0.85 * ((k + 0.5) / 14), r = Math.sqrt(1 - z * z), ph = k * 2.39996; a.push([r * Math.cos(ph), r * Math.sin(ph), z]); } return a; })();
+export function bakeAO(P, N, M, cell = 0.4) {
+  const n = P.length / 3, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], P[i * 3 + k]); mx[k] = Math.max(mx[k], P[i * 3 + k]); }
+  const G = [0, 1, 2].map((k) => Math.max(1, Math.ceil((mx[k] - mn[k]) / cell) + 2));
+  const occ = new Uint8Array(G[0] * G[1] * G[2]);
+  const at = (x, y, z) => { const i = Math.floor((x - mn[0]) / cell) + 1, j = Math.floor((y - mn[1]) / cell) + 1, k = Math.floor((z - mn[2]) / cell) + 1; return i < 0 || j < 0 || k < 0 || i >= G[0] || j >= G[1] || k >= G[2] ? -1 : (k * G[1] + j) * G[0] + i; };
+  for (let t = 0; t < n; t += 3) {
+    if (M[t * 2] === 1) continue; // cloth does not occlude
+    const a = t * 3, b = a + 3, c = a + 6;
+    const e = Math.max(Math.hypot(P[b] - P[a], P[b + 1] - P[a + 1], P[b + 2] - P[a + 2]), Math.hypot(P[c] - P[a], P[c + 1] - P[a + 1], P[c + 2] - P[a + 2]));
+    const s = Math.min(60, Math.max(1, Math.ceil(e / (cell * 0.5))));
+    for (let i = 0; i <= s; i++) for (let j = 0; i + j <= s; j++) {
+      const u = i / s, v = j / s, w = 1 - u - v, q = at(P[a] * w + P[b] * u + P[c] * v, P[a + 1] * w + P[b + 1] * u + P[c + 1] * v, P[a + 2] * w + P[b + 2] * u + P[c + 2] * v);
+      if (q >= 0) occ[q] = 1;
+    }
+  }
+  const STEPS = [1.2, 1.8, 2.6, 3.6, 5.0, 6.6, 8.0].map((x) => x * cell);
+  for (let i = 0; i < n; i++) {
+    if (M[i * 2] === 1) { M[i * 2 + 1] = 1; continue; }
+    const nx = N[i * 3], ny = N[i * 3 + 1], nz = N[i * 3 + 2];
+    // a frame round the normal
+    const tx = Math.abs(nx) < 0.9 ? [0, nz, -ny] : [-nz, 0, nx], tl = Math.hypot(...tx) || 1; tx[0] /= tl; tx[1] /= tl; tx[2] /= tl;
+    const bx = [ny * tx[2] - nz * tx[1], nz * tx[0] - nx * tx[2], nx * tx[1] - ny * tx[0]];
+    let hit = 0;
+    for (const [dx, dy, dz] of AO_DIRS) {
+      const rx = tx[0] * dx + bx[0] * dy + nx * dz, ry = tx[1] * dx + bx[1] * dy + ny * dz, rz = tx[2] * dx + bx[2] * dy + nz * dz;
+      for (const st of STEPS) { const q = at(P[i * 3] + rx * st, P[i * 3 + 1] + ry * st, P[i * 3 + 2] + rz * st); if (q >= 0 && occ[q]) { hit++; break; } }
+    }
+    M[i * 2 + 1] = Math.max(0.3, 1 - 0.8 * hit / AO_DIRS.length);
+  }
 }
 // v30.21 buoy (Michael): NOAA/NDBC-style 3 m discus weather buoy, classic yellow #F2C230, mast with
 // instruments and a top light (the light's glow is drawn by the on-sea UI overlay). Origin at the waterline.
@@ -160,28 +350,325 @@ function buildBuoyMesh() {
   return { P: new Float32Array(P), N: new Float32Array(N), C: new Float32Array(C), count: P.length / 3 };
 }
 export const BUOY_LAMP_Y = 4.4;
+// #57 the pirate ship (assets/ship.glb: the Plane, the lights and the camera stripped, the ship node's
+// scale and translation baked in; bow +x, 59.2 m long in the file). Scaled 0.59 to 35 m overall, the
+// waterline's midpoint (file x -1.6) on the body origin and the keel (file y 0.26) SHIP_DRAFT under it.
+// Nine untextured materials: each one's linear baseColorFactor becomes a vertex colour, the one-sided
+// ones first, then the double-sided ones (drawn with the back faces' normals turned round).
+// SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
+// keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
+const SHIP_URL = "assets/ship.glb?v=34.33", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+let shipMesh = null, shipLoad = null;
+function loadShip() {
+  if (shipLoad || typeof fetch !== "function") return;
+  shipLoad = fetch(SHIP_URL).then((r) => { if (!r.ok) throw new Error("ship.glb " + r.status); return r.arrayBuffer(); })
+    .then((buf) => { shipMesh = shipFromPrims(parseGLB(buf)); })
+    .catch((e) => { console.warn("pirate ship not loaded:", e && e.message); });
+}
+export function shipFromPrims(prims) {
+  const order = prims.filter((p) => !p.doubleSided).concat(prims.filter((p) => p.doubleSided));
+  let n = 0; for (const p of order) n += p.idx.length;
+  const P = new Float32Array(n * 3), N = new Float32Array(n * 3), C = new Float32Array(n * 3);
+  let o = 0, one = 0;
+  for (const p of order) {
+    for (let t = 0; t < p.idx.length; t++, o++) {
+      const i = p.idx[t];
+      P[o * 3] = (p.pos[i * 3] - SHIP_CX) * SHIP_S; P[o * 3 + 1] = (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S - SHIP_DRAFT; P[o * 3 + 2] = p.pos[i * 3 + 2] * SHIP_S;
+      if (p.nrm) { N[o * 3] = p.nrm[i * 3]; N[o * 3 + 1] = p.nrm[i * 3 + 1]; N[o * 3 + 2] = p.nrm[i * 3 + 2]; } else N[o * 3 + 1] = 1;
+      C[o * 3] = p.color[0] + SHIP_LIFT; C[o * 3 + 1] = p.color[1] + SHIP_LIFT; C[o * 3 + 2] = p.color[2] + SHIP_LIFT;
+    }
+    if (!p.doubleSided) one = o;
+  }
+  const cl = shipCloth(order, n);
+  bakeAO(P, N, cl.M, 0.4);
+  return { P, N, C, count: n, oneSided: one, mask: shipMask(prims), lit: true, ...cl };
+}
+// #60 the ship's materials by glb name (then by colour for any other): the hull, masts, deck and rails wood; the
+// cannons, the anchor and the brass fittings metal; the stern windows glass; the sails, flag, ratlines and
+// rigging cloth/rope.
+const SHIP_CLASS = { Material: 0, "Material.001": 0, "Material.002": 0, "Material.003": 2, "Material.004": 1, "Material.005": 3, "Material.006": 1, "Material.007": 2, "Material.008": 2 };
+const classOf = (p) => {
+  if (p.name in SHIP_CLASS) return SHIP_CLASS[p.name];
+  const [r, g, b] = p.color; const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  return b > r * 1.5 && b > g * 1.2 ? 3 : mx < 0.01 || (mx - mn < 0.02 && mx > 0.6) ? 2 : 0;
+};
+// #59 the cloth of Material.004 split into its pieces (shared indices and coincident positions): the nine sails
+// (>= 100 vertices), the flag (the piece above 26 m over the keel, less than 1 m thick in x: hoisted on the
+// main topmast at z 0, flying to +z), and the ratlines (left still). The anchor is Material.007, one piece.
+function pieces(p) {
+  const nv = p.pos.length / 3, par = new Int32Array(nv); for (let i = 0; i < nv; i++) par[i] = i;
+  const f = (i) => { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+  const un = (a, b) => { a = f(a); b = f(b); if (a !== b) par[b] = a; };
+  for (let t = 0; t + 2 < p.idx.length; t += 3) { un(p.idx[t], p.idx[t + 1]); un(p.idx[t], p.idx[t + 2]); }
+  const key = new Map();
+  for (let i = 0; i < nv; i++) { const k = `${p.pos[i * 3].toFixed(4)},${p.pos[i * 3 + 1].toFixed(4)},${p.pos[i * 3 + 2].toFixed(4)}`; if (key.has(k)) un(key.get(k), i); else key.set(k, i); }
+  const out = new Int32Array(nv); for (let i = 0; i < nv; i++) out[i] = f(i);
+  return out;
+}
+const seedOf = (k) => { const x = Math.sin(k * 12.9898 + 78.233) * 43758.5453; return (x - Math.floor(x)) * 6.2831853; };
+function shipCloth(order, n) {
+  const M = new Float32Array(n * 2), A = new Float32Array(n * 4), B = new Float32Array(n * 4);
+  const W = (p, i) => [(p.pos[i * 3] - SHIP_CX) * SHIP_S, (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S - SHIP_DRAFT, p.pos[i * 3 + 2] * SHIP_S];
+  let flagP = null, anchorP = null, anchorSide = -1, anchorL = 1.2, o = 0, pid = 0;
+  for (const p of order) {
+    const cls = classOf(p), cloth = p.name === "Material.004", anchor = p.name === "Material.007", nv = p.pos.length / 3;
+    let comp = null; const info = new Map();
+    if (cloth || anchor) {
+      comp = pieces(p);
+      for (let i = 0; i < nv; i++) {
+        let g = info.get(comp[i]);
+        if (!g) { g = { n: 0, mn: [1e9, 1e9, 1e9], mx: [-1e9, -1e9, -1e9], ax: [0, 0, 0], seed: seedOf(pid++) }; info.set(comp[i], g); }
+        const w = W(p, i); g.n++; for (let k = 0; k < 3; k++) { g.mn[k] = Math.min(g.mn[k], w[k]); g.mx[k] = Math.max(g.mx[k], w[k]); }
+      }
+      // each piece's axis: its area-weighted normal, every triangle's turned to the side of the piece's thin
+      // horizontal dimension (x for the square sails, z for the jib), so a double-sided sheet does not cancel
+      for (let t = 0; t + 2 < p.idx.length; t += 3) {
+        const g = info.get(comp[p.idx[t]]), a = W(p, p.idx[t]), b = W(p, p.idx[t + 1]), c = W(p, p.idx[t + 2]);
+        const dom = g.mx[0] - g.mn[0] < g.mx[2] - g.mn[2] ? 0 : 2;
+        const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        const nn = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]], sg = nn[dom] < 0 ? -1 : 1;
+        g.ax[0] += sg * nn[0]; g.ax[2] += sg * nn[2];
+      }
+      for (const g of info.values()) {
+        const l = Math.hypot(g.ax[0], g.ax[2]) || 1; g.ax = [g.ax[0] / l, 0, g.ax[2] / l];
+        if (!(l > 1e-9)) g.ax = [1, 0, 0];
+        g.t = [-g.ax[2], 0, g.ax[0]]; g.u0 = 1e9; g.u1 = -1e9; // horizontal, across the sail
+        g.kind = anchor ? 3 : g.mx[1] > 26 - SHIP_DRAFT && g.mx[0] - g.mn[0] < 1 ? 2 : g.n >= 100 ? 1 : 0;
+      }
+      for (let i = 0; i < nv; i++) { const g = info.get(comp[i]), w = W(p, i), u = w[0] * g.t[0] + w[2] * g.t[2]; g.u0 = Math.min(g.u0, u); g.u1 = Math.max(g.u1, u); }
+      for (const g of info.values()) {
+        if (g.kind === 2) flagP = [(g.mn[0] + g.mx[0]) / 2, (g.mn[1] + g.mx[1]) / 2, g.mn[2]];
+        if (g.kind === 3) { anchorP = [(g.mn[0] + g.mx[0]) / 2, g.mx[1], (g.mn[2] + g.mx[2]) / 2]; anchorSide = Math.sign(anchorP[2]) || -1; anchorL = (g.mx[1] - g.mn[1]) * 0.55; }
+      }
+    }
+    for (let t = 0; t < p.idx.length; t++, o++) {
+      const i = p.idx[t];
+      M[o * 2] = cls; M[o * 2 + 1] = 1;
+      if (!comp) continue;
+      const g = info.get(comp[i]); if (!g.kind) continue;
+      const w = W(p, i), h = g.mx[1] - g.mn[1];
+      A[o * 4] = g.ax[0]; A[o * 4 + 1] = 0; A[o * 4 + 2] = g.ax[2]; A[o * 4 + 3] = g.kind;
+      if (g.kind === 1) { B[o * 4] = (w[0] * g.t[0] + w[2] * g.t[2] - g.u0) / Math.max(1e-3, g.u1 - g.u0); B[o * 4 + 1] = (g.mx[1] - w[1]) / Math.max(1e-3, h); B[o * 4 + 2] = h; }
+      else if (g.kind === 2) { B[o * 4] = (w[2] - g.mn[2]) / Math.max(1e-3, g.mx[2] - g.mn[2]); B[o * 4 + 1] = (g.mx[1] - w[1]) / Math.max(1e-3, h); B[o * 4 + 2] = g.mx[2] - g.mn[2]; }
+      B[o * 4 + 3] = g.seed;
+    }
+  }
+  return { M, A, B, flagP, anchorP, anchorSide, anchorL };
+}
+// #58 dry hull: a closed proxy of the hull's inside, drawn dark into the depth buffer before the water, so
+// the sea (and the seabed under it) never shows inside the hull through the door, the hatches or the gun
+// ports. It spans from MASK_Y0 over the keel up to MASK_TOP, 0.38 m above the still waterline: every way
+// into the hull from above that line meets its top or its sides before the water, and the lower cannons
+// (2.71 m over the keel) stay above it. Its outline is the hull skin itself: at each station along x and
+// each level, the outermost hull triangle to port and to starboard (a 2D point-in-triangle test in x-y),
+// pulled in by MASK_IN; a lone narrow station (a port's recessed frame) is widened to its neighbours. A miss between two hits in a column (a gun port) takes their mean; a miss at the
+// bottom or top of a column (the bow's rake, the stern's overhang) closes the section there.
+const MASK_Y0 = 0.3, MASK_TOP = 2.68, MASK_IN = 0.06, MASK_DX = 0.5, MASK_HULL = new Set(["Material", "Material.001"]);
+export function shipMask(prims) {
+  const LV = []; for (let k = 0; k <= 10; k++) LV.push(MASK_Y0 + (MASK_TOP - MASK_Y0) * k / 10);
+  const tris = [];
+  let x0 = 1e9, x1 = -1e9;
+  for (const p of prims) {
+    if (!MASK_HULL.has(p.name)) continue;
+    const W = (i) => [(p.pos[i * 3] - SHIP_CX) * SHIP_S, (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S, p.pos[i * 3 + 2] * SHIP_S];
+    for (let t = 0; t + 2 < p.idx.length; t += 3) {
+      const a = W(p.idx[t]), b = W(p.idx[t + 1]), c = W(p.idx[t + 2]);
+      tris.push([a, b, c]);
+      if (Math.min(a[1], b[1], c[1]) <= MASK_TOP) { x0 = Math.min(x0, a[0], b[0], c[0]); x1 = Math.max(x1, a[0], b[0], c[0]); }
+    }
+  }
+  if (!tris.length || !(x1 > x0)) return null;
+  const XS = []; for (let x = Math.ceil(x0 / MASK_DX) * MASK_DX; x <= x1; x += MASK_DX) XS.push(x);
+  const NX = XS.length, NY = LV.length;
+  const zp = new Float32Array(NX * NY).fill(NaN), zn = new Float32Array(NX * NY).fill(NaN);
+  for (const [a, b, c] of tris) {
+    const tx0 = Math.min(a[0], b[0], c[0]), tx1 = Math.max(a[0], b[0], c[0]), ty0 = Math.min(a[1], b[1], c[1]), ty1 = Math.max(a[1], b[1], c[1]);
+    const den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if (Math.abs(den) < 1e-9) continue;
+    for (let i = 0; i < NX; i++) {
+      const x = XS[i]; if (x < tx0 || x > tx1) continue;
+      for (let j = 0; j < NY; j++) {
+        const y = LV[j]; if (y < ty0 || y > ty1) continue;
+        const l0 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / den, l1 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / den, l2 = 1 - l0 - l1;
+        if (l0 < -1e-6 || l1 < -1e-6 || l2 < -1e-6) continue;
+        const z = l0 * a[2] + l1 * b[2] + l2 * c[2], k = i * NY + j;
+        if (z >= 0 && !(zp[k] >= z)) zp[k] = z;
+        if (z <= 0 && !(zn[k] <= z)) zn[k] = z;
+      }
+    }
+  }
+  // fill: a miss between hits in the column is a port (their mean); outside the column's hits, zero width
+  for (const A of [zp, zn]) for (let i = 0; i < NX; i++) {
+    const col = (j) => A[i * NY + j];
+    for (let j = 0; j < NY; j++) {
+      if (!Number.isNaN(col(j))) continue;
+      let lo = j - 1; while (lo >= 0 && Number.isNaN(col(lo))) lo--;
+      let hi = j + 1; while (hi < NY && Number.isNaN(col(hi))) hi++;
+      A[i * NY + j] = lo >= 0 && hi < NY ? (col(lo) + col(hi)) / 2 : 0;
+    }
+  }
+  // a lone station narrower than both neighbours (the lower ports' recessed frames) takes the narrower one
+  for (const A of [zp, zn]) for (let j = 0; j < NY; j++) for (let i = 1; i + 1 < NX; i++) {
+    const a = Math.abs(A[(i - 1) * NY + j]), b = Math.abs(A[i * NY + j]), c = Math.abs(A[(i + 1) * NY + j]);
+    if (b < a && b < c) A[i * NY + j] = Math.sign(A[i * NY + j] || A[(i - 1) * NY + j]) * Math.min(a, c);
+  }
+  // Only the full body: the stations whose top section is at least 0.62 of the widest. Past them the bow's
+  // rake and the stern's counter curve faster than the stations can follow, and the top would show
+  // outside the hull under the counter; the hull there is only the stem or the sternpost at the waterline.
+  const topW = (i) => zp[i * NY + NY - 1] - zn[i * NY + NY - 1];
+  let wMax = 0; for (let i = 0; i < NX; i++) wMax = Math.max(wMax, topW(i));
+  let ia = 0, ib = NX - 1; while (ia < ib && topW(ia) < wMax * 0.62) ia++; while (ib > ia && topW(ib) < wMax * 0.62) ib--;
+  const pull = (z, sg) => sg * Math.max(0, sg * z - MASK_IN);
+  const out = [];
+  const v = (i, j, side) => [XS[i] + (i === ia ? MASK_IN * 4 : i === ib ? -MASK_IN * 4 : 0), LV[j] - SHIP_DRAFT, side > 0 ? pull(zp[i * NY + j], 1) : pull(zn[i * NY + j], -1)];
+  const quad = (a, b, c, d) => { out.push(...a, ...b, ...c, ...a, ...c, ...d); };
+  for (let i = ia; i < ib; i++) {
+    for (let j = 0; j + 1 < NY; j++) {
+      quad(v(i, j, 1), v(i + 1, j, 1), v(i + 1, j + 1, 1), v(i, j + 1, 1));
+      quad(v(i, j, -1), v(i, j + 1, -1), v(i + 1, j + 1, -1), v(i + 1, j, -1));
+    }
+    quad(v(i, 0, -1), v(i + 1, 0, -1), v(i + 1, 0, 1), v(i, 0, 1)); // bottom
+    quad(v(i, NY - 1, 1), v(i + 1, NY - 1, 1), v(i + 1, NY - 1, -1), v(i, NY - 1, -1)); // top
+  }
+  for (const i of [ia, ib]) for (let j = 0; j + 1 < NY; j++) quad(v(i, j, -1), v(i, j, 1), v(i, j + 1, 1), v(i, j + 1, -1)); // ends
+  return { P: new Float32Array(out), count: out.length / 3 };
+}
+const buildShip = () => { loadShip(); return shipMesh; };
 export function createBuoyView(gl) { return createBoatView(gl, buildBuoyMesh); }
-export function createBoatView(gl, build = buildMesh) {
+export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("boat shader: " + gl.getShaderInfoLog(o)); return o; };
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
-  const m = build(); const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
-  [["pos", m.P], ["nrm", m.N], ["col", m.C]].forEach(([n, d]) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
-    const l = gl.getAttribLocation(prog, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0); });
-  if (m.S) {
-    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, m.S, gl.STATIC_DRAW);
-    const l = gl.getAttribLocation(prog, "sail"); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
-  }
-  gl.bindVertexArray(null);
-  const U = { vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap") };
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "boat link failed");
+  const uwCache = new Map(); // #76 the underwater uniforms' locations
+  assertFragmentSamplers(gl, prog, FS, "boat");
+  // The ship's mesh arrives with the fetch: until then draw and castShadow skip it.
+  let m = null, vao = null;
+  const ready = () => {
+    if (vao) return true;
+    m = build(); if (!m) return false;
+    vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    [["pos", m.P], ["nrm", m.N], ["col", m.C]].forEach(([n, d]) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
+      const l = gl.getAttribLocation(prog, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0); });
+    if (m.S) {
+      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, m.S, gl.STATIC_DRAW);
+      const l = gl.getAttribLocation(prog, "sail"); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
+    }
+    // #59/#60 material + AO, and the ship's cloth; a mesh without one gets a constant (attribGen below)
+    for (const [name, d, k] of [["mat", m.M, 2], ["clA", m.A, 4], ["clB", m.B, 4]]) {
+      const l = gl.getAttribLocation(prog, name); if (l < 0 || !d) continue;
+      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, k, gl.FLOAT, false, 0, 0);
+    }
+    gl.bindVertexArray(null);
+    return true;
+  };
+  // one-sided triangles first, then the double-sided ones with their back faces lit as front faces
+  const tris = () => {
+    const one = m.oneSided === undefined ? m.count : m.oneSided;
+    if (U.twoSide) gl.uniform1f(U.twoSide, 0);
+    if (one > 0) gl.drawArrays(gl.TRIANGLES, 0, one);
+    if (one < m.count) { if (U.twoSide) gl.uniform1f(U.twoSide, 1); gl.drawArrays(gl.TRIANGLES, one, m.count - one); }
+  };
+  const U = { twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  return { draw(boat, vp, sun, fx) {
+  Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
+    wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
+  const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB") };
+  // A disabled attribute reads the generic value, which is global state: set it for meshes without the array.
+  const attribGen = () => {
+    if (AL.mat >= 0 && !m.M) gl.vertexAttrib2f(AL.mat, 0, 1);
+    if (AL.clA >= 0 && !m.A) gl.vertexAttrib4f(AL.clA, 0, 0, 0, 0);
+    if (AL.clB >= 0 && !m.B) gl.vertexAttrib4f(AL.clB, 0, 0, 0, 0);
+  };
+  // #59 the anchor: a pendulum from its ring in the body frame, two angles (about the body's x: athwartships,
+  // about z: fore and aft). It hangs toward the gravity the tilted hull feels, its frame's angular
+  // acceleration kicks it, it is damped, and the hull stops it from swinging inboard (restitution 0.3: a light
+  // knock). Fixed 1/240 s steps on sim time, so the same run swings the same way.
+  const anc = { x: 0, z: 0, vx: 0, vz: 0, t: null, wr: 0, wp: 0, acc: 0 };
+  const anchorStep = (boat, t) => {
+    if (!m.anchorP || !Number.isFinite(t)) return;
+    if (anc.t === null || t < anc.t || t - anc.t > 1) { anc.t = t; anc.wr = boat.wr || 0; anc.wp = boat.wp || 0; return; }
+    const dt = t - anc.t; anc.t = t; if (!(dt > 0)) return;
+    const ar = ((boat.wr || 0) - anc.wr) / dt, ap = ((boat.wp || 0) - anc.wp) / dt; anc.wr = boat.wr || 0; anc.wp = boat.wp || 0;
+    const p = boat.pitch || 0, r = boat.roll || 0, gx = -Math.sin(p), gz = Math.cos(p) * Math.sin(r);
+    const ex = Math.asin(Math.max(-1, Math.min(1, -gz))), ez = Math.asin(Math.max(-1, Math.min(1, gx))), k = 9.81 / m.anchorL, out = -m.anchorSide;
+    anc.acc += dt;
+    for (let n = 0; anc.acc >= 1 / 240 && n < 480; n++) {
+      const h = 1 / 240; anc.acc -= h;
+      anc.vx += (-k * Math.sin(anc.x - ex) - 0.8 * anc.vx - ar) * h; anc.vz += (-k * Math.sin(anc.z - ez) - 0.8 * anc.vz - ap) * h;
+      anc.x += anc.vx * h; anc.z += anc.vz * h;
+      if (out * anc.x < 0) { anc.x = 0; if (out * anc.vx < 0) anc.vx = -0.3 * anc.vx; } // against the hull
+      anc.z = Math.max(-0.6, Math.min(0.6, anc.z));
+    }
+    globalThis.__oceanAnchor = { x: anc.x, z: anc.z };
+  };
+  // #58 the dry-hull mask (the ship only): a depth-and-colour pass with no samplers, before the water.
+  let mk = null;
+  const maskReady = () => {
+    if (mk) return mk.ok;
+    if (!ready()) return false;
+    mk = { ok: false };
+    if (!m.mask) return false;
+    const p2 = gl.createProgram(); gl.attachShader(p2, sh(gl.VERTEX_SHADER, MASK_VS)); gl.attachShader(p2, sh(gl.FRAGMENT_SHADER, MASK_FS)); gl.linkProgram(p2);
+    if (!gl.getProgramParameter(p2, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p2) || "hull mask link failed");
+    assertFragmentSamplers(gl, p2, MASK_FS, "hull mask");
+    const va = gl.createVertexArray(); gl.bindVertexArray(va);
+    const bf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bf); gl.bufferData(gl.ARRAY_BUFFER, m.mask.P, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.bindVertexArray(null);
+    Object.assign(mk, { ok: true, prog: p2, vao: va, vp: gl.getUniformLocation(p2, "vp"), model: gl.getUniformLocation(p2, "model"), count: m.mask.count });
+    return true;
+  };
+  return { drawMask(boat, vp) {
+    if (!maskReady()) return false;
+    const blend = gl.isEnabled(gl.BLEND), cull = gl.isEnabled(gl.CULL_FACE);
+    gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+    gl.useProgram(mk.prog); gl.bindVertexArray(mk.vao);
+    gl.uniformMatrix4fv(mk.vp, false, vp); gl.uniformMatrix4fv(mk.model, false, boat.matrix());
+    gl.drawArrays(gl.TRIANGLES, 0, mk.count); gl.bindVertexArray(null);
+    if (blend) gl.enable(gl.BLEND); if (cull) gl.enable(gl.CULL_FACE);
+    return true;
+  },
+  draw(boat, vp, sun, fx, eye) {
+    if (!ready()) return;
     const pose = sailPose(boat, fx);
-    gl.useProgram(prog); gl.bindVertexArray(vao); gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(prog); gl.bindVertexArray(vao); gl.enable(gl.DEPTH_TEST); attribGen();
+    if (U.lit) gl.uniform1f(U.lit, m.lit ? 1 : 0);
+    if (m.lit) {
+      const sk = globalThis.__oceanSky, hor = sk && sk.hor || [0.578, 0.723, 0.831], zen = sk && sk.zen || [0.054, 0.188, 0.462], sc = sk && sk.sunC || [1, 1, 1];
+      gl.uniform3fv(U.skyHor, hor); gl.uniform3fv(U.skyZen, zen); gl.uniform3fv(U.sunC, sc);
+      if (eye) gl.uniform3f(U.eye, eye[0], eye[1], eye[2]);
+      if (U.wind2) gl.uniform2f(U.wind2, pose.along, pose.cross);
+      if (m.flagP && U.flagP) gl.uniform3fv(U.flagP, m.flagP);
+      if (m.anchorP && U.anchorP) { anchorStep(boat, fx && fx.t); gl.uniform3fv(U.anchorP, m.anchorP); gl.uniform2f(U.anchorA, anc.x, anc.z); }
+    }
     gl.uniformMatrix4fv(U.vp, false, vp); gl.uniformMatrix4fv(U.model, false, boat.matrix()); gl.uniform3f(U.lightDir, sun[0], sun[1], sun[2]);
     if (U.sail) gl.uniform4f(U.sail, pose.cross, pose.aw, pose.fill, pose.camber);
     if (U.sailT) gl.uniform1f(U.sailT, pose.t);
     if (U.flap) gl.uniform1f(U.flap, reduce ? 0 : 1);
-    gl.drawArrays(gl.TRIANGLES, 0, m.count); gl.bindVertexArray(null);
+    const light = globalThis.__lightMaps;
+    if (light && U.light) {
+      gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, light.tex);
+      gl.uniform1i(U.light, 20);
+      gl.uniformMatrix4fv(U.shVP, false, light.info.vp);
+      gl.uniform1f(U.day, light.info.day);
+      gl.uniform1f(U.seaL, light.info.seaL);
+      if (U.caustO) gl.uniform2f(U.caustO, light.info.origin[0], light.info.origin[1]);
+      if (U.caustTile) gl.uniform1f(U.caustTile, light.info.tile);
+      gl.uniform1f(U.clar, light.clar || 1);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    setUwUniforms(gl, prog, uwCache, globalThis.__oceanUWFull); // #76
+    if (globalThis.__oceanUWFull && globalThis.__oceanRaysBind) globalThis.__oceanRaysBind(prog); // 34.33: the shafts on the hull
+    tris(); gl.bindVertexArray(null);
     if (m.S && boat && Number.isFinite(boat.yaw)) globalThis.__oceanSail = { ...pose, yaw: boat.yaw, flap: reduce ? 0 : 1 };
+  },
+  castShadow(prog, mvpLoc, mvp) {
+    if (!ready()) return;
+    gl.useProgram(prog);
+    gl.bindVertexArray(vao);
+    gl.uniformMatrix4fv(mvpLoc, false, mvp);
+    gl.drawArrays(gl.TRIANGLES, 0, m.count);
+    gl.bindVertexArray(null);
   } };
 }
+export { FS as BOAT_FS };

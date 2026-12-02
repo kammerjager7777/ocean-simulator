@@ -1,8 +1,8 @@
 import { GRAVITY } from "./gravity.js";
-import { createBand, retuneBand, sampleBand, bandVariance } from "./band.js?v=30.22";
-import { createChopPatch } from "./chopPatch.js?v=30.22";
-import { slopeBudget } from "./roughness.js?v=30.22";
-import { fftShare, FFT_SPLIT } from "./fftSea.js?v=30.22";
+import { createBand, retuneBand, sampleBand, bandVariance } from "./band.js";
+import { createChopPatch } from "./chopPatch.js";
+import { slopeBudget } from "./roughness.js";
+import { fftShare, FFT_SPLIT } from "./fftSea.js";
 
 // Energy-weighted mean travel direction of every wave component, as a unit (x, z) vector.
 // A calm sea has no energy, so it falls back to the wind direction.
@@ -183,7 +183,7 @@ export function createSurface(scenario, wind) {
   const finePatches = bands.map((band) => (band.spec.patch && band.spec.finePatch ? createChopPatch(band.spec, band.spec.finePatch) : null));
 
   function step(time, dt, depth) {
-    const winds = bands.map((band) => wind.sample(band.spec, time, dt));
+    const winds = bands.map((band) => Object.assign(wind.sample(band.spec, time, dt), { seaAge: scenario.seaAge }));
     bands.forEach((band, i) => retuneBand(band, winds[i], depth, GRAVITY, dt, scenario.size / Math.max(n - 1, 1)));
     // Fine patches are for shading only. Break detection and foam stay on the big grid.
     const patchStates = patches.map((patch, i) => (patch ? patch.step(bands[i], winds[i], depth, GRAVITY, dt) : null));
@@ -263,7 +263,7 @@ export function createSurface(scenario, wind) {
         normals[index * 3 + 1] = ny / len;
         normals[index * 3 + 2] = nz / len;
         const slope = Math.hypot(bdx, bdz);
-        const depthLimited = bh > 0 && bh >= scenario.depthBreakRatio * depth;
+        const depthLimited = bh > 0 && 2 * bh >= scenario.depthBreakRatio * depth;
         heights[index] = height;
         { let xh = 0, xdx = 0, xdz = 0;
           for (const c of longComps) {
