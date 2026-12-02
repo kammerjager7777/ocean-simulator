@@ -1691,9 +1691,10 @@ ${CRESTFOAM_OLD ? "" : `    // Issue #44: dense fresh foam drove the threshold 1
 ${CRESTFOAM_LACE ? `    // #44 (34.35): the streak field (below, with the far foam) shapes the fresh mask here instead: the bubble detail
     // still draws the foam, so the streaks keep their bubbly texture; their gaps take the mask down to 0.35 of itself,
     // their middles up to 1.65 (the field's median splits them, so the mean holds); a whitecap's densest core is left alone.
+    float nsf44 = 1.0; // (the island page: 1 - the surf's share, swellFoamSea; the shore's surf keeps its own look)
     vec2 lP = vec2(qw.x / 18.0, qw.y / 1.8);
     float lFp = max(length(dFdx(lP)), length(dFdy(lP)));
-    float lW1 = 1.0 - smoothstep(0.25, 0.6, lFp), lW3 = 1.0 - smoothstep(0.15, 0.4, 5.9 * lFp);
+    float lW1 = nsf44 * (1.0 - smoothstep(0.25, 0.6, lFp)), lW3 = 1.0 - smoothstep(0.15, 0.4, 5.9 * lFp);
     float lKn = lW1 * smoothstep(0.3, 0.7, freshW * smoothstep(0.1, 0.5, fFr)) * smoothstep(0.1, 0.35, Fn) * (1.0 - smoothstep(0.8, 0.95, Fn));
     float le = 1.0;
     if (lKn > 0.0) le = streak44(qw, lW3);
@@ -2132,6 +2133,8 @@ const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65,
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
+  // #44: the crest-foam streaks are for the sea's whitecaps; the shore's surf (swFresh, swOld) has its own shapes.
+  if (CRESTFOAM_LACE) swap("float nsf44 = 1.0;", "float nsf44 = 1.0 - smoothstep(0.05, 0.3, max(swFresh, swOld));");
   if (ISLE_FOAM) swap("    float foamSh = mix(1.0, smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy)), step(0.5, uIsland));",
     `    // (#41) The island's own sea, read once here for the surf below. isE: the baked trains' energy flux,
     // A^2 cg (cg the shallow-water speed, at most the deep-water group speed g T / 4 pi), over the open
