@@ -155,7 +155,7 @@ import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
-import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0 } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0, shoreFadeGLSL, WRAP_DBG, WRAP_ON } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
@@ -463,6 +463,17 @@ ${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE && !C
     vCoast = vec4(-depth, wI, 1.0, 0.0);
   }
 ${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = vec2(uShoreDbg.x * dot(uShoreDbg.yz, p) + Bd.x, Bd.y); }
+` : ""}${WRAP_DBG ? `  // ?wrapdebug=1 (#8): the wind sea's peak band (b1) as the bake turns it. x: its heading's turn off the wind
+  // (0 .. 1 for 0 .. 180 degrees, by amplitude over the two arrivals), y: their crests, z: the bake's share of the
+  // wind sea here (0 the FFT's straight sea, 1 all handed over), w: their rms amplitude (the open sea's 1).
+  { float hD; float wFd = shoreFade(p, hD); float tn = 0.0, aw = 0.0, cr = 0.0, a2 = 0.0;
+    for (int r = 0; r < 2; r += 1) {
+      vec4 B = shoreTile(2 + r, p); vec4 a = sw0[4]; vec2 d = r == 0 ? sw1[4].xy : sw1[4].zw;
+      vec2 kv = a.y * d + a.w * B.zw;
+      tn += B.y * acos(clamp(dot(kv / max(length(kv), 1e-5), uShoreWrapZ.xy), -1.0, 1.0)); aw += B.y; a2 += 0.5 * B.y * B.y;
+      cr += B.y * cos(a.y * dot(d, p) + a.w * B.x + float(r) * 1.9);
+    }
+    vWrapDbg = vec4(tn / max(aw, 1e-4) / 3.14159265, cr / max(aw, 1e-4), clamp((1.0 - wFd) / max(1.0 - uShoreAtlas.w, 1e-3), 0.0, 1.0), sqrt(a2)); }
 ` : ""}` : "";
 // The shore-wave layer (shoreBake.js, shoreWaves.js): ?island=1 only, off with ?shore=0. With it
 // off every string below is empty and VERT_FFT is the text it was.
@@ -543,7 +554,7 @@ const SHORE_VERT_GLSL = SHORE_ON ? `
 uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
 uniform float uShoreSw;   // the swell's weight: 0 off, 1 on (its four components are the last four)
-float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out
+float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out${WRAP_ON ? "\nfloat gShoreWD = 1.0;     // (#8) the FFT's weight by depth alone, as shoreFade last worked it out (the chop's turn follows it, not the wrap zone)" : ""}
 // The swell alone at this vertex, in metres, before the depth cap: its height, and the same sum a
 // quarter of a cycle on. Their length is the swell's envelope here (half the height of the wave
 // passing now) and their angle its phase. z: its wavenumber here, rad/m (the mean of its
@@ -607,13 +618,13 @@ vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
 }
 ${SHORE_FADE_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
 float shoreFade(vec2 p, out float hh) {
-  hh = 0.0; gShoreEdge = 0.0;
+  hh = 0.0; gShoreEdge = 0.0;${WRAP_ON ? " gShoreWD = 1.0;" : ""}
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return 1.0;
   hh = max(-islandBed(p), 0.0);
-  float wD = shoreFadeW(hh);
-  gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);
+  float wD = ${shoreFadeGLSL("hh", "p")};
+  gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);${WRAP_ON ? "\n  gShoreWD = mix(1.0, shoreFadeW(hh), gShoreEdge);" : ""}
   return mix(1.0, wD, gShoreEdge);
 }
 ${SHORE_ROT_GLSL}${LEE_FN_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
@@ -684,12 +695,12 @@ ${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0
   h = mQ * wF * h + cap * (mQ * hS + hQ);
   sh = mQ * wF * sh + cap * (mQ * shS + shQ);
   vec2 slF = -n.xz / max(n.y, 1e-3);
-${SHORE_ROT ? "  gShoreRot = shoreTurn(p, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = mQ * wF * slF + cap * (mQ * slS + slQ);
+${SHORE_ROT ? `  gShoreRot = shoreTurn(p, ${WRAP_ON ? "gShoreWD" : "wF"});\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n` : ""}  vec2 sl = mQ * wF * slF + cap * (mQ * slS + slQ);
   n = normalize(vec3(-sl.x, 1.0, -sl.y));
   sx += cap * (mQ * slS + slQ);
 }
 ${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, the arrival's heading cos, sin, its tile
-out vec2 vShoreDbg;` : ""}
+out vec2 vShoreDbg;` : ""}${WRAP_DBG ? "\nout vec4 vWrapDbg; // (?wrapdebug: the peak band's turn, crests, the bake's share, amplitude)" : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";

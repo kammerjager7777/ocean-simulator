@@ -9,6 +9,7 @@
 //     20 m/s: Hs never past 0.78 of the depth, breaking on the sandbar crest (Hs over 0.6 of the
 //     depth there), reformed in the trough behind it (under 0.45), the open sea at most 0.42 of its
 //     depth. The reef's swell is the same baked with a height as without one.
+//  7. (#8) The wind sea's wrap reaches further into the lee than ?wrap=old's bake; the swell is untouched.
 import { bakeShoreField, bakeShore, shoreBandPeriods, SHORE_N, BEACH_BREAK } from "../src/physics/shoreBake.js";
 import { islandAt, sandbarBed, maxShelfDepth } from "../src/physics/island.js";
 import { wavenumber } from "../src/physics/spectrum.js";
@@ -125,6 +126,21 @@ for (const type of ["reef", "beach", "rocky"]) {
   let same = a.tiles.length === b.tiles.length;
   for (let c = 0; same && c < a.tiles.length; c += 1) if (a.tiles[c] !== b.tiles[c]) same = false;
   check("reef: the swell's height does not change its bake", same);
+}
+// 7. #8 the wind sea's wrap: with wrap (the default) the wind sea's bands carry more into the island's shadow
+//    (rms of the two arrivals, the peak and chop bands, on the downwind axis 60 to 100 m from the centre), the
+//    swell's tiles are the same as wrap=old's, and wrap=old bakes no slower.
+{
+  for (const type of ["reef", "beach"]) {
+    const D = maxShelfDepth(250, type), I = islandAt(250, D, type);
+    const base = { size: 250, depth: D, type, dir: Math.PI / 2, periods: shoreBandPeriods(5.83), swell: { dir: Math.PI / 2 + 0.44, period: 13 } };
+    const on = bakeShore(base), old = bakeShore({ ...base, wrap: false });
+    const nn = on.n, per = nn * nn * 4, cellB = I.mapSpan / nn;
+    const lee = (r, b) => { let s = 0, m = 0; for (let a = 60; a <= 100; a += 10) { const i = Math.floor((I.cx - I.mapOriginX) / cellB), j = Math.floor((I.cz + a - I.mapOriginZ) / cellB), q = j * nn + i; s += 0.5 * (r.tiles[(2 * b) * per + q * 4 + 1] ** 2 + r.tiles[(2 * b + 1) * per + q * 4 + 1] ** 2); m += 1; } return Math.sqrt(s / m); };
+    let same = true; for (let c = 6 * per; c < 8 * per; c += 1) if (on.tiles[c] !== old.tiles[c]) { same = false; break; }
+    const rows = [0, 1].map((b) => `b${b} ${lee(old, b).toFixed(2)} -> ${lee(on, b).toFixed(2)}`).join(", ");
+    check(`${type}: the wrapped wind sea reaches further into the lee, the swell unchanged`, same && lee(on, 0) > lee(old, 0) && lee(on, 1) > lee(old, 1), `lee rms A ${rows}; ${on.ms.toFixed(0)} ms (wrap=old ${old.ms.toFixed(0)} ms)`);
+  }
 }
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }
 console.log("shore bake ok");

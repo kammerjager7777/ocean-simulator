@@ -7,7 +7,7 @@
 import { GRAVITY } from "./gravity.js";
 import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
-import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK } from "./shoreWaves.js";
+import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK, shoreFadeGLSL } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -46,7 +46,7 @@ ${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return eta;
   float wE = uShoreMix * smoothstep(0.0, 0.08, e);
-  float wF = mix(1.0, shoreFadeW(D), wE);
+  float wF = mix(1.0, ${shoreFadeGLSL("D", "p")}, wE);
   float wW = uShoreSw * wE;
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return eta;
@@ -197,7 +197,7 @@ ${SHORE_ON ? `float shoreW(vec2 p, float D, out float wE) {
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   wE = (e <= 0.0 || uShoreMix <= 0.0) ? 0.0 : uShoreMix * smoothstep(0.0, 0.08, e);
-  return mix(1.0, shoreFadeW(D), wE);
+  return mix(1.0, ${shoreFadeGLSL("D", "p")}, wE);
 }
 // the shore layer's three trains here, as shoreMod (fftView.js) works them out for the surf:
 // per train the sum of amplitude x (sin, cos) of its phase, and its mean wavenumber
@@ -635,7 +635,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "island link");
   const loc = {};
-  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uHs", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
+  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uHs", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1", "uShoreWrapZ"]) {
     loc[name] = gl.getUniformLocation(prog, name);
   }
   let cur = 0;
@@ -643,7 +643,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   // The surface probe (PROBE_FRAG): its own small program and a row of texels, read back without
   // waiting (one read in flight, a fence, two buffers in turn as gpuSurface.js does).
   // The section (SECTION_FRAG) is the same read along a line: its own program and 64 texels.
-  const PROBE_UNIFORMS = ["st", "ocean", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"];
+  const PROBE_UNIFORMS = ["st", "ocean", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1", "uShoreWrapZ"];
   function probeProgram(frag, extra, what) {
     const pr = gl.createProgram();
     gl.attachShader(pr, compile(gl, gl.VERTEX_SHADER, VERT));
@@ -736,6 +736,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
         gl.uniform1f(loc.uShoreSw, shoreNow ? shoreNow.swell : 0);
         gl.uniform1f(loc.uSwMod, shoreNow ? shoreNow.swMod : 0);
         if (shoreNow) { gl.uniform4fv(loc.sw0, shoreNow.sw0); gl.uniform4fv(loc.sw1, shoreNow.sw1); }
+      if (loc.uShoreWrapZ) { const z = shoreNow && shoreNow.wrapZ; gl.uniform4f(loc.uShoreWrapZ, z ? z[0] : 1, z ? z[1] : 0, z ? z[2] : 0, z ? z[3] : 1); }
       }
       for (const [stage, from, to] of [[0, cur, mid], [1, mid, nxt]]) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[to]);
@@ -803,6 +804,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.uniform1f(ploc.uShoreSw, shoreNow ? shoreNow.swell : 0);
       gl.uniform1f(ploc.uSwMod, shoreNow ? shoreNow.swMod : 0);
       if (shoreNow) { gl.uniform4fv(ploc.sw0, shoreNow.sw0); gl.uniform4fv(ploc.sw1, shoreNow.sw1); }
+      if (ploc.uShoreWrapZ) { const z = shoreNow && shoreNow.wrapZ; gl.uniform4f(ploc.uShoreWrapZ, z ? z[0] : 1, z ? z[1] : 0, z ? z[2] : 0, z ? z[3] : 1); }
     }
   }
 

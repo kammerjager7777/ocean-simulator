@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL } from "./fftView.js";
-import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
 // for the page), so the reef and the beach pay nothing for them.
@@ -3612,6 +3612,16 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
       oS = mix(oS, vec3(0.95, 0.22, 0.08), 0.6 * clamp(vShoreDbg.y - 1.0, 0.0, 1.0));
       color = mix(color, oS, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
     }
+` : ""}${WRAP_DBG ? `    // ?wrapdebug=1 (#8): the wind sea's peak band as baked: hue its heading's turn off the wind (blue straight on,
+    // green turned 90 degrees, red turned back on itself), light and dark its crests, dimmed with its amplitude;
+    // grey where the FFT's straight sea is still drawn (the bake's share, vWrapDbg.z, low).
+    {
+      float tn = clamp(vWrapDbg.x, 0.0, 1.0);
+      vec3 hue = tn < 0.5 ? mix(vec3(0.15, 0.35, 1.0), vec3(0.1, 0.95, 0.25), 2.0 * tn) : mix(vec3(0.1, 0.95, 0.25), vec3(1.0, 0.15, 0.1), 2.0 * tn - 1.0);
+      vec3 oW = hue * (0.2 + 0.8 * (0.5 + 0.5 * clamp(vWrapDbg.y, -1.0, 1.0))) * mix(0.35, 1.0, clamp(vWrapDbg.w, 0.0, 1.0));
+      oW = mix(vec3(dot(oW, vec3(0.3, 0.5, 0.2))) * 0.6, oW, clamp(vWrapDbg.z, 0.0, 1.0));
+      color = mix(color, oW, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
+    }
 ` : ""}  }` : ""}
   color *= dayTint;
 #if CAUS_DBG
@@ -3698,7 +3708,7 @@ in vec2 vBedG;
 in float vFloorGrid;
 in float vEta;
 in float vWet;
-${SHORE_DBG >= 0 ? "in vec2 vShoreDbg;\n" : ""}uniform float uSteep;
+${SHORE_DBG >= 0 ? "in vec2 vShoreDbg;\n" : ""}${WRAP_DBG ? "in vec4 vWrapDbg;\n" : ""}uniform float uSteep;
 // 0 normal, 1 beach=nodamp, 2 beach=nosurf.
 uniform float uBeach;
 uniform float uWindU; // state.fx.speed (m/s); the analytic shore surf is off at calm wind
@@ -5502,6 +5512,7 @@ export function createView(canvas) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
               { const ll = gl.getUniformLocation(program, "uLeeW"); if (ll) gl.uniform2f(ll, S.turn.wind[0], S.turn.wind[1]); }
+              { const lw = gl.getUniformLocation(program, "uShoreWrapZ"); if (lw && S.wrapZ) gl.uniform4f(lw, S.wrapZ[0], S.wrapZ[1], S.wrapZ[2], S.wrapZ[3]); }
               const lk = gl.getUniformLocation(program, "uShoreWind");
               if (lk) gl.uniform2f(lk, S.turn.wind[0], S.turn.wind[1]);
               const lc = gl.getUniformLocation(program, "uShoreC");

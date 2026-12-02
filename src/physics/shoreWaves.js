@@ -160,6 +160,30 @@ const SWELL_FREQ = 0.06, SWELL_HEAD = 0.4;
 // The second arrival's copy of component j runs this much ahead in phase (radians), so the two
 // trains are not the same wave seen twice.
 export const shoreArrivalPhase = (j) => 1.9 + 2.4 * j;
+// #8 (34.38) The wind sea wraps the island. The bake turns its crests round both sides and on into the
+// lee (shoreBake.js: the eikonal's phase, and DIFFRACT_WRAP's light in the shadow), but the FFT sea was
+// handed over to it only by depth, so behind the island, where the water is as deep as the open sea's
+// (the reef's 26 m, the beach's whole 2 m shelf), the straight FFT crests ran on and the turned ones were
+// never drawn: the wind sea turned only in a thin ring at the shore. Now the FFT is also faded, to the
+// same floor, over a wrap zone: the downwind half of the island's surroundings (eased in across the flanks,
+// WRAP_SIDE: the cosine of the bearing off the wind), out to WRAP_ZONE[0] of the reach of the bake's traced
+// rays and eased out by WRAP_ZONE[1] of it (inside the rays' disc, beyond which the bake knows no shadow).
+// Further downwind the wind makes its own sea again (and #7's lee calm lifts). ?wrap=old: as before (the
+// depth fade only, and the bake's old diffraction). ?wrapdebug=1: the peak band's heading on the water
+// (fftView.js, view.js).
+export const WRAP_OLD = SHORE_ON && Q.get("wrap") === "old";
+export const WRAP_ON = SHORE_ON && !WRAP_OLD;
+export const WRAP_DBG = WRAP_ON && Q.get("wrapdebug") === "1";
+export const WRAP_SIDE = Object.freeze([-0.4, 0.3]);
+export const WRAP_ZONE = Object.freeze([0.6, 0.92]);
+export const WRAP_FLOOR = 0.25; // the FFT's share there (FFT_FLOOR's, as in the shallowest water)
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+// shoreLeeWrap's weight on the CPU: (dx, dz) from the island centre; z = [wind cos, sin, r0, r1].
+export function shoreLeeWrapWeight(dx, dz, z, floor) {
+  const r = Math.hypot(dx, dz);
+  const g = smooth(WRAP_SIDE[0], WRAP_SIDE[1], (dx * z[0] + dz * z[1]) / Math.max(r, 1e-3)) * (1 - smooth(z[2], z[3], r));
+  return 1 + (floor - 1) * g;
+}
 // The FFT sea keeps this share of its height in the shallowest water (some texture stays).
 export const FFT_FLOOR = 0.25;
 // The FFT sea's weight at still depth D (before the map-edge ease): 1 at the fade depth and
@@ -171,7 +195,16 @@ export function shoreFadeWeight(D, fadeDepth, floor = FFT_FLOOR) {
 }
 // shoreFadeW(depth): uShoreAtlas.z is the fade depth, .w the floor.
 export const SHORE_FADE_GLSL = `float shoreFadeW(float D) { float t = clamp(D / uShoreAtlas.z, 0.0, 1.0); return mix(uShoreAtlas.w, 1.0, t * t); }
-`;
+${WRAP_ON ? `uniform vec4 uShoreWrapZ; // (#8) the wind's heading cos, sin; the wrap zone's inner and outer radius, m
+float shoreLeeWrap(vec2 p) {
+  vec2 d = p - (uMapOrigin + 0.5 * uMapSpan);
+  float r = length(d);
+  float g = smoothstep(${WRAP_SIDE[0].toFixed(3)}, ${WRAP_SIDE[1].toFixed(3)}, dot(d, uShoreWrapZ.xy) / max(r, 1e-3)) * (1.0 - smoothstep(uShoreWrapZ.z, uShoreWrapZ.w, r));
+  return mix(1.0, ${WRAP_FLOOR.toFixed(3)}, g);
+}
+` : ""}`;
+// The FFT weight at depth D and point p, as GLSL: the depth's fade, and (#8) the wrap zone's.
+export const shoreFadeGLSL = (D, p) => (WRAP_ON ? `min(shoreFadeW(${D}), shoreLeeWrap(${p}))` : `shoreFadeW(${D})`);
 // Share of the wind-sea band's energy that is above 1.25 of the peak frequency (PM), drawn by b0.
 const WIND_SEA_HIGH = 0.4;
 // Shortest peak period baked: under it the chop band is shorter than the mesh can draw.
@@ -286,7 +319,7 @@ export function createShoreWaves() {
     busy = false;
     if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
     upload(r.tiles, r.n);
-    bake = { key: r.key, tiles: r.tiles, n: r.n, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, tide: r.tide || 0, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
+    bake = { key: r.key, tiles: r.tiles, n: r.n, rayR: r.rayR || 0, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, tide: r.tide || 0, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
     stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
     stats.roundTripMs = performance.now() - stats.askedAt;
     if (mixAt === 0) mixAt = performance.now();
@@ -326,7 +359,7 @@ export function createShoreWaves() {
     const tideM = Number(tide) || 0;
     const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}${swSp ? `,sp${swSp.toFixed(3)}` : ""}` : ""}${tideM ? `|tide ${tideM.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;
@@ -388,6 +421,8 @@ export function createShoreWaves() {
     const dbg = SHORE_DBG >= 0 ? [wavenumber(TAU / dbgT, bake.depth, GRAVITY), Math.cos(dbgH), Math.sin(dbgH), 2 * SHORE_DBG + SHORE_DBG_ARRIVAL] : null;
     // The wind's heading: the axis the turn of the fine chop and the foam is laid out on.
     const turn = { wind: [Math.cos(bake.dir), Math.sin(bake.dir)] };
+    // #8 the wrap zone (shoreLeeWrap): the wind's heading, and its radii from the rays' reach
+    const wrapZ = WRAP_ON ? [turn.wind[0], turn.wind[1], WRAP_ZONE[0] * bake.rayR, WRAP_ZONE[1] * bake.rayR] : null;
     stats.mix = mix; stats.variance = variance; stats.fadeDepth = fadeDepth; stats.swell = swellW > 0 ? { weight: swellW, height: swellH, dir: bake.swell.dir, period: bake.swell.period, spread: bake.swell.spread } : null; stats.tide = bake.tide || 0;
     // How much the wind sea is lifted on a swell crest and lowered in its trough, per metre of
     // the swell's height there (shoreMod, mQ): half as much again at the swell's significant
@@ -396,7 +431,7 @@ export function createShoreWaves() {
     const swMod = hsNow > 0.1 ? (0.5 * tM * tM * (3 - 2 * tM)) / (hsNow / 2) : 0;
     // swell: its weight (0 off). swellHs: its significant height as drawn in open water, m.
     // windT: the wind sea's peak period, s. chopT: its shortest band's.
-    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, t: simTime, swell: swellW, swellHs: hsNow, swellT: bake.swell ? bake.swell.period : 0, swMod, windT: bake.periods[1], chopT: bake.periods[0] };
+    last = { mix, n: SHORE_N, fadeDepth, floor: FFT_FLOOR, sw0, sw1, dbg, turn, wrapZ, t: simTime, swell: swellW, swellHs: hsNow, swellT: bake.swell ? bake.swell.period : 0, swMod, windT: bake.periods[1], chopT: bake.periods[0] };
     return last;
   }
 
@@ -422,7 +457,8 @@ export function createShoreWaves() {
     const e = Math.min(ux, 1 - ux, uz, 1 - uz);
     if (e <= 0) return eta;
     const se = Math.min(1, e / 0.08), edge = se * se * (3 - 2 * se);
-    const wD = shoreFadeWeight(D, last.fadeDepth, last.floor);
+    let wD = shoreFadeWeight(D, last.fadeDepth, last.floor);
+    if (last.wrapZ) wD = Math.min(wD, shoreLeeWrapWeight(x - (I.mapOriginX + 0.5 * I.mapSpan), z - (I.mapOriginZ + 0.5 * I.mapSpan), last.wrapZ, WRAP_FLOOR));
     const wF = 1 + (wD - 1) * last.mix * edge;
     const wW = last.swell * last.mix * edge; // the swell's weight: all of it, wherever the map is
     const wind = wF < 0.9999;
