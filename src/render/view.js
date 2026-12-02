@@ -4570,7 +4570,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=34.34";
+    img.src = "assets/foam-lace.png?v=34.36-ship";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
@@ -4723,9 +4723,11 @@ export function createView(canvas) {
   const PITCH_MIN = 0.15, PITCH_MAX = 1.2;
   // #21 (b) first-person cameras: boat deck, boat chase and a walk on the beach (?cam=deck|chase|beach, the
   // HUD's Camera row, __oceanViewCmd.mode()). Entering one keeps the orbit view (FP.saved); Orbit or Esc puts it
-  // back. The boat cameras follow its heave, and a share (FP_ATT) of its pitch and roll, through critically
-  // damped springs (FP_T s), so the eye rides the sea without the full lurch. A drag looks round (FP.yaw,
-  // FP.pitch); the wheel sets the chase distance. The beach eye is 1.6 m over the island's ground (tide
+  // back. #81 (34.36): the boat cameras are fixed to the hull pose it is drawn with (boat.matrix(), the same
+  // state.boat in the same frame, after boat.step), with no spring and no lag: the deck eye is DECK_EYE in the
+  // body frame under the full yaw, pitch and roll, and the chase camera hangs off the hull origin on the hull's
+  // heading (a level arm, so an 80 m boom does not swing with the roll). A drag looks round (FP.yaw,
+  // FP.pitch; on deck in the hull's frame); the wheel sets the chase distance. The beach eye is 1.6 m over the island's ground (tide
   // included), walks on WASD or the arrows (1.4 m/s, Shift 4 m/s) and refuses a step into the water or off the slice.
   // #57 the ship: chase 80 m back on the same 15 degree rise, looking 11 m up the rig, so the 35 m hull
   // and its masts fit a 1280x800 frame; the deck eye on the main deck between the mizzen and the main
@@ -4746,17 +4748,9 @@ export function createView(canvas) {
   // stops 0.3 m over the drawn seabed / island ground inside the slice.
   const FREE_SPEED = 5, FREE_SLOW = 0.8, FREE_FOV0 = Math.PI / 4, FREE_FOV_MIN = 20 * Math.PI / 180, FREE_FOV_MAX = 90 * Math.PI / 180;
   const DECK_EYE = BOAT_OLD ? [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0] : SHIP_CAM.deck; // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
-  const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
+  const CHASE_UP = Math.atan2(6, 22), EYE_H = 1.6, LAND_MIN = 0.15;
   const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? 1.2 : SHIP_CAM.lookUp;
   const camModeUrl = fftParams.get("cam");
-  // Game Programming Gems 4, 1.10: a critically damped spring toward g over about T seconds.
-  const smoothCD = (s, g, dt, T) => {
-    const w = 2 / T, x = w * dt, e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
-    const ch = s.v - g, tmp = (s.d + w * ch) * dt;
-    s.d = (s.d - w * tmp) * e; s.v = g + (ch + tmp) * e;
-  };
-  const sp = (v) => ({ v, d: 0 });
-  const unwrapTo = (a, ref) => { while (a - ref > Math.PI) a -= 2 * Math.PI; while (a - ref < -Math.PI) a += 2 * Math.PI; return a; };
   // the boat's body frame (boat.js world()): roll about x, pitch about z, then yaw about y
   const bodyToWorld = (p, yaw, pitch, roll, o) => {
     const cp = Math.cos(pitch), sp2 = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll), cy = Math.cos(yaw), sy = Math.sin(yaw);
@@ -4911,23 +4905,24 @@ export function createView(canvas) {
     }
     const b = state.boat;
     if (!b) { fpExit(true); return null; }
-    if (!FP.s) FP.s = { y: sp(b.y), p: sp(b.pitch * FP_ATT), r: sp(b.roll * FP_ATT), h: sp(b.yaw), sea: null };
+    if (!FP.s) FP.s = { sea: null };
     const S = FP.s;
-    smoothCD(S.y, b.y, dt, FP_T); smoothCD(S.p, b.pitch * FP_ATT, dt, FP_T); smoothCD(S.r, b.roll * FP_ATT, dt, FP_T);
-    smoothCD(S.h, unwrapTo(b.yaw, S.h.v), dt, 0.8);
     // the drawn sea under the eye (probe slot 12, main.js), up fast and down slowly
     const pd = state.probe && state.probe.data, hs = pd && pd.length > 48 ? pd[48] : NaN;
     if (Number.isFinite(hs) && Math.abs(hs) < 60) S.sea = S.sea === null ? hs : S.sea + (hs - S.sea) * (1 - Math.exp(-dt / (hs > S.sea ? 0.12 : 0.9)));
     let eye, look, up = [0, 1, 0];
     if (FP.mode === "deck") {
-      eye = bodyToWorld(DECK_EYE, S.h.v, S.p.v, S.r.v, [b.x, S.y.v, b.z]);
-      const P = Math.max(-FP_PITCH, Math.min(FP_PITCH, S.p.v + FP.pitch)), d = dirOf(S.h.v + FP.yaw, P);
+      // #81 rigid: the eye, the look and the up all go through the hull's own pose (boat.js world()), so the
+      // person at the helm stays on the planking; the drag's look round (FP.yaw, FP.pitch) is in the hull frame.
+      const o = [b.x, b.y, b.z], z0 = [0, 0, 0];
+      eye = bodyToWorld(DECK_EYE, b.yaw, b.pitch, b.roll, o);
+      const d = bodyToWorld(dirOf(FP.yaw, Math.max(-FP_PITCH, Math.min(FP_PITCH, FP.pitch))), b.yaw, b.pitch, b.roll, z0);
       look = [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10];
-      const sr = Math.sin(S.r.v), cr = Math.cos(S.r.v);
-      up = [sr * Math.sin(S.h.v), cr, sr * Math.cos(S.h.v)];
+      up = bodyToWorld([0, 1, 0], b.yaw, b.pitch, b.roll, z0);
     } else {
-      const a = Math.max(0.02, Math.min(FP_PITCH, CHASE_UP + FP.pitch)), yaw = S.h.v + FP.yaw;
-      look = [b.x, S.y.v + CHASE_LOOK, b.z];
+      // #81 rigid: the look-at is the hull origin CHASE_LOOK up, on the hull's heading, this frame
+      const a = Math.max(0.02, Math.min(FP_PITCH, CHASE_UP + FP.pitch)), yaw = b.yaw + FP.yaw;
+      look = [b.x, b.y + CHASE_LOOK, b.z];
       eye = [look[0] - Math.cos(a) * Math.cos(yaw) * FP.chase, look[1] + Math.sin(a) * FP.chase, look[2] + Math.cos(a) * Math.sin(yaw) * FP.chase];
       if (S.sea !== null && eye[1] < S.sea + 2) eye[1] = S.sea + 2;
     }
@@ -4992,8 +4987,10 @@ export function createView(canvas) {
       FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + dy * 0.004 * fk));
       return;
     }
-    camera.yaw -= dx * 0.005;
-    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch + dy * 0.004));
+    // #80 (34.36) grab the world: the scene follows the pointer (drag left, the sea and the horizon go left; drag
+    // down, they come down), as the first-person look round above already did
+    camera.yaw += dx * 0.005;
+    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch - dy * 0.004));
   });
   // #21 wheel: a plain mouse wheel zooms (as before); a pinch (ctrlKey, as browsers send it) zooms by its
   // own amount; a two-finger trackpad scroll pans like a drag. A trackpad is told by a sideways delta or a
