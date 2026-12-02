@@ -5158,6 +5158,16 @@ export function createView(canvas) {
     addEventListener("blur", () => FP.keys.clear());
   }
   let drag = null;
+  // #82 drag direction. Inverted (the default): the camera turns with the pointer. Normal: the scene follows the
+  // pointer (#80, 34.36-34.37). ?invert=0 / ?invert=1 wins over the stored choice (localStorage os.invertDrag, set
+  // by the View panel's Invert drag row, which writes globalThis.__oceanInvertDrag). +1 grabs the scene, -1 turns.
+  {
+    const q = new URLSearchParams(location.search).get("invert");
+    let stored = null; try { stored = localStorage.getItem("os.invertDrag"); } catch { /* private mode */ }
+    const v = q === "0" || q === "1" ? q : stored === "0" || stored === "1" ? stored : "1";
+    globalThis.__oceanInvertDrag = v === "1";
+  }
+  const dragGrab = () => (globalThis.__oceanInvertDrag === false ? 1 : -1);
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
     // Left drag orbits (as before). Right drag, middle drag or Shift + left drag pans the target.
@@ -5184,14 +5194,17 @@ export function createView(canvas) {
     if (FP.mode) { // #21 (b) look round: grab the view
       // #75 the free camera: all the way up and down, slower at a narrow field of view
       const fk = FP.mode === "free" ? FP.fov / FREE_FOV0 : 1, lim = FP.mode === "free" ? Math.PI / 2 : FP_PITCH;
-      FP.yaw += dx * 0.004 * fk;
-      FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + dy * 0.004 * fk));
+      const g = dragGrab();
+      FP.yaw += g * dx * 0.004 * fk;
+      FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + g * dy * 0.004 * fk));
       return;
     }
     // #80 (34.36) grab the world: the scene follows the pointer (drag left, the sea and the horizon go left; drag
-    // down, they come down), as the first-person look round above already did
-    camera.yaw += dx * 0.005;
-    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch - dy * 0.004));
+    // down, they come down), as the first-person look round above already did. #82: that is now "Normal"; the
+    // default "Inverted" turns the camera with the pointer instead (the 34.35 orbit drag), in every camera.
+    const g = dragGrab();
+    camera.yaw += g * dx * 0.005;
+    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch - g * dy * 0.004));
   });
   // #21 wheel: a plain mouse wheel zooms (as before); a pinch (ctrlKey, as browsers send it) zooms by its
   // own amount; a two-finger trackpad scroll pans like a drag. A trackpad is told by a sideways delta or a

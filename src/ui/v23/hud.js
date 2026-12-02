@@ -94,6 +94,7 @@ hud.innerHTML = `
     <div class="hgrp-panel" id="hg-view" hidden>
       ${backRow("view", "View")}
       <div class="hrow hcam" id="hr-cam" role="radiogroup" aria-label="Camera"><span class="nm l1"><span class="plate">Camera</span></span><span class="cms">${CAMS.map(([m, n]) => `<span class="ity n4 plate" role="radio" tabindex="0" data-cam="${m}">${n}</span>`).join("")}</span></div>
+      <div class="hrow" id="hr-invert" role="radiogroup" aria-label="Invert drag" title="Inverted: the camera turns with the pointer. Normal: the scene follows the pointer"><span class="nm l1"><span class="plate">Invert drag</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-v="1">Inverted</span><span class="ity n4 plate" role="radio" tabindex="0" data-v="0">Normal</span></div>
       <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
       ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
@@ -394,6 +395,24 @@ for (const el of hud.querySelectorAll("#hr-btype .ity")) {
   el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
 }
+// #82 Invert drag: Inverted (default) / Normal. view.js reads globalThis.__oceanInvertDrag on every pointer move, so
+// the choice applies at once; it is kept in localStorage (os.invertDrag), and a ?invert= in the address, which wins
+// over the stored choice at load, is dropped so the next reload keeps what was picked here.
+const invertNow = () => {
+  if (typeof globalThis.__oceanInvertDrag === "boolean") return globalThis.__oceanInvertDrag;
+  const v = new URLSearchParams(location.search).get("invert"); // as view.js resolves it, if the HUD syncs first
+  return v === "0" || v === "1" ? v === "1" : store.get("os.invertDrag", "1") !== "0";
+};
+for (const el of hud.querySelectorAll("#hr-invert .ity")) {
+  const pick = () => {
+    const on = el.dataset.v === "1";
+    globalThis.__oceanInvertDrag = on; store.set("os.invertDrag", on ? "1" : "0");
+    if (new URLSearchParams(location.search).has("invert")) { const u = new URL(location.href); u.searchParams.delete("invert"); history.replaceState(history.state, "", u.toString()); }
+    syncHud();
+  };
+  el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
+}
 // ---------- Detail distance (#34): one multiplier on every camera-distance quality threshold ----------
 // The renderer reads globalThis.__detailDist every frame (view.js detailDist), so a drag shows on the next
 // frame. The address carries it as ?lod= (left out at 1, so a default link stays clean).
@@ -599,6 +618,7 @@ function syncHud() {
   setOn(q("#hr-boat"), ui.inputs.boat.checked); setOn(q("#hr-flags"), ui.inputs.flags.checked); setOn(q("#hr-clean"), ui.clean);
   setOn(q("#hr-island"), new URLSearchParams(location.search).get("island") === "1");
   { const t = boatTypeNow(); for (const el of hud.querySelectorAll("#hr-btype .ity")) setOn(el, el.dataset.t === t); }
+  { const v = invertNow() ? "1" : "0"; for (const el of hud.querySelectorAll("#hr-invert .ity")) setOn(el, el.dataset.v === v); }
   { const t = islandTypeNow(); for (const el of hud.querySelectorAll("#hr-itype .ity")) { const on = el.dataset.t === t; el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); } }
   hud.classList.toggle("clean", ui.clean); // #31: #v23-hud is not under #onsea-ui, so it carries its own clean class
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
