@@ -216,6 +216,8 @@ const STORM_WATER_DIM = 0.78;
 const lumOf = (a) => (0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]).toFixed(6);
 // STORM_SLATE_L(c): linear colour c rebuilt as slate at STORM_WATER_DIM of its luma, by uStorm.
 const STORM_SLATE_GLSL = `#define STORM_SLATE_L(c) mix(c, ${v3(STORM_SLATE_LIN)} * (${STORM_WATER_DIM.toFixed(4)} * dot(c, vec3(0.2126, 0.7152, 0.0722)) / ${lumOf(STORM_SLATE_LIN)}), uStorm)\n`;
+// #8 (34.35): the bed ripples turn the full angle round the island (sfSandTex); ?ripwrap=old is the 34.33 partial wrap.
+const RIPWRAP_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("ripwrap") === "old";
 const SEAFLOOR_FS = `
 varying float vKind;
 varying vec4 vSea; // (declared here so the wall shading can read it; dropped from FRAG_FFT_NORMAL below)
@@ -300,7 +302,7 @@ uniform float uHasIsland;
 uniform vec2 uRipC;
 uniform float uRipBank;
 uniform float uRipFace;
-vec3 sfSandTex(vec2 sp, float bedY) {
+${RIPWRAP_OLD ? "" : "vec2 rot2(vec2 v, float a) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }\n"}vec3 sfSandTex(vec2 sp, float bedY) {
   vec2 worldXZ = vWorld.xz;
   float h = max(0.08, -bedY);
   vec2 travel = uRipDir;
@@ -311,7 +313,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
   wind = wlen > 0.1 ? wind / wlen : travel;
   bool dry = bedY > 0.02;
   vec2 dir = travel;
-  float lee = 0.0;
+  float lee = 0.0;${RIPWRAP_OLD ? "" : "\n  float rwT = 0.0, rwB = 0.0;"}
   if (uHasIsland > 0.5) {
     vec2 rel = worldXZ - uRipC;
     float r = length(rel);
@@ -322,9 +324,23 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     // included. Keep a partial wrap; the lee stays with the open-sea direction.
     // A stronger bend closed the crests into bullseyes around the bank and the mounds.
     dir = normalize(mix(travel, -radial, clamp(turn, 0.0, 0.12) * (1.0 - lee)));
-  }
+${RIPWRAP_OLD ? "" : `    // #8 (34.35) the full turn. The waves bend round both sides of the island to meet in the lee, and the
+    // ripples under them turn with them: by up to the point's whole bearing from the upwind side (rwB, 0
+    // upwind, +-pi straight downwind), all of it in the shallows near the shore, less with depth and out
+    // over the bank. A heading that turns from pixel to pixel bends a straight phase into a fan (the
+    // bullseyes the partial wrap kept clear of), so the heading is held in steps of 12 degrees (rwQ),
+    // each step's crests straight, the steps cross-faded over a third of a step with a wandering edge:
+    // where two steps meet the crests end and fork, as ripple defects do. In the lee the two sides'
+    // headings meet; within the seam (0.45 rad either side of the downwind line) the other side's ripples
+    // are laid across (rwO), a crossed field, not a kink.
+    rwT = (1.0 - smoothstep(1.5, 8.0, h)) * (1.0 - smoothstep(uRipBank, uRipBank + 6.0, r));
+    rwB = atan(travel.x * radial.y - travel.y * radial.x, -dot(travel, radial));
+    lee = 0.0;
+    dir = travel;
+  }`}
   if (uRipDbg > 0.5) {
-    float ang = atan(dir.y, dir.x);
+    float ang = atan(dir.y, dir.x);${RIPWRAP_OLD ? "" : `
+    if (rwT > 0.001) { vec2 dd = rot2(travel, floor((rwT * rwB + 0.25 * (sfNoise(sp * 0.035 + 51.0) - 0.5)) / 0.2094395 + 0.5) * 0.2094395); ang = atan(dd.y, dd.x); }`}
     return vec3(0.5 + 0.5 * cos(ang), 0.5 + 0.5 * sin(ang), 0.25 + 0.5 * lee);
   }
   float omega = 6.2831853 / max(uTp, 1.0);
@@ -372,10 +388,27 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     // a few crests, about one crest), so crests curve and the spacing drifts; a half-wave slip across
     // a noise contour makes crests end and fork (defects, Y-junctions); the height is patchy. All of it
     // is static noise on the sea position, so the field is deterministic and only its heading eases.
-    float ph = dot(sp, dir) / lam + 1.6 * sfNoise(sp * 0.21) + 0.45 * sfNoise(sp * 0.9 + 9.0)
+    float phN = 1.6 * sfNoise(sp * 0.21) + 0.45 * sfNoise(sp * 0.9 + 9.0)
              + 0.35 * sfNoise(sp / (lam * 3.0) + 17.0);
-    ph += 0.5 * smoothstep(0.42, 0.58, sfNoise(sp / (lam * 6.0) + 31.0));
-    eta = sin(6.2831853 * ph);
+    phN += 0.5 * smoothstep(0.42, 0.58, sfNoise(sp / (lam * 6.0) + 31.0));
+    float ph = dot(sp, dir) / lam + phN;
+    eta = sin(6.2831853 * ph);${RIPWRAP_OLD ? "" : `
+    float rwSl = 0.0;
+    if (rwT > 0.001) {
+      float rwA = rwT * rwB + 0.25 * (sfNoise(sp * 0.035 + 51.0) - 0.5);
+      float rwQ = rwA / 0.2094395, rwF = floor(rwQ), rwW = smoothstep(0.33, 0.67, fract(rwQ));
+      vec2 rd0 = rot2(travel, rwF * 0.2094395), rd1 = rot2(travel, (rwF + 1.0) * 0.2094395);
+      float p0 = dot(sp, rd0) / lam + phN, p1 = dot(sp, rd1) / lam + phN + 0.37;
+      eta = mix(sin(6.2831853 * p0), sin(6.2831853 * p1), rwW);
+      rwSl = mix(cos(6.2831853 * p0), cos(6.2831853 * p1), rwW);
+      dir = normalize(mix(rd0, rd1, rwW));
+      ph = mix(p0, p1, rwW);
+      float rwS = smoothstep(3.14159265 - 0.45, 3.14159265, abs(rwB));
+      if (rwS > 0.0) {
+        vec2 rdO = rot2(travel, floor(rwT * (rwB - sign(rwB) * 6.2831853) / 0.2094395 + 0.5) * 0.2094395);
+        eta = mix(eta, 0.6 * eta + 0.6 * sin(6.2831853 * (dot(sp, rdO) / lam + phN + 0.21)), 0.5 * rwS);
+      }
+    }`}
     float cross = lee * sin(6.2831853 * dot(sp, vec2(-dir.y, dir.x)) / (lam * 1.7));
     eta = mix(eta, eta * 0.45 + cross, lee);
     amp = 0.15 * lam * rip * mix(1.0, 0.4, lee);
@@ -397,7 +430,7 @@ ${hazeOff("wet") ? "    wet *= 1.0 - smoothstep(-3.0, -2.5, bedY); // ?hazedbg=w
     // wet film cooled it toward grey: the grey band between the beach and the turquoise.
     vec3 carbonate = mix(dryC, dryC * vec3(0.86, 0.81, 0.72), wet * 0.3);
     col = carbonate * (0.88 + 0.24 * (grain - 0.5));
-    float slope = amp * 6.2831853 / max(lam, 0.05) * cos(6.2831853 * ph);
+    float slope = amp * 6.2831853 / max(lam, 0.05) * cos(6.2831853 * ph);${RIPWRAP_OLD ? "" : "\n    if (rwT > 0.001) slope = amp * 6.2831853 / max(lam, 0.05) * rwSl;"}
     // Ripple light and shade, faded in over the first metre of water: the swash and sheet-flow zone is
     // smooth, and a thin film over high-contrast ripple shading read as grey bars below the sand. The
     // fade goes to the flat sand's own shade, so the shallows neither brighten nor dim.
