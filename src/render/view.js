@@ -1889,6 +1889,10 @@ const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
 // #4 (34.35): the inner surf's strength on the beach (1); ?innersurf=0 turns it off (the 34.33 beach).
 const INNER_SURF = BEACH_SURF ? Math.max(0, Number(PHYS_Q.get("innersurf") ?? 1)) : 0;
+// #5 (34.35): ?ride=0 takes the wind sea's ride on the swell out of the sea's drawing (height, slopes, whitecaps), for an
+// on/off comparison; ?ride=old is the 34.33 ride.
+const RIDE_OFF = PHYS_Q.get("ride") === "0", RIDE_OLD = PHYS_Q.get("ride") === "old";
+const RIDE_SH = Math.max(0, Number(PHYS_Q.get("rideshallow") ?? 1)).toFixed(3); // #5: the shallows' short wind sea (1)
 // #50 the bar's whitewater (sbB) and the thin old foam round it stood wherever the swell's rms envelope is over
 // 0.43 of the depth, whatever the phase: on the beach face that is every metre under ~0.6 m, so a 0.4 m swell
 // in a light breeze drew a static white ring right round the island, lee and all. Now only a surf that is
@@ -2131,7 +2135,22 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);
   vec3 nPix = seaNormalPix(vSea.xy, vSea.z + 2.0 * max(1.0 - rideM, 0.0));
   nPix = normalize(vec3(rideM * nPix.x, nPix.y, rideM * nPix.z));
-  vec3 nBig = normalize(mix(normalize(vNormal), nPix, clamp(vSea.w, 0.0, 1.0)));`;
+  vec3 nBig = normalize(mix(normalize(vNormal), nPix, clamp(vSea.w, 0.0, 1.0)));${RIDE_OLD ? "" : `
+  // #5 (34.35) Over the shallows the FFT's own slopes are faded out (vSea.w, shoreFade) and the shore bake's
+  // trains carry the sea, at the mesh's spacing: the short wind sea (a few metres and under) had gone, and with
+  // it nearly all the ride. Those short waves are deep-water waves still in 1-3 m of water, so here they are
+  // read back from the FFT's slope maps, its short end only (the slopes at this level less those 2.5 levels
+  // coarser), as much as the FFT was faded, and ridden on the swell: up to 2.3 times as steep and finer
+  // (read up to 0.6 levels finer) on a crest, half as steep and coarser in a trough, never glass.
+  { float shW = (1.0 - clamp(vSea.w, 0.0, 1.0)) * smoothstep(0.15, 0.6, -islandBed(vSea.xy));
+    if (shW > 0.01) {
+      float rS = 1.0 + clamp(2.6 * uSwMod * vSwB.x, -0.5, 1.3);
+      float lS = max(vSea.z - 0.6 * max(rS - 1.0, 0.0) + 1.2 * max(1.0 - rS, 0.0), 0.0);
+      vec3 sA = seaNormalPix(vSea.xy, lS), sB = seaNormalPix(vSea.xy, lS + 2.5);
+      vec2 sS = sA.xz / max(sA.y, 0.2) - sB.xz / max(sB.y, 0.2);
+      float nYb = max(nBig.y, 0.2);
+      nBig = normalize(vec3(nBig.x / nYb + ${RIDE_SH} * shW * rS * sS.x, 1.0, nBig.z / nYb + ${RIDE_SH} * shW * rS * sS.y));
+    } }`}`;
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
@@ -5361,7 +5380,7 @@ export function createView(canvas) {
             { // waves gone by, for the surf to tell one wave from the next (kept small: a count of 1024 starts again)
               const nT = (T) => ((S ? S.t : 0) / T) % 1024;
               gl.uniform3f(gl.getUniformLocation(program, "uSurfN"), nT(S && S.swellT > 0 ? S.swellT : 10), nT(S && S.windT > 0 ? S.windT : 6), nT(S && S.chopT > 0 ? S.chopT : 4)); }
-            gl.uniform1f(gl.getUniformLocation(program, "uSwMod"), S ? S.swMod : 0);
+            gl.uniform1f(gl.getUniformLocation(program, "uSwMod"), S && !RIDE_OFF ? S.swMod : 0);
             { const la = gl.getUniformLocation(program, "uSurfA0"); // (#41) open-sea amplitudes the surf's energy is read against
               if (la) { let q = 0, w = 0; if (S && S.sw0) for (let i = 0; i < 16; i += 1) { const a = S.sw0[4 * i] || 0; if (i >= 12) q += a * a; else w += a * a; }
                 gl.uniform2f(la, Math.sqrt(2 * q) * (S ? S.swell || 0 : 0), Math.sqrt(2 * w)); } } // (x sqrt 2: each band comes in as two arrivals)
