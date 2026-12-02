@@ -1,4 +1,4 @@
-import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
+import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL } from "./fftView.js";
 import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
@@ -1915,6 +1915,15 @@ const BAR_OLD = PHYS_Q.get("barfoam") === "old";
 // swell's wave count took in the vertex stage (r), the shore bake's bilinear cell checker (g), the raw
 // polar angle round the island, 0 to 1 (b: its cut is the line out from the island's middle on -x).
 const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(PHYS_Q.get("seamdbg")) || 0))) : 0;
+// #7 (34.35) The island's wind shadow. Downwind of the land the wind blows over a short fetch from the lee
+// shore, so the wind sea there is younger: lower and shorter, with few whitecaps, filling in again downwind and
+// in from the sides. leeCalm: 1 in the open, down to 0.3 behind the island. The land is taken as its
+// waterline circle (uIslandC, uIsC.w) and the shelter's sides are soft and wander (noise), so it is a lee and
+// not a wedge; it turns with the wind (uLeeW, the wind's heading). The swell and the shore bake's trains are
+// left alone (they have their own diffracted shadow, shoreBake.js); only the wind sea's own slopes (the FFT's,
+// the ripple patches') and the whitecaps are calmed here; the shore bake's wind-sea trains in fftView.js (shoreMod).
+// ?lee=0 turns it off, ?lee=<k> scales the calm. (leeCalm: fftView.js, LEE_FN_GLSL.)
+const LEE_GLSL = LEE_K > 0 ? LEE_FN_GLSL : "";
 const SWELL_FRAG_DECL = SHORE_ON ? `${BEACH_SURF ? "in float vSwR; // the swell's rms envelope, m (fftView.js)\nin float vShW; // the FFT sea's weight here over the shallows (fftView.js, shoreFade)\nuniform float uGridMss; // the FFT sea's resolved mean square slope (roughness.js, grid)\n" : ""}${SEAM_DBG ? "in vec4 vSeamDbg; // (?seamdbg: fftView.js)\n" : ""}in vec3 vSwB;
 in vec3 vWsB;
 in vec3 vWcB;
@@ -2132,10 +2141,18 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 // they are drawn out and laid flatter (down to a third of their slope, and the shortest of them
 // left out, by reading the slope maps up to 1.3 levels coarser): flatter, but not glass, in a
 // 12 m/s wind. Island on only.
-const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);
+const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);${LEE_K > 0 ? `
+  // #7 the lee: the FFT's slopes and the grid's normal lie flatter there, the short ripple patches keep more
+  // (rideP), so the sea behind the island is calmer and shorter.
+  float leeS = leeCalm(vSea.xy);
+  float rideP = rideM * mix(1.0, leeS, 0.6);
+  rideM *= leeS;` : `
+  float rideP = rideM;`}
   vec3 nPix = seaNormalPix(vSea.xy, vSea.z + 2.0 * max(1.0 - rideM, 0.0));
   nPix = normalize(vec3(rideM * nPix.x, nPix.y, rideM * nPix.z));
-  vec3 nBig = normalize(mix(normalize(vNormal), nPix, clamp(vSea.w, 0.0, 1.0)));${RIDE_OLD ? "" : `
+  vec3 nV = normalize(vNormal);${LEE_K > 0 ? `
+  { float lV = mix(1.0, leeS, 0.6 * clamp(vSea.w, 0.0, 1.0)); nV = normalize(vec3(lV * nV.x, nV.y, lV * nV.z)); }` : ""}
+  vec3 nBig = normalize(mix(nV, nPix, clamp(vSea.w, 0.0, 1.0)));${RIDE_OLD ? "" : `
   // #5 (34.35) Over the shallows the FFT's own slopes are faded out (vSea.w, shoreFade) and the shore bake's
   // trains carry the sea, at the mesh's spacing: the short wind sea (a few metres and under) had gone, and with
   // it nearly all the ride. Those short waves are deep-water waves still in 1-3 m of water, so here they are
@@ -2149,7 +2166,7 @@ const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65,
       vec3 sA = seaNormalPix(vSea.xy, lS), sB = seaNormalPix(vSea.xy, lS + 2.5);
       vec2 sS = sA.xz / max(sA.y, 0.2) - sB.xz / max(sB.y, 0.2);
       float nYb = max(nBig.y, 0.2);
-      nBig = normalize(vec3(nBig.x / nYb + ${RIDE_SH} * shW * rS * sS.x, 1.0, nBig.z / nYb + ${RIDE_SH} * shW * rS * sS.y));
+      nBig = normalize(vec3(nBig.x / nYb + ${RIDE_SH} * shW * rS${LEE_K > 0 ? " * mix(1.0, leeS, 0.55)" : ""} * sS.x, 1.0, nBig.z / nYb + ${RIDE_SH} * shW * rS${LEE_K > 0 ? " * mix(1.0, leeS, 0.55)" : ""} * sS.y));
     } }`}`;
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
@@ -2243,7 +2260,7 @@ function swellFoamSea(src) {
     `    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
     // The wind sea rides the swell (fftView.js, shoreMod): it stands higher and steeper on a swell
     // crest and whitecaps more there, and lies lower in a trough and whitecaps less.
-    { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }
+    { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }${LEE_K > 0 ? "\n    { float lF = leeCalm(vSea.xy); lF *= lF; dense *= lF; freshK *= lF; resid *= lF; halo *= lF; } // #7 few whitecaps in the lee" : ""}
     float swFresh = 0.0, swOld = 0.0, swRel = 0.0;${SURF_DBG ? " vec3 surfDbg = vec3(0.0);" : ""}${CIRC_DBG ? " vec3 circDbg = vec3(0.0);" : ""}${SEAM_DBG ? " vec2 seamBk = vec2(0.0); vec3 seamU = vec3(0.0), seamC = vec3(0.0), seamF = vec3(0.0);" : ""}
     {
       float dSw = -islandBed(vSea.xy);
@@ -2427,6 +2444,8 @@ ${INNER_SURF ? `          // #4 (34.35) the inner surf: the last ~12 m before th
   swap("    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + 0.08 * bh * o2;", "    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + swRel + 0.08 * bh * o2;");
   swap("    FmF *= foamSh;", ISLE_FOAM ? "    FmF = max(FmF * foamSh, max(max(swFresh, swOld), 0.6 * max(isWF, isWO)));" : "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
   if (SURF_DBG && SURF_DBG <= 3) swap("    if (FOAM_DEBUG) color = ", "    color = surfDbg;\n    if (FOAM_DEBUG) color = ");
+  // #7 ?leedbg=1: the lee's calm in red (1 - leeCalm), over the sea
+  if (LEE_K > 0 && PHYS_Q.get("leedbg") === "1") swap("    if (FOAM_DEBUG) color = ", "    color = mix(color, vec3(1.0, 0.0, 0.0), 1.0 - leeCalm(vSea.xy));\n    if (FOAM_DEBUG) color = ");
   if (CIRC_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = circDbg;\n    if (FOAM_DEBUG) color = ");
   if (SEAM_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = " + [
     "vec3(1.0 - farW, clamp(fpM, 0.0, 1.0), farW)",
@@ -3307,7 +3326,7 @@ export function seaFragmentSources(derivatives, island) {
     // v31.8: do not gate vThin through smoothstep(0.14, 0.18) * 4.2. That isosurface was a
     // second hard lip. The live colour is PHYS_SEA; this path stays the continuous transmission.
     .replace("vec3 nBig = normalize(vNormal);", SHORE_ON ? SWELL_RIDE_NBIG : "vec3 nBig = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0)));")
-    .replace("  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;", SHORE_ON ? "  vec2 fsN = fs * glintFade * rideM;\n  vec2 ffN = ff * glintFade * rideM;" : "  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;")
+    .replace("  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;", SHORE_ON ? "  vec2 fsN = fs * glintFade * rideP;\n  vec2 ffN = ff * glintFade * rideP;" : "  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;")
     // GAD per-pixel foam (see foamPix in fftView.js): the foam varyings become globals set per pixel.
     .replace("varying float vFoam;", "varying float vFoam;\nfloat fFoam; float rawFoam() { return vFoam; }\n#define vFoam fFoam\n")
     .replace("varying float vFlag;", "varying float vFlag;\nfloat fFlag; float rawFlag() { return vFlag; }\n#define vFlag fFlag\n")
@@ -3557,7 +3576,7 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
   if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
 #endif
   gl_FragColor = vec4(color, 1.0);`)
-    .replace("void main() {", PHYS_DECL + LACE44_GLSL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
+    .replace("void main() {", PHYS_DECL + LACE44_GLSL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + LEE_GLSL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${UW_GLSL}
 // #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
@@ -5387,6 +5406,7 @@ export function createView(canvas) {
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
+              { const ll = gl.getUniformLocation(program, "uLeeW"); if (ll) gl.uniform2f(ll, S.turn.wind[0], S.turn.wind[1]); }
               const lk = gl.getUniformLocation(program, "uShoreWind");
               if (lk) gl.uniform2f(lk, S.turn.wind[0], S.turn.wind[1]);
               const lc = gl.getUniformLocation(program, "uShoreC");

@@ -511,6 +511,22 @@ vec2 shoreTurnSlope(vec2 p, vec2 slope, float w) {
   return mix(slope, sT, w) / pow(w * w + (1.0 - w) * (1.0 - w), 0.25);
 }
 ` : "";
+// #7 (34.35) the island's wind shadow (view.js has the story): 1 in the open, down to 1 - 0.7 LEE_K behind the
+// island, the land taken as its waterline circle; soft, wandering sides; turns with the wind (uLeeW, its heading).
+export const LEE_K = SHORE_ON ? Math.min(1, Math.max(0, Number(new URLSearchParams(globalThis.location?.search ?? "").get("lee") ?? 1))) : 0;
+export const LEE_FN_GLSL = LEE_K > 0 ? `uniform vec2 uLeeW;
+float leeCalm(vec2 p) {
+  vec2 r = p - uIslandC;
+  float a = dot(r, uLeeW), c = dot(r, vec2(-uLeeW.y, uLeeW.x)), R = max(uIsC.w, 1.0);
+  float x = max(a - sqrt(max(R * R - c * c, 0.0)), 0.0); // fetch from the lee shore, m
+  float wob = 0.85 + 0.15 * (sin(0.031 * a + 0.017 * c) + sin(0.043 * c - 0.011 * a + 1.7)) * 0.5 + 0.15;
+  float hw = R * (1.05 - 0.25 * smoothstep(0.0, 6.0 * R, x)); // the shelter narrows downwind as the wind fills in
+  float inW = 1.0 - smoothstep(0.45 * hw, 1.25 * hw, abs(c) * wob);
+  float on = smoothstep(-0.3 * R, 0.4 * R, a);
+  float rec = exp(-x / (5.0 * R * wob));
+  return 1.0 - ${(0.85 * LEE_K).toFixed(3)} * inW * on * rec;
+}
+` : "";
 const SHORE_VERT_GLSL = SHORE_ON ? `
 uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
@@ -588,7 +604,7 @@ float shoreFade(vec2 p, out float hh) {
   gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);
   return mix(1.0, wD, gShoreEdge);
 }
-${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
+${SHORE_ROT_GLSL}${LEE_FN_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
   gSwB = vec3(0.0); gSwA = 0.0; gWsB = vec3(0.0); gWsA = 0.0; gWcB = vec3(0.0); gWcA = 0.0; gSwU = vec3(0.0);${BEACH_SURF ? " gSwR = 0.0;" : ""}
   vec3 uA = vec3(0.0), uB = vec3(0.0), aA = vec3(0.0), aB = vec3(0.0);
@@ -650,7 +666,9 @@ ${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0
   // lie lower in its trough (Longuet-Higgins and Stewart), so the wind sea's height, shift and
   // slope, the FFT's and the layer's alike, are scaled by the swell's own height here: up to
   // half as much again on a crest, half in a trough. The swell's shift moves them with it.
-  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
+  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);${LEE_K > 0 ? `
+  // #7 the lee: the wind sea, the FFT's and the bake's, lies lower there (the swell does not)
+  { float lW = leeCalm(p); mQ *= lW; }` : ""}
   h = mQ * wF * h + cap * (mQ * hS + hQ);
   sh = mQ * wF * sh + cap * (mQ * shS + shQ);
   vec2 slF = -n.xz / max(n.y, 1e-3);
