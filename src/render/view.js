@@ -1887,6 +1887,8 @@ const ISLE_FOAM = SHORE_ON && PHYS_Q.get("islefoam") !== "old";
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// #4 (34.35): the inner surf's strength on the beach (1); ?innersurf=0 turns it off (the 34.33 beach).
+const INNER_SURF = BEACH_SURF ? Math.max(0, Number(PHYS_Q.get("innersurf") ?? 1)) : 0;
 // #50 the bar's whitewater (sbB) and the thin old foam round it stood wherever the swell's rms envelope is over
 // 0.43 of the depth, whatever the phase: on the beach face that is every metre under ~0.6 m, so a 0.4 m swell
 // in a light breeze drew a static white ring right round the island, lee and all. Now only a surf that is
@@ -2319,7 +2321,37 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
             float stand = smoothstep(0.7, 1.6, hRun), amt = mix(0.3, 1.0, smoothstep(0.25, 1.6, hRun));
             far = max(far, amt * 0.6 * bkQ.x * (0.6 * stand + (1.0 - 0.6 * stand) * surfAfter(phC, mix(0.12, 0.35, stand))));
             sbB = amt * bkQ.x * (0.52 * stand + (1.0 - 0.52 * stand) * surfAfter(phC, mix(0.1, 0.3, stand)));`}${SEAM_DBG ? " seamC = vec3(phC, sbB, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35)));" : ""} }
-` : ""}        }
+${INNER_SURF ? `          // #4 (34.35) the inner surf: the last ~12 m before the sand (under ~0.6 m of still water) had only the
+          // solver's thin swash line where the bake's waves were spent (it holds their last phase from 0.3 m in).
+          // Broken waves go on in there as bores: thin fronts along the depth contours, one per wave of the
+          // train that carries most of the open sea's energy, advancing at the shallow-water speed (tauI: the
+          // time from 0.6 m of water to here, as tau above from 0.31 m), each front in sections that come and
+          // go wave by wave, with a short trail. Their amount follows the open sea's Hs (hRun) and the bake's
+          // amplitude here; they fade in from 0.6 m to 0.45 m and run on to the swash (0.03 m). Where the
+          // swell's own run-in already draws bores (bkQ.x) they give way to it.
+          if (inQ > 0.5 && dSw > 0.02 && dSw < 0.6) {
+            float dI = max(dSw, 0.02), tauI;
+            if (uIsG.y > 0.0) tauI = 2.0 * (0.7746 - sqrt(dI)) / (uIsB.z * 3.1321);
+            else {
+              float x23 = pow(uIsC.z, 2.0 / 3.0);
+              tauI = 2.0 * (pow(0.6 / uIsC.y + x23, 1.5) - pow(dI / uIsC.y + x23, 1.5)) / (3.1321 * (0.7746 + sqrt(dI)));
+            }
+            bool swD = uSurfA0.x >= 0.5 * uSurfA0.y;
+            float TI = swD ? uSwellT : uWindT, nI = swD ? uSurfN.x : uSurfN.y;
+            float phI = nI - tauI / TI + surfMeander(pol) + 0.25 * (nA - 0.5);
+            float wI = floor(phI), fI = fract(phI);
+            // sections along the shore (9 m and 3.5 m), drawn afresh for each wave
+            float secI = smoothstep(0.46, 0.62, 0.7 * valueNoise(vec2(pol.x / 9.0, wI * 3.7) + 13.0) + 0.3 * valueNoise(vec2(pol.x / 3.5, wI * 5.1) + 29.0));
+            float hRunI = 2.8284 * length(uSurfA0);
+            float aI = ${INNER_SURF.toFixed(3)} * smoothstep(0.35, 1.2, hRunI) * smoothstep(0.03, 0.12, eSw)
+                     * smoothstep(0.02, 0.06, dSw) * (1.0 - smoothstep(0.45, 0.6, dSw)) * (1.0 - bkQ.x) * secI;
+            float frontI = smoothstep(0.0, 0.012, fI) * (1.0 - smoothstep(0.025, 0.06, fI));
+            float trailI = exp(-fI / 0.1);
+            roll = max(roll, aI * frontI * (0.75 + 0.25 * tex));
+            near = max(near, 0.8 * aI * trailI * smoothstep(0.0, 0.01, fI));
+            far = max(far, 0.45 * aI * exp(-fI / 0.3) * smoothstep(0.0, 0.01, fI));
+          }
+` : ""}` : ""}        }
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
           // is the roller, and the water it has just crossed carries the foam it left.
