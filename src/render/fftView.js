@@ -253,6 +253,8 @@ float coastShadow(vec2 p) {
 // foot vertex is not pushed back up the face. Built into the rocky page's shader only: on the other types
 // rockXZ is the constant 1 and nothing of this is in the program.
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
+// Issue #10: ?crowngrey=old keeps the beach and reef floor grid at the bed on dry land (grey polygons on the crown).
+const CROWNGREY_OLD = new URLSearchParams(globalThis.location?.search ?? "").get("crowngrey") === "old";
 // The beach page's surf reads the swell's depth-limited height (view.js, surfLine): its own varying.
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
 // ?seamdbg=1..11 (beach page only; compiled out otherwise): see SEAM_DBG_V below and view.js.
@@ -441,7 +443,16 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
     // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
     // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
     // Its dry part is kept under the sea instead, out of sight under the crown.
-${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
+${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE && !CROWNGREY_OLD ? `    // Issue #10: on the beach and reef pages the floor grid's dry part lay on the bed too, the same
+    // height as the land sheet (the surface mesh, drawn on the bed above the water) but on its own,
+    // coarser triangles: across the crown's relief one mesh's chords stood a few centimetres above the
+    // other's, and where the floor's won the depth test it showed through as flat grey polygons (1-3 m,
+    // straight edges; seafloorShade of a floor above the water). The dry floor is out of sight under
+    // the land sheet, so from 0.1 m above still water up it eases down to 0.35 m under it (the rocky
+    // page's level): it never meets the sheet on the crown, and the waterline, the swash band below
+    // 0.1 m and the floor seen through the shallows are the floor they were.
+    vWorld.y = mix(vWorld.y, min(vWorld.y, -0.35), smoothstep(0.1, 0.45, vWorld.y));
+` : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
   } else if (meta.w > 2.5 && meta.w < 3.5) {
     // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
     // floor's edge also lies on, so the cut shows the profile with no step.
