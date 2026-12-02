@@ -447,11 +447,13 @@ ${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE && !C
     // height as the land sheet (the surface mesh, drawn on the bed above the water) but on its own,
     // coarser triangles: across the crown's relief one mesh's chords stood a few centimetres above the
     // other's, and where the floor's won the depth test it showed through as flat grey polygons (1-3 m,
-    // straight edges; seafloorShade of a floor above the water). The dry floor is out of sight under
-    // the land sheet, so from 0.1 m above still water up it eases down to 0.35 m under it (the rocky
-    // page's level): it never meets the sheet on the crown, and the waterline, the swash band below
-    // 0.1 m and the floor seen through the shallows are the floor they were.
-    vWorld.y = mix(vWorld.y, min(vWorld.y, -0.35), smoothstep(0.1, 0.45, vWorld.y));
+    // straight edges; seafloorShade of a floor above the water). From 0.1 m above still water up the dry
+    // floor eases down to 0.15 m under the bed: it never meets the sheet on the crown, and the waterline,
+    // the swash band below 0.1 m and the floor seen through the shallows are the floor they were. It
+    // follows the crown rather than being flattened to -0.35 m (97a0102): flattened, it most likely stopped hiding
+    // the floor and coral heads behind the island in the opaque layer the blended sea is drawn over, and
+    // the ship's boat-cam view lost ~1.1 ms a frame shading them.
+    vWorld.y -= 0.15 * smoothstep(0.1, 0.45, vWorld.y);
 ` : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
   } else if (meta.w > 2.5 && meta.w < 3.5) {
     // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
