@@ -81,7 +81,7 @@ export const RAYS_KNOBS = Object.freeze({
   steps: Math.round(num("raysteps", 16, 4, 48)),
   res: num("raysres", 0.5, 0.1, 1),
   wall: num("rayswall", 1.0, 0, 20),  // #78: 3.5 -> 1.0
-  top: num("raystop", 4.0, 0, 20),    // #78: the eye under the water (uwRays, the hull): now the drive of a relative lift (uwShaft), not an overlay; see REPORT
+  top: num("raystop", 5.0, 0, 50),    // #78: the eye under the water (uwRays, the hull): now the drive of a relative lift (uwShaft), not an overlay; see REPORT
   air: num("raysair", 0, 0, 20),      // #78: the shafts seen down through the surface from the air: none (was raystop 2.5)
   focus: num("raysfocus", 1.0, 0.1, 10),
   soft: num("rayssoft", 2.0, 0.2, 5),  // #78: 1.0 -> 2.0
@@ -95,11 +95,12 @@ export const RAYS_KNOBS = Object.freeze({
   fft: num("raysfft", 4.0, 0, 20),
   core: num("rayscore", 0.5, 0, 1),     // v32-godrays (#64): wave-2 shafts, core share of the line shape (#78: 1.0 -> 0.5)
   c2k: num("raysc2k", 3.0, 0, 50),      // and their gain against the 34.28 FFT shafts' scale
-  fps: num("raysfps", 0.2, 0, 1),
-  dfade: num("raysdfade", 0.08, 0, 1),  // #78: the shafts' contrast fades with depth, exp(-dfade z) (multiple scatter fills them in)
+  fps: num("raysfps", 0.2, 0, 1),      // and the share of a sample's stretch of view ray in their footprint
+  dfade: num("raysdfade", 0.04, 0, 1),  // #78: the shafts' contrast fades with depth, exp(-dfade z) (multiple scatter fills them in)
   dust: num("raysdust", 0.15, 0, 0.5),  // #78: low-contrast 3D particle density in the beam (procedural, no sampler)
-  cSide: num("rayscside", 0.35, 0, 4),  // #78: under water, the most a shaft lifts the water behind it (linear, relative), side-on
-  cSun: num("rayscsun", 1.0, 0, 4),     // and looking into the refracted sun      // and the share of a sample's stretch of view ray in their footprint
+  cSide: num("rayscside", 0.8, 0, 50),  // #78: under water, the most a shaft lifts the water behind it (linear, relative), side-on
+  cSun: num("rayscsun", 6.0, 0, 50),   // pass 2 (was 1.0): where the beams fan out round the refracted sun
+  cDisc: num("rayscdisc", 2.0, 0, 50), // pass 2: inside Snell's window (the sky and the water's own forward glow)
   tint: (() => { const v = (Q().get("raystint") || "").split(",").map(Number); return v.length === 3 && v.every(Number.isFinite) ? v : [0.08, 0.78, 1.0]; })(),
   dbg: Q().get("raysdbg") === "1" || Q().get("raysdbg") === "2",
   // #64: ?raysdbg=2 shows the buffer with only the march's samples in the last 0.25 m over the bed (the flat sea's
@@ -111,7 +112,9 @@ const X0 = LIGHT_ATLAS.cau + 8;
 const MAX_W = Math.min(640, LIGHT_ATLAS.w - X0 - 8);
 const MAX_H = LIGHT_ATLAS.cau - 16;
 // Encoded range of the stored glow (reflectance units): R = sqrt(glow / RAYS_MAX).
-const RAYS_MAX = 0.5;
+// Pass 2: 0.5 -> 2.0. With g 0.87 the forward glow is ~2.5x g 0.8's, and toward the sun the beams clipped flat at the
+// top of the 8-bit code (the beam and the gap both read 1): no beams under the window. sqrt keeps the faint end fine.
+const RAYS_MAX = 2.0;
 
 // The sea program's side: one tap of the buffer through uLight. lenTrue: the pixel's own path through
 // the water (m), wall: 1 on a cut wall, 0 through the top surface (a texel of the other face is skipped).
@@ -126,6 +129,7 @@ export function godRaysDeclGlsl() {
 #define RAYS_AIR_K ${RAYS_KNOBS.air.toFixed(4)}
 #define RAYS_CMAX_SIDE ${RAYS_KNOBS.cSide.toFixed(4)}
 #define RAYS_CMAX_SUN ${RAYS_KNOBS.cSun.toFixed(4)}
+#define RAYS_CMAX_DISC ${RAYS_KNOBS.cDisc.toFixed(4)}
 // The beam's colour: sunlit water, blue-green-white (never warmer than the water it lights).
 #define RAYS_TINT vec3(${RAYS_KNOBS.tint.map((v) => v.toFixed(3)).join(", ")})
 float raysTap(float lenTrue, float wall);
@@ -161,15 +165,23 @@ float raysTap(float lenTrue, float wall) { return raysTapAt(gl_FragCoord.xy, len
 
 // #78: an underwater eye's shafts, as a lift of what it sees (needs UW_GLSL's uwSunDown and the decl above).
 export function uwShaftGlsl() {
-  return `// #78: not an overlay. base is the water (and whatever lies behind it) as the eye sees it; the shaft's in-scatter, in
-// the same units, is taken as a lift of it, e = shaft / Y(base), soft-clamped to at most RAYS_CMAX_SIDE side-on and
+  return `// #78: not an overlay. base is what the eye sees (the water and whatever lies behind it); the shaft's in-scatter, in
+// the same units, is a lift of the water's glow, e = shaft / Y(water's path radiance), soft-clamped to at most RAYS_CMAX_SIDE side-on and
 // RAYS_CMAX_SUN looking into the refracted sun (cm e / (cm + e): linear when faint, no flat bright core when strong),
 // in the shaft's blue-green tint. So a beam is the water a little brighter, never a solid column on top of it.
+// Pass 2: Y is the WATER's own path radiance along dir (uwInf, what the neighbouring water glows with), not the pixel
+// behind: over the dark TIR mirror under the window a beam is still in-scatter in the water, and taking it relative to
+// the dark mirror sent every pixel there into the clamp (one flat glow, no beams: pass 1's sunward).
 vec3 uwShaft(vec3 base, float tap, vec3 dir) {
   const vec3 LY = vec3(0.2126, 0.7152, 0.0722);
-  float Y = max(dot(base, LY), 1e-5);
+  float Y = max(dot(uwInf(dir, uUWEye.y + dir.y * 4.0), LY), 1e-5);
   float e = RAYS_TOP_K * 0.54 * tap * dot(RAYS_TINT, LY) / Y;
-  float cm = mix(RAYS_CMAX_SIDE, RAYS_CMAX_SUN, smoothstep(0.5, 0.95, dot(dir, uwSunDown())));
+  // Pass 2: side-on RAYS_CMAX_SIDE, rising to RAYS_CMAX_SUN toward the refracted sun (where the beams fan out under the
+  // window); inside Snell's window itself (the view ray steeper than ~the critical angle, dir.y over ~0.66) RAYS_CMAX_DISC:
+  // there the sky and the water's own forward glow (uwInf's phase) are the light, and lifting them again by the sun cap
+  // blew the window round the sun out. The step sits on the window's own edge (its bright ring).
+  float cm = mix(RAYS_CMAX_SIDE, RAYS_CMAX_SUN, smoothstep(0.5, 0.8, dot(dir, uwSunDown())));
+  cm = mix(cm, RAYS_CMAX_DISC, smoothstep(0.60, 0.70, dir.y));
   return base + RAYS_TINT / dot(RAYS_TINT, LY) * (cm * e / (cm + e + 1e-6)) * Y;
 }
 `;
@@ -465,7 +477,8 @@ void main() {
     float deepS = smoothstep(1.2, 5.0, dc);
     soft = SOFT_K * (C2_SOFT * uCaus.z * (1.0 + C2_SOFTD * min(dc, 4.0) + 2.5 * uCaus.x + 1.5 * roughB) + 0.12 * deepS + 0.6 * fpB / max(cell, 1e-3));
     soft *= 1.0 + RAYS_MURK_W * murk;
-    soft *= 1.0 + RAYS_SOFTD * dc;   // #78: the sun's disc and the forward scatter keep widening a sheet with depth
+    float softG = 1.0 + RAYS_SOFTD * dc;   // #78: the sun's disc and the forward scatter keep widening a sheet with depth
+    soft *= softG;
     float sH = mix(4.0, 2.5, deepS) * soft;
     float det = 1.0 + tr + dA;
     det *= det < 0.0 ? C2_IN : 1.0;
@@ -473,7 +486,9 @@ void main() {
     // #78: softness here widens a line and lowers its peak, about as 1 / soft^2 for a soft line: without a correction
     // rayssoft 2 took away nearly all the light, not just the hard edge. The excess is scaled back by SOFT_K^2 (a wider
     // line with about the same light), before the threshold. 1 at rayssoft 1 (34.33).
-    float ex = max((g - 1.0) * SOFT_K * SOFT_K - RAYS_THR, 0.0);
+    // Pass 2: the depth growth too (softG), or every sheet past ~15 m fell under RAYS_THR and up-20m had no shafts at all.
+    float sK = SOFT_K * softG;
+    float ex = max((g - 1.0) * sK * sK - RAYS_THR, 0.0);
 #if RAYS_BED
     if (ds < uDepth - 0.25) continue;
     ex = max(g - 1.0, 0.0);
@@ -500,7 +515,12 @@ void main() {
 #if RAYS_C2
     ex *= RAYS_C2_K;
 #endif
+#if RAYS_C2
+    // Pass 2: the knee scales with the softness compensation (sK^2 above), or every compensated beam sat on it (flat).
+    ex = ex / (1.0 + ex / (4.0 * sK * sK));
+#else
     ex = ex / (1.0 + ex / 4.0);
+#endif
     // #78: dust: the in-scatter rides on a low-contrast particle density (two octaves, ~3 m and ~1.1 m), so a beam
     // reads as lit water with motes in it, not frosted glass. And the beam's contrast fades with depth, exp(-RAYS_DFADE d)
     // (multiple scattering fills the gaps in): sheets are mostly gone as sheets by 25-40 m.

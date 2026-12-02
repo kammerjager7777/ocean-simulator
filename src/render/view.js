@@ -3499,7 +3499,30 @@ vec3 uwFloorLin() {
 #endif
   float sh = shadowVis(w);
   vec3 cm = floorMul(vec3(w.x, min(bedR, -0.02), w.z));
-  return uwBed(al, w, mix(vec3(1.0), cm, sh) * mix(0.45, 1.0, sh), SF_GAIN);
+  // Pass 2 (#78 addendum, Michael: at 75 m the rocks float on flat blue, no seabed). The floor was drawn, at its true
+  // depth, and was that blue (?uwnadir=0 leaves the frame unchanged: no veil in it), but lit by one uniform term: at
+  // 80 m the sun is gone (exp(-Kd z)) and the caustic is ~1, so the bed took only the overhead glow, the same on every
+  // slope; its bedforms (sfSandTex: shaded by the air sun and faded to 40% through deep water) and the reef heads' contact
+  // shadow (under the rock only) left nothing to read as a surface. Under the water the bed is now lit by the light that
+  // is there: from above and the refracted sun, by its own slope (the seabed.js dunes and megaripple, full strength), and
+  // the heads sit in a wider contact shade (the cluster table the sea already samples: no new sampler).
+  vec2 gU = bedReliefGrad(w.xz, depth, 1.0);
+  vec3 nU = normalize(vec3(-gU.x * UW_BED_RELIEF, 1.0, -gU.y * UW_BED_RELIEF));
+  vec3 Lu = normalize(uwSunDown() + vec3(0.0, 1.5, 0.0));
+  float shU = clamp(dot(nU, Lu) / Lu.y, 0.6, 1.4);
+  float aoU = 1.0;
+  if (clusterGrid.z > 0.5) {
+    vec2 cell = floor((w.xz - clusterGrid.xx) / clusterGrid.y);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+      vec2 c = cell + vec2(float(i), float(j));
+      if (c.x < 0.0 || c.y < 0.0 || c.x >= clusterGrid.z || c.y >= clusterGrid.z) continue;
+      vec4 e = texture2D(clusterTex, (c + 0.5) / clusterGrid.z);
+      if (e.w < 0.5) continue;
+      float rad = e.z * 8.0;
+      aoU = min(aoU, 1.0 - UW_BED_AO * (1.0 - smoothstep(rad * 0.2, rad * 0.9, length(w.xz - clusterGrid.xx - (c + e.xy) * clusterGrid.y))));
+    }
+  }
+  return uwBed(al * shU * aoU, w, mix(vec3(1.0), cm, sh) * mix(0.45, 1.0, sh), SF_GAIN);
 }
 ${causLiveGlsl()}
 // Issues #14 / #23: the baked shaft fields (R3.yzw, SHAFT_FS in fftSea.js: the focus at 3, 6 and 12 m)

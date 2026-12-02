@@ -36,6 +36,9 @@ export const UW_KNOBS = Object.freeze({
   horizon: 20,                         // and the split sits on the surface's horizon seen at this distance (m)
   adapt: num("uwadapt", 0.6, 0, 1),        // #78 addendum: share of the depth's dimming (exp(-Kd.g z)) the exposure takes back
   adaptMax: num("uwadaptmax", 12, 1, 100), // and at most this much
+  bedRelief: num("uwbedrelief", 3.0, 0, 20), // pass 2: the bed's slope, x this, in its light from above (the dunes are ~1-3 deg)
+  bedAo: num("uwbedao", 0.5, 0, 1),         // pass 2: the reef heads' contact shade on the bed, under the water
+  deepG: num("uwdeepg", 0.35, 0, 1),         // pass 2: the water's light keeps at least this green / blue at depth
   nadir: num("uwnadir", 0.055, 0, 0.3),   // #78 addendum: the path radiance straight down, against 0.30 at the horizon (was 0.012)
   downk: num("uwdownk", 5.0, 0.5, 20),     // and how fast it falls below the horizon (was 9)
   dbg: Math.round(num("uwdbg", 0, 0, 1)), // 1: the surface from below paints foam weight red, a TIR facet inside the window green
@@ -55,6 +58,9 @@ uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floo
 #define UW_GD0 ${(0.30 - UW_KNOBS.nadir).toFixed(4)}
 #define UW_GDK ${UW_KNOBS.downk.toFixed(4)}
 #define UW_GDN ${UW_KNOBS.nadir.toFixed(4)}
+#define UW_BED_RELIEF ${UW_KNOBS.bedRelief.toFixed(4)}
+#define UW_BED_AO ${UW_KNOBS.bedAo.toFixed(4)}
+#define UW_DEEP_G ${UW_KNOBS.deepG.toFixed(4)}
 float uwDbgT;          // uwdbg=1: how much of the pixel is a TIR facet inside the window
 // 34.33: the god-ray shafts fade out along each view ray as it nears the drawn block's edge (from 30% of the way to
 // it), so the floor and the surface meet the backdrop past them (which has no shafts) without a dark band where the
@@ -83,6 +89,9 @@ vec3 uwSunDown() {
 vec3 uwInf(vec3 dir, float y) {
   float z = max(uUW.y - y, 0.0);
   vec3 lev = uUWTop * exp(-uUWKd * z);
+  // Pass 2: with the Kd table alone, green is ~2% of blue by 80 m (navy, red 0, green ~0). Scattering (and Raman) keeps
+  // some green in the deep light: green holds at least UW_DEEP_G of blue's level, relative to their ratio at the top.
+  lev.g = max(lev.g, UW_DEEP_G * lev.b * uUWTop.g / max(uUWTop.b, 1e-4));
   float up = dir.y;
   // 34.32 polish: the light comes from above. Looking up is the bright direction (2.3 x the horizontal top colour
   // straight up, as before); the horizon is a third of that; looking down falls to near black, and the down path
