@@ -86,7 +86,7 @@ const backRow = (g, name) => `<div class="hrow hg-back" id="hg-${g}-back" role="
 const row = (id, name, right, extra = "") => `<div class="hrow" id="${id}" role="switch" tabindex="0" ${extra}><span class="nm l1"><span class="plate">${name}</span></span>${right}</div>`;
 hud.innerHTML = `
   <button class="hb" id="hb-set" type="button" aria-label="Settings" title="Settings" aria-expanded="true">${SVG_SET}</button>
-  <div id="hud-head"><div id="hud-title">Ocean Simulator</div><div id="hud-ver">V32 (dev)</div></div>
+  <div id="hud-head"><div id="hud-title">Ocean Simulator</div><div id="hud-ver">v0.9.0 alpha</div></div>
   <div id="hud-rows">
     <div id="hg-top">
       ${GROUPS.map(([g, n]) => `<div class="hrow hgrp" id="hg-${g}-row" data-g="${g}" role="button" tabindex="0" aria-haspopup="true" aria-controls="hg-${g}"><span class="nm l1"><span class="plate">${n}</span></span><span class="sum n4 plate" id="hg-${g}-sum"></span>${CHEV}</div>`).join("")}
