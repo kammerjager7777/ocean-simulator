@@ -219,6 +219,10 @@ const lumOf = (a) => (0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]).toFixed(6);
 const STORM_SLATE_GLSL = `#define STORM_SLATE_L(c) mix(c, ${v3(STORM_SLATE_LIN)} * (${STORM_WATER_DIM.toFixed(4)} * dot(c, vec3(0.2126, 0.7152, 0.0722)) / ${lumOf(STORM_SLATE_LIN)}), uStorm)\n`;
 // #8 (34.35): the bed ripples turn the full angle round the island (sfSandTex); ?ripwrap=old is the 34.33 partial wrap.
 const RIPWRAP_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("ripwrap") === "old";
+// ?ripdebug=1 paints the ripple heading. The branch is compiled in only then: as a runtime branch on uRipDbg (0) with an
+// early return, Metal still took it at a few waterline pixels once #8 set lee 0 there (the debug colour, ~(170,162,37) for
+// a 45-degree heading, as yellow specks on the wet sand edge).
+const RIPDBG_Q = typeof location !== "undefined" && new URLSearchParams(location.search).get("ripdebug") === "1";
 const SEAFLOOR_FS = `
 varying float vKind;
 varying vec4 vSea; // (declared here so the wall shading can read it; dropped from FRAG_FFT_NORMAL below)
@@ -339,12 +343,12 @@ ${RIPWRAP_OLD ? "" : `    // #8 (34.35) the full turn. The waves bend round both
     lee = 0.0;
     dir = travel;`}
   }
-  if (uRipDbg > 0.5) {
+${RIPDBG_Q ? `  if (uRipDbg > 0.5) {
     float ang = atan(dir.y, dir.x);${RIPWRAP_OLD ? "" : `
     if (rwT > 0.001) { vec2 dd = rot2(travel, floor((rwT * rwB + 0.25 * (sfNoise(sp * 0.035 + 51.0) - 0.5)) / 0.2094395 + 0.5) * 0.2094395); ang = atan(dd.y, dd.x); }`}
     return vec3(0.5 + 0.5 * cos(ang), 0.5 + 0.5 * sin(ang), 0.25 + 0.5 * lee);
   }
-  float omega = 6.2831853 / max(uTp, 1.0);
+` : ""}  float omega = 6.2831853 / max(uTp, 1.0);
   float k = waveNumber(omega, h, 9.81);
   float L = 6.2831853 / max(k, 1e-3);
   float snh = max(sinh(k * h), 0.2);
