@@ -47,10 +47,17 @@
 // path of their own pixel (raysTap: a shallower bed, the island's slope or a reef head cut the march
 // short), times the sun colour, 1 - Fresnel, the surface's sun shadow and its foam mask.
 //
+// #78 (34.35): the shafts read as solid. From the air they showed through the surface as white streaks hanging in
+// the water (a photon in a shaft must scatter almost straight back to reach an eye in the air: the weakest part of
+// the phase, and the surface hides most of it), so from the air they are not added at all (?raysair=, default 0);
+// the cut walls keep theirs. Under the water: g 0.87, the gains 2.5 / 3.5 -> 0.7 / 1.0, the line's halo in
+// (rayscore 0.5) and softer (rayssoft 2, widening with depth, and the 5-tap blur past ~4-20 m), the contrast
+// fading with depth (exp(-0.08 z)), a low 3D dust density in the beam, and in the sea shader the excess is a soft-
+// clamped relative lift of the water behind it (uwShaftGlsl below), never an overlay brighter than that.
 // Switches: ?rays=old is the 5e7e54f look whole (painted wall rays, streaks, veil, shaftVol), ?rays=0
 // no rays. ?shaftvol=0 keeps its meaning: no rays seen down through the top surface (the walls keep
-// theirs). Knobs: ?raysk= gain (1), ?raysg= HG g (0.8), ?raysteps= samples (16), ?raysres= buffer scale
-// of the canvas (0.5, at most 640 texels wide), ?rayswall= (3.5) / ?raystop= (2.5) the two faces' gains,
+// theirs). Knobs: ?raysk= gain (1), ?raysg= HG g (0.87), ?raysteps= samples (16), ?raysres= buffer scale
+// of the canvas (0.5, at most 640 texels wide), ?rayswall= (1.0) / ?raystop= (4, under the water: uwShaft's drive) / ?raysair= (0, from the air) the faces' gains,
 // ?raysfocus= focal-length scale, ?rayssoft= softness, ?rayschop= the chop band's share, ?raysfft= the
 // FFT Hessian gain (4), ?raysthr= how far over the flat-sea level a beam starts (0.3), ?rayskeep= how
 // much of a beam carries on below its focus (0.75), ?raysc= view extinction per Kd (3),
@@ -70,13 +77,15 @@ export const RAYS_TOP_ON = RAYS_ON && Q().get("shaftvol") !== "0";
 export const RAYS_C2 = RAYS_ON && CAUS_W2 && !CAUS_KNOBS.old && Q().get("raysfield") !== "fft";
 export const RAYS_KNOBS = Object.freeze({
   k: num("raysk", 1.0, 0, 50),
-  g: num("raysg", 0.8, 0, 0.95),
+  g: num("raysg", 0.87, 0, 0.95),   // #78: 0.8 -> 0.87, seawater's forward peak (Petzold, mean cosine 0.85-0.94)
   steps: Math.round(num("raysteps", 16, 4, 48)),
   res: num("raysres", 0.5, 0.1, 1),
-  wall: num("rayswall", 3.5, 0, 20),
-  top: num("raystop", 2.5, 0, 20),
+  wall: num("rayswall", 1.0, 0, 20),  // #78: 3.5 -> 1.0
+  top: num("raystop", 5.0, 0, 50),    // #78: the eye under the water (uwRays, the hull): now the drive of a relative lift (uwShaft), not an overlay; see REPORT
+  air: num("raysair", 0, 0, 20),      // #78: the shafts seen down through the surface from the air: none (was raystop 2.5)
   focus: num("raysfocus", 1.0, 0.1, 10),
-  soft: num("rayssoft", 1.0, 0.2, 5),
+  soft: num("rayssoft", 2.0, 0.2, 5),  // #78: 1.0 -> 2.0
+  softD: num("rayssoftd", 0.04, 0, 1),  // #78: and widening with depth, x (1 + softD x depth m)
   chop: num("rayschop", 1.0, 0, 5),
   c: num("raysc", 3.0, 0.5, 10),
   thr: num("raysthr", 0.3, 0, 2),
@@ -84,9 +93,14 @@ export const RAYS_KNOBS = Object.freeze({
   murk: num("raysmurk", 1.2, 0, 10),     // v32-realism3: coherent-beam loss per unit of extra (Kd - Kd40) sun path
   murkW: num("raysmurkw", 3.0, 0, 20),   // and the widening of what is left
   fft: num("raysfft", 4.0, 0, 20),
-  core: num("rayscore", 1.0, 0, 1),     // v32-godrays (#64): wave-2 shafts, core share of the line shape
+  core: num("rayscore", 0.5, 0, 1),     // v32-godrays (#64): wave-2 shafts, core share of the line shape (#78: 1.0 -> 0.5)
   c2k: num("raysc2k", 3.0, 0, 50),      // and their gain against the 34.28 FFT shafts' scale
   fps: num("raysfps", 0.2, 0, 1),      // and the share of a sample's stretch of view ray in their footprint
+  dfade: num("raysdfade", 0.04, 0, 1),  // #78: the shafts' contrast fades with depth, exp(-dfade z) (multiple scatter fills them in)
+  dust: num("raysdust", 0.15, 0, 0.5),  // #78: low-contrast 3D particle density in the beam (procedural, no sampler)
+  cSide: num("rayscside", 0.8, 0, 50),  // #78: under water, the most a shaft lifts the water behind it (linear, relative), side-on
+  cSun: num("rayscsun", 6.0, 0, 50),   // pass 2 (was 1.0): where the beams fan out round the refracted sun
+  cDisc: num("rayscdisc", 2.0, 0, 50), // pass 2: inside Snell's window (the sky and the water's own forward glow)
   tint: (() => { const v = (Q().get("raystint") || "").split(",").map(Number); return v.length === 3 && v.every(Number.isFinite) ? v : [0.08, 0.78, 1.0]; })(),
   dbg: Q().get("raysdbg") === "1" || Q().get("raysdbg") === "2",
   // #64: ?raysdbg=2 shows the buffer with only the march's samples in the last 0.25 m over the bed (the flat sea's
@@ -98,7 +112,9 @@ const X0 = LIGHT_ATLAS.cau + 8;
 const MAX_W = Math.min(640, LIGHT_ATLAS.w - X0 - 8);
 const MAX_H = LIGHT_ATLAS.cau - 16;
 // Encoded range of the stored glow (reflectance units): R = sqrt(glow / RAYS_MAX).
-const RAYS_MAX = 0.5;
+// Pass 2: 0.5 -> 2.0. With g 0.87 the forward glow is ~2.5x g 0.8's, and toward the sun the beams clipped flat at the
+// top of the 8-bit code (the beam and the gap both read 1): no beams under the window. sqrt keeps the faint end fine.
+const RAYS_MAX = 2.0;
 
 // The sea program's side: one tap of the buffer through uLight. lenTrue: the pixel's own path through
 // the water (m), wall: 1 on a cut wall, 0 through the top surface (a texel of the other face is skipped).
@@ -110,6 +126,10 @@ export function godRaysDeclGlsl() {
 #define RAYS_DBG ${RAYS_KNOBS.dbg ? "true" : "false"}
 #define RAYS_WALL_K ${RAYS_KNOBS.wall.toFixed(4)}
 #define RAYS_TOP_K ${RAYS_KNOBS.top.toFixed(4)}
+#define RAYS_AIR_K ${RAYS_KNOBS.air.toFixed(4)}
+#define RAYS_CMAX_SIDE ${RAYS_KNOBS.cSide.toFixed(4)}
+#define RAYS_CMAX_SUN ${RAYS_KNOBS.cSun.toFixed(4)}
+#define RAYS_CMAX_DISC ${RAYS_KNOBS.cDisc.toFixed(4)}
 // The beam's colour: sunlit water, blue-green-white (never warmer than the water it lights).
 #define RAYS_TINT vec3(${RAYS_KNOBS.tint.map((v) => v.toFixed(3)).join(", ")})
 float raysTap(float lenTrue, float wall);
@@ -140,6 +160,30 @@ float raysTapAt(vec2 fc, float lenTrue, float wall) {
   return ${RAYS_MAX.toFixed(3)} * e * e * min(eTrue / eA, 1.0);
 }
 float raysTap(float lenTrue, float wall) { return raysTapAt(gl_FragCoord.xy, lenTrue, wall); }
+`;
+}
+
+// #78: an underwater eye's shafts, as a lift of what it sees (needs UW_GLSL's uwSunDown and the decl above).
+export function uwShaftGlsl() {
+  return `// #78: not an overlay. base is what the eye sees (the water and whatever lies behind it); the shaft's in-scatter, in
+// the same units, is a lift of the water's glow, e = shaft / Y(water's path radiance), soft-clamped to at most RAYS_CMAX_SIDE side-on and
+// RAYS_CMAX_SUN looking into the refracted sun (cm e / (cm + e): linear when faint, no flat bright core when strong),
+// in the shaft's blue-green tint. So a beam is the water a little brighter, never a solid column on top of it.
+// Pass 2: Y is the WATER's own path radiance along dir (uwInf, what the neighbouring water glows with), not the pixel
+// behind: over the dark TIR mirror under the window a beam is still in-scatter in the water, and taking it relative to
+// the dark mirror sent every pixel there into the clamp (one flat glow, no beams: pass 1's sunward).
+vec3 uwShaft(vec3 base, float tap, vec3 dir) {
+  const vec3 LY = vec3(0.2126, 0.7152, 0.0722);
+  float Y = max(dot(uwInf(dir, uUWEye.y + dir.y * 4.0), LY), 1e-5);
+  float e = RAYS_TOP_K * 0.54 * tap * dot(RAYS_TINT, LY) / Y;
+  // Pass 2: side-on RAYS_CMAX_SIDE, rising to RAYS_CMAX_SUN toward the refracted sun (where the beams fan out under the
+  // window); inside Snell's window itself (the view ray steeper than ~the critical angle, dir.y over ~0.66) RAYS_CMAX_DISC:
+  // there the sky and the water's own forward glow (uwInf's phase) are the light, and lifting them again by the sun cap
+  // blew the window round the sun out. The step sits on the window's own edge (its bright ring).
+  float cm = mix(RAYS_CMAX_SIDE, RAYS_CMAX_SUN, smoothstep(0.5, 0.8, dot(dir, uwSunDown())));
+  cm = mix(cm, RAYS_CMAX_DISC, smoothstep(0.60, 0.70, dir.y));
+  return base + RAYS_TINT / dot(RAYS_TINT, LY) * (cm * e / (cm + e + 1e-6)) * Y;
+}
 `;
 }
 
@@ -188,6 +232,9 @@ out vec4 o;
 #define RAYS_CORE ${K.core.toFixed(4)}
 #define RAYS_C2_K ${K.c2k.toFixed(4)}
 #define RAYS_FPS ${K.fps.toFixed(4)}
+#define RAYS_DFADE ${K.dfade.toFixed(4)}
+#define RAYS_DUST ${K.dust.toFixed(4)}
+#define RAYS_SOFTD ${K.softD.toFixed(4)}
 #define RAYS_BED ${K.bed ? 1 : 0}
 // Particle scattering from backscatter (Petzold: ~1.8% of b goes backward).
 #define BBF 0.018
@@ -217,6 +264,14 @@ float hash21(vec2 p) { p = fract(p * vec2(0.1031, 0.1030)); p += dot(p, p.yx + 3
 float vnoise(vec2 p) {
   vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + 1.0), f.x), f.y);
+}
+// #78: 3D value noise for the dust in the beams (a fixed field in the water: it does not blink with a clock).
+float hash31(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yzx + 33.33); return fract((p.x + p.y) * p.z); }
+float vnoise3(vec3 p) {
+  vec3 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f);
+  float a = mix(mix(hash31(i), hash31(i + vec3(1.0, 0.0, 0.0)), f.x), mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), f.x), f.y);
+  float b = mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), f.x), mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + 1.0), f.x), f.y);
+  return mix(a, b, f.z);
 }
 vec2 chopSlope(vec2 q, float lod, float psi) {
   vec4 c = (textureLod(chopTex, q / uChop.x, lod) * 255.0 - 128.0) * (uChop.y / 127.0);
@@ -422,11 +477,18 @@ void main() {
     float deepS = smoothstep(1.2, 5.0, dc);
     soft = SOFT_K * (C2_SOFT * uCaus.z * (1.0 + C2_SOFTD * min(dc, 4.0) + 2.5 * uCaus.x + 1.5 * roughB) + 0.12 * deepS + 0.6 * fpB / max(cell, 1e-3));
     soft *= 1.0 + RAYS_MURK_W * murk;
+    float softG = 1.0 + RAYS_SOFTD * dc;   // #78: the sun's disc and the forward scatter keep widening a sheet with depth
+    soft *= softG;
     float sH = mix(4.0, 2.5, deepS) * soft;
     float det = 1.0 + tr + dA;
     det *= det < 0.0 ? C2_IN : 1.0;
     float g = mix(sqrt((1.0 + sH * sH) / (det * det + sH * sH)), sqrt((1.0 + soft * soft) / (det * det + soft * soft)), RAYS_CORE);
-    float ex = max(g - 1.0 - RAYS_THR, 0.0);
+    // #78: softness here widens a line and lowers its peak, about as 1 / soft^2 for a soft line: without a correction
+    // rayssoft 2 took away nearly all the light, not just the hard edge. The excess is scaled back by SOFT_K^2 (a wider
+    // line with about the same light), before the threshold. 1 at rayssoft 1 (34.33).
+    // Pass 2: the depth growth too (softG), or every sheet past ~15 m fell under RAYS_THR and up-20m had no shafts at all.
+    float sK = SOFT_K * softG;
+    float ex = max((g - 1.0) * sK * sK - RAYS_THR, 0.0);
 #if RAYS_BED
     if (ds < uDepth - 0.25) continue;
     ex = max(g - 1.0, 0.0);
@@ -453,8 +515,17 @@ void main() {
 #if RAYS_C2
     ex *= RAYS_C2_K;
 #endif
+#if RAYS_C2
+    // Pass 2: the knee scales with the softness compensation (sK^2 above), or every compensated beam sat on it (flat).
+    ex = ex / (1.0 + ex / (4.0 * sK * sK));
+#else
     ex = ex / (1.0 + ex / 4.0);
-    acc += ex * smoothstep(0.0, 0.6, d) * exp(-Kd * s) * exp(-RAYS_MURK * murk);
+#endif
+    // #78: dust: the in-scatter rides on a low-contrast particle density (two octaves, ~3 m and ~1.1 m), so a beam
+    // reads as lit water with motes in it, not frosted glass. And the beam's contrast fades with depth, exp(-RAYS_DFADE d)
+    // (multiple scattering fills the gaps in): sheets are mostly gone as sheets by 25-40 m.
+    float dust = 1.0 + RAYS_DUST * (2.0 * (0.65 * vnoise3(p / 3.0) + 0.35 * vnoise3(p / 1.1 + 17.0)) - 1.0);
+    acc += ex * dust * smoothstep(0.0, 0.6, d) * exp(-Kd * s - RAYS_DFADE * d) * exp(-RAYS_MURK * murk);
   }
   // Each sample stands for eT / N of the view path's extinction: sum x eT / (kv N) is the integral of
   // ex * exp(-kv t) dt.
@@ -472,13 +543,15 @@ void main() {
 // (the skirt outside the water's outline).
 // v32-godrays (#64): the wave-2 shafts are a pixel or two wide in the buffer; their blur is 3 taps (1 2 1) a pass, not
 // 5 (1 4 6 4 1), so it takes out the jitter without widening them back into columns. ?raysblur=5 is the old kernel.
-const BLUR_R = RAYS_C2 && Q().get("raysblur") !== "5" ? 1 : 2;
+// #78: 5 taps always, the outer pair weighted by uWide (0: exactly the 1 2 1 kernel; ?raysblur=3 is the fixed 3 taps).
+const BLUR_R = RAYS_C2 && Q().get("raysblur") === "3" ? 1 : 2;
 const BLUR_FS = `#version 300 es
 precision highp float;
 uniform highp sampler2D uSrc;
 uniform ivec2 uDir;
 uniform ivec2 uOff;     // destination origin
 uniform ivec2 uMax;     // source size - 1
+uniform float uWide;    // #78: 0 the 3-tap kernel, 1 the 5-tap one (the eye deep under the water: softer shafts)
 out vec4 o;
 void main() {
   ivec2 ip = ivec2(gl_FragCoord.xy) - uOff;
@@ -489,7 +562,7 @@ void main() {
     ivec2 q = ip + uDir * k;
     if (q.x < 0 || q.y < 0 || q.x > uMax.x || q.y > uMax.y) continue;
     vec4 t = k == 0 ? c : texelFetch(uSrc, q, 0);
-    float w = (${BLUR_R === 1 ? "k == 0 ? 2.0 : 1.0" : "k == 0 ? 6.0 : abs(k) == 1 ? 4.0 : 1.0"}) * step(0.002, t.a);
+    float w = (${BLUR_R === 1 ? "k == 0 ? 2.0 : 1.0" : "k == 0 ? mix(2.0, 6.0, uWide) : abs(k) == 1 ? mix(1.0, 4.0, uWide) : uWide"}) * step(0.002, t.a);
     if (ok) w *= 1.0 - smoothstep(0.25, 0.75, abs(t.b - c.b));
     else if (abs(k) > 1) w = 0.0;
     acc += w * t.rba; ws += w;
@@ -539,7 +612,7 @@ export function createGodRays(gl, atlasTex) {
   const prog = link(gl, VS, scatterFs());
   const blur = link(gl, VS, BLUR_FS);
   const U = {}; for (const n of ["fftR0", "fftR1", "fftR2", "chopTex", "uInvVP", "uEye", "uRes", "uL", "uN", "uDepth", "uCutK", "uSun", "uDay", "uWater", "uChop", "uGainC", "uLight", "uCaus", "uHasIsl", "uRip", "uRipP", "uUnder"]) U[n] = gl.getUniformLocation(prog, n);
-  const B = {}; for (const n of ["uSrc", "uDir", "uOff", "uMax"]) B[n] = gl.getUniformLocation(blur, n);
+  const B = {}; for (const n of ["uSrc", "uDir", "uOff", "uMax", "uWide"]) B[n] = gl.getUniformLocation(blur, n);
   const vao = gl.createVertexArray();
   const atlasFb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, atlasFb);
@@ -605,6 +678,9 @@ export function createGodRays(gl, atlasTex) {
     gl.useProgram(blur);
     gl.activeTexture(gl.TEXTURE22);
     gl.uniform1i(B.uSrc, 22); gl.uniform2i(B.uMax, w - 1, h - 1);
+    // #78: more blur with depth: from the 3-tap kernel at 4 m to the 5-tap one by 20 m under (the eye in the water;
+    // in the air the cut walls keep the 3 taps). The old ?raysblur=5 look is uWide 1.
+    if (B.uWide) gl.uniform1f(B.uWide, Q().get("raysblur") === "5" ? 1 : Number.isFinite(o.under) ? Math.min(1, Math.max(0, (o.under - o.eye[1] - 4) / 16)) : 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, tmp[1].fb);
     gl.bindTexture(gl.TEXTURE_2D, tmp[0].tex);
     gl.uniform2i(B.uDir, 1, 0); gl.uniform2i(B.uOff, 0, 0);

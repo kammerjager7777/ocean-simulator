@@ -7,7 +7,7 @@ import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
 import { UW_GLSL, setUwUniforms } from "./underwater.js";
-import { godRaysGlsl, godRaysDeclGlsl } from "./godRays.js";
+import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl } from "./godRays.js";
 const VS = `#version 300 es
 layout(location=0) in vec3 pos;
 in vec3 nrm; in vec3 col; in vec3 sail;
@@ -98,6 +98,7 @@ uniform float uTwoSide;
 in vec2 vMat;
 uniform float uLit; uniform vec3 uEye; uniform vec3 uSkyHor; uniform vec3 uSkyZen; uniform vec3 uSunC;
 ${UW_GLSL}
+${uwShaftGlsl()}
 out vec4 o;
 // #60 the sky the boat reflects: the sky keys (sky.js __oceanSky, linear) from horizon to zenith, the sea below
 vec3 envAt(vec3 r) {
@@ -168,8 +169,8 @@ void main() {
     float edgeV = pow(1.0 - clamp(abs(dot(n, Vu)), 0.0, 1.0), 1.5);
     // and the god-ray shafts in the water between (the sea's own buffer, through the uLight atlas the hull already
     // samples): the surface round the hull carries them, so without them the hull read as a dark cutout.
-    vec3 sh = RAYS_TOP_K * RAYS_TINT * raysTap(length(vW - uUWEye), 0.0) * 0.54 * uwEdgeK(vW);
-    o = vec4(uwOut(mix(uwFog(hc, vW), bg, 0.3 + 0.6 * edgeV) + sh), 1.0); return;
+    // #78: as a lift of what is seen there (uwShaft), not an overlay
+    o = vec4(uwOut(uwShaft(mix(uwFog(hc, vW), bg, 0.3 + 0.6 * edgeV), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dV)), 1.0); return;
   }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
 }`;
@@ -357,7 +358,7 @@ export const BUOY_LAMP_Y = 4.4;
 // ones first, then the double-sided ones (drawn with the back faces' normals turned round).
 // SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
 // keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
-const SHIP_URL = "assets/ship.glb?v=34.36-ship", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+const SHIP_URL = "assets/ship.glb?v=34.36", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
 let shipMesh = null, shipLoad = null;
 function loadShip() {
   if (shipLoad || typeof fetch !== "function") return;

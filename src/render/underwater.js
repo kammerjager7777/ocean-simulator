@@ -34,6 +34,13 @@ export const UW_KNOBS = Object.freeze({
   sky: num("uwsky", 1.0, 0.1, 4),
   lens: 0.1,                           // the waterline: the eye straddles the surface within this (m)
   horizon: 20,                         // and the split sits on the surface's horizon seen at this distance (m)
+  adapt: num("uwadapt", 0.6, 0, 1),        // #78 addendum: share of the depth's dimming (exp(-Kd.g z)) the exposure takes back
+  adaptMax: num("uwadaptmax", 12, 1, 100), // and at most this much
+  bedRelief: num("uwbedrelief", 3.0, 0, 20), // pass 2: the bed's slope, x this, in its light from above (the dunes are ~1-3 deg)
+  bedAo: num("uwbedao", 0.5, 0, 1),         // pass 2: the reef heads' contact shade on the bed, under the water
+  deepG: num("uwdeepg", 0.35, 0, 1),         // pass 2: the water's light keeps at least this green / blue at depth
+  nadir: num("uwnadir", 0.055, 0, 0.3),   // #78 addendum: the path radiance straight down, against 0.30 at the horizon (was 0.012)
+  downk: num("uwdownk", 5.0, 0.5, 20),     // and how fast it falls below the horizon (was 9)
   dbg: Math.round(num("uwdbg", 0, 0, 1)), // 1: the surface from below paints foam weight red, a TIR facet inside the window green
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
@@ -48,6 +55,12 @@ uniform vec3 uUWHor; uniform vec3 uUWZen; // the sky seen out through the window
 uniform vec3 uUWTint;  // dayTint
 uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floor's gain (SF_GAIN), z: the drawn block's half side (m)
 #define UW_DBG ${UW_KNOBS.dbg}
+#define UW_GD0 ${(0.30 - UW_KNOBS.nadir).toFixed(4)}
+#define UW_GDK ${UW_KNOBS.downk.toFixed(4)}
+#define UW_GDN ${UW_KNOBS.nadir.toFixed(4)}
+#define UW_BED_RELIEF ${UW_KNOBS.bedRelief.toFixed(4)}
+#define UW_BED_AO ${UW_KNOBS.bedAo.toFixed(4)}
+#define UW_DEEP_G ${UW_KNOBS.deepG.toFixed(4)}
 float uwDbgT;          // uwdbg=1: how much of the pixel is a TIR facet inside the window
 // 34.33: the god-ray shafts fade out along each view ray as it nears the drawn block's edge (from 30% of the way to
 // it), so the floor and the surface meet the backdrop past them (which has no shafts) without a dark band where the
@@ -76,6 +89,9 @@ vec3 uwSunDown() {
 vec3 uwInf(vec3 dir, float y) {
   float z = max(uUW.y - y, 0.0);
   vec3 lev = uUWTop * exp(-uUWKd * z);
+  // Pass 2: with the Kd table alone, green is ~2% of blue by 80 m (navy, red 0, green ~0). Scattering (and Raman) keeps
+  // some green in the deep light: green holds at least UW_DEEP_G of blue's level, relative to their ratio at the top.
+  lev.g = max(lev.g, UW_DEEP_G * lev.b * uUWTop.g / max(uUWTop.b, 1e-4));
   float up = dir.y;
   // 34.32 polish: the light comes from above. Looking up is the bright direction (2.3 x the horizontal top colour
   // straight up, as before); the horizon is a third of that; looking down falls to near black, and the down path
@@ -86,10 +102,15 @@ vec3 uwInf(vec3 dir, float y) {
   // filter takes blue no further than green (blue-green, not royal blue).
   float dn = clamp(-up, 0.0, 1.0);
   float gU = 0.30 + 2.0 * up * smoothstep(0.0, 1.0, up);
-  float gD = 0.30 * exp(-9.0 * dn) + 0.012;
+  // #78 addendum: straight down was 0.012 (25x under the horizon: black, so from near the surface nothing but the shafts
+  // and the unlit reef heads showed). The upwelling of clear water is a few times under the horizontal radiance, not 25:
+  // 0.30 at the horizon to 0.055 straight down, still clearly the dark direction. It is the veil that hides a deep floor.
+  float gD = UW_GD0 * exp(-UW_GDK * dn) + UW_GDN;
   vec3 g = up >= 0.0 ? vec3(gU) : gD * exp(-max(uUWKd, vec3(uUWKd.g)) * 4.0 * dn);
   float cs = dot(dir, uwSunDown());
-  float ph = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);   // Henyey-Greenstein g 0.75 (0.04 at 90 degrees, 5 toward the sun)
+  // #78: Henyey-Greenstein g 0.87 (was 0.75), as the god-ray march: 0.019 at 90 degrees, ~20 toward the sun (held at 6
+  // below), on the same 0.1792 (1 - g^2) scale as before.
+  float ph = 0.04357 / pow(1.7569 - 1.74 * cs, 1.5);
   return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0) * mix(1.0, 0.3, dn));
 }
 // What lies at p, of linear colour lin, seen from the eye through the water.
@@ -211,7 +232,11 @@ export function setUwUniforms(gl, program, cache, u) {
   if (!L.uUW) return;
   if (!u || !u.on) { gl.uniform4f(L.uUW, 0, 0, UW_KNOBS.c, UW_KNOBS.expo); return; }
   const p = u.p;
-  gl.uniform4f(L.uUW, 1, u.h, UW_KNOBS.c, UW_KNOBS.expo);
+  // #78 addendum: the eye adapts with depth (a diver's eye, a camera's exposure), part of the way: the scene still
+  // dims, as exp(-(1 - adapt) Kd z) instead of exp(-Kd z), so a deep floor can be seen once the path to it is short.
+  const zE = Math.max((u.h ?? 0) - (u.eye ? u.eye[1] : 0), 0);
+  const ad = Math.min(UW_KNOBS.adaptMax, Math.exp(UW_KNOBS.adapt * p.Kd[1] * zE));
+  gl.uniform4f(L.uUW, 1, u.h, UW_KNOBS.c, UW_KNOBS.expo * ad);
   gl.uniform3fv(L.uUWKd, p.Kd); gl.uniform3fv(L.uUWTop, p.top); gl.uniform4fv(L.uUWSun, p.sun);
   if (L.uUWBed) gl.uniform3f(L.uUWBed, u.floorY ?? -40, u.gain ?? 1, u.half ?? 125);
   gl.uniform3fv(L.uUWEye, u.eye); gl.uniform3fv(L.uUWHor, p.hor); gl.uniform3fv(L.uUWZen, p.zen); gl.uniform3fv(L.uUWTint, p.tint);
