@@ -1106,8 +1106,21 @@ const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
 // v32-realism3 #35: ?shorecol=old is the 5e7e54f shallow water (the veil that held the shallows clear: no absorption under
 // ~1.7 m whatever the depth or the clarity). The new water is plain Beer-Lambert over the real optical path.
 const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
-// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look).
+// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look); ?crestfoam=v19 is the
+// 34.19-34.33 broken sheet without the 34.35 lace.
 const CRESTFOAM_OLD = PHYS_Q.get("crestfoam") === "old";
+const CRESTFOAM_LACE = !CRESTFOAM_OLD && PHYS_Q.get("crestfoam") !== "v19";
+// #44 (34.35): the streak field for fresh foam. Ridged value noise (|2n - 1|, small along the noise's mid-contours), long
+// along the wind: "field < T" draws meandering streaks downwind, irregular in width, with no closed cells.
+const LACE44_GLSL = CRESTFOAM_LACE ? `
+float ridge44(vec2 p) { return abs(2.0 * valueNoise(p) - 1.0); }
+float streak44(vec2 qw, float fine) {
+  vec2 w = qw + vec2(6.0 * (valueNoise(vec2(qw.x / 20.0 + 3.1, qw.y / 8.0)) - 0.5), 2.5 * (valueNoise(vec2(qw.x / 20.0 + 9.7, qw.y / 8.0 + 4.2)) - 0.5));
+  float e = 0.65 * ridge44(w / vec2(18.0, 1.8)) + 0.25 * ridge44(w / vec2(7.2, 0.756) + vec2(5.3, 1.7))
+          + 0.1 * mix(0.34, ridge44(w / vec2(2.7, 0.306) + vec2(2.1, 8.3)), fine);
+  return e + 0.5 * max(valueNoise(vec2(qw.x / 10.0 + 21.0, qw.y / 3.5 + 7.0)) - 0.4, 0.0);
+}
+` : "";
 // ?shorepath= the optical path through the shallow column as a multiple of its depth (down for the sun, back up for
 // the eye, slanted); ?shorelift= how much of the old dry-sand lift is taken out in 0.03-0.6 m of water (1: all of it).
 // ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
@@ -1680,7 +1693,18 @@ ${CRESTFOAM_OLD ? "" : `    // Issue #44: dense fresh foam drove the threshold 1
     float brkB = valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0);  // bands along the crest
     float brk = clamp(0.55 * strk + 0.45 * mix(0.5, brkB, oSm), 0.0, 1.0);
     float brkK = freshW * smoothstep(0.25, 0.8, Fm);
-    Fn = mix(Fn, min(Fn * (0.55 + 1.1 * smoothstep(0.25, 0.75, brk)), 0.9), brkK);
+${CRESTFOAM_LACE ? `    // #44 (34.35): the streak field (below, with the far foam) shapes the fresh mask here instead: the bubble detail
+    // still draws the foam, so the streaks keep their bubbly texture; their gaps take the mask down to 0.35 of itself,
+    // their middles up to 1.65 (the field's median splits them, so the mean holds); a whitecap's densest core is left alone.
+    float nsf44 = 1.0; // (the island page: 1 - the surf's share, swellFoamSea; the shore's surf keeps its own look)
+    vec2 lP = vec2(qw.x / 18.0, qw.y / 1.8);
+    float lFp = max(length(dFdx(lP)), length(dFdy(lP)));
+    float lW1 = nsf44 * (1.0 - smoothstep(0.25, 0.6, lFp)), lW3 = 1.0 - smoothstep(0.15, 0.4, 5.9 * lFp);
+    float lKn = lW1 * smoothstep(0.3, 0.7, freshW * smoothstep(0.1, 0.5, fFr)) * smoothstep(0.1, 0.35, Fn) * (1.0 - smoothstep(0.8, 0.95, Fn));
+    float le = 1.0;
+    if (lKn > 0.0) le = streak44(qw, lW3);
+    float sm = 1.0 - smoothstep(0.4174 - 0.08 - lFp, 0.4174 + 0.08 + lFp, le);
+    Fn = mix(Fn, min(Fn * (0.35 + 1.3 * sm), 0.95), lKn);` : `    Fn = mix(Fn, min(Fn * (0.55 + 1.1 * smoothstep(0.25, 0.75, brk)), 0.9), brkK);`}
 `}    float mT = 1.0 - Fn;
     float wE = mix(0.05, 0.15, oldK) + 0.1 * (1.0 - smoothstep(0.15, 0.6, halo)) + fwidth(detail)${CRESTFOAM_OLD ? "" : " + 0.08 * brkK"};
     float aN = smoothstep(mT - wE, mT + wE, detail) * smoothstep(0.0, 0.1, Fm);
@@ -1702,7 +1726,28 @@ ${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0
     float brkF = mix(0.5, 0.6 * valueNoise(vec2(qw.x / 16.0, qw.y / 2.2) + 71.0) + 0.4 * valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0), fSf);
     FmF = FmF * mix(1.0, 0.8 + 0.6 * smoothstep(0.2, 0.8, brkF), smoothstep(0.3, 0.8, FmF));
 `}    float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
-    float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
+${CRESTFOAM_LACE ? `    // #44 (34.35, Michael's call: new shapes, not less foam; review round 2): fresh foam takes streaks instead of a sheet:
+    // long downwind, irregular widths, gaps, three scales (18 x 1.8 m, 7 x 0.76 m, 2.7 x 0.3 m while it resolves),
+    // warped, cut by a 10 x 3.5 m gap field (streak44). Near, they shape the bubble mask (above). In the mid range, where the
+    // far coverage takes over, the coverage is drawn as the streaks at the field's own quantile of it (a cubic fitted
+    // to 200k samples, tools/shot/lace-preview2.mjs), so it is a reshape, not a cut; the densest core (over ~0.7-0.9)
+    // stays solid. Residual (old, decaying) foam keeps its soft, low-opacity look. Past ~0.6 of a streak's width per
+    // pixel the far foam is exactly as before.
+    float fr44 = clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0);
+    float aT = clamp(${PQ("lacefar", 1.1)} * 0.9 * pow(FmF, 0.8) * (0.8 + 0.4 * valueNoise(vec2(qw.x / 30.0, qw.y / 12.0) + 51.0)), 0.0, 0.92);
+    float lK = farW * lW1 * smoothstep(0.08, 0.3, aT) * smoothstep(0.3, 0.7, fr44);
+    float lIn = 0.0;
+    if (lK > 0.0) {
+      if (le >= 1.0) le = streak44(qw, lW3);
+      float lT = (0.1089 + aT * (0.9518 + aT * (-1.073 + aT * 0.8063))) * smoothstep(0.0, 0.05, aT);
+      float lw = 0.06 + lFp;   // a soft edge, wider than a pixel
+      float aL = 1.0 - smoothstep(lT - lw, lT + lw, le);
+      lIn = smoothstep(0.0, 0.2, lT - le);   // 0 at a streak's edge, 1 in its middle
+      aL *= mix(0.7, 1.0, lIn);               // edges a thinner film
+      aL = max(aL, smoothstep(0.68, 0.9, aT)); // the whitecap's core stays solid
+      fa = mix(fa, aL, lK);
+    }
+` : ""}    float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
     // Lighting: wrap-Lambert on the wave normal plus the foam height bump (B channel), sun and sky.
     float e1 = 1.0 / 1024.0;
     float bh = t2.b, bhx = texture(foamLace, R2 * qs / 12.0 + 0.31 + vec2(e1, 0.0)).b, bhz = texture(foamLace, R2 * qs / 12.0 + 0.31 + vec2(0.0, e1)).b;
@@ -1716,7 +1761,7 @@ ${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0
     vec3 foamC = mix(vec3(0.84, 0.87, 0.89), vec3(0.98, 0.99, 1.0) * mix(vec3(1.0), uSunC, 0.45), 0.55 + 0.45 * sunT);
     foamC = mix(foamC, foamC * (0.55 + 0.9 * uWarm.rgb * vec3(0.58, 0.72, 0.83)), 0.3 * uWarm.w); // a pink/orange cast at sunset
     foamC *= 1.0 - 0.22 * t3.a * o3 * freshV;                       // 1-3 cm bubble pits
-${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
+${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}${CRESTFOAM_LACE ? "    foamC *= mix(1.0, (0.88 + 0.12 * lIn) * (0.94 + 0.06 * detail), lK); // #44 streaks: edges a little greyer than their middles\n" : ""}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
     // brighter (~0.85). foamC above is the lit colour at fresh albedo, in display space.
     foamWhiteG = foamC; // the surf is fresh foam
     float alb = mix(0.45, 0.85, max(freshV, tip));
@@ -1847,6 +1892,8 @@ const ISLE_FOAM = SHORE_ON && PHYS_Q.get("islefoam") !== "old";
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// #4 (34.35): the inner surf's strength on the beach (1); ?innersurf=0 turns it off (the 34.33 beach).
+const INNER_SURF = BEACH_SURF ? Math.max(0, Number(PHYS_Q.get("innersurf") ?? 1)) : 0;
 // #50 the bar's whitewater (sbB) and the thin old foam round it stood wherever the swell's rms envelope is over
 // 0.43 of the depth, whatever the phase: on the beach face that is every metre under ~0.6 m, so a 0.4 m swell
 // in a light breeze drew a static white ring right round the island, lee and all. Now only a surf that is
@@ -2093,6 +2140,8 @@ const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65,
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
+  // #44: the crest-foam streaks are for the sea's whitecaps; the shore's surf (swFresh, swOld) has its own shapes.
+  if (CRESTFOAM_LACE) swap("float nsf44 = 1.0;", "float nsf44 = 1.0 - smoothstep(0.05, 0.3, max(swFresh, swOld));");
   if (ISLE_FOAM) swap("    float foamSh = mix(1.0, smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy)), step(0.5, uIsland));",
     `    // (#41) The island's own sea, read once here for the surf below. isE: the baked trains' energy flux,
     // A^2 cg (cg the shallow-water speed, at most the deep-water group speed g T / 4 pi), over the open
@@ -2277,7 +2326,37 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
             float stand = smoothstep(0.7, 1.6, hRun), amt = mix(0.3, 1.0, smoothstep(0.25, 1.6, hRun));
             far = max(far, amt * 0.6 * bkQ.x * (0.6 * stand + (1.0 - 0.6 * stand) * surfAfter(phC, mix(0.12, 0.35, stand))));
             sbB = amt * bkQ.x * (0.52 * stand + (1.0 - 0.52 * stand) * surfAfter(phC, mix(0.1, 0.3, stand)));`}${SEAM_DBG ? " seamC = vec3(phC, sbB, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35)));" : ""} }
-` : ""}        }
+${INNER_SURF ? `          // #4 (34.35) the inner surf: the last ~12 m before the sand (under ~0.6 m of still water) had only the
+          // solver's thin swash line where the bake's waves were spent (it holds their last phase from 0.3 m in).
+          // Broken waves go on in there as bores: thin fronts along the depth contours, one per wave of the
+          // train that carries most of the open sea's energy, advancing at the shallow-water speed (tauI: the
+          // time from 0.6 m of water to here, as tau above from 0.31 m), each front in sections that come and
+          // go wave by wave, with a short trail. Their amount follows the open sea's Hs (hRun) and the bake's
+          // amplitude here; they fade in from 0.6 m to 0.45 m and run on to the swash (0.03 m). Where the
+          // swell's own run-in already draws bores (bkQ.x) they give way to it.
+          if (inQ > 0.5 && dSw > 0.02 && dSw < 0.6) {
+            float dI = max(dSw, 0.02), tauI;
+            if (uIsG.y > 0.0) tauI = 2.0 * (0.7746 - sqrt(dI)) / (uIsB.z * 3.1321);
+            else {
+              float x23 = pow(uIsC.z, 2.0 / 3.0);
+              tauI = 2.0 * (pow(0.6 / uIsC.y + x23, 1.5) - pow(dI / uIsC.y + x23, 1.5)) / (3.1321 * (0.7746 + sqrt(dI)));
+            }
+            bool swD = uSurfA0.x >= 0.5 * uSurfA0.y;
+            float TI = swD ? uSwellT : uWindT, nI = swD ? uSurfN.x : uSurfN.y;
+            float phI = nI - tauI / TI + surfMeander(pol) + 0.25 * (nA - 0.5);
+            float wI = floor(phI), fI = fract(phI);
+            // sections along the shore (9 m and 3.5 m), drawn afresh for each wave
+            float secI = smoothstep(0.46, 0.62, 0.7 * valueNoise(vec2(pol.x / 9.0, wI * 3.7) + 13.0) + 0.3 * valueNoise(vec2(pol.x / 3.5, wI * 5.1) + 29.0));
+            float hRunI = 2.8284 * length(uSurfA0);
+            float aI = ${INNER_SURF.toFixed(3)} * smoothstep(0.35, 1.2, hRunI) * smoothstep(0.03, 0.12, eSw)
+                     * smoothstep(0.02, 0.06, dSw) * (1.0 - smoothstep(0.45, 0.6, dSw)) * (1.0 - bkQ.x) * secI;
+            float frontI = smoothstep(0.0, 0.012, fI) * (1.0 - smoothstep(0.025, 0.06, fI));
+            float trailI = exp(-fI / 0.1);
+            roll = max(roll, aI * frontI * (0.75 + 0.25 * tex));
+            near = max(near, 0.8 * aI * trailI * smoothstep(0.0, 0.01, fI));
+            far = max(far, 0.45 * aI * exp(-fI / 0.3) * smoothstep(0.0, 0.01, fI));
+          }
+` : ""}` : ""}        }
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
           // is the roller, and the water it has just crossed carries the foam it left.
@@ -3464,7 +3543,7 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
   if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
 #endif
   gl_FragColor = vec4(color, 1.0);`)
-    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
+    .replace("void main() {", PHYS_DECL + LACE44_GLSL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
 ${UW_GLSL}
 ${uwShaftGlsl()}
