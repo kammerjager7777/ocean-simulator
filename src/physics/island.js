@@ -88,6 +88,10 @@ let reefSeed = REEF_SEED;
 const BEACH_SHELF_OLD = REEF_Q.get("beachshelf") === "old";
 let beachShelfOld = BEACH_SHELF_OLD;
 const BEACH_TOE_MAX = 0.3;
+// 0.10 #item7 (?perf10=old: as 0.9.2): the swash solver's cell. 0.35 m up to a 500 m sea, then growing with the square
+// root of the size (0.49 m at 1000 m): the solver's cost goes as 1 / dx^3 (cells, and the CFL substeps), and at 1000 m
+// its 1409^2 cells x 3 substeps were a fifth of a top-down frame. The face (1:8, ~8 m wide) keeps 16+ cells.
+const SWE_DX_OLD = REEF_Q.get("perf10") === "old";
 // The page uses the deeper beach shelf (the clusters keep their heads off its drop-off).
 export const BEACH_SHELF10 = !BEACH_SHELF_OLD;
 export const REEF_MODE = { old: REEF_OLD, seed: Number.isFinite(REEF_SEED) ? REEF_SEED : null, shelfOld: BEACH_SHELF_OLD };
@@ -283,7 +287,7 @@ function islandShape(size, depth, type, opts) {
   const cross = 3.2 / Math.max(slope, 0.02);
   const rOut = 48 * s + cross * 0.62;
   const sweSpan = Math.max(96, 2 * rOut);
-  const DX = 0.35;
+  const DX = SWE_DX_OLD ? 0.35 : 0.35 * Math.min(1.45, Math.max(1, Math.sqrt(L / 500)));
   let sweN = Math.ceil(sweSpan / DX);
   sweN = Math.max(160, Math.min(1600, sweN));
   const sweDx = sweSpan / sweN;
