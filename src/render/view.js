@@ -5231,29 +5231,63 @@ export function createView(canvas) {
   let drag = null;
   // #88 sky follow: while the solar dial is being scrubbed (drag, wheel, keys, its coast, or __setTod: solar.js
   // stamps __oceanTodScrubAt), the default orbit turns softly toward the sun (the moon by night) so the body stays in
-  // frame. When the scrub stops the camera stays where it is. Only the orbit camera, never while the camera itself is
-  // dragged; a body high overhead (above the frame anyway) does not swing it. ?skyfollow=0 turns it off.
-  // __oceanSkyFollow reports it (on, active, yaw, want) for the capture scripts.
+  // frame. Only the orbit camera, never while the camera itself is dragged. ?skyfollow=0 turns it off.
+  // #88 (0.9.2) it also lifts the view: at pitch 0.15 the sun was in frame only below ~14 degrees. The follow tilts
+  // the view up (skyTilt: the look direction turns up about the eye, so the eye stays where the orbit puts it) just
+  // enough to hold the body 40% of the half-frame below the top edge (about 14 degrees above the centre); higher, it
+  // keeps the horizon near the bottom edge while the body fits (up to ~38 degrees); above that the body wins. Meanwhile the orbit pitch eases to
+  // ORBIT_PITCH. When the scrub stops, the tilt (and any pitch left) ease back over SKY_BACK_MS (in-out cubic) to the
+  // plain pitch-0.15 orbit, keeping the new yaw.
+  // __oceanSkyFollow reports it (on, active, yaw, want, tilt, pitch, viewPitch) for the capture scripts.
   const SKY_FOLLOW = new URLSearchParams(location.search).get("skyfollow") !== "0";
-  const FOLLOW_TAU = 0.45, FOLLOW_HOLD_MS = 220;
-  let followT = 0;
-  const skyFollow = (allowed) => {
+  const FOLLOW_TAU = 0.45, FOLLOW_HOLD_MS = 220, SKY_BACK_MS = 1500;
+  const T8 = Math.tan(Math.PI / 8); // the half-frame of the 45 degree field
+  const SKY_TOP = Math.atan(0.6 * T8), SKY_TOP_MAX = Math.atan(0.8 * T8), SKY_HZ = Math.atan(0.85 * T8);
+  const SKY_EL_MAX = 1.3; // a body higher than ~75 degrees is framed as if it were at 75 (no tilt toward the zenith)
+  let followT = 0, skyTilt = 0, skyBack = null, followed = false;
+  const skyFollow = (allowed, orbit) => {
     const now = performance.now(), dt = followT ? Math.min(0.1, Math.max(0, (now - followT) / 1000)) : 0;
     followT = now;
     const at = globalThis.__oceanTodScrubAt, sk = globalThis.__oceanSky, dirs = sk && sk.dirs;
     const active = SKY_FOLLOW && allowed && !(sk && sk.storm) && Number.isFinite(at) && now - at < FOLLOW_HOLD_MS && !!dirs && dirs.distant !== false; // not ?sunarc=screen (its disc rides the camera)
     let want = null;
-    if (active) {
+    if (!orbit) { skyTilt = 0; skyBack = null; followed = false; } // boat, deck, chase, beach, free and top views: never tilted
+    else if (active) {
+      skyBack = null; followed = true;
       // the sun through twilight (its glow is on that side until it is 6 degrees down), else the moon opposite it
       const b = dirs.sun[1] > -0.1 ? dirs.sun : dirs.moon;
       const el = Math.asin(Math.max(-1, Math.min(1, b[1] / (Math.hypot(b[0], b[1], b[2]) || 1))));
       // the orbit eye is target + d (cos p sin yaw, sin p, cos p cos yaw): it looks along -(sin yaw, cos yaw)
       want = Math.atan2(-b[0], -b[2]);
-      const gain = 1 - Math.min(1, Math.max(0, (el - 0.6) / 0.35)); // full to ~34 degrees, none above ~54
+      const k = 1 - Math.exp(-dt / FOLLOW_TAU);
+      const gain = 1 - Math.min(1, Math.max(0, (el - 1.35) / 0.15)); // full to ~77 degrees, none near the zenith
       const dy = Math.atan2(Math.sin(want - camera.yaw), Math.cos(want - camera.yaw));
-      camera.yaw += dy * (1 - Math.exp(-dt / FOLLOW_TAU)) * gain;
+      camera.yaw += dy * k * gain;
+      camera.pitch += (ORBIT_PITCH - camera.pitch) * k;
+      // the view pitch (down from level): the body SKY_TOP above the centre; when that would drop the horizon below
+      // 85% of the lower half-frame, hold the horizon there while the body still fits under SKY_TOP_MAX; above that
+      // the body at SKY_TOP_MAX. Never steeper than the orbit.
+      const e = Math.min(el, SKY_EL_MAX);
+      const viewWant = Math.min(camera.pitch, Math.max(SKY_TOP - e, Math.min(-SKY_HZ, SKY_TOP_MAX - e)));
+      skyTilt += (Math.max(0, camera.pitch - viewWant) - skyTilt) * k;
+    } else if (skyBack || followed) {
+      // the scrub has stopped: ease the tilt out and the pitch to ORBIT_PITCH (a camera drag meanwhile keeps its pitch)
+      if (!skyBack) { skyBack = { t0: now, tilt: skyTilt, pitch: camera.pitch, free: false }; followed = false; }
+      const t = Math.min(1, (now - skyBack.t0) / SKY_BACK_MS), e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      if (drag) skyBack.free = true;
+      skyTilt = skyBack.tilt * (1 - e);
+      if (!skyBack.free) camera.pitch = skyBack.pitch + (ORBIT_PITCH - skyBack.pitch) * e;
+      if (t >= 1) { skyTilt = 0; skyBack = null; }
     }
-    globalThis.__oceanSkyFollow = { on: SKY_FOLLOW, active, yaw: camera.yaw, want };
+    globalThis.__oceanSkyFollow = { on: SKY_FOLLOW, active, yaw: camera.yaw, want, tilt: skyTilt, pitch: camera.pitch, viewPitch: camera.pitch - skyTilt, back: !!skyBack };
+  };
+  // turn the look point up by skyTilt about the eye (same bearing, same distance)
+  const skyLift = (eye, look) => {
+    if (!(skyTilt > 1e-5)) return look;
+    const dx = look[0] - eye[0], dy = look[1] - eye[1], dz = look[2] - eye[2], h = Math.hypot(dx, dz), d = Math.hypot(h, dy);
+    if (h < 1e-6) return look;
+    const e = Math.min(1.45, Math.atan2(dy, h) + skyTilt), c = Math.cos(e) * d / h;
+    return [eye[0] + dx * c, eye[1] + Math.sin(e) * d, eye[2] + dz * c];
   };
   // #82 drag direction. Inverted (the default): the camera turns with the pointer. Normal: the scene follows the
   // pointer (#80, 34.36-34.37). ?invert=0 / ?invert=1 wins over the stored choice (localStorage os.invertDrag, set
@@ -5701,7 +5735,7 @@ export function createView(canvas) {
       for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
       camDist = Math.hypot(fpv.look[0] - fpv.eye[0], fpv.look[1] - fpv.eye[1], fpv.look[2] - fpv.eye[2]);
     }
-    skyFollow(!topView && !fpv && !boatCam && !drag && !glide);
+    skyFollow(!topView && !fpv && !boatCam && !drag && !glide, !topView && !fpv && !boatCam && !glide);
     if (!topView && !fpv) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
@@ -5724,7 +5758,7 @@ export function createView(canvas) {
       const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7;
       if (eye[1] < gY) eye[1] = gY;
     }
-    const look = topView ? [0, 0, 0] : camTarget.slice(), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
+    const look = topView ? [0, 0, 0] : skyLift(eye, camTarget.slice()), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
     // #51 the mode glide (see glideStart): blend from the pose drawn when the change began to this live pose.
     let dest = null;
     if (glide && !topView) {
@@ -5748,7 +5782,7 @@ export function createView(canvas) {
     }
     lastDrawn = { eye: eye.slice(), look: look.slice(), up: up.slice() };
     const view = lookAt(eye, look, up);
-    globalThis.__oceanCam = topView ? [0, 0] : [look[0], look[2]]; // v30.14 fine foam window follows the camera
+    globalThis.__oceanCam = topView ? [0, 0] : fpv || glide ? [look[0], look[2]] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
     // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);
     // the old standard path keeps its 1 m / 0.5 m near, eased in for a close camera.
