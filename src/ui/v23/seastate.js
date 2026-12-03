@@ -5,7 +5,7 @@
 //             SWELL (cyan, island only): height and period drums, the bearing it comes from, the
 //             Spread (Clean .. Mixed), the Follows-wind lock and Relock; an (i) with the summary
 //   WATER     Tide (island only), Clarity (the Secchi reticle), Current
-//   Later     + Second swell, + Gusts (not yet)
+//   Later     + Second swell, + Gusts (not yet; #91 kept in the DOM but hidden)
 // Every value is still held where it was (the hidden #spd, #dir, #age, #chop, #cur, #clarity inputs,
 // the new #tide, and swellUser for the swell), so main.js, the share link and the keys are unchanged.
 // "from" bearings are where the waves come from, as the compass arrows stand (arrow.js).
@@ -144,7 +144,7 @@ stack.innerHTML = `
   <div class="ss-wrow" title="Clarity: how far you can see a white disk down (Secchi depth). Drag the reticle down for clearer water, up for murkier.">${I.clar}<span class="ss-lab">Clarity</span><span class="ss-ret" id="ss-clar" role="slider" tabindex="0" aria-label="Water clarity, Secchi depth in metres. Drag down for clearer, up for murkier, or use the arrow keys."><svg viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="2" fill="#1a1d22" stroke="rgba(246,248,255,0.25)" stroke-width="0.8"/><circle class="disk" cx="8" cy="8" r="3.2" fill="#F4F7FB"/><circle cx="8" cy="8" r="3.2" fill="none" stroke="rgba(246,248,255,0.7)" stroke-width="0.9"/><path d="M8 3.2 v2.2M8 10.6 v2.2M3.2 8 h2.2M10.6 8 h2.2" stroke="rgba(246,248,255,0.7)" stroke-width="0.9" fill="none"/></svg></span><span class="ss-val" id="ss-clar-v">22 m</span></div>
   <div class="ss-wrow ss-currow" title="Current along the wind: right runs with the wind, left against it (steeper waves).">${I.cur}<span class="ss-lab">Current</span>${track("ss-cur", "Current along the wind, metres per second; negative is against the wind", "cur")}<span class="ss-val" id="ss-cur-v">still</span></div>
 </section>
-<div class="ss-later" aria-hidden="true">
+<div class="ss-later" aria-hidden="true" hidden>
   <div class="ss-laterrow"><span>+ Second swell</span><span class="tag">Later</span></div>
   <div class="ss-laterrow"><span>+ Gusts</span><span class="tag">Later</span></div>
 </div>`;

@@ -9,8 +9,10 @@ const SVG_SET = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden
 const SVG_PAUSE = `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="bars" d="M-3.2 -5.2V5.2M3.2 -5.2V5.2"/><path class="play" d="M-3.6 -5.4L6 0L-3.6 5.4Z"/></svg>`;
 const CHEV = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true"><path d="M2 1.5L6 5L2 8.5"/></svg>`;
 const BACK = `<svg class="chev" viewBox="0 0 8 10" aria-hidden="true" style="margin:0 6px 0 0"><path d="M6 1.5L2 5L6 8.5"/></svg>`;
-// #21 (b) the Camera row: Fit is an action (it frames the slice, then the camera is the orbit again)
+// #21 (b) the camera dock: Fit is an action (it frames the slice, then the camera is the orbit again)
 const CAMS = [["orbit", "Orbit"], ["fit", "Fit"], ["deck", "Boat deck"], ["chase", "Boat chase"], ["beach", "Shore"]];
+// #91 the Camera radio row holds only the cameras that stay; Fit is the Fit ocean row (and the dock, and key 2)
+const RADIO_CAMS = CAMS.filter(([m]) => m !== "fit");
 // #51 the camera dock's glyphs, in the #hb-set / #hb-pause family (viewBox -10 -10 20 20, round strokes)
 const svgCam = (d) => `<svg width="20" height="20" viewBox="-10 -10 20 20" aria-hidden="true"><path class="ic" d="${d}"/></svg>`;
 const CAM_SVG = {
@@ -41,7 +43,7 @@ const KEYS = [
   ], "A layer key in clean view leaves clean view first. Space is left to a focused button or switch."],
   ["Camera", [
     [["1"], "Orbit"],
-    [["2"], "Fit: frame the ocean, then orbit"],
+    [["2"], "Fit ocean: frame it, then orbit"],
     [["3"], "Boat deck"],
     [["4"], "Boat chase"],
     [["5"], "Shore: stand on the sand (island on)"],
@@ -93,7 +95,7 @@ hud.innerHTML = `
     </div>
     <div class="hgrp-panel" id="hg-view" hidden>
       ${backRow("view", "View")}
-      <div class="hrow hcam" id="hr-cam" role="radiogroup" aria-label="Camera"><span class="nm l1"><span class="plate">Camera</span></span><span class="cms">${CAMS.map(([m, n]) => `<span class="ity n4 plate" role="radio" tabindex="0" data-cam="${m}">${n}</span>`).join("")}</span></div>
+      <div class="hrow hcam" id="hr-cam" role="radiogroup" aria-label="Camera"><span class="nm l1"><span class="plate">Camera</span></span><span class="cms">${RADIO_CAMS.map(([m, n]) => `<span class="ity n4 plate" role="radio" tabindex="0" data-cam="${m}">${n}</span>`).join("")}</span></div>
       <div class="hrow" id="hr-invert" role="radiogroup" aria-label="Invert drag" title="Inverted: the camera turns with the pointer. Normal: the scene follows the pointer"><span class="nm l1"><span class="plate">Invert drag</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-v="1">Inverted</span><span class="ity n4 plate" role="radio" tabindex="0" data-v="0">Normal</span></div>
       <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
@@ -105,14 +107,14 @@ hud.innerHTML = `
     <div class="hgrp-panel" id="hg-island" hidden>
       ${backRow("island", "Island")}
       ${row("hr-island", "Island", '<span class="tg"></span>')}
-      <div class="hrow" id="hr-itype" role="radiogroup" aria-label="Island type"><span class="nm l1"><span class="plate">Island type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="reef">Reef</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="beach">Beach</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="rocky">Rocky</span></div>
+      <div class="hrow" id="hr-itype" ${new URLSearchParams(location.search).get("island") === "1" ? "" : "hidden "}role="radiogroup" aria-label="Island type"><span class="nm l1"><span class="plate">Island type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="reef">Reef</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="beach">Beach</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="rocky">Rocky</span></div>
     </div>
     <div class="hgrp-panel" id="hg-ocean" hidden>
       ${backRow("ocean", "Ocean")}
-      <div class="hrow" id="hr-waves" role="radiogroup" aria-label="Waves"><span class="nm l1">Waves</span><span class="n4" id="waves-read">Spectral</span></div>
-      <div class="hrow waves-soon" id="hr-waves-hybrid" aria-disabled="true" title="Hybrid breakers are coming soon"><span class="nm l1">Hybrid</span><span class="n4">coming soon</span></div>
+      <div class="hrow" id="hr-waves" hidden role="radiogroup" aria-label="Waves"><span class="nm l1">Waves</span><span class="n4" id="waves-read">Spectral</span></div>
+      <div class="hrow waves-soon" id="hr-waves-hybrid" hidden aria-disabled="true" title="Hybrid breakers are coming soon"><span class="nm l1">Hybrid</span><span class="n4">coming soon</span></div>
       <div class="hrow" id="hr-layers" role="button" tabindex="0" aria-label="Layers"><span class="nm l1"><span class="plate">Layers</span></span><span class="cnt n4 tx plate" id="hr-cnt">4/7</span>${CHEV}</div>
-      ${row("hr-flags", "Break flags", '<span class="tg"></span>')}
+      ${row("hr-flags", "Break flags", '<span class="tg"></span>', "hidden")}
     </div>
     <div class="hgrp-panel" id="hg-boat" hidden>
       ${backRow("boat", "Boat")}
@@ -364,7 +366,8 @@ act(q("#hr-island"), () => {
   else u.searchParams.delete("island");
   location.assign(u.toString());
 });
-// Reef / Beach / Rocky. The profile is baked at load (shaders, heightmap, swash), so this
+// #91 the type row shows only on an island page (it is hidden in the markup above when ?island=1 is not set;
+// turning the island on reloads, so it comes back). Reef / Beach / Rocky. The profile is baked at load (shaders, heightmap, swash), so this
 // reloads like the Island row. Reef is the default and leaves the query clean.
 const itypeOf = (v) => (v === "beach" || v === "rocky" ? v : "reef");
 const islandTypeNow = () => itypeOf(new URLSearchParams(location.search).get("islandtype"));
