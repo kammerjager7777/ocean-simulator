@@ -17,7 +17,7 @@ import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth
 import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
-import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
+import { drawSkyDome, setV23Uniforms, setBedOnly, drawSunLens } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
@@ -5542,6 +5542,7 @@ export function createView(canvas) {
   // v33: every draw path ends by resolving the reversed-Z target into the canvas.
   function draw(state, showFlags) {
     drawScene(state, showFlags);
+    drawSunLens(gl); // #90 the lens sun, over the finished scene
     if (revz) presentMain(gl);
   }
   function drawScene(state, showFlags) {
