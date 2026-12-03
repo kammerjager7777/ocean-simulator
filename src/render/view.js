@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL } from "./fftView.js";
-import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG, SWASH_OLD } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG, SWASH_OLD, WRAPSEAM_OLD } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, BEACH_SHELF10 } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
 // for the page), so the reef and the beach pay nothing for them.
@@ -3772,7 +3772,9 @@ ${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collap
     {
       vec3 oS = mix(vec3(0.03, 0.19, 0.42), vec3(0.97), 0.5 + 0.5 * cos(vShoreDbg.x));
       oS *= mix(0.3, 1.0, clamp(vShoreDbg.y, 0.0, 1.0));
-      oS = mix(oS, vec3(0.95, 0.22, 0.08), 0.6 * clamp(vShoreDbg.y - 1.0, 0.0, 1.0));
+${WRAPSEAM_OLD ? "" : `      // (0.10 #98 seam) no stripes where the bake hands the sea no wave at all (an arrival's cut line): the phase there is no wave's
+      oS = mix(vec3(0.05, 0.08, 0.13), oS, smoothstep(0.0, 0.12, vShoreDbg.y));
+`}      oS = mix(oS, vec3(0.95, 0.22, 0.08), 0.6 * clamp(vShoreDbg.y - 1.0, 0.0, 1.0));
       color = mix(color, oS, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
     }
 ` : ""}${WRAP_DBG ? `    // ?wrapdebug=1 (#8): the wind sea's peak band as baked: hue its heading's turn off the wind (blue straight on,
