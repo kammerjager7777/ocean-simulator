@@ -17,7 +17,7 @@ import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth
 import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
-import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
+import { drawSkyDome, setV23Uniforms, setBedOnly, drawSunLens } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
@@ -1140,6 +1140,11 @@ float seafloorSeeThrough() {
 
 const PHYS_Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
+// #89 the sun glitter: aimed at the visible body (the geometric sun, the moon by night: uGlintD, the dome's own
+// direction) with a brighter, near-white core. ?glint=old: the art-directed light and the old gain and tint.
+const GLINT_OLD = PHYS_Q.get("glint") === "old";
+const GLINT_GAIN = PQ("glgain", 4.0), GLINT_A0 = PQ("gla0", 0.03), GLINT_K = PQ("glk2", 6.0), GLINT_SUNK = PQ("glsk", 1.0);
+const GLINT_CORE0 = PQ("glc0", 0.3), GLINT_CORE1 = PQ("glc1", 1.5), GLINT_W0 = PQ("glw0", 1.2), GLINT_W1 = PQ("glw1", 3.0), GLINT_WMAX = PQ("glwm", 1.0);
 // v32-realism3 #35: ?shorecol=old is the 5e7e54f shallow water (the veil that held the shallows clear: no absorption under
 // ~1.7 m whatever the depth or the clarity). The new water is plain Beer-Lambert over the real optical path.
 const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
@@ -1214,6 +1219,7 @@ export function waterFromZsd(z) {
 const PHYS_DECL = `uniform highp sampler2D sceneTex;\nuniform mat4 viewProj;\nuniform float sceneOn;\nuniform highp sampler2D physK;\nuniform highp sampler2D physA;\nuniform vec2 foamOff;\nuniform float waterTurb;\nuniform vec2 waterSc;\nuniform highp sampler2D foamLace;\nuniform float foamT;\nuniform highp sampler2DArray physS;\nuniform float strandsOn;\nuniform float uAirOn;\nuniform float fineWin;\nuniform vec2 fineCam;\n#define WATER_TURB waterTurb\n#define WATER_SA waterSc.x\n#define WATER_SB waterSc.y\n#define SAND_ALBEDO vec3(${PQ("sandr", 0.26)}, ${PQ("sandg", 0.42)}, ${PQ("sandb", 0.34)})\n#define SAND_K ${PQ("sandk", 1.2)}\n#define WATER_E ${PQ("wate", 1.0)}\n#define PHYS_EXPO ${PQ("expo", 0.86)}\n#define PHYS_GLINT ${PQ("glk", 0.35)}\n#define FOAM_CELL ${PQ("fcell", 2.2)}\n#define WC_D ${PQ("wcd", 0.8)}\n#define WC_G ${PQ("wcg", 0.15)}\n#define WC_GE ${PQ("wcge", 0.8)}\n#define WC_HW ${PQ("wchw", 0.9)}\n#define WC_T0 ${PQ("wct0", 0.6)}\n#define WC_T1 ${PQ("wct1", 0.1)}\n#define LACE_FAR ${PQ("flf", PHYS_Q.get("fcov") === "0" ? 0.04 : 2.0)}\n#define FOAM_NEW ${PHYS_Q.get("fcov") === "0" ? "false" : "true"}\n#define LACE_YLO ${PQ("fly", 0.12)}\n#define LACE_SOFT ${PQ("lsoft", 0.8)}\n#define FAR_STREAK ${PQ("fstreak", 1.0)}\n#define FAR_MILK ${PQ("fmilk", PHYS_Q.get("fcov") === "0" ? 0.85 : 0.2)}\n#define WC_ON ${PHYS_Q.get("wc") === "0" ? "false" : "true"}\n#define FOAM_DEBUG ${PHYS_Q.get("foamdebug") === "1" ? "true" : "false"}\n`;
 const PHYS_SEA = String.raw`
   // ===== v30c physical sea colour + physics foam (replaces the v30a grade and v30b foam look) =====
+  float glWhite = 0.0; vec3 glWhiteC = vec3(1.0); // #89 the glint core, whitened after dayTint
   float foamDetailG = 0.5; vec3 foamWhiteG = vec3(0.9); // v32: the foam's detail and lit white, for the shore surf
   {
     float spK = fftL / float(physN);
@@ -1658,7 +1664,22 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     }
     // v30.24: the glitter takes the sun's colour (warm path at sunset). v32 (A4, Atlas): foam is
     // rough, so there is no mirror glint on it (the foam itself is drawn below).
-    lin += vec3(glintRadiance) * PHYS_GLINT * uGlitM * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+${GLINT_OLD ? `    lin += vec3(glintRadiance) * PHYS_GLINT * uGlitM * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));` : `    // #89: brighter (GLINT_GAIN), and white in its core: the key's warm tint (uGlitM over its own peak) only on the
+    // dimmer outer path and sheen; a strong facet goes to white and, past the shoulder below, may clip.
+    // The Cox and Munk glint is (lobe peak) x (alignment): glintRadiance = gA x glintQ. Its peak runs ~100x from a high
+    // sun seen from above (Fresnel 2%) to a grazing sunset, so the peak is exposed on a saturating curve (GLINT_A0): a
+    // camera's sun path is blown out at either. The alignment, raised to GLINT_K, is what keeps the wave structure: only
+    // the facets that mirror the body go white, the rest of the lobe falls off instead of a milky sheet.
+    {
+      float gK = max(max(uGlitM.r, uGlitM.g), max(uGlitM.b, 1e-4));
+      float foamK = 1.0 - smoothstep(0.05, 0.5, max(dense, resid));
+      float gA = glintRadiance / max(glintQ, 1e-4);
+      float gR = ${GLINT_GAIN} * gK * foamK * (1.0 - exp(-gA / ${GLINT_A0})) * pow(glintQ, ${GLINT_K});
+      lin += gR * mix(uGlitM / gK, vec3(1.0), smoothstep(${GLINT_CORE0}, ${GLINT_CORE1}, gR));
+      // the core is white in display terms too (after the day's dimming, below): the peaks clip
+      glWhite = ${GLINT_WMAX} * foamK * smoothstep(${GLINT_W0}, ${GLINT_W1}, gR);
+      glWhiteC = mix(vec3(1.0), uGlitM / gK, 0.12);
+    }`}
     lin = STORM_SLATE_L(lin); // #43: under the storm sky the water (body, scatter, sheen) goes slate green-grey and darker (0 = unchanged)
     lin *= PHYS_EXPO${SHORE3 ? ` * mix(1.0, ${S3.expo}, bankK)` : ""};
     lin = lin / (1.0 + 0.35 * lin);                   // gentle shoulder
@@ -1813,6 +1834,7 @@ ${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - sm
     vec3 foamCol = mix(mix(milkyW, foamC, 0.55), foamC, max(freshV, smoothstep(0.5, 0.9, mix(Fm, FmF, farW))));
     vec3 waterB = mix(water, milkyW, 0.4 * halo * (1.0 - fa));
     color = mix(waterB, foamCol, fa);
+    glWhite *= 1.0 - clamp(fa, 0.0, 1.0); // #89 foam keeps its own white
     // ?shaftdbg=1: the shared shaft term, raw (the integrated signed focus, before any amplitude, sun,
     // clarity or depth fade): magenta for a gathered beam, green between beams, on black.
     if (SHAFT_DBG) color = vec3(max(shaftW.a, 0.0), max(-shaftW.a, 0.0) * 0.6, max(shaftW.a, 0.0));
@@ -2793,7 +2815,7 @@ vec3 skyFacet(vec3 nn, vec3 V, out float w) {
 ${LOBE_GLSL}
 uniform vec4 uBoat;
 uniform vec3 uShadeSun;
-float boatShade(vec2 xz, vec3 L) {
+${GLINT_OLD ? "" : "uniform vec3 uGlintD; // #89 the glitter's light: the sun or the moon where the dome draws it\n"}float boatShade(vec2 xz, vec3 L) {
   if (uBoat.w < 0.5 || L.y < 0.03) return 1.0;
   float horiz = max(length(L.xz), 1e-4);
   vec2 s = L.xz / horiz;
@@ -2810,6 +2832,7 @@ void main() {
   vec3 nBig = normalize(vNormal);
   { vec3 rp = ripple(vWorld.xz) + shipWake(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
   vec3 L = normalize(lightDir);
+  vec3 Lg = ${GLINT_OLD ? "L" : "dot(uGlintD, uGlintD) > 0.25 ? normalize(uGlintD) : L"}; // #89 the glint's light (the diffuse keeps L)
   // Fine chop shades the water per pixel on top of the big grid's normal (heights add,
   // so slopes add). It fades out with distance, after the texture's own mip levels
   // have already averaged away what a pixel cannot hold.
@@ -2849,12 +2872,12 @@ void main() {
   // would show with no patch slope kept; outside the glint nothing changes, and foam
   // keeps using the unfaded patch slope (fs).
   vec3 V = normalize(eye - vWorld);
-  vec3 H = normalize(L + V);
+  vec3 H = normalize(Lg + V);
   vec3 nGrid = normalize(nBig);
   float mssGrid = max(lobeVariance(subMss, chopMss, 0.0, fineMss, 0.0, gridDx, gridDy), 1e-4);
   float cbG = max(dot(nGrid, H), 1e-3);
   float cbG2 = cbG * cbG;
-  float glintGrid = step(0.0, L.y) * SUN_IRRADIANCE * (0.02 + 0.98 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0))
+  float glintGrid = step(0.0, Lg.y) * SUN_IRRADIANCE * (0.02 + 0.98 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0))
                   * exp(-((1.0 - cbG2) / cbG2) / mssGrid) / (3.14159265 * mssGrid)
                   / (4.0 * max(dot(nGrid, V), 0.05) * cbG2 * cbG2);
   float glintWeight = glintGrid / (glintGrid + GLINT_FADE_REF);
@@ -2953,7 +2976,8 @@ void main() {
   float cb2 = cb * cb;
   float p = exp(-((1.0 - cb2) / cb2) / mss) / (3.14159265 * mss);
   float rhoSun = 0.02 + 0.98 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0);
-  float glintRadiance = step(0.0, L.y) * SUN_IRRADIANCE * rhoSun * p / (4.0 * max(dot(n, V), 0.05) * cb2 * cb2);
+  float glintRadiance = step(0.0, Lg.y) * SUN_IRRADIANCE * rhoSun * p / (4.0 * max(dot(n, V), 0.05) * cb2 * cb2);
+  float glintQ = exp(-((1.0 - cb2) / cb2) / mss); // #89 the facet's alignment with the mirror direction (1 at the lobe's centre)
   // Display: the glint is added on top of the water colour (white sunlight; the Fresnel
   // term already holds the reflectance, so there is no tint), then the water's luminance
   // rolls off softly above WATER_KNEE toward WATER_MAX. Below the knee nothing changes.
@@ -2966,7 +2990,7 @@ void main() {
   // compressing and shows its wave structure instead of pinning as a flat pale sheet, while
   // its brightest water still reaches above 120. The top (WATER_MAX) is the same everywhere.
   vec3 preGlint = color;
-  glintRadiance *= mix(1.0, SUN_GLINT_K, sunward); // v30a.3: narrower, dimmer sun path at a glancing look
+  glintRadiance *= mix(1.0, ${GLINT_OLD ? "SUN_GLINT_K" : GLINT_SUNK}, sunward); // v30a.3: narrower, dimmer sun path at a glancing look (#89: GLINT_SUNK)
   color += vec3(glintRadiance) * uGlitM;
   float waterY = dot(color, vec3(LUMA));
   float overKnee = max(waterY - WATER_KNEE, 0.0);
@@ -3579,6 +3603,7 @@ ${ROCKY_PAGE ? `      {
         sand *= mix(crownK, (0.42 + 0.6 * ndlG) * (0.72 + 0.45 * stri), steep);
       }
 ` : ""}      color = mix(color, sand, clamp(cover, 0.0, 1.0));
+      glWhite *= 1.0 - clamp(cover, 0.0, 1.0); // #89 no glint core on the sand
       // Damp sand is darker and a little warmer (water in the pores), not a cool grey film.
       color = mix(color, color * vec3(0.76, 0.72, 0.66), damp * smoothstep(0.1, 0.6, cover) * 0.7);
       // (wetLive and filmNow are only on the face, above the still waterline: the sea pixel that shows
@@ -3655,6 +3680,7 @@ ${SHORE091 ? "      // (0.9.1 #87: the fresh run-up film (runF) is no longer dra
     }
 ` : ""}  }` : ""}
   color *= dayTint;
+  color = mix(color, glWhiteC, glWhite); // #89 (0 with ?glint=old)
 #if CAUS_DBG
   if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
 #endif
@@ -4815,7 +4841,11 @@ export function createView(canvas) {
   // Fit (the HUD's Fit, __oceanViewCmd.fit()) frames the whole slice again.
   const OPEN_DIST = 460;
   const FIT_TALL = drawnDepth(40); // #47: the drawn height up to which Fit frames the top corners only (15.2 m)
-  const camera = { yaw: 0.75, pitch: 0.5, distance: OPEN_DIST };
+  // #88 the default orbit pitch: low enough that the true horizon sits in the upper third of the frame (vertical
+  // field 45 degrees: tan(0.15) / tan(22.5) puts it 32% down from the top), so a rising or setting sun is in view.
+  // It was 0.5, which put the horizon above the frame. It is also the drag's lower limit (PITCH_MIN).
+  const ORBIT_PITCH = 0.15;
+  const camera = { yaw: 0.75, pitch: ORBIT_PITCH, distance: OPEN_DIST };
   // Zoom: a few metres from the target at every Size, out to 5.6 x Size (1400 m at 250 m, as
   // before), so the whole slice plus the left-hand controls always fit (5600 m at 1000 m).
   const CAM_MIN = 4, CAM_MAX_K = 1400 / 250;
@@ -4888,7 +4918,7 @@ export function createView(canvas) {
     boatCam = { y: null, sea: null, t: 0 };
   };
   globalThis.__oceanViewCmd = {
-    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = ORBIT_PITCH; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
     boat(on = true, o) { if (on) fpExit(false); boatCamOn(on, o); camModeEmit(); },
     // #21 (b): orbit | fit | boat | deck | chase | beach; returns the mode now in force
     mode(m) { return m === undefined ? camModeName() : camMode(m); },
@@ -5199,6 +5229,66 @@ export function createView(canvas) {
     addEventListener("blur", () => FP.keys.clear());
   }
   let drag = null;
+  // #88 sky follow: while the solar dial is being scrubbed (drag, wheel, keys, its coast, or __setTod: solar.js
+  // stamps __oceanTodScrubAt), the default orbit turns softly toward the sun (the moon by night) so the body stays in
+  // frame. Only the orbit camera, never while the camera itself is dragged. ?skyfollow=0 turns it off.
+  // #88 (0.9.2) it also lifts the view: at pitch 0.15 the sun was in frame only below ~14 degrees. The follow tilts
+  // the view up (skyTilt: the look direction turns up about the eye, so the eye stays where the orbit puts it) just
+  // enough to hold the body 40% of the half-frame below the top edge (about 14 degrees above the centre); higher, it
+  // keeps the horizon near the bottom edge while the body fits (up to ~38 degrees); above that the body wins. Meanwhile the orbit pitch eases to
+  // ORBIT_PITCH. When the scrub stops, the tilt (and any pitch left) ease back over SKY_BACK_MS (in-out cubic) to the
+  // plain pitch-0.15 orbit, keeping the new yaw.
+  // __oceanSkyFollow reports it (on, active, yaw, want, tilt, pitch, viewPitch) for the capture scripts.
+  const SKY_FOLLOW = new URLSearchParams(location.search).get("skyfollow") !== "0";
+  const FOLLOW_TAU = 0.45, FOLLOW_HOLD_MS = 220, SKY_BACK_MS = 1500;
+  const T8 = Math.tan(Math.PI / 8); // the half-frame of the 45 degree field
+  const SKY_TOP = Math.atan(0.6 * T8), SKY_TOP_MAX = Math.atan(0.8 * T8), SKY_HZ = Math.atan(0.85 * T8);
+  const SKY_EL_MAX = 1.3; // a body higher than ~75 degrees is framed as if it were at 75 (no tilt toward the zenith)
+  let followT = 0, skyTilt = 0, skyBack = null, followed = false;
+  const skyFollow = (allowed, orbit) => {
+    const now = performance.now(), dt = followT ? Math.min(0.1, Math.max(0, (now - followT) / 1000)) : 0;
+    followT = now;
+    const at = globalThis.__oceanTodScrubAt, sk = globalThis.__oceanSky, dirs = sk && sk.dirs;
+    const active = SKY_FOLLOW && allowed && !(sk && sk.storm) && Number.isFinite(at) && now - at < FOLLOW_HOLD_MS && !!dirs && dirs.distant !== false; // not ?sunarc=screen (its disc rides the camera)
+    let want = null;
+    if (!orbit) { skyTilt = 0; skyBack = null; followed = false; } // boat, deck, chase, beach, free and top views: never tilted
+    else if (active) {
+      skyBack = null; followed = true;
+      // the sun through twilight (its glow is on that side until it is 6 degrees down), else the moon opposite it
+      const b = dirs.sun[1] > -0.1 ? dirs.sun : dirs.moon;
+      const el = Math.asin(Math.max(-1, Math.min(1, b[1] / (Math.hypot(b[0], b[1], b[2]) || 1))));
+      // the orbit eye is target + d (cos p sin yaw, sin p, cos p cos yaw): it looks along -(sin yaw, cos yaw)
+      want = Math.atan2(-b[0], -b[2]);
+      const k = 1 - Math.exp(-dt / FOLLOW_TAU);
+      const gain = 1 - Math.min(1, Math.max(0, (el - 1.35) / 0.15)); // full to ~77 degrees, none near the zenith
+      const dy = Math.atan2(Math.sin(want - camera.yaw), Math.cos(want - camera.yaw));
+      camera.yaw += dy * k * gain;
+      camera.pitch += (ORBIT_PITCH - camera.pitch) * k;
+      // the view pitch (down from level): the body SKY_TOP above the centre; when that would drop the horizon below
+      // 85% of the lower half-frame, hold the horizon there while the body still fits under SKY_TOP_MAX; above that
+      // the body at SKY_TOP_MAX. Never steeper than the orbit.
+      const e = Math.min(el, SKY_EL_MAX);
+      const viewWant = Math.min(camera.pitch, Math.max(SKY_TOP - e, Math.min(-SKY_HZ, SKY_TOP_MAX - e)));
+      skyTilt += (Math.max(0, camera.pitch - viewWant) - skyTilt) * k;
+    } else if (skyBack || followed) {
+      // the scrub has stopped: ease the tilt out and the pitch to ORBIT_PITCH (a camera drag meanwhile keeps its pitch)
+      if (!skyBack) { skyBack = { t0: now, tilt: skyTilt, pitch: camera.pitch, free: false }; followed = false; }
+      const t = Math.min(1, (now - skyBack.t0) / SKY_BACK_MS), e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      if (drag) skyBack.free = true;
+      skyTilt = skyBack.tilt * (1 - e);
+      if (!skyBack.free) camera.pitch = skyBack.pitch + (ORBIT_PITCH - skyBack.pitch) * e;
+      if (t >= 1) { skyTilt = 0; skyBack = null; }
+    }
+    globalThis.__oceanSkyFollow = { on: SKY_FOLLOW, active, yaw: camera.yaw, want, tilt: skyTilt, pitch: camera.pitch, viewPitch: camera.pitch - skyTilt, back: !!skyBack };
+  };
+  // turn the look point up by skyTilt about the eye (same bearing, same distance)
+  const skyLift = (eye, look) => {
+    if (!(skyTilt > 1e-5)) return look;
+    const dx = look[0] - eye[0], dy = look[1] - eye[1], dz = look[2] - eye[2], h = Math.hypot(dx, dz), d = Math.hypot(h, dy);
+    if (h < 1e-6) return look;
+    const e = Math.min(1.45, Math.atan2(dy, h) + skyTilt), c = Math.cos(e) * d / h;
+    return [eye[0] + dx * c, eye[1] + Math.sin(e) * d, eye[2] + dz * c];
+  };
   // #82 drag direction. Inverted (the default): the camera turns with the pointer. Normal: the scene follows the
   // pointer (#80, 34.36-34.37). ?invert=0 / ?invert=1 wins over the stored choice (localStorage os.invertDrag, set
   // by the View panel's Invert drag row, which writes globalThis.__oceanInvertDrag). +1 grabs the scene, -1 turns.
@@ -5486,6 +5576,7 @@ export function createView(canvas) {
   // v33: every draw path ends by resolving the reversed-Z target into the canvas.
   function draw(state, showFlags) {
     drawScene(state, showFlags);
+    drawSunLens(gl); // #90 the lens sun, over the finished scene
     if (revz) presentMain(gl);
   }
   function drawScene(state, showFlags) {
@@ -5644,6 +5735,7 @@ export function createView(canvas) {
       for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
       camDist = Math.hypot(fpv.look[0] - fpv.eye[0], fpv.look[1] - fpv.eye[1], fpv.look[2] - fpv.eye[2]);
     }
+    skyFollow(!topView && !fpv && !boatCam && !drag && !glide, !topView && !fpv && !boatCam && !glide);
     if (!topView && !fpv) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
@@ -5666,7 +5758,7 @@ export function createView(canvas) {
       const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7;
       if (eye[1] < gY) eye[1] = gY;
     }
-    const look = topView ? [0, 0, 0] : camTarget.slice(), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
+    const look = topView ? [0, 0, 0] : skyLift(eye, camTarget.slice()), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
     // #51 the mode glide (see glideStart): blend from the pose drawn when the change began to this live pose.
     let dest = null;
     if (glide && !topView) {
@@ -5690,7 +5782,7 @@ export function createView(canvas) {
     }
     lastDrawn = { eye: eye.slice(), look: look.slice(), up: up.slice() };
     const view = lookAt(eye, look, up);
-    globalThis.__oceanCam = topView ? [0, 0] : [look[0], look[2]]; // v30.14 fine foam window follows the camera
+    globalThis.__oceanCam = topView ? [0, 0] : fpv || glide ? [look[0], look[2]] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
     // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);
     // the old standard path keeps its 1 m / 0.5 m near, eased in for a close camera.
