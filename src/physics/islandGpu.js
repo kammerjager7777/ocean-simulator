@@ -7,7 +7,7 @@
 import { GRAVITY } from "./gravity.js";
 import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
-import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK, SWASH_OLD, shoreFadeGLSL } from "./shoreWaves.js";
+import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK, SWASH_OLD, SWELLWRAP_OLD, shoreFadeGLSL } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -113,15 +113,26 @@ float boreIn(vec2 p, float D, inout float eta) {
   float gS = uSwash.w > 0.0 ? 1.0 - smoothstep(uSwash.z, uSwash.w, length(rel) / kL) : 1.0;
   if (gS <= 0.0) return 0.0;
   float A = length(gShoreQ);
-  float sat = clamp(4.0 * sqrt(gShoreVar) / (0.42 * max(D, 0.3)), 0.0, 1.0);
+  // (0.10 #98: against the most the depth holds, 0.78 d, as the bore below; ?swellwrap=old: against the reformed 0.42 d,
+  // which gave the lee's unbroken swell over half the exposed side's set-up)
+  float sat = clamp(4.0 * sqrt(gShoreVar) / (${SWELLWRAP_OLD ? "0.42" : "0.78"} * max(D, 0.3)), 0.0, 1.0);
   float grp = gShoreVarQ > 1e-8 ? mix(1.0, min(A * A / (2.0 * gShoreVarQ), 2.5), 0.4 * gShoreVarQ / max(gShoreVar, 1e-8)) : 1.0;
   float setup = uSwash.x * sat * grp * gS * (1.0 - smoothstep(1.0, 3.0, D));
   float bK = gS * (1.0 - smoothstep(1.0, 2.4, D));
   if (A > 1e-4 && bK > 0.0) {
     float u = fract((1.5707963 - atan(gShoreQ.x, gShoreQ.y)) / 6.2831853); // 0 at the crest, growing down its back
     float saw = (u < 0.9 ? 1.0 - u / 0.9 : (u - 0.9) / 0.1) - 0.5; // the front takes a tenth of the wave
-    float Hb = max(2.0 * A, uSwash.y * (D + setup) * clamp(2.0 * A / (0.25 * max(D, 0.3)), 0.0, 1.0));
-    eta += bK * (Hb * saw - gShoreQ.x);
+${SWELLWRAP_OLD ? `    float Hb = max(2.0 * A, uSwash.y * (D + setup) * clamp(2.0 * A / (0.25 * max(D, 0.3)), 0.0, 1.0));` : `    // (0.10 #98) how much of the shore break this shore gets: the baked swell's own Hs here against the most the depth
+    // holds (0.78 d), not the height of the wave passing now against a quarter of the depth, which was full at a
+    // third of the exposed side's swell (so the lee, with a fifth of it, ran up nearly as far) and fell and rose
+    // along the shore with the two arrivals' standing pattern.
+    float Hq = 4.0 * sqrt(gShoreVarQ);
+    // (to the power 1.5: a shore with a third of the depth's limit gets a bore about as high as its own swell, not twice it)
+    float Hb = max(2.0 * A, uSwash.y * (D + setup) * pow(clamp(Hq / (0.78 * max(D, 0.3)), 0.0, 1.0), 1.5));`}
+    // Where the swell's two arrivals cancel (a null of the envelope: the phase turns a full circle round it) there is no
+    // wave to make a bore of, and a sawtooth of that phase drew its fronts as closed loops round the null. The sine is
+    // kept there: the bore comes in as the envelope passes a tenth to under a half of its rms.
+    eta += bK * ${SWELLWRAP_OLD ? "1.0" : "smoothstep(0.1, 0.45, A / sqrt(max(2.0 * gShoreVarQ, 1e-8)))"} * (Hb * saw - gShoreQ.x);
   }
   return setup;
 }

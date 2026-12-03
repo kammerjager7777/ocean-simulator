@@ -48,6 +48,9 @@ export const SURFFOAM_OLD = SHORE_ON && Q.get("surffoam") === "old";
 export const SHORE_WRAP_SEAM = 0.45;
 // 0.10 #97: ?swash=old hands the beach's swash solver the plain baked sea, as before (islandGpu.js, SWASH10).
 export const SWASH_OLD = SHORE_ON && Q.get("swash") === "old";
+// 0.10 #98: ?swellwrap=old bakes the swell with its old short diffraction (shoreBake.js, SWELL_WRAP_K) and keeps the
+// swash's old measure of how much swell reaches a shore (islandGpu.js, boreIn).
+export const SWELLWRAP_OLD = SHORE_ON && Q.get("swellwrap") === "old";
 // shoreWrap(p, centre, wind cos/sin, L, sheet): where to read; rc = cos, sin of the angle to turn
 // a vector read there back by; scale = L / r; seam = the other sheet's weight (0 off the cut).
 export const SHORE_WRAP_GLSL = `vec2 shoreWrap(vec2 p, vec2 o, vec2 wd, float L, float sheet, out vec2 rc, out float scale, out float seam) {
@@ -365,7 +368,7 @@ export function createShoreWaves() {
     const tideM = Number(tide) || 0;
     const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}${swSp ? `,sp${swSp.toFixed(3)}` : ""}` : ""}${tideM ? `|tide ${tideM.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, soft: !SURFFOAM_OLD, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, soft: !SURFFOAM_OLD, swellWrap: !SWELLWRAP_OLD, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;

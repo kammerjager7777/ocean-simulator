@@ -72,6 +72,14 @@ export const DIFFRACT_RANGE = 40;  // metres: the range the diffraction into a s
 // bake costs no more. bakeShore's wrap: false (the page's ?wrap=old) bakes them as before.
 export const DIFFRACT_WRAP = 150;
 export const DIFFRACT_WRAP_K = 0.75;
+// 0.10 #98 the swell wraps too. Its band kept DIFFRACT_RANGE and a half: 40 m of leak behind an island 400 m across, so
+// the lee shore had a fifth of the exposed side's swell (0.20 m of 1.09 m Hs in 1 to 1.6 m of water, 2.5 m 8 s swell,
+// 1000 m sea) and the flanks fell off within a few tens of metres of the shadow's edge. It now works its diffraction out
+// to DIFFRACT_WRAP like the wind sea, at SWELL_WRAP_K of the blurred height (a swell is narrow in direction, so less
+// than the wind sea's three quarters feeds the lee): the turned crests keep their eikonal phase (they arrive later, having
+// gone round) and carry 0.6 to 0.7 m round the flanks, 0.5 m at 125 degrees off the swell and 0.3 m in the dead lee.
+// bakeShore's swellWrap: false (the page's ?swellwrap=old) bakes the swell as before.
+export const SWELL_WRAP_K = 0.6;
 export const SHORE_CUT = 0.3;     // the cut line, radians past an arrival's own downwind line
 export const TAPER = 0.2;         // share of the map span, on each side, over which psi -> 0, A -> 1
 
@@ -423,7 +431,7 @@ export function shoreBandPeriods(peakPeriod) {
 // leaves its two tiles zero.
 // swell.spread (#42, radians, default SWELL_SPREAD) sets the half-angle between its two arrivals: the
 // Spread control, Clean (lined up) to Mixed (crossed). tide (#42, m) bakes over the bed at that tide.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null, wrap = true, soft = true }) {
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null, wrap = true, soft = true, swellWrap = true }) {
   setReefMode(reef); // (#41: the page's ?reef=old / ?reefseed, which a worker cannot read for itself)
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const I = islandAt(size, depth, type, { tide });
@@ -453,7 +461,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
       const heading = bDir + sg * bSpread;
       const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut) } : null;
       const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH, holdBorder: true,
-        rays: { x: I.cx, z: I.cz, radius: rayR }, diffract: wrap && b !== SHORE_SWELL ? DIFFRACT_WRAP : DIFFRACT_RANGE, diffractK: wrap && b !== SHORE_SWELL ? DIFFRACT_WRAP_K : 0.5, diffractHop: wrap && b !== SHORE_SWELL, lossDepth: I.type === "beach" ? BEACH_LOSS_DEPTH : REEF_DEPTH,
+        rays: { x: I.cx, z: I.cz, radius: rayR }, diffract: b === SHORE_SWELL ? (swellWrap ? DIFFRACT_WRAP : DIFFRACT_RANGE) : wrap ? DIFFRACT_WRAP : DIFFRACT_RANGE, diffractK: b === SHORE_SWELL ? (swellWrap ? SWELL_WRAP_K : 0.5) : wrap ? DIFFRACT_WRAP_K : 0.5, diffractHop: b === SHORE_SWELL ? swellWrap : wrap, lossDepth: I.type === "beach" ? BEACH_LOSS_DEPTH : REEF_DEPTH,
         breaking: b === SHORE_SWELL && hsOpen > 0 ? { hs: hsOpen } : null, ampScale: b === SHORE_SWELL && hsOpen > 0 ? hsOpen / sw.height : 1 });
       if (wall) {
         // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.
