@@ -80,6 +80,7 @@ export const DIFFRACT_WRAP_K = 0.75;
 // gone round) and carry 0.6 to 0.7 m round the flanks, 0.5 m at 125 degrees off the swell and 0.3 m in the dead lee.
 // bakeShore's swellWrap: false (the page's ?swellwrap=old) bakes the swell as before.
 export const SWELL_WRAP_K = 0.6;
+export const SEAM_CORE = 2.5;     // cells either side of the cut line with no amplitude at all (0.10 #98 seam)
 export const SHORE_CUT = 0.3;     // the cut line, radians past an arrival's own downwind line
 export const TAPER = 0.2;         // share of the map span, on each side, over which psi -> 0, A -> 1
 
@@ -110,7 +111,9 @@ export function bakeShoreField({ n = SHORE_N, span, originX, originZ, bed, depth
     const wx = Math.cos(wall.angle), wz = Math.sin(wall.angle);
     for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
       const rx = originX + (i + 0.5) * cell - wall.x, rz = originZ + (j + 0.5) * cell - wall.z;
-      if (rx * wx + rz * wz > 0 && Math.abs(rx * wz - rz * wx) < 0.8 * cell) land[j * n + i] = 1;
+      const along = rx * wx + rz * wz;
+      // (0.10 #98 seam) wall.wob: the line wanders (bakeShore), a cell thick each side so its slope does not open it
+      if (along > 0 && Math.abs(rx * wz - rz * wx + (wall.wob ? wall.wob(along) : 0)) < (wall.wob ? 1.0 : 0.8) * cell) land[j * n + i] = 1;
     }
   }
   for (let c = 0; c < N; c += 1) {
@@ -431,7 +434,7 @@ export function shoreBandPeriods(peakPeriod) {
 // leaves its two tiles zero.
 // swell.spread (#42, radians, default SWELL_SPREAD) sets the half-angle between its two arrivals: the
 // Spread control, Clean (lined up) to Mixed (crossed). tide (#42, m) bakes over the bed at that tide.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null, wrap = true, soft = true, swellWrap = true }) {
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null, wrap = true, soft = true, swellWrap = true, seam = true }) {
   setReefMode(reef); // (#41: the page's ?reef=old / ?reefseed, which a worker cannot read for itself)
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const I = islandAt(size, depth, type, { tide });
@@ -459,7 +462,14 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
     for (let a = 0; a < SHORE_ARRIVALS; a += 1) {
       const sg = a === 0 ? 1 : -1;
       const heading = bDir + sg * bSpread;
-      const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut) } : null;
+      // 0.10 #98 seam (seam, the page's default; ?wrapseam=old: as before). The phase steps across the cut (the wave
+      // that came round the near side against the one from the far side, radians apart), and the amplitude was eased to
+      // nothing along a line that wanders up to a tenth of the way out off the straight cut: so up to a third of the
+      // height was left standing on the step itself, a stepped line in ?shoredbg and, in the drawn sea, a row of blocky
+      // foam where the slope across it was read as a steep wave. The cut now wanders with the ease (wob), and the
+      // amplitude is nothing for SEAM_CORE cells either side of it, so no filtered read mixes the step into a wave.
+      const wob = soft && seam ? (along) => along * (0.07 * Math.sin(along / 90 + 1.3 + a) + 0.03 * Math.sin(along / 37 + 4.1 * a)) : null;
+      const wall = cut > 0 ? { x: I.cx, z: I.cz, angle: bDir + sg * (bSpread + cut), wob } : null;
       const f = bakeShoreField({ n, span: I.mapSpan, originX: I.mapOriginX, originZ: I.mapOriginZ, depth: D, period: bPeriod, dirX: Math.cos(heading), dirZ: Math.sin(heading), heights, crestSpread, wall, blur: RAY_SMOOTH, holdBorder: true,
         rays: { x: I.cx, z: I.cz, radius: rayR }, diffract: b === SHORE_SWELL ? (swellWrap ? DIFFRACT_WRAP : DIFFRACT_RANGE) : wrap ? DIFFRACT_WRAP : DIFFRACT_RANGE, diffractK: b === SHORE_SWELL ? (swellWrap ? SWELL_WRAP_K : 0.5) : wrap ? DIFFRACT_WRAP_K : 0.5, diffractHop: b === SHORE_SWELL ? swellWrap : wrap, lossDepth: I.type === "beach" ? BEACH_LOSS_DEPTH : REEF_DEPTH,
         breaking: b === SHORE_SWELL && hsOpen > 0 ? { hs: hsOpen } : null, ampScale: b === SHORE_SWELL && hsOpen > 0 ? hsOpen / sw.height : 1 });
@@ -476,7 +486,7 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
           if (soft) {
             const wob = along * (0.07 * Math.sin(along / 90 + 1.3 + a) + 0.03 * Math.sin(along / 37 + 4.1 * a));
             const off = Math.abs(rx * wz - rz * wx + wob);
-            f.data[(j * n + i) * 4 + 1] *= sm(off / Math.max(8 * cell, 0.28 * along));
+            f.data[(j * n + i) * 4 + 1] *= seam ? sm((off - SEAM_CORE * cell) / Math.max(8 * cell, 0.28 * along)) : sm(off / Math.max(8 * cell, 0.28 * along));
             continue;
           }
           const off = Math.abs(rx * wz - rz * wx);
