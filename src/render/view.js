@@ -1181,6 +1181,8 @@ const SHORE2 = !SHORE_OLD && !SHORE_R3;
 // 38b5591 shore (round 2). The default widens the shallow-to-deep grade (see S3 below); island scenes only.
 const SHORE_R4 = PHYS_Q.get("shorecol") === "r4";
 const SHORE3 = SHORE2 && !SHORE_R4;
+const SHALLOWS_OLD = PHYS_Q.get("shallows") === "old"; // #94, see S2 below
+const SH10 = SHORE3 && !SHALLOWS_OLD;
 // ?s3sand= the sand under the shallows' brightness (round 2: s2sand 1.5); ?s3k0= / ?s3k1= the depths over which the
 // shallows' own sand gives way to the open bed's (round 2: 0.7-1.3 m, a tight step); ?s3lift= / ?s3lh0= / ?s3lh1= the
 // lift toward the wet sand colour, its peak and the depths it fades over (0.7, 0.1-0.9 m); ?s3wet= its wet tint (r, g, b);
@@ -1193,6 +1195,10 @@ const S3 = { sand: PQ("s3sand", 1.05), k0: PQ("s3k0", 0.5), k1: PQ("s3k1", 1.6),
   wet: (PHYS_Q.get("s3wet") || "0.86,0.92,0.76").split(",").map(Number), hmin: PQ("s3hmin", 0.35), ab: PQ("s3ab", 0.03), tb: PQ("s3tb", 0.2), deep: (PHYS_Q.get("s3deep") || "0.5,1.6,1.6").split(",").map(Number),
   far: PQ("s3far", 5), f0: PQ("s3f0", 3), f1: PQ("s3f1", 30), expo: PQ("s3expo", 0.9) };
 // ?s2sand= the sand under the shallows' brightness; ?s2wet= the wet tint of the lifted sand (r, g, b scale toward 1).
+// 0.10 #94 (Michael: "the shallows are too blue, I can't see the sand under a metre of water"): in true shallows the
+// water is clear tropical water (Kd(green) ~0.076 /m) over sand. The view leg is bounded (~2.8 H, not H / 0.08), and the
+// bank's extra red, the bed image's beam loss and the fake far column (S3.far) ease in with the real depth, so 0.3-3 m
+// shows its sand and the water grades to teal and blue past ~5-10 m. No veil (no T = 1). ?shallows=old: the 0.9.2 shallows.
 const S2 = { ar: PQ("s2ar", 1.4), ag: PQ("s2ag", 0.0), caus: PQ("s2caus", 0.6), sand: PQ("s2sand", 1.5), wet: PQ("s2wet", 0.5),
   // ?s2liftg= the gamma the lifted sand's water filter is taken to (2.2: display terms, 1: linear, stronger); ?s2lifth= the
   // depth by which the lift is cut (0.6 in round 1).
@@ -1272,7 +1278,7 @@ ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
-      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${S3.k0}, ${S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
+      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${S3.k0}, ${SH10 ? Number(PQ("sh10k1", 2.6)).toFixed(4) : S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
       bankK = step(0.5, uIsland); // the whole island scene's water (a toe-weighted bank drew a hard disc on the open water)
 ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 0.25 m), 0 on the beach face and its
       // swash (shallower than 5 cm). Below, the flat's thin water keeps more of its own look.
@@ -1297,7 +1303,7 @@ ${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red ban
     // some blue absorbed, so murky shallows go green and dull, not a brighter cyan.
     float murk = clamp((Kd.g - 0.0773) / (0.34 - 0.0773), 0.0, 1.0);
     // (The clarity's own absorption scale already takes red fast in murky water; the bank's extra red eases off there.)
-    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk), ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
+    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk)${SH10 ? ` * mix(${Number(PQ("sh10ar", 0.3)).toFixed(4)}, 1.0, smoothstep(1.5, 5.0, H))` : ""}, ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
     vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
     KdW = 1.15 * aWW + bbW;
     vec3 Rinf = 0.33 * bbW / (1.15 * aWW + bbW);         // deep-water irradiance reflectance
@@ -1306,7 +1312,7 @@ ${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red ban
     // c = a + b, about 4 Kd at these Secchi depths (Zsd ~ 8.7 / (c + Kd), Kd = 1.7 / Zsd). Past the first 2 m of view
     // path (the shallows seen from above keep their sand), the bed fades at ${S2.beam} Kd into the water's own colour,
     // so a 10-25 m floor and the drop-off no longer show through the oblique ring.
-    #define s2View(pv) exp(-${S2.beam} * bankK * KdW.g * max((pv) - 2.0, 0.0))
+    #define s2View(pv) exp(-${S2.beam} * bankK * KdW.g * max((pv) - 2.0, 0.0)${SH10 ? " * smoothstep(2.0, 6.0, H)" : ""})
 ` : `    vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
 `}    // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
@@ -1324,7 +1330,7 @@ ${SHORE3 && S3.deep.some(v => v !== 1) ? `    // Shore round 3: past the drop-of
     // Beer-Lambert per channel; the water column in between adds its in-scatter Rinf (1 - T).
     vec3 dr = refract(-V, n, 1.0 / 1.33);
     float tb = H / max(-dr.y, 0.08);
-    vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
+${SH10 ? "    tb = mix(tb, min(tb, 2.8 * H), bankK); // #94: the view leg through the bank's water is bounded (a steep facet sent it to H / 0.08)\n" : ""}    vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
 ${SHORE_ON ? `#ifdef ISLAND_ON
     // v32-caustics2 (#40, made by Fable): the shore waves over this bed point, for the floor caustic (light.js,
     // causWave2). The three baked trains (the swell, the wind sea's longer waves, its chop: height now, a quarter
@@ -1490,10 +1496,10 @@ ${SHORE3 && (S3.far > 0 || S3.hmin > 0) ? `#ifdef ISLAND_ON
       float offS = length(vSea.xy - uIslandC) - uIsC.w;
       float xK = bankK * (1.0 - uIsF.w) * (1.0 - smoothstep(4.0, 8.0, depth)) * smoothstep(0.5, 1.2, H);
       float Hx = xK * (1.0 - murk) * ${S3.far} * smoothstep(${S3.f0}, ${S3.f1}, offS); // (murky water: its own Kd already closes it)
-      // The beach's swash terrace is a flat ~0.12 m film some metres wide that then drops to 0.5 m and more: drawn
+${SH10 ? "      Hx *= smoothstep(min(1.5, 0.6 * depth), min(3.0, 0.95 * depth), H); // #94: none over true shallows (only once the box's own cap is reached)\n" : ""}      // The beach's swash terrace is a flat ~0.12 m film some metres wide that then drops to 0.5 m and more: drawn
       // by its own depth, its sand stayed a pale grey-beige that ended at the knee in a hard edge to aqua. It is
       // filtered as at least ${S3.hmin} m of water (the waterline's own sand comes back through the lift below).
-      Hx += bankK * clamp(uIsC.x, 0.0, 1.0) * (1.0 - uIsF.w) * max(${S3.hmin} - H, 0.0); // beach type only (no terrace on reef / rocky)
+      Hx += bankK * clamp(uIsC.x, 0.0, 1.0) * (1.0 - uIsF.w) * max(${SH10 ? Number(PQ("sh10hmin", 0.0)).toFixed(4) : S3.hmin} - H, 0.0); // beach type only (no terrace on reef / rocky)
       vec3 Tx = exp(-2.0 * KdW * Hx);
       Rw = Rcol * (1.0 - Tx) + Rw * Tx;
     }
