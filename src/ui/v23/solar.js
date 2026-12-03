@@ -9,7 +9,8 @@ const X0 = 28, X1 = 372, HY = 101, AMP = 64;
 ui.todMin = (() => { if (URL_T && /^\d{1,2}:\d{2}$/.test(URL_T)) { const [h, m] = URL_T.split(":").map(Number); return h * 60 + m; } const v = Number(ui.store.get("ocean.ui.tod", "660")); return Number.isFinite(v) && v >= 0 && v < 1440 ? v : 660; })();
 globalThis.__oceanTodMin = ui.todMin;
 const fmt = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(Math.round(m % 60) % 60).padStart(2, "0")}`;
-function setT(m) { m = ((Math.round(m) % 1440) + 1440) % 1440; ui.todMin = m; globalThis.__oceanTodMin = m; if (!URL_T) ui.store.set("ocean.ui.tod", String(m)); drawDial(); kb.upd(); }
+// #88: every scrub (drag, wheel, keys, coast, __setTod) stamps the time; view.js turns the orbit toward the sun meanwhile
+function setT(m) { globalThis.__oceanTodScrubAt = performance.now(); m = ((Math.round(m) % 1440) + 1440) % 1440; ui.todMin = m; globalThis.__oceanTodMin = m; if (!URL_T) ui.store.set("ocean.ui.tod", String(m)); drawDial(); kb.upd(); }
 let m0 = 660, x0 = 0, drag = null, settle = 0;
 const el = document.createElement("div"); el.id = "solar-dial"; el.setAttribute("role", "slider"); el.tabIndex = 0; el.setAttribute("aria-label", "Solar time: drag left or right through a full day");
 el.setAttribute("aria-valuemin", "0"); el.setAttribute("aria-valuemax", "1440");

@@ -4815,7 +4815,11 @@ export function createView(canvas) {
   // Fit (the HUD's Fit, __oceanViewCmd.fit()) frames the whole slice again.
   const OPEN_DIST = 460;
   const FIT_TALL = drawnDepth(40); // #47: the drawn height up to which Fit frames the top corners only (15.2 m)
-  const camera = { yaw: 0.75, pitch: 0.5, distance: OPEN_DIST };
+  // #88 the default orbit pitch: low enough that the true horizon sits in the upper third of the frame (vertical
+  // field 45 degrees: tan(0.15) / tan(22.5) puts it 32% down from the top), so a rising or setting sun is in view.
+  // It was 0.5, which put the horizon above the frame. It is also the drag's lower limit (PITCH_MIN).
+  const ORBIT_PITCH = 0.15;
+  const camera = { yaw: 0.75, pitch: ORBIT_PITCH, distance: OPEN_DIST };
   // Zoom: a few metres from the target at every Size, out to 5.6 x Size (1400 m at 250 m, as
   // before), so the whole slice plus the left-hand controls always fit (5600 m at 1000 m).
   const CAM_MIN = 4, CAM_MAX_K = 1400 / 250;
@@ -4888,7 +4892,7 @@ export function createView(canvas) {
     boatCam = { y: null, sea: null, t: 0 };
   };
   globalThis.__oceanViewCmd = {
-    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = ORBIT_PITCH; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
     boat(on = true, o) { if (on) fpExit(false); boatCamOn(on, o); camModeEmit(); },
     // #21 (b): orbit | fit | boat | deck | chase | beach; returns the mode now in force
     mode(m) { return m === undefined ? camModeName() : camMode(m); },
@@ -5199,6 +5203,32 @@ export function createView(canvas) {
     addEventListener("blur", () => FP.keys.clear());
   }
   let drag = null;
+  // #88 sky follow: while the solar dial is being scrubbed (drag, wheel, keys, its coast, or __setTod: solar.js
+  // stamps __oceanTodScrubAt), the default orbit turns softly toward the sun (the moon by night) so the body stays in
+  // frame. When the scrub stops the camera stays where it is. Only the orbit camera, never while the camera itself is
+  // dragged; a body high overhead (above the frame anyway) does not swing it. ?skyfollow=0 turns it off.
+  // __oceanSkyFollow reports it (on, active, yaw, want) for the capture scripts.
+  const SKY_FOLLOW = new URLSearchParams(location.search).get("skyfollow") !== "0";
+  const FOLLOW_TAU = 0.45, FOLLOW_HOLD_MS = 220;
+  let followT = 0;
+  const skyFollow = (allowed) => {
+    const now = performance.now(), dt = followT ? Math.min(0.1, Math.max(0, (now - followT) / 1000)) : 0;
+    followT = now;
+    const at = globalThis.__oceanTodScrubAt, sk = globalThis.__oceanSky, dirs = sk && sk.dirs;
+    const active = SKY_FOLLOW && allowed && !(sk && sk.storm) && Number.isFinite(at) && now - at < FOLLOW_HOLD_MS && !!dirs && dirs.distant !== false; // not ?sunarc=screen (its disc rides the camera)
+    let want = null;
+    if (active) {
+      // the sun through twilight (its glow is on that side until it is 6 degrees down), else the moon opposite it
+      const b = dirs.sun[1] > -0.1 ? dirs.sun : dirs.moon;
+      const el = Math.asin(Math.max(-1, Math.min(1, b[1] / (Math.hypot(b[0], b[1], b[2]) || 1))));
+      // the orbit eye is target + d (cos p sin yaw, sin p, cos p cos yaw): it looks along -(sin yaw, cos yaw)
+      want = Math.atan2(-b[0], -b[2]);
+      const gain = 1 - Math.min(1, Math.max(0, (el - 0.6) / 0.35)); // full to ~34 degrees, none above ~54
+      const dy = Math.atan2(Math.sin(want - camera.yaw), Math.cos(want - camera.yaw));
+      camera.yaw += dy * (1 - Math.exp(-dt / FOLLOW_TAU)) * gain;
+    }
+    globalThis.__oceanSkyFollow = { on: SKY_FOLLOW, active, yaw: camera.yaw, want };
+  };
   // #82 drag direction. Inverted (the default): the camera turns with the pointer. Normal: the scene follows the
   // pointer (#80, 34.36-34.37). ?invert=0 / ?invert=1 wins over the stored choice (localStorage os.invertDrag, set
   // by the View panel's Invert drag row, which writes globalThis.__oceanInvertDrag). +1 grabs the scene, -1 turns.
@@ -5644,6 +5674,7 @@ export function createView(canvas) {
       for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
       camDist = Math.hypot(fpv.look[0] - fpv.eye[0], fpv.look[1] - fpv.eye[1], fpv.look[2] - fpv.eye[2]);
     }
+    skyFollow(!topView && !fpv && !boatCam && !drag && !glide);
     if (!topView && !fpv) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
