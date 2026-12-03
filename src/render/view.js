@@ -1162,6 +1162,10 @@ float streak44(vec2 qw, float fine) {
 // the eye, slanted); ?shorelift= how much of the old dry-sand lift is taken out in 0.03-0.6 m of water (1: all of it).
 // ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
 const SHORE_WL = SHORE_OLD ? 0 : Number(PQ("shorewl", 0.75)), SHORE_WL_DARK = Number(PQ("shorewldark", 0.08));
+// 0.9.1 #87 (Michael, top-down beach: "pixelated", "jagged", "two shorelines"): one shoreline. The wet sand is joined to
+// the live waterline, the swash read is barely warped, the cover has no part-sea strip over sand, the waterline foam is
+// anti-aliased lace and only at the live edge. ?shore091=0 is the 0.9.0 shoreline exactly (as is ?shorecol=old).
+const SHORE091 = !SHORE_OLD && PHYS_Q.get("shore091") !== "0";
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -3429,7 +3433,9 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // bend into lobes and cusps, fixed to the sand, and nothing is added or taken away.
     vec2 wq = vec2(sfNoise(rest * 0.33 + 3.1), sfNoise(rest * 0.33 + 17.3)) - 0.5
             + 0.5 * (vec2(sfNoise(rest * 1.05 + 5.7), sfNoise(rest * 1.05 + 29.1)) - 0.5);
-    if (onFace > 0.0 && bedS < cap + 0.55) sweF = sweSmooth(rest + 1.4 * wq);
+    // (0.9.1 #87: up to ~1 m of warp cut the swash edge into lobes of its own, a second contour beside the
+    // water's. Now ~0.15 m at most: a slight cusp.)
+    if (onFace > 0.0 && bedS < cap + 0.55) sweF = sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq);
     float filmF = bedS > cap ? 0.0 : min(sweF.x, max(cap - bedS, 0.0));
     float etaW = mix(vEta, filmF, onFace);
     float wetF = sweF.y;
@@ -3462,7 +3468,11 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // few cm; a thinner film is damp sand, which the damp term below already darkens).
     float dryK = smoothstep(0.0, 0.08, bedN) * (1.0 - smoothstep(0.02, 0.08, etaW));
     float cover = max(max(smoothstep(-0.1, 0.32, rel), inland), dryK);
-    // Issue #6: the swash sheet on the face, now (the solver's film over 4 mm to 3 cm). The sand stays
+${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: above the live waterline there is no water, so it is all sand; the ramp above left 30-100% sea
+    // pixel up to 0.32 m over the water (wet sand under a translucent, darker sheet: a second shoreline). Now the
+    // sand comes through the last few centimetres of water (thin swash is clear) and is whole at the waterline.
+    cover = max(cover, smoothstep(-0.05, 0.0, rel));
+` : ""}    // Issue #6: the swash sheet on the face, now (the solver's film over 4 mm to 3 cm). The sand stays
     // drawn under it (cover above): a sheet a few centimetres deep is sand seen through water, drawn
     // wet below, so its landward edge is the moving waterline.
     float filmNow = onFace * smoothstep(0.004, 0.03, filmF);
@@ -3492,12 +3502,22 @@ ${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // stays dry whatever the noise. The darkening is a wide smooth ramp of the memory, no threshold:
     // darkest where the sand was wetted a moment ago, fading over a few seconds as it drains.
     float lobe = 0.7 * sfNoise(rest * 1.7 + 11.0) + 0.3 * sfNoise(rest * 2.9 + 23.0);
-    float wetE = wetF * (0.75 + 0.5 * lobe);
+    float wetE = wetF * ${SHORE091 ? "(0.95 + 0.1 * lobe)" : "(0.75 + 0.5 * lobe)"};
     float wetMask = onFace * (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
     // Sand high on the face holds less water and drains first, so the wet band is darkest near the
     // water and pales up the face (to 60% at the run-up limit).
     float wetLive = smoothstep(0.02, 0.95, wetE) * wetMask * mix(1.0, 0.6, smoothstep(0.0, cap, bedS));
-    // Just wetted (the memory near 1): a little glossy (below, with the bed's normal).
+${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: one shoreline. The memory's own edge (above) is a contour of its own, so the wet sand is now led by
+    // the live waterline: darkest at the water (rel 0) and fading up the face over ~2 m (rel 0.16), joined softly with
+    // the memory where the back-wash has just left. It darkens only the sand (cover), never the sea pixel under it.
+    {
+      // (On the smooth bed, without the grain: the grain cut this ramp into blotches.)
+      float nearW = 1.0 - smoothstep(0.0, 0.16, bedS - etaW);
+      float memW = 0.8 * smoothstep(0.05, 0.95, wetE) * onFace * mix(1.0, 0.55, smoothstep(0.0, cap, bedS));
+      wetLive = (1.0 - (1.0 - nearW) * (1.0 - memW)) * (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0)
+              * clamp(cover, 0.0, 1.0);
+    }
+` : ""}    // Just wetted (the memory near 1): a little glossy (below, with the bed's normal).
     float wetFresh = smoothstep(0.55, 1.0, wetE) * wetMask;
     damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
 ${hazeOff("wet") ? "    damp = 0.0; wetLive = 0.0; wetFresh = 0.0; filmNow = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide band around the *live* waterline, broken into rounded
