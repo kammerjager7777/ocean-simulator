@@ -94,6 +94,10 @@ in vec3 nrm;
 uniform mat4 uMVP;
 ${DEFORM_GLSL}
 void main() { vec3 p = pos; vec3 n = nrm; deform(p, n); gl_Position = uMVP * vec4(p, 1.0); }`;
+// #92 self-shadows: the boat's own shadow (sails, masts, rigging, cabin) darkens its base colour on every surface,
+// not only below 0.4 m, and the offset is sized for the 0.18 m texel of the 2048² map (it was 0.35 m along the
+// normal for the old 0.7 m texel). ?boatself=0 restores the old receive exactly (0.35 m offset, the vW.y < 0.4 gate).
+const BOAT_SELF = typeof location === "undefined" || new URLSearchParams(location.search).get("boatself") !== "0";
 const FS = `#version 300 es
 precision highp float;
 in vec3 vN; in vec3 vC; in vec3 vW;
@@ -151,9 +155,11 @@ void main() {
     add += (glass * F + wet * 0.6 * F + metal * 0.12 * F) * (env + uSunC * glint) * mix(1.0, ao, 0.5);
     c *= 1.0 - glass * F;
   }
-  // Offset along the normal so a hull face is not shadowed by its own
-  // 0.7 m shadow texel. Faces turned from the sun are already dark.
-  float sh = d > 0.0 ? shadowFactorFast(vW + n * 0.35) : 1.0;
+  // Offset along the normal so a hull face is not shadowed by its own shadow texel. #92: slope-scaled for the
+  // 0.18 m texel, 0.1 m on a face toward the sun (the deck: no peter-panning) up to the old 0.35 m at grazing, plus
+  // 0.15 m toward the sun (no sideways shift): without it the thin sails showed a cross-hatch of acne. Faces
+  // turned from the sun are already dark.
+  float sh = d > 0.0 ? shadowFactorFast(vW + n * ${BOAT_SELF ? "mix(0.35, 0.1, d * d * d) + Ld * 0.15" : "0.35"}) : 1.0;
   if (vW.y < -0.05 && uCausDay > 0.01) {
     float col = max(0.05, -vW.y);
     vec2 uv = (vW.xz - uCaustO) / max(uCaustTile, 1.0);
@@ -162,8 +168,10 @@ void main() {
     float k = exp(-col * clar / 5.0) * uCausDay * cau * sh;
     c += c * vec3(1.02, 0.94, 0.78) * k * 0.8;
     c *= mix(0.5, 1.0, sh);
-  } else if (vW.y < 0.4) {
-    c *= mix(0.72, 1.0, sh);
+  } else if (${BOAT_SELF ? "true" : "vW.y < 0.4"}) { // #92 every surface above the water too
+    // the waterline's 0.72 floor read too pale on the deck and sails in the sails' shadow: deeper (0.5) from
+    // 0.4 m up, blended so a shadow crossing the hull shows no seam
+    c *= mix(${BOAT_SELF ? "mix(0.72, 0.5, smoothstep(0.3, 0.9, vW.y))" : "0.72"}, 1.0, sh);
   }
   c += add * (uLit > 0.5 ? mix(0.45, 1.0, sh) : 1.0);
   // #76 seen from under the water (the free camera): the water between the hull and the eye
