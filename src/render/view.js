@@ -1138,6 +1138,11 @@ float seafloorSeeThrough() {
 }
 `;
 
+// 0.10 #item7: ?perf10=old turns off the top-down / far-view savings (view.js, the floor behind the opaque sea).
+const PERF10_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("perf10") === "old";
+// ?skippass=rays,scene,block,clusters,walls,fftMesh (diagnosis only): leave those render passes out, to weigh them by
+// A/B frame time where the GPU pass timers are not usable (headless ANGLE/Metal: queue-polluted, or not draining).
+const SKIPPASS = (typeof location !== "undefined" ? new URLSearchParams(location.search).get("skippass") || "" : "").split(",");
 const PHYS_Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
 // #89 the sun glitter: aimed at the visible body (the geometric sun, the moon by night: uGlintD, the dome's own
@@ -1183,6 +1188,8 @@ const LACE10 = SHORE091 && SHORE_ON && PHYS_Q.get("lace") !== "old";
 // there is a sheet (over 0.4 to 3 cm), the level is the bed's own height plus the sheet: the waterline is the sheet's
 // landward edge, wherever on the face that is.
 const SWASH10 = SHORE091 && SHORE_ON && ISLAND_PAGE_TYPE === "beach" && !SWASH_OLD;
+// 0.10 #97 lace round 2 (review: at wind 0 with a swell the lace is too thin): a lacy band, not only the 3.5 cm line. ?lace2=old.
+const LACE2 = LACE10 && PHYS_Q.get("lace2") !== "old";
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -1195,6 +1202,12 @@ const SHORE_R4 = PHYS_Q.get("shorecol") === "r4";
 const SHORE3 = SHORE2 && !SHORE_R4;
 const SHALLOWS_OLD = PHYS_Q.get("shallows") === "old"; // #94, see S2 below
 const SH10 = SHORE3 && !SHALLOWS_OLD;
+// 0.10 #94 round 2 (review: "the near-shore strip still reads teal, not sand"): 0.3-3 m of clear tropical water shows its
+// sand with a light aqua tint at most. Over the bank and only under ~3 m (deeper water keeps round 1's turquoise): the extra
+// red eased (0.4 under 1 m, full by 3.5 m), the camera's red band at 0.75 of pure water's 0.35 /m (its 580-620 nm
+// half, where water takes 0.1-0.3 /m), and the low-sheen sand band 1.2-4.2 m of still depth (a wide ease: a narrow one left a cyan stripe) (round 1: to 2.6 m).
+// No veil (no T = 1 clamp). ?shallows2=old: round 1 (?shallows=old: 0.9.2).
+const SH2 = SH10 && PHYS_Q.get("shallows2") !== "old";
 // ?s3sand= the sand under the shallows' brightness (round 2: s2sand 1.5); ?s3k0= / ?s3k1= the depths over which the
 // shallows' own sand gives way to the open bed's (round 2: 0.7-1.3 m, a tight step); ?s3lift= / ?s3lh0= / ?s3lh1= the
 // lift toward the wet sand colour, its peak and the depths it fades over (0.7, 0.1-0.9 m); ?s3wet= its wet tint (r, g, b);
@@ -1290,7 +1303,7 @@ ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
-      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${S3.k0}, ${SH10 ? Number(PQ("sh10k1", 2.6)).toFixed(4) : S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
+      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${SH2 ? "1.2" : S3.k0}, ${SH2 ? "4.2" : SH10 ? Number(PQ("sh10k1", 2.6)).toFixed(4) : S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
       bankK = step(0.5, uIsland); // the whole island scene's water (a toe-weighted bank drew a hard disc on the open water)
 ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 0.25 m), 0 on the beach face and its
       // swash (shallower than 5 cm). Below, the flat's thin water keeps more of its own look.
@@ -1315,8 +1328,8 @@ ${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red ban
     // some blue absorbed, so murky shallows go green and dull, not a brighter cyan.
     float murk = clamp((Kd.g - 0.0773) / (0.34 - 0.0773), 0.0, 1.0);
     // (The clarity's own absorption scale already takes red fast in murky water; the bank's extra red eases off there.)
-    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk)${SH10 ? ` * mix(${Number(PQ("sh10ar", 0.3)).toFixed(4)}, 1.0, smoothstep(1.5, 5.0, H))` : ""}, ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
-    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
+    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk)${SH2 ? " * mix(0.4, 1.0, smoothstep(1.0, 3.5, H))" : SH10 ? ` * mix(${Number(PQ("sh10ar", 0.3)).toFixed(4)}, 1.0, smoothstep(1.5, 5.0, H))` : ""}, ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
+${SH2 ? "    aWW.r *= mix(1.0, mix(0.75, 1.0, smoothstep(1.5, 3.5, H)), bankK); // #94 r2: the camera's red band in thin clear water\n" : ""}    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
     KdW = 1.15 * aWW + bbW;
     vec3 Rinf = 0.33 * bbW / (1.15 * aWW + bbW);         // deep-water irradiance reflectance
     // Shore round 2 (Michael t655u, "I can look really deep into the ocean" from an oblique view): Kd is the diffuse
@@ -3706,7 +3719,22 @@ ${SHORE091 ? `      // 0.9.1 #87: thin (water 0 to 3.5 cm deep) and anti-aliased
 `}      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
 ${SHORE091 ? "      // (0.9.1 #87: the fresh run-up film (runF) is no longer drawn as foam: over the whole wet band it was blotchy white.\n      // The line is only at the live edge.)\n" : "      wl = max(wl, 0.8 * runF);\n"}      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
       float keep = (1.0 - inland) * ${LACE10 ? "max(smoothstep(0.3, 3.0, uWindU), smoothstep(0.25, 1.2, 2.8284 * length(uSurfA0)))" : "smoothstep(0.3, 3.0, uWindU)"}${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
-      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+${LACE2 ? `      // 0.10 #97 round 2: the line alone (0-3.5 cm of water, broken by brk) read as a thin dotted thread at wind 0. Behind
+      // it, a lace band over the first ~40 cm of water at the live edge (rel follows the solver, so it runs up and drains
+      // with the swash): a noise field cut at a threshold that rises with depth, so it is dense at the edge and breaks into
+      // holes and threads seaward. The cut is anti-aliased by the field's own fwidth (the 0.9.1 lace), the band's landward
+      // edge by rel's, and it fades out by depth, so there is no hard white line. The line itself is less broken.
+      {
+        float dW = -rel;
+        float envL = smoothstep(-aw, aw, dW) * (1.0 - smoothstep(0.12, 0.42, dW));
+        float nL = 0.55 * sfNoise(rest * 5.1 + vec2(-foamT * 0.09, foamT * 0.13)) + 0.45 * foamDetailG;
+        float thL = mix(0.38, 0.7, smoothstep(0.0, 0.42, dW)), fnL = max(fwidth(nL), 0.002);
+        float laceL = smoothstep(thL - fnL, thL + fnL, nL) * mix(0.55, 1.0, smoothstep(0.25, 0.7, nL));
+        wl = max(wl * mix(0.3, 1.0, brk), 0.85 * envL * laceL);
+      }
+      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * keep, 0.0, 0.85));
+` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+`}
 ${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collapses on the face runs up as a thin sheet with a
       // foaming front: lace, thick at the leading edge and thinning back to where the sheet is ~25 cm deep, there
       // while the sheet runs up the face (the solver's own flow, toward the land at over ~0.3 m/s) and breaking up
@@ -6174,7 +6202,7 @@ export function createView(canvas) {
           // v32-realism3 (#37): the in-volume god rays, marched at low resolution into the light atlas' free
           // block (godRays.js), before anything of the main view is drawn.
           if (RAYS_ON && !godRays) godRays = createGodRays(gl, lightMaps.tex);
-          if (godRays) timed("render:rays", () => {
+          if (godRays) timed("render:rays", SKIPPASS.includes("rays") ? () => {} : () => {
             const wz = waterFromZsd(state.clarity ?? 22.3024);
             const bbG = (0.0011 + 1.75 * (0.0035 + 0.012 * wz.t)) * wz.sb;
             const isl = state.island && state.island.on ? useIsland(state.size || fft.L, state.depth) : null;
@@ -6219,7 +6247,7 @@ export function createView(canvas) {
         bindChop();
         // v30.5 scene pass: floor + rocks/corals as bare albedo (+ rock height in alpha) into sceneTex,
         // read by the surface at its refracted ray's hit point.
-        timed("render:scene", () => {
+        timed("render:scene", SKIPPASS.includes("scene") ? () => {} : () => {
           const w = canvas.width, h = canvas.height;
           if (!scene.fb || scene.w !== w || scene.h !== h) {
             if (scene.fb) { gl.deleteFramebuffer(scene.fb); gl.deleteTexture(scene.tex); gl.deleteRenderbuffer(scene.rb); }
@@ -6272,7 +6300,13 @@ export function createView(canvas) {
           bindChop();
         });
         // v29.1 fix4: opaque floor first (the wall quads are the first 6P indices, the floor fan after)
-        timed("render:block", () => {
+        // 0.10 (perf): the sea is opaque (alpha 1; the see-through is the scene pass, read in its shader), so the floor, the
+        // coral and the walls drawn here only show through the box's outer side walls. With the eye in the air (10 m up and
+        // more) and inside the box's footprint no outer face can be seen: every one of their pixels is overdrawn by the sea,
+        // so they are not drawn (the scene pass, which the sea refracts through, still is). ?perf10=old draws them always.
+        const hideFloor = !PERF10_OLD && !uw && eye[1] > 10 && Math.abs(eye[0]) < 0.5 * fft.L - 1 && Math.abs(eye[2]) < 0.5 * fft.L - 1;
+        globalThis.__oceanFloorHidden = hideFloor;
+        if (!hideFloor) timed("render:block", SKIPPASS.includes("block") ? () => {} : () => {
           gl.enable(gl.POLYGON_OFFSET_FILL);
           polyOffset(gl, 1.5, 2.0);
           if (vao) gl.bindVertexArray(vao);
@@ -6280,8 +6314,8 @@ export function createView(canvas) {
           gl.drawElements(gl.TRIANGLES, blockMesh.count - blockMesh.wallCount, gl.UNSIGNED_INT, blockMesh.wallCount * 4);
           gl.disable(gl.POLYGON_OFFSET_FILL);
         });
-        if (clusters.program && clusters.count > 0) {
-          timed("render:clusters", () => {
+        if (clusters.program && clusters.count > 0 && !hideFloor) {
+          timed("render:clusters", SKIPPASS.includes("clusters") ? () => {} : () => {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
@@ -6294,7 +6328,7 @@ export function createView(canvas) {
         }
         // v29.1 fix4: walls after the floor and coral. Inner faces (front-facing, seen through the top)
         // opaque; outer faces (back-facing by the perimeter winding) blended over the real floor + coral.
-        if (!uw) timed("render:walls", () => { // #76: not from inside the water (no glowing box round the eye)
+        if (!uw && !hideFloor) timed("render:walls", SKIPPASS.includes("walls") ? () => {} : () => { // #76: not from inside the water (no glowing box round the eye)
           gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
           gl.drawElements(gl.TRIANGLES, blockMesh.wallCount, gl.UNSIGNED_INT, 0);
           gl.cullFace(gl.FRONT); gl.enable(gl.BLEND);
@@ -6318,7 +6352,7 @@ export function createView(canvas) {
       // #58 dry hull: the ship's inside, dark and in the depth buffer, before the water (boatView.drawMask)
       // 34.33: not from under the water (the hull hides the inside from below; its near-black edge showed as a black seam)
       if (state.boat && webgl2 && !uw && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
-      timed("render:fftMesh", () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
+      timed("render:fftMesh", SKIPPASS.includes("fftMesh") ? () => {} : () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
