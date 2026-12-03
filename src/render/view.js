@@ -3524,7 +3524,7 @@ ${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: one shoreline. The memory's own e
     }
 ` : ""}    // Just wetted (the memory near 1): a little glossy (below, with the bed's normal).
     float wetFresh = smoothstep(0.55, 1.0, wetE) * wetMask;
-    damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
+${SHORE091 && !ROCKY_PAGE ? "    wetFresh *= 1.0 - smoothstep(0.0, 0.1, bedS - etaW); // 0.9.1 #87: the water skin is at the edge, not over the whole band\n" : ""}    damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
 ${hazeOff("wet") ? "    damp = 0.0; wetLive = 0.0; wetFresh = 0.0; filmNow = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide band around the *live* waterline, broken into rounded
     // blobs that drift. No film texel. Position follows incoming (refracted)
     // waves via rel; the fake time-varying still-water phase is gone.
@@ -3598,7 +3598,10 @@ ${ROCKY_PAGE ? `      {
         vec3 Hw = normalize(Vw + normalize(lightDir));
         float spw = pow(max(dot(nBed, Hw), 0.0), 48.0);
         float frw = 0.02 + 0.98 * pow(1.0 - max(dot(nBed, Vw), 0.0), 5.0);
-        color += wetFresh * clamp(cover, 0.0, 1.0) * ${SHORE_OLD ? "1.0" : "1.4"} * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86)); // #35: glossier
+${SHORE091 ? `        // 0.9.1 #87: looking straight down the sky sheen on a flat skin is the sky overhead at normal incidence, a dull
+        // ~2% (frw) and the sun far off the half vector: the x1.4 boost read as blotchy white. Calmer as N.V nears 1.
+        float topK = mix(1.0, 0.35, smoothstep(0.8, 0.97, dot(nBed, Vw)));
+` : ""}        color += wetFresh * clamp(cover, 0.0, 1.0) * ${SHORE_OLD ? "1.0" : SHORE091 ? "1.1 * topK" : "1.4"} * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86)); // #35: glossier
       }
       // The milky aeration skirt belongs to the water: only on the part of the pixel that is still sea.
       vec3 milkyS = mix(color, vec3(0.60, 0.86, 0.85), 0.55);
@@ -3618,8 +3621,7 @@ ${SHORE091 ? `      // 0.9.1 #87: thin (water 0 to 3.5 cm deep) and anti-aliased
       float wl = (1.0 - smoothstep(0.0175 - aw, 0.0175 + aw, abs(rel + 0.0175))) * min(0.0175 / aw, 1.0);
 ` : `      float wl = smoothstep(-0.055, -0.02, rel) * (1.0 - smoothstep(-0.012, 0.006, rel));
 `}      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
-      wl = max(wl, 0.8 * runF);
-      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
+${SHORE091 ? "      // (0.9.1 #87: the fresh run-up film (runF) is no longer drawn as foam: over the whole wet band it was blotchy white.\n      // The line is only at the live edge.)\n" : "      wl = max(wl, 0.8 * runF);\n"}      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
       float keep = (1.0 - inland) * smoothstep(0.3, 3.0, uWindU)${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
       color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
       float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(${SHORE091 ? "-0.05 - aw, -0.015 + aw" : "-0.05, -0.015"}, rel));
