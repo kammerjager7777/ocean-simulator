@@ -1181,6 +1181,8 @@ const SHORE091 = !SHORE_OLD && PHYS_Q.get("shore091") !== "0";
 // which left a calm-wind beach under a big swell with no lace at all. The 0.9.1 anti-aliased lace is kept.
 // ?lace=old: wind only.
 const LACE10 = SHORE091 && SHORE_ON && PHYS_Q.get("lace") !== "old";
+// 0.10 #97 lace round 2 (review: at wind 0 with a swell the lace is too thin): a lacy band, not only the 3.5 cm line. ?lace2=old.
+const LACE2 = LACE10 && PHYS_Q.get("lace2") !== "old";
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -3710,7 +3712,22 @@ ${SHORE091 ? `      // 0.9.1 #87: thin (water 0 to 3.5 cm deep) and anti-aliased
 `}      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
 ${SHORE091 ? "      // (0.9.1 #87: the fresh run-up film (runF) is no longer drawn as foam: over the whole wet band it was blotchy white.\n      // The line is only at the live edge.)\n" : "      wl = max(wl, 0.8 * runF);\n"}      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
       float keep = (1.0 - inland) * ${LACE10 ? "max(smoothstep(0.3, 3.0, uWindU), smoothstep(0.25, 1.2, 2.8284 * length(uSurfA0)))" : "smoothstep(0.3, 3.0, uWindU)"}${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
-      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+${LACE2 ? `      // 0.10 #97 round 2: the line alone (0-3.5 cm of water, broken by brk) read as a thin dotted thread at wind 0. Behind
+      // it, a lace band over the first ~40 cm of water at the live edge (rel follows the solver, so it runs up and drains
+      // with the swash): a noise field cut at a threshold that rises with depth, so it is dense at the edge and breaks into
+      // holes and threads seaward. The cut is anti-aliased by the field's own fwidth (the 0.9.1 lace), the band's landward
+      // edge by rel's, and it fades out by depth, so there is no hard white line. The line itself is less broken.
+      {
+        float dW = -rel;
+        float envL = smoothstep(-aw, aw, dW) * (1.0 - smoothstep(0.12, 0.42, dW));
+        float nL = 0.55 * sfNoise(rest * 5.1 + vec2(-foamT * 0.09, foamT * 0.13)) + 0.45 * foamDetailG;
+        float thL = mix(0.38, 0.7, smoothstep(0.0, 0.42, dW)), fnL = max(fwidth(nL), 0.002);
+        float laceL = smoothstep(thL - fnL, thL + fnL, nL) * mix(0.55, 1.0, smoothstep(0.25, 0.7, nL));
+        wl = max(wl * mix(0.3, 1.0, brk), 0.85 * envL * laceL);
+      }
+      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * keep, 0.0, 0.85));
+` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+`}
       float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(${SHORE091 ? "-0.05 - aw, -0.015 + aw" : "-0.05, -0.015"}, rel));
       color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland);
     }
