@@ -112,13 +112,15 @@ export function drawSkyDome(gl, vp) {
 const cache = new WeakMap();
 export function setV23Uniforms(gl, program, state) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uSkyHorM", "uSkyZenM", "uGlitM", "uBedS", "uRip", "uRipP", "uSunC", "uWarm", "uClarK", "uStorm", "uWk", "uWkA", "uWkN"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uSkyHorM", "uSkyZenM", "uGlitM", "uBedS", "uRip", "uRipP", "uSunC", "uWarm", "uClarK", "uStorm", "uWk", "uWkA", "uWkN", "uGlintD"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   const s = globalThis.__oceanSky;
   if (L.uSkyHorM) gl.uniform3fv(L.uSkyHorM, s ? s.reflHor : [1, 1, 1]);
   if (L.uSkyZenM) gl.uniform3fv(L.uSkyZenM, s ? s.reflZen : [1, 1, 1]);
   if (L.uGlitM) gl.uniform3fv(L.uGlitM, s ? s.glit : [1, 1, 1]);
   if (L.uBedS) gl.uniform1f(L.uBedS, state.size || 250);
   if (L.uStorm) gl.uniform1f(L.uStorm, s && s.storm ? 1 : 0); // #11 the storm sky (sky.js), a runtime switch
+  // #89 the glitter's light: the body the dome draws (the geometric sun by day, the moon by night), not the shading light
+  if (L.uGlintD) { const d = s && s.dirs; if (d && d.distant !== false) gl.uniform3fv(L.uGlintD, s.night ? d.moon : d.sun); else gl.uniform3f(L.uGlintD, 0, 0, 0); } // 0: the shading light (?sunarc=screen pins the disc to the screen)
   if (L.uSunC) gl.uniform3fv(L.uSunC, s && s.sunC ? s.sunC : [1, 1, 1]);
   if (L.uWarm) gl.uniform4fv(L.uWarm, s && s.warm ? s.warm : [1, 1, 1, 0]);
   clarK = 22.3024 / Math.min(40, Math.max(3, state.clarity ?? 22.3024)); if (L.uClarK) gl.uniform1f(L.uClarK, clarK);

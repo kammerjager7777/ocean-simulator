@@ -27,6 +27,9 @@ const K = {
   dusk: { zen: "#283766", hor: "#F08A4B", disc: "#FFA24A", glit: "#FF9E5A", gi: 0.75 },
   night: { zen: "#060B18", hor: "#1A2740", disc: "#F2EEDF", glit: "#CFDAEA", gi: 0.08 },
 };
+// #89 the moon path: bright silver-white (it was 0.08 of the noon glitter, a faint grey trace). ?glint=old keeps the old keys.
+const GLINT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("glint") === "old";
+if (!GLINT_OLD) Object.assign(K.night, { glit: "#E8EEF8", gi: 0.7 });
 for (const k of Object.values(K)) for (const c of ["zen", "hor", "disc", "glit"]) k[c] = lin(hex(k[c]));
 // #11 the storm sky (?sky=storm at load; the Storm preset switches it at run time through setStormSky): overcast,
 // no sun disc, no moon, no stars, no glitter, no warm low-sun tint. The colours are view.js's storm sky
