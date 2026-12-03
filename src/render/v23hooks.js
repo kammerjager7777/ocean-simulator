@@ -167,7 +167,7 @@ ${GHOSTS}
 void main() {
   // instance 0: a quad round the sun (bloom, spikes, halo); 1..5: one round each ghost. Aspect-corrected ndc (x * asp).
   int v = gl_VertexID; vec2 c = vec2(v == 1 || v == 2 || v == 4 ? 1.0 : -1.0, v == 2 || v == 4 || v == 5 ? 1.0 : -1.0);
-  vec2 s = vec2(uS.x * uAsp, uS.y), ctr = s; float h = (uRays > 0.5 ? 12.0 : 10.0) * uR; // #93 room for the long soft rays
+  vec2 s = vec2(uS.x * uAsp, uS.y), ctr = s; float h = (uRays > 0.5 ? 13.0 : 10.0) * uR; // #93 room for the long soft rays and their wings
   if (gl_InstanceID > 0) { int g = gl_InstanceID - 1; ctr = s * gT(g); h = 1.05 * uR * gR(g); }
   vQ = ctr + c * h; vI = gl_InstanceID;
   vec3 d = normalize(uSunD); vec2 cp = d.xz / (0.35 + abs(d.y)) * 1.6 - uDrift; // the dome's clouds (SKY_FS)
@@ -195,20 +195,30 @@ void main() {
       float px = abs(th - id) * 6.2831853 / 10.0 * r;
       float len = uR * mix(1.8, 3.6, h1(mod(id, 10.0) + 1.0));
       col += mix(vec3(1.0), uCol, 0.35) * 0.22 * exp(-pow(px / (1.0 * uPx), 2.0)) * exp(-pow(max(r - uR, 0.0) / len, 2.0)) * smoothstep(0.8, 1.3, x);
-    } else { // #93 soft rays: six main rays at two alternating lengths and six faint short ones between, fixed angles
-      // (no rotation). Each tapers in width and brightness to nothing (no ends); length and strength follow uClar
-      // (elevation, haze, occlusion) and the cloud at the sun; a slight per-ray shimmer.
+    } else { // #93 soft rays: six broad main rays at two alternating lengths and six faint short ones between, fixed
+      // angles (no rotation), over a six-lobed starburst glow. Each ray is a gaussian across (a narrow body and a much
+      // wider, fainter wing), wide at the root so the six merge into one glow round the core, tapering and fading
+      // gently (no ends); the main ones carry a faint lens fringe (magenta to one side, violet-cyan to the other).
+      // Length and strength follow uClar (elevation, haze, occlusion) and the cloud at the sun; a slight shimmer.
       float cl = uClar * (1.0 - vCov) * (1.0 - vCov), Ls = mix(0.3, 1.0, cl), Is = mix(0.35, 1.0, cl);
-      float th = atan(dv.y, dv.x) / 6.2831853 * 12.0 + 0.37, id = floor(th + 0.5), j = mod(id, 12.0);
-      float px = abs(th - id) * 6.2831853 / 12.0 * r / uPx; // pixels across the ray at this radius
-      bool mainR = mod(j, 2.0) < 0.5, longR = mod(j, 4.0) < 0.5;
-      float sh = 1.0 + 0.07 * sin(uT * 1.9 + j * 2.7) + 0.04 * sin(uT * 3.3 + j * 1.3);
-      float L = uR * (mainR ? (longR ? 10.5 : 6.0) : 3.0) * Ls * (1.0 + 0.04 * sin(uT * 1.1 + j * 4.1));
-      float t = clamp((r - 0.35 * uR) / L, 0.0, 1.0), fall = pow(1.0 - t, 1.7) * smoothstep(0.0, 0.05, t);
-      float w0 = (mainR ? 5.0 : 2.4) * (0.6 + 0.4 * Ls), w = w0 * (1.0 - 0.9 * t) + 0.3; // tapers (px)
-      float a = (mainR ? 0.5 : 0.1) * Is * sh * fall;
       vec3 rc = mix(vec3(1.0), uCol, 0.3);
-      col += rc * a * (exp(-pow(px / w, 2.0)) + 0.3 * exp(-pow(px / (3.5 * w), 2.0)));
+      float a0 = -0.37 * 6.2831853 / 12.0, th = atan(dv.y, dv.x) - a0;
+      float lobe = 0.5 + 0.5 * cos(6.0 * th); lobe *= lobe;
+      col += mix(uCol, vec3(1.0), 0.5 * exp(-0.5 * max(x - 0.55, 0.0))) * 0.12 * Is * (0.75 + 0.25 * lobe)
+        * exp(-max(x - 0.55, 0.0) / (1.6 + 1.2 * Ls)) * (1.0 - smoothstep(7.0, 11.0, x));
+      for (int i = 0; i < 12; i++) {
+        float j = float(i), an = a0 + j * 6.2831853 / 12.0; vec2 dir = vec2(cos(an), sin(an));
+        float al = dot(dv, dir); if (al <= 0.0) continue;
+        float pd = (dv.x * dir.y - dv.y * dir.x) / uPx; // signed pixels across the ray
+        bool mainR = mod(j, 2.0) < 0.5, longR = mod(j, 4.0) < 0.5;
+        float sh = 1.0 + 0.07 * sin(uT * 1.9 + j * 2.7) + 0.04 * sin(uT * 3.3 + j * 1.3);
+        float L = uR * (mainR ? (longR ? 11.0 : 6.5) : 3.2) * Ls * (1.0 + 0.04 * sin(uT * 1.1 + j * 4.1));
+        float t = clamp((al - 0.35 * uR) / L, 0.0, 1.0), fall = pow(1.0 - t, 0.9) * smoothstep(0.2 * uR, 2.2 * uR, al);
+        float w = (mainR ? 14.0 : 5.0) * (0.6 + 0.4 * Ls) * (1.0 - 0.8 * t) + 1.0; // tapers (px)
+        float a = (mainR ? 0.31 : 0.06) * Is * sh * fall, q = pd / w;
+        col += rc * a * (exp(-q * q) + 0.35 * exp(-q * q / 16.0));
+        if (mainR) { float qm = (q - 1.1) / 1.3, qc = (q + 1.1) / 1.3; col += a * 0.3 * (vec3(1.0, 0.35, 0.8) * exp(-qm * qm) + vec3(0.4, 0.6, 1.0) * exp(-qc * qc)); }
+      }
     }
     // halo ring
     col += vec3(0.55, 0.6, 0.75) * 0.025 * exp(-pow((r - 7.0 * uR) / (1.0 * uR), 2.0));
