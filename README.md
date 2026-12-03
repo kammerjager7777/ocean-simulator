@@ -9,3 +9,5 @@ Finished versions are tagged (v27.2, ...). Work in progress lives on a branch (v
 Versioning reset in Dec 2026: 0.9.0 alpha follows 34.38. Semantic versioning from here on.
 
 0.9.1: shoreline fixes (#87).
+
+0.9.2: sky follow while scrubbing, glitter aimed at the sun or moon, lens sun with soft rays (#88-#90, #93), settings cleanup (#91), boat self-shadow (#92).
