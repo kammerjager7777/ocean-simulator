@@ -5,7 +5,7 @@
 // shallow-water equations. The spectral elevation is not added on again.
 
 import { GRAVITY } from "./gravity.js";
-import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW } from "./island.js";
+import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW, BEACH_SHELF10 } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
 import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK, SWASH_OLD, SWELLWRAP_OLD, shoreFadeGLSL } from "./shoreWaves.js";
 
@@ -104,6 +104,11 @@ const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
 // trough's middle (lump-normalised radii; 0: no bar). uSwashC: the island's centre.
 export const SWASH10 = SHORE_SWE && ISLAND_PAGE_TYPE === "beach" && !SWASH_OLD;
 export const SWASH_BORE = 1.25;
+// (0.10, after the deeper beach shelf) the deep approach no longer spends the swell before the shore, so the swash got
+// a fuller set-up: the solver's R2 rose to 2.24 m against Stockdon's 1.71 (it was 1.58 over the old shelf, which
+// sheltered the beach). Stockdon is fitted to open beaches like the new one: the set-up is taken at 0.6 of his, which
+// puts the solver's R2 at 1.74 m (size 1000, 2.5 m 8 s). ?beachshelf=old: the full set-up, with the old shelf.
+export const SWASH_SETUP_K = BEACH_SHELF10 ? 0.6 : 1.0;
 const SWASH_GLSL = SWASH10 ? `uniform vec4 uSwash;
 uniform vec2 uSwashC;
 float boreIn(vec2 p, float D, inout float eta) {
@@ -802,7 +807,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
         // (#97) Stockdon's set-up at the waterline for this sea, 0.35 beta sqrt(H0 L0)
         const beta = Math.max(0.02, Math.min(0.2, profile.faceSlope || 0.08));
         const setup = 0.35 * beta * Math.sqrt(Math.max(0.05, hs || 0.8) * GRAVITY * period * period / (2 * Math.PI));
-        gl.uniform4f(loc.uSwash, setup, SWASH_BORE, profile.nBars > 0 ? profile.RfaceS : 0, profile.nBars > 0 ? profile.RtrC : 0);
+        gl.uniform4f(loc.uSwash, setup * SWASH_SETUP_K, SWASH_BORE, profile.nBars > 0 ? profile.RfaceS : 0, profile.nBars > 0 ? profile.RtrC : 0);
         gl.uniform2f(loc.uSwashC, profile.cx, profile.cz);
       }
       if (loc.uShoreMix) {
