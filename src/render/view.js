@@ -3475,8 +3475,8 @@ ${SHORE091 ? `    // 0.9.1 #87: and at every zoom the grain is gone near the liv
     float cover = max(max(smoothstep(-0.1, 0.32, rel), inland), dryK);
 ${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: above the live waterline there is no water, so it is all sand; the ramp above left 30-100% sea
     // pixel up to 0.32 m over the water (wet sand under a translucent, darker sheet: a second shoreline). Now the
-    // sand comes through the last few centimetres of water (thin swash is clear) and is whole at the waterline.
-    cover = max(cover, smoothstep(-0.05, 0.0, rel));
+    // sand comes through the last 3 cm of water (thin swash is clear) and is whole at the waterline.
+    cover = max(cover, smoothstep(-0.03, 0.0, rel));
 ` : ""}    // Issue #6: the swash sheet on the face, now (the solver's film over 4 mm to 3 cm). The sand stays
     // drawn under it (cover above): a sheet a few centimetres deep is sand seen through water, drawn
     // wet below, so its landward edge is the moving waterline.
