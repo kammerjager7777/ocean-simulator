@@ -7,3 +7,5 @@ A real-time ocean in the browser (WebGL2). Run locally: `python3 -m http.server 
 Finished versions are tagged (v27.2, ...). Work in progress lives on a branch (v28) and merges into main once it passes review and tests.
 
 Versioning reset in Dec 2026: 0.9.0 alpha follows 34.38. Semantic versioning from here on.
+
+0.9.1: shoreline fixes (#87).
