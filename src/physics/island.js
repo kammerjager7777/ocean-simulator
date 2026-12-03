@@ -80,8 +80,18 @@ function reefLayout(seed) {
 }
 const REEF_SEED = REEF_Q.has("reefseed") ? Number(REEF_Q.get("reefseed")) : NaN;
 let reefSeed = REEF_SEED;
-export const REEF_MODE = { old: REEF_OLD, seed: Number.isFinite(REEF_SEED) ? REEF_SEED : null };
-export function setReefMode(m) { if (m) { reefOld = !!m.old; reefSeed = Number.isFinite(m.seed) ? m.seed : NaN; } }
+// 0.10 #item6 (?beachshelf=old: as 0.9.2): the beach's shelf. Its toe was a 1:50 run from the end of the nearshore zone,
+// and with that in the box the 250 m sea's beach stopped at a 2 m shelf (6 m at 1000 m): the shoreface had no room and
+// the whole box was a shallow lagoon. Now the toe is the drop-off a sand island has past its closure depth: as gentle as
+// the room lets it be (1:50 at best) and up to BEACH_TOE_MAX (1:3.3, ~17 deg, a sand slope's angle of repose is ~30)
+// before it counts as forced, and the 1:10 nearshore zone ends by half the room (was 3/4), so the drop-off starts there.
+const BEACH_SHELF_OLD = REEF_Q.get("beachshelf") === "old";
+let beachShelfOld = BEACH_SHELF_OLD;
+const BEACH_TOE_MAX = 0.3;
+// The page uses the deeper beach shelf (the clusters keep their heads off its drop-off).
+export const BEACH_SHELF10 = !BEACH_SHELF_OLD;
+export const REEF_MODE = { old: REEF_OLD, seed: Number.isFinite(REEF_SEED) ? REEF_SEED : null, shelfOld: BEACH_SHELF_OLD };
+export function setReefMode(m) { if (m) { reefOld = !!m.old; reefSeed = Number.isFinite(m.seed) ? m.seed : NaN; beachShelfOld = !!m.shelfOld; } }
 
 // The builder knobs. Slopes are rise over run.
 export const ISLAND_DEFAULTS = Object.freeze({
@@ -306,6 +316,7 @@ function islandShape(size, depth, type, opts) {
   const Rland = 0.96 * Rwall;
   let forced = false;
   if (kind === "beach") {
+    const shelfOld = P.shelfOld ?? beachShelfOld;
     // The Dean curve keeps the old face's start (x0 from beachFace x slopeK), so the shoreface
     // past the swash face and everything from Rt0 out are as they were.
     const deanFace = Math.max(0.02, Number(P.beachFace) || 0.15) * slopeK;
@@ -335,7 +346,7 @@ function islandShape(size, depth, type, opts) {
         // Depth gained over Lz: the slope ramps aD -> sZ over e = min(6, Lz / 2), then holds sZ.
         Lz = want / (0.75 * sZ + 0.25 * aD);
         if (Lz > 12) Lz = (want + 3 * (sZ - aD)) / sZ;
-        Lz = Math.min(Lz, Math.max(0, 0.75 * room - xsf));
+        Lz = Math.min(Lz, Math.max(0, (shelfOld ? 0.75 : 0.5) * room - xsf));
         if (Lz < 0.5) Lz = 0;
       }
       if (Lz > 0) {
@@ -352,7 +363,7 @@ function islandShape(size, depth, type, opts) {
     Rshelf = Rt0;
     yShelf = yT0;
     drop = Math.max(yT0 + D, 0.01);
-    if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = true; }
+    if (Rt0 + drop / m > Rland) { m = drop / Math.max(Rland - Rt0, 1); forced = shelfOld || m > BEACH_TOE_MAX; }
     // A long, even turn from the Dean slope into the toe and out onto the shelf.
     B = 0.25;
     // The swash face: straight at faceSlope to 0.85 hFace, then a knee (the slope eases to 0)

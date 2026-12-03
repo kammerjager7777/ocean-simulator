@@ -1,6 +1,6 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL } from "./fftView.js";
 import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG, SWASH_OLD } from "../physics/shoreWaves.js";
-import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
+import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, BEACH_SHELF10 } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
 // for the page), so the reef and the beach pay nothing for them.
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
@@ -4586,7 +4586,10 @@ export function createView(canvas) {
       shell: 0.08 - 0.12,
     };
     const SINK = 0.04; // metres the lowest vertex is set into the sand
-    const SLOPE_MAX = 0.5; // rise/run; steeper than this and a head cannot rest
+    // rise/run; steeper than this and a head cannot rest. 0.10 #item6: on the beach's deeper shelf, 0.25: its drop-off
+    // (up to 1:3.3) is bare sand, and a head seated at the foot of its footprint there stood 3-4 m tall, up into the
+    // swell's troughs, and read as a block.
+    const SLOPE_MAX = BEACH_SHELF10 && ISLAND_PAGE_TYPE === "beach" ? 0.25 : 0.5;
     // One floor vertex, the same y the block mesh writes: the visual cut
     // (VISUAL_CUT of the real column), then, island on, the drawn bank
     // (islandFloorV in fftView: the physics bed through the visual map).
@@ -4670,8 +4673,11 @@ export function createView(canvas) {
       // The tallest mesh point (1.25 h above its base) stays under the
       // surface cap, and a head takes at most 70% of the column it stands in.
       const rise = Math.max(1.25 - baseY, 0.2);
-      const hCap = (-0.06 - lowest + SINK) / rise;
-      let hShader = Math.min(1.8 * hWant * sc, 0.7 * -lowest, hCap);
+      // 0.10 #item6: on the beach's deeper shelf the heads on the bars stood up to 3 m and their tops came out in the
+      // swell's troughs: there they keep 0.8 m of water over them and are at most 2 m tall.
+      const SH6 = BEACH_SHELF10 && ISLAND_PAGE_TYPE === "beach";
+      const hCap = (-(SH6 ? 0.8 : 0.06) - lowest + SINK) / rise;
+      let hShader = Math.min(1.8 * hWant * sc, 0.7 * -lowest, hCap, SH6 ? 2.0 : Infinity);
       if (!(hShader >= 0.22)) return null;
       const stored = hShader / 1.8;
       const seat = lowest - SINK - baseY * hShader - 0.02;
