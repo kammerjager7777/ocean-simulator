@@ -59,8 +59,10 @@ void main() {
     // fringe (the bloom, spikes and ghosts are the lens pass, drawSunLens); cloud over the sun veils it
     c *= 0.87; // the sky's level as the old disc left it everywhere outside its 3.6 degree patch (the bloom is that light now)
     vec3 fr = mix(vec3(1.0, 0.78, 0.5), uDisc * 1.2, 0.4);
-    float disc = smoothstep(0.99955, 0.99965, cs);
-    vec3 sc = mix(fr, vec3(1.25), smoothstep(0.99962, 0.99972, cs));
+    // #93 soft rays (uLens 2): a smaller core (~0.9 degree, 0.55 of the #90 disc) so it does not swallow the rays
+    bool sm = uLens > 1.5;
+    float disc = sm ? smoothstep(0.99984, 0.99990, cs) : smoothstep(0.99955, 0.99965, cs);
+    vec3 sc = mix(fr, vec3(1.25), sm ? smoothstep(0.99987, 0.99993, cs) : smoothstep(0.99962, 0.99972, cs));
     c = mix(c, sc, disc * (1.0 - 0.75 * sunCov));
   } else if (uSunOn > 0.5) { // v30.25: ONE crisp disc, a dark rim and a tight local sky falloff (not a glow).
     float halo = (1.0 - smoothstep(0.9980, 0.99945, cs));
@@ -98,6 +100,9 @@ function mk(gl) {
 const SKY_OFF = typeof location !== "undefined" && new URLSearchParams(location.search).get("dome") === "0";
 // #90 ?sunlens=0: the v30.25 crisp disc with its dark rim, and no lens pass
 const LENS_ON = !(typeof location !== "undefined" && new URLSearchParams(location.search).get("sunlens") === "0");
+// #93 ?sunrays=old: #90's ten thin spikes and its larger core; by default six soft tapering rays (and six faint short ones)
+const RAYS_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("sunrays") === "old";
+const CORE = RAYS_OLD ? 1 : 0.55; // the white core's radius against the #90 disc (DISC_R): the occlusion taps follow it
 const NODISC = typeof location !== "undefined" && new URLSearchParams(location.search).has("nodisc");
 // Draw the dome over the cleared frame (before the sea). Returns false when it did not draw.
 export function drawSkyDome(gl, vp) {
@@ -116,7 +121,7 @@ export function drawSkyDome(gl, vp) {
   const T = (typeof performance !== "undefined" ? performance.now() : 0) / 1000; gl.uniform1f(sky.U.uT, T);
   const vw = gl.drawingBufferWidth, vh = gl.drawingBufferHeight; gl.uniform1f(sky.U.uAsp, vh ? vw / vh : 1.6);
   const w = s.wind || [0.004, 0.0015]; gl.uniform2f(sky.U.uDrift, w[0] * T, w[1] * T);
-  gl.uniform1f(sky.U.uLens, LENS_ON ? 1 : 0);
+  gl.uniform1f(sky.U.uLens, LENS_ON ? (RAYS_OLD ? 1 : 2) : 0);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.depthMask(true); if (dt) gl.enable(gl.DEPTH_TEST); if (bl) gl.enable(gl.BLEND);
   return true;
@@ -153,7 +158,7 @@ const GHOSTS = `float gT(int i) { return i == 0 ? -0.35 : i == 1 ? -0.7 : i == 2
 float gR(int i) { return i == 0 ? 1.6 : i == 1 ? 3.2 : i == 2 ? 1.1 : i == 3 ? 2.2 : 4.5; }
 vec3 gC(int i) { return i == 0 ? vec3(0.5, 0.75, 0.4) : i == 1 ? vec3(0.65, 0.45, 0.9) : i == 2 ? vec3(0.95, 0.6, 0.3) : i == 3 ? vec3(0.35, 0.6, 0.95) : vec3(0.6, 0.85, 0.75); }`;
 const LENS_VS = `#version 300 es
-uniform vec3 uSunD; uniform vec2 uDrift, uS; uniform float uAsp, uR;
+uniform vec3 uSunD; uniform vec2 uDrift, uS; uniform float uAsp, uR, uRays;
 out vec2 vQ; flat out float vCov; flat out int vI;
 float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
@@ -162,7 +167,7 @@ ${GHOSTS}
 void main() {
   // instance 0: a quad round the sun (bloom, spikes, halo); 1..5: one round each ghost. Aspect-corrected ndc (x * asp).
   int v = gl_VertexID; vec2 c = vec2(v == 1 || v == 2 || v == 4 ? 1.0 : -1.0, v == 2 || v == 4 || v == 5 ? 1.0 : -1.0);
-  vec2 s = vec2(uS.x * uAsp, uS.y), ctr = s; float h = 10.0 * uR;
+  vec2 s = vec2(uS.x * uAsp, uS.y), ctr = s; float h = (uRays > 0.5 ? 12.0 : 10.0) * uR; // #93 room for the long soft rays
   if (gl_InstanceID > 0) { int g = gl_InstanceID - 1; ctr = s * gT(g); h = 1.05 * uR * gR(g); }
   vQ = ctr + c * h; vI = gl_InstanceID;
   vec3 d = normalize(uSunD); vec2 cp = d.xz / (0.35 + abs(d.y)) * 1.6 - uDrift; // the dome's clouds (SKY_FS)
@@ -173,7 +178,7 @@ void main() {
 const LENS_FS = `#version 300 es
 precision highp float;
 in vec2 vQ; flat in float vCov; flat in int vI; out vec4 o;
-uniform vec2 uS; uniform float uAsp, uR, uK, uPx; uniform vec3 uCol;
+uniform vec2 uS; uniform float uAsp, uR, uK, uPx, uRays, uT, uClar; uniform vec3 uCol;
 float h1(float x) { return fract(sin(x * 91.7) * 43758.5453); }
 ${GHOSTS}
 void main() {
@@ -185,11 +190,26 @@ void main() {
     // bloom: inverse-power falloff, white near the core, the sun's colour further out (eased to 0 at the quad's edge)
     float bl = 0.38 * pow(1.0 + 0.9 * max(x - 0.8, 0.0), -2.4) * (1.0 - smoothstep(7.0, 10.0, x));
     col += mix(uCol, vec3(1.0), 0.6 * exp(-0.4 * max(x - 1.0, 0.0))) * bl;
-    // diffraction spikes: 10 thin rays, ~1 px wide, of slightly different lengths
-    float th = atan(dv.y, dv.x) / 6.2831853 * 10.0 + 0.13, id = floor(th + 0.5);
-    float px = abs(th - id) * 6.2831853 / 10.0 * r;
-    float len = uR * mix(1.8, 3.6, h1(mod(id, 10.0) + 1.0));
-    col += mix(vec3(1.0), uCol, 0.35) * 0.22 * exp(-pow(px / (1.0 * uPx), 2.0)) * exp(-pow(max(r - uR, 0.0) / len, 2.0)) * smoothstep(0.8, 1.3, x);
+    if (uRays < 0.5) { // #90 (?sunrays=old) diffraction spikes: 10 thin rays, ~1 px wide, of slightly different lengths
+      float th = atan(dv.y, dv.x) / 6.2831853 * 10.0 + 0.13, id = floor(th + 0.5);
+      float px = abs(th - id) * 6.2831853 / 10.0 * r;
+      float len = uR * mix(1.8, 3.6, h1(mod(id, 10.0) + 1.0));
+      col += mix(vec3(1.0), uCol, 0.35) * 0.22 * exp(-pow(px / (1.0 * uPx), 2.0)) * exp(-pow(max(r - uR, 0.0) / len, 2.0)) * smoothstep(0.8, 1.3, x);
+    } else { // #93 soft rays: six main rays at two alternating lengths and six faint short ones between, fixed angles
+      // (no rotation). Each tapers in width and brightness to nothing (no ends); length and strength follow uClar
+      // (elevation, haze, occlusion) and the cloud at the sun; a slight per-ray shimmer.
+      float cl = uClar * (1.0 - vCov) * (1.0 - vCov), Ls = mix(0.3, 1.0, cl), Is = mix(0.35, 1.0, cl);
+      float th = atan(dv.y, dv.x) / 6.2831853 * 12.0 + 0.37, id = floor(th + 0.5), j = mod(id, 12.0);
+      float px = abs(th - id) * 6.2831853 / 12.0 * r / uPx; // pixels across the ray at this radius
+      bool mainR = mod(j, 2.0) < 0.5, longR = mod(j, 4.0) < 0.5;
+      float sh = 1.0 + 0.07 * sin(uT * 1.9 + j * 2.7) + 0.04 * sin(uT * 3.3 + j * 1.3);
+      float L = uR * (mainR ? (longR ? 10.5 : 6.0) : 3.0) * Ls * (1.0 + 0.04 * sin(uT * 1.1 + j * 4.1));
+      float t = clamp((r - 0.35 * uR) / L, 0.0, 1.0), fall = pow(1.0 - t, 1.7) * smoothstep(0.0, 0.05, t);
+      float w0 = (mainR ? 5.0 : 2.4) * (0.6 + 0.4 * Ls), w = w0 * (1.0 - 0.9 * t) + 0.3; // tapers (px)
+      float a = (mainR ? 0.5 : 0.1) * Is * sh * fall;
+      vec3 rc = mix(vec3(1.0), uCol, 0.3);
+      col += rc * a * (exp(-pow(px / w, 2.0)) + 0.3 * exp(-pow(px / (3.5 * w), 2.0)));
+    }
     // halo ring
     col += vec3(0.55, 0.6, 0.75) * 0.025 * exp(-pow((r - 7.0 * uR) / (1.0 * uR), 2.0));
   } else { // a ghost on the axis through the screen centre (a reflection of the sun in the lens elements)
@@ -208,7 +228,7 @@ function mkLens(gl) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("lens: " + gl.getShaderInfoLog(o)); return o; };
   const prog = (v, f, names) => { const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, v)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, f)); gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error("lens link: " + gl.getProgramInfoLog(p)); const U = {}; for (const n of names) U[n] = gl.getUniformLocation(p, n); return { p, U }; };
-  return { L: prog(LENS_VS, LENS_FS, ["uSunD", "uDrift", "uS", "uAsp", "uR", "uK", "uPx", "uCol"]), O: prog(OCC_VS, OCC_FS, ["uC", "uH"]), vao: gl.createVertexArray(), q: [], vis: 0, t: 0 };
+  return { L: prog(LENS_VS, LENS_FS, ["uSunD", "uDrift", "uS", "uAsp", "uR", "uK", "uPx", "uCol", "uRays", "uT", "uClar"]), O: prog(OCC_VS, OCC_FS, ["uC", "uH"]), vao: gl.createVertexArray(), q: [], vis: 0, t: 0 };
 }
 const TAPS = [-0.6, 0, 0.6]; // a 3 x 3 patch of points on the disc, each a ~3 px triangle
 const DISC_R = Math.acos(0.9996); // the dome disc's angular radius (SKY_FS: smoothstep(0.99955, 0.99965, cs))
@@ -248,7 +268,7 @@ export function drawSunLens(gl) {
     gl.useProgram(lens.O.p); gl.enable(gl.DEPTH_TEST); gl.depthFunc(rz ? gl.GREATER : gl.LESS); gl.colorMask(false, false, false, false);
     const z = rz ? 1e-7 : 1 - 1e-6, hx = 6 / W, hy = 6 / H, qs = [];
     gl.uniform2f(lens.O.U.uH, hx, hy);
-    for (const a of TAPS) for (const b of TAPS) { const qq = gl.createQuery(); gl.beginQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, qq); gl.uniform3f(lens.O.U.uC, ndc[0] + a * R / asp, ndc[1] + b * R, z); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.endQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE); qs.push(qq); }
+    for (const a of TAPS) for (const b of TAPS) { const qq = gl.createQuery(); gl.beginQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, qq); gl.uniform3f(lens.O.U.uC, ndc[0] + a * CORE * R / asp, ndc[1] + b * CORE * R, z); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.endQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE); qs.push(qq); }
     lens.q.push({ qs, n: qs.length });
     gl.colorMask(true, true, true, true);
   }
@@ -259,9 +279,13 @@ export function drawSunLens(gl) {
     gl.uniform3fv(lens.L.U.uSunD, sd); gl.uniform2f(lens.L.U.uDrift, w[0] * T, w[1] * T);
     gl.uniform2f(lens.L.U.uS, ndc[0], ndc[1]); gl.uniform1f(lens.L.U.uAsp, asp); gl.uniform1f(lens.L.U.uR, R); gl.uniform1f(lens.L.U.uK, k); gl.uniform1f(lens.L.U.uPx, 2 / H);
     const mx = Math.max(...disc, 1e-4); gl.uniform3f(lens.L.U.uCol, ...disc.map((v) => Math.pow(v / mx, 1 / 2.2)));
+    // #93 the rays' clarity: the visible share of the disc, the air mass (a low sun is short-rayed) and the haze its
+    // reddening shows (a warm, saturated disc colour); cloud is added in the shader
+    const sat = Math.min(...disc) / mx, clar = lens.vis * (0.2 + 0.8 * Math.min(1, Math.max(0, el / 0.45)) ** 0.7) * (0.55 + 0.45 * sat);
+    gl.uniform1f(lens.L.U.uRays, RAYS_OLD ? 0 : 1); gl.uniform1f(lens.L.U.uT, T % 1000); gl.uniform1f(lens.L.U.uClar, clar); lens.clar = +clar.toFixed(3);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 6); // the sun's quad and five ghost quads: only the pixels they touch
   }
   gl.depthMask(true); gl.depthFunc(dfn); if (dtOn) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST); if (blOn) gl.enable(gl.BLEND); else gl.disable(gl.BLEND); if (cfOn) gl.enable(gl.CULL_FACE);
   gl.useProgram(prevP); gl.bindVertexArray(prevV);
-  globalThis.__oceanLens = { on: true, vis: +lens.vis.toFixed(3), seen, horizon: +horizon.toFixed(3), k: +k.toFixed(3), ndc: ndc && ndc.map((v) => +v.toFixed(4)), R: +R.toFixed(4), onScreen: !!onScreen };
+  globalThis.__oceanLens = { on: true, vis: +lens.vis.toFixed(3), seen, horizon: +horizon.toFixed(3), k: +k.toFixed(3), ndc: ndc && ndc.map((v) => +v.toFixed(4)), R: +R.toFixed(4), onScreen: !!onScreen, rays: RAYS_OLD ? "old" : "soft", clar: lens.clar };
 }
