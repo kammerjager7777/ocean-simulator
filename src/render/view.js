@@ -1208,6 +1208,9 @@ const SH10 = SHORE3 && !SHALLOWS_OLD;
 // half, where water takes 0.1-0.3 /m), and the low-sheen sand band 1.2-4.2 m of still depth (a wide ease: a narrow one left a cyan stripe) (round 1: to 2.6 m).
 // No veil (no T = 1 clamp). ?shallows2=old: round 1 (?shallows=old: 0.9.2).
 const SH2 = SH10 && PHYS_Q.get("shallows2") !== "old";
+// 0.10 #94 round 3: the sand seen through 0.3-3 m of water is lifted and warmed (the light that leaves the water over a
+// pale bed), rather than the water's absorption cut (that greyed it, round 2). ?shallows3=old: round 2.
+const SH3 = SH2 && PHYS_Q.get("shallows3") !== "old";
 // ?s3sand= the sand under the shallows' brightness (round 2: s2sand 1.5); ?s3k0= / ?s3k1= the depths over which the
 // shallows' own sand gives way to the open bed's (round 2: 0.7-1.3 m, a tight step); ?s3lift= / ?s3lh0= / ?s3lh1= the
 // lift toward the wet sand colour, its peak and the depths it fades over (0.7, 0.1-0.9 m); ?s3wet= its wet tint (r, g, b);
@@ -1428,7 +1431,15 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
       // The four texels are read one by one here: only the hits are averaged, and their share (cov)
       // blends the hit into the miss. The miss is shaded as a hit on the sand the scene pass would
       // have drawn at the same point (sfSandDetail, as albShore), so nothing marks the boundary.
-      float cov = 0.0;
+${SH3 ? `      // 0.10 #94 round 3 (the drone photo of a tropical beach: pale sand under 0.3-3 m of clear water, aqua only
+      // faintly): a sand hit over the bank under ~2-4 m of still depth goes over to the shore sand seen through clear
+      // water: pure water's absorption (0.35, 0.06, 0.03 /m: red first) down and back up (2 H), lit as the floor is, with
+      // a gain that brings it back to the dry sand's level (the body takes 0.54 of this), plus a little of the column's own
+      // light. ~0.5 m reads as cream sand, ~1.5 m as pale aqua sand, 3 m aqua, and the bank's turquoise takes over by
+      // 4 m. Rock and coral hits are left alone. Not a multiply of the water's colour (that went cyan).
+      #define SH3TC exp(-vec3(0.35, 0.06, 0.03) * ${PQ("sh3path", 2.0)} * H)
+      #define SH3MIX(R, k) mix(R, albShore * floorLight(causC, H, shB) * SH3TC * ${PQ("sh3gain", 1.8)} + Rcol * (1.0 - SH3TC) * 0.5, bankK * (k) * (1.0 - smoothstep(2.0, 4.0, H)) * smoothstep(0.05, 0.3, H))
+` : ""}      float cov = 0.0;
       vec4 sc = vec4(0.0);
       if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
         vec2 sxy = suv * vec2(textureSize(sceneTex, 0)) - 0.5;
@@ -1464,7 +1475,7 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
         // rock in its own shadow a second time.
         float shF = sc.a > 0.001 ? 1.0 : shB;
         Rw = Rcol * (1.0 - T) + alb * T * floorLight(sc.a > 0.001 ? causRock : causC, H, shF);
-      }
+${SH3 ? "        Rw = SH3MIX(Rw, sandK);\n" : ""}      }
       if (cov < 0.999) {
         vec3 T = exp(-KdW * (H + mix(tb, min(tb, 2.0 * H), shoreK)))${SHORE2 ? " * s2View(mix(tb, min(tb, 2.0 * H), shoreK))" : ""};
         T = mix(vec3(1.0), T, veil);
@@ -1474,7 +1485,7 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
         vec3 albM = SAND_ALBEDO;
         if (sandW > 0.0) albM = mix(albM, clamp(sfSandDetail(vWorld.xz + dr.xz * tb), 0.0, 1.0) * SAND_K, sandW);
         albM = mix(albM, albShore, shoreK);
-        Rw = mix(Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB), Rw, cov);
+        Rw = mix(${SH3 ? "SH3MIX(Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB), shoreK)" : "Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB)"}, Rw, cov);
       }
     }
 #else
