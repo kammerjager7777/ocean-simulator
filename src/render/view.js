@@ -1,5 +1,5 @@
 import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL } from "./fftView.js";
-import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG } from "../physics/shoreWaves.js";
+import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG, SWASH_OLD } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
 // for the page), so the reef and the beach pay nothing for them.
@@ -1176,6 +1176,13 @@ const SHORE091 = !SHORE_OLD && PHYS_Q.get("shore091") !== "0";
 // which left a calm-wind beach under a big swell with no lace at all. The 0.9.1 anti-aliased lace is kept.
 // ?lace=old: wind only.
 const LACE10 = SHORE091 && SHORE_ON && PHYS_Q.get("lace") !== "old";
+// 0.10 #97 (the beach page; ?swash=old: as before): the swash sheet is drawn as water wherever it runs. The painted shore
+// took the film's thickness for the water's level on the face, so the sand covered the sheet wherever the bed stood
+// higher than the film was thick: a 10 cm sheet half a metre up the face (which the solver now sends there,
+// islandGpu.js SWASH10) drew as wet sand only, and the drawn waterline stayed within ~0.3 m of still water. Now, where
+// there is a sheet (over 0.4 to 3 cm), the level is the bed's own height plus the sheet: the waterline is the sheet's
+// landward edge, wherever on the face that is.
+const SWASH10 = SHORE091 && SHORE_ON && ISLAND_PAGE_TYPE === "beach" && !SWASH_OLD;
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -3512,7 +3519,7 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // water's. Now ~0.15 m at most: a slight cusp.)
     if (onFace > 0.0 && bedS < cap + 0.55) sweF = sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq);
     float filmF = bedS > cap ? 0.0 : min(sweF.x, max(cap - bedS, 0.0));
-    float etaW = mix(vEta, filmF, onFace);
+    float etaW = mix(vEta, filmF${SWASH10 ? " + max(bedS, 0.0) * smoothstep(0.004, 0.03, filmF)" : ""}, onFace);
     float wetF = sweF.y;
 `}    // Issue #6: the live water depth over the smooth bed: the film on the beach face (etaW is the
     // film there), surface minus bed in the sea. Below the still waterline the grain only roughens the
@@ -3700,6 +3707,27 @@ ${SHORE091 ? `      // 0.9.1 #87: thin (water 0 to 3.5 cm deep) and anti-aliased
 ${SHORE091 ? "      // (0.9.1 #87: the fresh run-up film (runF) is no longer drawn as foam: over the whole wet band it was blotchy white.\n      // The line is only at the live edge.)\n" : "      wl = max(wl, 0.8 * runF);\n"}      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
       float keep = (1.0 - inland) * ${LACE10 ? "max(smoothstep(0.3, 3.0, uWindU), smoothstep(0.25, 1.2, 2.8284 * length(uSurfA0)))" : "smoothstep(0.3, 3.0, uWindU)"}${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
       color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collapses on the face runs up as a thin sheet with a
+      // foaming front: lace, thick at the leading edge and thinning back to where the sheet is ~25 cm deep, there
+      // while the sheet runs up the face (the solver's own flow, toward the land at over ~0.3 m/s) and breaking up
+      // into a few drifting flecks once it turns and drains.
+      if (onFace > 0.0 && filmF > 0.003) {
+        vec2 inl = uIslandC - rest;
+        float uOn = dot(sweFlux(rest), inl / max(length(inl), 1e-3)) / max(filmF, 0.03);
+        float rush = max(smoothstep(0.3, 1.5, uOn), 0.22 * smoothstep(0.3, 0.8, wetF));
+        float nearE = 1.0 - smoothstep(0.02, 0.14, filmF);
+        float sheetF = onFace * smoothstep(0.003, 0.015, filmF) * (1.0 - smoothstep(0.08, 0.28, filmF)) * rush * (1.0 - inland);
+        // (the sea foam's own bubble lace, foamLace: 0.6 m pits and 0.17 m pits, laid on the sand and broken into
+        // patches by a slow drifting noise)
+        const mat2 Rl2 = mat2(0.809, 0.588, -0.588, 0.809), Rl3 = mat2(0.276, -0.961, 0.961, 0.276);
+        vec4 l2 = texture(foamLace, Rl2 * rest / 12.0 + 0.31), l3 = texture(foamLace, Rl3 * rest / 3.5 + 0.67);
+        float lace = clamp(((0.5 * l2.a + 0.22 * l3.a) * (1.0 - 0.4 * l2.g) - 0.04) / 0.6, 0.0, 1.0);
+        lace = 0.7 * lace + 0.3 * sfNoise(rest * 0.9 + vec2(foamT * 0.13, -foamT * 0.08));
+        float th = mix(0.8, 0.22, sheetF * mix(0.5, 1.0, nearE));
+        float lw = 0.08 + 1.5 * fwidth(lace);
+        color = mix(color, foamWhiteG * 0.95, 0.9 * smoothstep(0.0, 0.15, sheetF) * smoothstep(th - lw, th + lw, lace));
+      }
+` : ""}
       float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(${SHORE091 ? "-0.05 - aw, -0.015 + aw" : "-0.05, -0.015"}, rel));
       color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland);
     }
@@ -3876,6 +3904,15 @@ vec2 sweSmooth(vec2 world) {
     }
   }
   return acc;
+}
+// (0.10 #97) the solver's flow (depth x velocity, m^2/s) at a world point: one tap, bilinear where the atlas is
+// filtered (the nearest cell otherwise)
+vec2 sweFlux(vec2 world) {
+  vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN;
+  if (g.x < 1.0 || g.y < 1.0 || g.x > uSweN - 1.0 || g.y > uSweN - 1.0) return vec2(0.0);
+  vec2 f = uSweLin > 0.5 ? textureLod(coastState, (vec2(0.0, uHm) + g) / vec2(max(uAtlasW, 1.0), max(uAtlasH, 1.0)), 0.0).gb
+                         : texelFetch(coastState, ivec2(int(g.x), int(uHm) + int(g.y)), 0).gb;
+  return vec2(abs(f.x) < 1.0e3 ? f.x : 0.0, abs(f.y) < 1.0e3 ? f.y : 0.0);
 }
 ` : ""}
 void main() {

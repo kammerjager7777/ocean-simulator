@@ -46,6 +46,8 @@ export const SHORE_WRAP_L = 0.3;
 // 0.10 #96: ?surffoam=old also bakes the arrivals' cut lines hard (shoreBake.js, soft) and keeps the wrap's straight seam.
 export const SURFFOAM_OLD = SHORE_ON && Q.get("surffoam") === "old";
 export const SHORE_WRAP_SEAM = 0.45;
+// 0.10 #97: ?swash=old hands the beach's swash solver the plain baked sea, as before (islandGpu.js, SWASH10).
+export const SWASH_OLD = SHORE_ON && Q.get("swash") === "old";
 // shoreWrap(p, centre, wind cos/sin, L, sheet): where to read; rc = cos, sin of the angle to turn
 // a vector read there back by; scale = L / r; seam = the other sheet's weight (0 off the cut).
 export const SHORE_WRAP_GLSL = `vec2 shoreWrap(vec2 p, vec2 o, vec2 wd, float L, float sheet, out vec2 rc, out float scale, out float seam) {
