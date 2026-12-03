@@ -1193,6 +1193,12 @@ const SHORE_R4 = PHYS_Q.get("shorecol") === "r4";
 const SHORE3 = SHORE2 && !SHORE_R4;
 const SHALLOWS_OLD = PHYS_Q.get("shallows") === "old"; // #94, see S2 below
 const SH10 = SHORE3 && !SHALLOWS_OLD;
+// 0.10 #94 round 2 (review: "the near-shore strip still reads teal, not sand"): 0.3-3 m of clear tropical water shows its
+// sand with a light aqua tint at most. Over the bank and only under ~3 m (deeper water keeps round 1's turquoise): the extra
+// red eased (0.4 under 1 m, full by 3.5 m), the camera's red band at 0.75 of pure water's 0.35 /m (its 580-620 nm
+// half, where water takes 0.1-0.3 /m), and the low-sheen sand band 1.2-4.2 m of still depth (a wide ease: a narrow one left a cyan stripe) (round 1: to 2.6 m).
+// No veil (no T = 1 clamp). ?shallows2=old: round 1 (?shallows=old: 0.9.2).
+const SH2 = SH10 && PHYS_Q.get("shallows2") !== "old";
 // ?s3sand= the sand under the shallows' brightness (round 2: s2sand 1.5); ?s3k0= / ?s3k1= the depths over which the
 // shallows' own sand gives way to the open bed's (round 2: 0.7-1.3 m, a tight step); ?s3lift= / ?s3lh0= / ?s3lh1= the
 // lift toward the wet sand colour, its peak and the depths it fades over (0.7, 0.1-0.9 m); ?s3wet= its wet tint (r, g, b);
@@ -1288,7 +1294,7 @@ ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
-      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${S3.k0}, ${SH10 ? Number(PQ("sh10k1", 2.6)).toFixed(4) : S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
+      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${SH2 ? "1.2" : S3.k0}, ${SH2 ? "4.2" : SH10 ? Number(PQ("sh10k1", 2.6)).toFixed(4) : S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
       bankK = step(0.5, uIsland); // the whole island scene's water (a toe-weighted bank drew a hard disc on the open water)
 ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 0.25 m), 0 on the beach face and its
       // swash (shallower than 5 cm). Below, the flat's thin water keeps more of its own look.
@@ -1313,8 +1319,8 @@ ${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red ban
     // some blue absorbed, so murky shallows go green and dull, not a brighter cyan.
     float murk = clamp((Kd.g - 0.0773) / (0.34 - 0.0773), 0.0, 1.0);
     // (The clarity's own absorption scale already takes red fast in murky water; the bank's extra red eases off there.)
-    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk)${SH10 ? ` * mix(${Number(PQ("sh10ar", 0.3)).toFixed(4)}, 1.0, smoothstep(1.5, 5.0, H))` : ""}, ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
-    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
+    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk)${SH2 ? " * mix(0.4, 1.0, smoothstep(1.0, 3.5, H))" : SH10 ? ` * mix(${Number(PQ("sh10ar", 0.3)).toFixed(4)}, 1.0, smoothstep(1.5, 5.0, H))` : ""}, ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
+${SH2 ? "    aWW.r *= mix(1.0, mix(0.75, 1.0, smoothstep(1.5, 3.5, H)), bankK); // #94 r2: the camera's red band in thin clear water\n" : ""}    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
     KdW = 1.15 * aWW + bbW;
     vec3 Rinf = 0.33 * bbW / (1.15 * aWW + bbW);         // deep-water irradiance reflectance
     // Shore round 2 (Michael t655u, "I can look really deep into the ocean" from an oblique view): Kd is the diffuse
