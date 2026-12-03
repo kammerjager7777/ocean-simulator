@@ -3449,8 +3449,13 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // sampled it cut the still waterline into a stair of single pixels, a hard jagged line where the
     // dark wet sand meets the light swash water.)
     float fpG = length(fwidth(rest));
-    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) + (grit2 - 0.5) * 0.1) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
-    // Bed height above the live waterline. vEta is the free surface measured
+${SHORE091 ? `    // 0.9.1 #87: and at every zoom the grain is gone near the live waterline (bed within ~0.1 m of the surface), the
+    // mottle mostly so: zoomed in, the fine grain cut the contour into pixel stairs and the mottle into ~0.3 m teeth.
+    // A swash edge is a smooth curve.
+    float gK = smoothstep(0.04, 0.14, abs(bedS - etaW));
+    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) * gK + (grit2 - 0.5) * 0.1 * mix(0.25, 1.0, gK)) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
+` : `    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) + (grit2 - 0.5) * 0.1) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
+`}    // Bed height above the live waterline. vEta is the free surface measured
     // from still water with the dry bed taken out (see the vertex shader): the
     // SWE η in the water, the film thickness on the beach face, 0 on dry sand
     // and on a still sea. So at 0 m/s rel is bedN, the still-water shore, and
@@ -3607,13 +3612,17 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
     // drifting noise and the foam detail so it is a lace, not an outline; and just seaward of it the water darkens a
     // touch where it first gets deep enough to absorb and refract. Off on dry sand, inland and up a rocky cliff.
     {
-      float wl = smoothstep(-0.055, -0.02, rel) * (1.0 - smoothstep(-0.012, 0.006, rel));
-      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
+${SHORE091 ? `      // 0.9.1 #87: thin (water 0 to 3.5 cm deep) and anti-aliased: both edges are ~2 px wide on screen (fwidth of
+      // rel), and once the line is under a pixel wide it fades by its coverage instead of aliasing into stairs.
+      float aw = clamp(fwidth(rel), 0.0005, 0.03);
+      float wl = (1.0 - smoothstep(0.0175 - aw, 0.0175 + aw, abs(rel + 0.0175))) * min(0.0175 / aw, 1.0);
+` : `      float wl = smoothstep(-0.055, -0.02, rel) * (1.0 - smoothstep(-0.012, 0.006, rel));
+`}      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
       wl = max(wl, 0.8 * runF);
-      float brk = smoothstep(0.3, 0.7, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
+      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
       float keep = (1.0 - inland) * smoothstep(0.3, 3.0, uWindU)${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
-      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * mix(0.3, 1.0, brk) * keep, 0.0, 0.85));
-      float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(-0.05, -0.015, rel));
+      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+      float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(${SHORE091 ? "-0.05 - aw, -0.015 + aw" : "-0.05, -0.015"}, rel));
       color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland);
     }
 `}${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope direction so reef-crest bending is obvious.
