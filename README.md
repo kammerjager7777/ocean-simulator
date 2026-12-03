@@ -11,3 +11,5 @@ Versioning reset in Dec 2026: 0.9.0 alpha follows 34.38. Semantic versioning fro
 0.9.1: shoreline fixes (#87).
 
 0.9.2: sky follow while scrubbing, glitter aimed at the sun or moon, lens sun with soft rays (#88-#90, #93), settings cleanup (#91), boat self-shadow (#92).
+
+0.10.0: shallows that show their sand (#94), surf foam born from each breaking wave (#95, #96), waterline lace and beach swash run-up (#97), the swell wrapping into the lee (#98), a deeper beach shelf, top-down island performance.
