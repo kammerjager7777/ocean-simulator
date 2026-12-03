@@ -423,7 +423,7 @@ export function shoreBandPeriods(peakPeriod) {
 // leaves its two tiles zero.
 // swell.spread (#42, radians, default SWELL_SPREAD) sets the half-angle between its two arrivals: the
 // Spread control, Clean (lined up) to Mixed (crossed). tide (#42, m) bakes over the bed at that tide.
-export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null, wrap = true }) {
+export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = "", crestSpread = CREST_SPREAD, spread = SHORE_SPREAD, cut = SHORE_CUT, swell = null, tide = 0, reef = null, wrap = true, soft = true }) {
   setReefMode(reef); // (#41: the page's ?reef=old / ?reefseed, which a worker cannot read for itself)
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const I = islandAt(size, depth, type, { tide });
@@ -457,11 +457,20 @@ export function bakeShore({ size, depth, type, dir, periods, n = SHORE_N, key = 
         breaking: b === SHORE_SWELL && hsOpen > 0 ? { hs: hsOpen } : null, ampScale: b === SHORE_SWELL && hsOpen > 0 ? hsOpen / sw.height : 1 });
       if (wall) {
         // Ease the amplitude to 0 over a few cells (more, further out) either side of the cut.
+        // 0.10 #96 (soft, the page's default; ?surffoam=old: as before): over a quarter of the way out and more, along
+        // a line that wanders (two slow sines of the distance out, up to a tenth of it either way), so the cut is a soft
+        // shadow between the two arrivals, not a ruled seam a few cells wide.
         const wx = Math.cos(wall.angle), wz = Math.sin(wall.angle);
         for (let j = 0; j < n; j += 1) for (let i = 0; i < n; i += 1) {
           const rx = I.mapOriginX + (i + 0.5) * cell - wall.x, rz = I.mapOriginZ + (j + 0.5) * cell - wall.z;
           const along = rx * wx + rz * wz;
           if (along <= 0) continue;
+          if (soft) {
+            const wob = along * (0.07 * Math.sin(along / 90 + 1.3 + a) + 0.03 * Math.sin(along / 37 + 4.1 * a));
+            const off = Math.abs(rx * wz - rz * wx + wob);
+            f.data[(j * n + i) * 4 + 1] *= sm(off / Math.max(8 * cell, 0.28 * along));
+            continue;
+          }
           const off = Math.abs(rx * wz - rz * wx);
           f.data[(j * n + i) * 4 + 1] *= sm((off - 1.5 * cell) / Math.max(3 * cell, 0.07 * along));
         }

@@ -257,6 +257,9 @@ const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
 const CROWNGREY_OLD = new URLSearchParams(globalThis.location?.search ?? "").get("crowngrey") === "old";
 // The beach page's surf reads the swell's depth-limited height (view.js, surfLine): its own varying.
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// 0.10 #95: the swell's wave count is blended between its two arrivals (by their amplitudes), not switched where one passes a quarter of the other: the switch was a straight seam across the surf's
+// per-wave pattern. ?surffoam=old: the switch.
+const SURF10_V = BEACH_SURF && new URLSearchParams(globalThis.location?.search ?? "").get("surffoam") !== "old";
 // ?seamdbg=1..11 (beach page only; compiled out otherwise): see SEAM_DBG_V below and view.js.
 const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("seamdbg")) || 0))) : 0;
 const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float rockXZ = 1.0;
@@ -684,7 +687,9 @@ ${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1
   // fades out its k goes to 0 with it, so k (and e k, the gate's steepness) does not jump from 0 to the
   // train's full k between two vertices.
   { float aR = ${SURFGATE_OLD ? "1e-5" : "0.01"}; gSwB.z /= max(gSwA, aR); gWsB.z /= max(gWsA, aR); gWcB.z /= max(gWcA, aR); }${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
-  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;
+${SURF10_V ? `  // (the two counts are kept in step by SHORE_PH0 and the second arrival's lead, so they part by a part of a wave:
+  // a plain blend has no wrap to cross)
+  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), smoothstep(0.08, 0.6, aA / max(aB, vec3(1e-5)))) / 6.2831853;` : "  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;"}
 ${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
   // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
   // the back of a long one are squeezed and stand higher on its crest, and are drawn out and

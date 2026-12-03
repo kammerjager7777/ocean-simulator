@@ -43,6 +43,8 @@ export const SHORE_ROT = SHORE_ON && Q.get("shorerot") !== "0";
 // this share of the sea's tile. Straight downwind the map has a cut (the bearing jumps from pi
 // to -pi); over SHORE_WRAP_SEAM radians each side of it the two sheets are cross-faded.
 export const SHORE_WRAP_L = 0.3;
+// 0.10 #96: ?surffoam=old also bakes the arrivals' cut lines hard (shoreBake.js, soft) and keeps the wrap's straight seam.
+export const SURFFOAM_OLD = SHORE_ON && Q.get("surffoam") === "old";
 export const SHORE_WRAP_SEAM = 0.45;
 // shoreWrap(p, centre, wind cos/sin, L, sheet): where to read; rc = cos, sin of the angle to turn
 // a vector read there back by; scale = L / r; seam = the other sheet's weight (0 off the cut).
@@ -51,7 +53,9 @@ export const SHORE_WRAP_GLSL = `vec2 shoreWrap(vec2 p, vec2 o, vec2 wd, float L,
   vec2 pd = vec2(-wd.y, wd.x);
   float r = max(length(d), 0.2 * L);
   float beta = atan(-dot(d, pd), -dot(d, wd)); // 0 on the upwind side, +-pi straight downwind
-  seam = 0.5 * clamp((abs(beta) - (3.14159265 - ${SHORE_WRAP_SEAM.toFixed(4)})) / ${SHORE_WRAP_SEAM.toFixed(4)}, 0.0, 1.0);
+${SURFFOAM_OLD ? `  seam = 0.5 * clamp((abs(beta) - (3.14159265 - ${SHORE_WRAP_SEAM.toFixed(4)})) / ${SHORE_WRAP_SEAM.toFixed(4)}, 0.0, 1.0);` : `  // (0.10 #96) the cross-fade is twice as wide and its edges wander with the distance out: no ruled line downwind
+  float sW = ${(2 * SHORE_WRAP_SEAM).toFixed(4)} * (1.0 + 0.3 * sin(r / (2.3 * L) + 1.7));
+  seam = 0.5 * smoothstep(0.0, 1.0, (abs(beta) - (3.14159265 - sW)) / sW);`}
   rc = vec2(cos(beta), sin(beta));
   scale = L / r;
   float bs = beta - sheet * (beta < 0.0 ? -6.28318531 : 6.28318531);
@@ -359,7 +363,7 @@ export function createShoreWaves() {
     const tideM = Number(tide) || 0;
     const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}${swSp ? `,sp${swSp.toFixed(3)}` : ""}` : ""}${tideM ? `|tide ${tideM.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, soft: !SURFFOAM_OLD, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;
