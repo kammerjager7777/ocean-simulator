@@ -78,7 +78,7 @@ if (physicsMode === "gpu") {
 }
 if (!surface) surface = createSurface(scenario, wind);
 if (typeof window !== "undefined") window.__surface = surface;
-if (typeof window !== "undefined") { window.__physics = { mode: physicsMode, note: physicsNote }; window.__surface = surface; }
+if (typeof window !== "undefined") { window.__physics = { mode: physicsMode, note: physicsNote }; window.__surface = surface; window.__wind = wind; }
 const perf = params.get("perf") === "1" ? createPerf(view.gl, physicsMode) : null;
 
 const dir = document.querySelector("#dir");
@@ -193,6 +193,13 @@ spd.addEventListener("input", () => {
 gust.addEventListener("change", () => {
   wind.gust = gust.value;
 });
+// #91 the menu has no gust or break-flag control: ?gust=gusty|continuous and ?flags=1 set them on a normal load
+// (default continuous, flags off), through the same change handlers the hidden inputs always had.
+{
+  const g = params.get("gust");
+  if (g === "gusty" || g === "continuous") { gust.value = g; gust.dispatchEvent(new Event("change", { bubbles: true })); }
+  if (params.get("flags") === "1") { flags.checked = true; flags.dispatchEvent(new Event("change", { bubbles: true })); }
+}
 depthInput.addEventListener("input", () => {
   if (!capping) depthReq.edit(Number(depthInput.value)); // a slider move or ui.set: the new request
   depth = Number(depthInput.value);
