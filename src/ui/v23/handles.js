@@ -370,6 +370,11 @@ function ghostSquare(ctx, half) {
 // the depth it will take (the drawn sand line at each corner for that depth, joined round the bottom), dashed, with a
 // dashed drop from the floor drawn now to it at each corner. ?depthghost=old: none (0.11).
 const DEPTH_GHOST = ui.P.get("depthghost") !== "old";
+// #111 pass 2: the drag only previews. The floor the sea draws and the handles' solid outline stay at the depth the drag
+// started from; the dashed ghost alone shows the depth it will take, which is applied on release (the keys still apply
+// a step at once), as the size drag's ghostSquare leads the applied size. ?depthhold=old: the first pass (the floor
+// follows the drag once the cursor rests, the ghost leading it); ?depthghost=old: no ghost at all (0.11).
+const DEPTH_HOLD = DEPTH_GHOST && ui.P.get("depthhold") !== "old";
 function ghostDepth(ctx, D) {
   const S = ui.S(), h = S / 2, islandOn = ui.P.get("island") === "1", type = currentIsland().type;
   const at = bedFor(S, D, islandOn, type), now = bedFor(S, ui.D(), islandOn, type);
@@ -541,9 +546,9 @@ function make(o) {
           st.shown = step[0];
           st.vel = step[1];
         }
-        paintDepth = st.shown;
-        // The sim rebuilds only once the cursor has settled, or on pointerup.
-        if (ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.request != null && st.request !== depthAsked()) askDepth(st.request);
+        paintDepth = DEPTH_HOLD ? st.grabDepth : st.shown;
+        // The sim rebuilds only once the cursor has settled, or on pointerup (#111 pass 2: on pointerup only).
+        if (!DEPTH_HOLD && ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.request != null && st.request !== depthAsked()) askDepth(st.request);
       }
       const g = domainEdges();
       const live = st.dragging ? "drag" : (ui.hover && ui.hover.obj === obj) ? "hover" : "idle";
