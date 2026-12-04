@@ -8,6 +8,7 @@ import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea, swellDerived, swellUser, resolveSwell } from "./physics/shoreWaves.js";
 import { createBreakers, CURL_ON } from "./physics/breakers.js";
 import { createLipTracker, LIP_ON } from "./physics/breakLip.js";
+import { createRockTracker, ROCK_ON } from "./physics/breakRock.js";
 import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, OPEN_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -296,6 +297,8 @@ const shoreWaves = islandGpu && SHORE_ON ? createShoreWaves() : null;
 const breakers = shoreWaves && CURL_ON ? createBreakers() : null;
 // #113: each plunging wave's crest and how far through its break it is, a frame at a time (breakLip.js)
 const lipTracker = breakers && LIP_ON ? createLipTracker() : null;
+// 0.13 #129: the surging stretches' bores and where they hit a cliff (breakRock.js), into the lip tracker's rows 4-6
+const rockTracker = lipTracker && ROCK_ON ? createRockTracker() : null;
 function frame(now) {
   // Next frame first: an exception in this one must not stop the loop (v27.1; a stopped
   // loop is why a ?perf=1 run could end without its __perf line).
@@ -393,6 +396,7 @@ function frame(now) {
       const v = shoreU && shoreWaves.stats.variance;
       state.breakers = shoreU ? breakers.update({ bake: shoreWaves.bake, I: islandGpu.profile, swellHs: shoreU.swellHs, windHs: v ? 4 * Math.sqrt(v[0] + v[1] + v[2]) : 0, now: performance.now() }) : null;
       if (lipTracker) state.lip = lipTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile });
+      if (rockTracker) state.rock = rockTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile, lip: state.lip });
     }
     // the chop card's swell line shows the swell that is drawn (metres, significant)
     if (window.__steep) window.__steep.swellHs = shoreU ? shoreU.swellHs : 0;

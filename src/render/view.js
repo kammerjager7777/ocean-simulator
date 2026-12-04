@@ -39,6 +39,7 @@ import { revzWanted, enableRevz, bindMain, presentMain, perspectiveFor, polyOffs
 import { CURL_SHAPE_GLSL, CURL_SLOTS, curlX } from "../physics/gpuSurface.js";
 import { CURL_DBG } from "../physics/breakers.js";
 import { createBreakDebug } from "./breakDebug.js";
+import { ROCK_DBG } from "../physics/breakRock.js";
 import { LIP_ON } from "../physics/breakLip.js";
 import { createLipView, LIP_TEX_UNIT } from "./lipView.js";
 const FAR_HALVE_DEFAULT = 0; // 05:16 horizon bar: quarter-density far rings flattened the sun25 silhouette (?farhalve=1 to test)
@@ -4482,7 +4483,8 @@ export function createView(canvas) {
   // in the foam field, on the spectral surface.
   const curlSheet = null;
   // 0.12 #112, ?curldbg=1: the break lines on the island's bed, by kind of breaker (breakDebug.js)
-  const breakDbg = webgl2 && CURL_DBG ? createBreakDebug(gl) : null;
+  // (0.13 #129, ?rockdbg=1: the cliff points of the surging stretches too, breakRock.js)
+  const breakDbg = webgl2 && (CURL_DBG || ROCK_DBG) ? createBreakDebug(gl, { lines: !!CURL_DBG, rock: ROCK_DBG }) : null;
   // 0.12 #113: the plunging breaker's own mesh (lipView.js); its stations' texture also reshapes the sea's sheet (fftView.js)
   const lipView = webgl2 && LIP_ON && islandDraw ? createLipView(gl) : null;
   const lip = null;
@@ -6806,7 +6808,7 @@ export function createView(canvas) {
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lipView && lipView.ready) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
-      if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); }
+      if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height, state.rock || null); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.draw(state.boat, vpMat, sunU, state.fx || null, eye); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (globalThis.__oceanBuoy && webgl2) { if (!buoyView) buoyView = createBuoyView(gl); buoyView.draw(globalThis.__oceanBuoy, vpMat, sunU); gl.bindVertexArray(vao); gl.useProgram(program); } // v30.21

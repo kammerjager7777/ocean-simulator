@@ -32,7 +32,9 @@ const Q = typeof location !== "undefined" ? new URLSearchParams(location.search)
 const num = (name, d) => { const v = Q.get(name); const x = Number(v); return v !== null && v !== "" && Number.isFinite(x) ? x : d; };
 // The breaker layer is drawn (the island and its shore layer on, not ?curl=old; ?lip=0 leaves the detection only).
 export const LIP_ON = CURL_ON && Q.get("island") === "1" && Q.get("shore") !== "0" && Q.get("lip") !== "0";
-export const LIP_ROWS = 4;            // texel rows a station (lipView.js uploads them as they are)
+// 0.13 #129: breakRock.js writes rows 4 to 6 (the rock stations). ?rock=0: none, 4 rows, the page as 0.12.1.
+export const ROCK_ON = LIP_ON && Q.get("rock") !== "0";
+export const LIP_ROWS = ROCK_ON ? 7 : 4; // texel rows a station (lipView.js uploads them as they are)
 export const LIP_JET = 1.45;          // the lip's speed as it leaves the crest, in wave speeds (0.45 c faster than the crest)
 export const LIP_UP = 0.11;           // and its upward speed then, in wave speeds (the crest is still rising)
 export const LIP_CREST = 0.25;        // how much higher than the linear sheet the breaking crest stands, in wave heights
@@ -175,19 +177,20 @@ export function createLipTracker() {
       data[o + 8] = K[q]; data[o + 9] = C[q]; data[o + 10] = HB[q]; data[o + 11] = aL;
       data[o + 12] = arc[q]; data[o + 13] = P[q * S + 11]; data[o + 14] = Tb; data[o + 15] = strength * mS[q];
     }
+    const R = LIP_ROWS * 4; // a station's floats
     // where the next station's crest is another wave (half a length away) the breaker has an end: it tapers out
     // over 5 stations either side, as at the ends of a stretch
     for (let q = 0; q < n; q += 1) {
-      const o = q * 16, o1 = ((q + 1) % n) * 16;
+      const o = q * R, o1 = ((q + 1) % n) * R;
       jump[q] = data[o + 7] + data[o + 15] > 0 && data[o1 + 7] + data[o1 + 15] > 0 && Math.abs(data[o + 4] - data[o1 + 4]) > 2.5 ? 1 : 0;
     }
     for (let q = 0; q < n; q += 1) {
       if (!jump[q]) continue;
       for (let j = -4; j <= 5; j += 1) { const a = (q + j + n) % n, dist = j <= 0 ? -j : j - 1, u = dist / 5; ease[a] = Math.min(ease[a], u * u * (3 - 2 * u)); }
     }
-    for (let q = 0; q < n; q += 1) { if (ease[q] < 1) { data[q * 16 + 7] *= ease[q]; data[q * 16 + 15] *= ease[q]; ease[q] = 1; } }
+    for (let q = 0; q < n; q += 1) { if (ease[q] < 1) { data[q * R + 7] *= ease[q]; data[q * R + 15] *= ease[q]; ease[q] = 1; } }
     stats.stations = stations; stats.live = live; stats.maxH = maxH;
-    { let a = 0, b = 0; for (let q = 0; q < n; q += 1) { if (data[q * 16 + 7] > 0) a += 1; if (data[q * 16 + 15] > 0) b += 1; } stats.plunging = a; stats.spilling = b; }
+    { let a = 0, b = 0; for (let q = 0; q < n; q += 1) { if (data[q * R + 7] > 0) a += 1; if (data[q * R + 15] > 0) b += 1; } stats.plunging = a; stats.spilling = b; }
     return { data, n, rows: LIP_ROWS, cx: I.cx, cz: I.cz };
   }
   return { update, stats };
