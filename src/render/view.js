@@ -5432,9 +5432,11 @@ export function createView(canvas) {
     globalThis.__oceanSkyAuto = v === "1";
   }
   const FOLLOW_TAU = SKY_OLD ? 0.45 : 0.25, FOLLOW_HOLD_MS = SKY_OLD ? 220 : 400, SKY_BACK_MS = 1500;
-  // #102 high sun: from SKY_HI0 to SKY_HI1 elevation the framing turns from the body in the sky (horizon low in the
-  // frame) to its glitter on the sea: the orbit pitch lifts (eye up) to look SKY_HZ down, the horizon near the top.
-  const SKY_HI0 = 0.55, SKY_HI1 = 0.85;
+  // #102 high sun: a body above ~38 degrees cannot share the 45 degree frame with the horizon. From SKY_HI0 to SKY_HI1
+  // elevation the framing turns from the body in the sky (horizon low in the frame) to facing it over the sea: the eye
+  // a little higher (SKY_HI_PITCH, looking that much down), the horizon about a quarter down from the top, the bright
+  // sky toward the body above it.
+  const SKY_HI0 = 0.55, SKY_HI1 = 0.85, SKY_HI_PITCH = 0.2;
   let prevWant = null;
   const T8 = Math.tan(Math.PI / 8); // the half-frame of the 45 degree field
   const SKY_TOP = Math.atan(0.6 * T8), SKY_TOP_MAX = Math.atan(0.8 * T8), SKY_HZ = Math.atan(0.85 * T8);
@@ -5476,8 +5478,8 @@ export function createView(canvas) {
         // High body: look SKY_HZ down at its glitter from a lifted eye, the horizon in the top 15%.
         const lo = Math.max(-SKY_HZ, Math.max(SKY_TOP - e, Math.min(-SKY_HZ, SKY_TOP_MAX - e)));
         const t = Math.min(1, Math.max(0, (e - SKY_HI0) / (SKY_HI1 - SKY_HI0))), s = t * t * (3 - 2 * t);
-        const viewWant = lo + (SKY_HZ - lo) * s;
-        const pitchWant = Math.max(ORBIT_PITCH, Math.min(PITCH_MAX, ORBIT_PITCH + (SKY_HZ - ORBIT_PITCH) * s));
+        const viewWant = lo + (SKY_HI_PITCH - lo) * s;
+        const pitchWant = Math.max(ORBIT_PITCH, Math.min(PITCH_MAX, ORBIT_PITCH + (SKY_HI_PITCH - ORBIT_PITCH) * s));
         camera.pitch += (pitchWant - camera.pitch) * k;
         skyTilt += (Math.max(0, camera.pitch - Math.min(camera.pitch, viewWant)) - skyTilt) * k;
       }
