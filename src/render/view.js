@@ -9,6 +9,7 @@ import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
 import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
+import { ASSETS_OLD, SAND_UNIT, SAND_TEX_GLSL, CLUSTER_DECL_GLSL, CLUSTER_READ, createSandArray } from "./sandTex.js";
 // #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
 // that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
 // #58 the ship rides SHIP_RISE (1.2 m) higher than 34.26, its shading body with it.
@@ -233,9 +234,8 @@ varying float vSurfY;
 uniform float block;
 uniform float uAbyss; // #11 deep floor: 0 on the shelf (and always with the island on), 1 in the abyss (#47: 250 m -> 1 by 500 m)
 uniform float uCutT;  // #47 island off: 0 = the slice drawn at 38% of the column, 1 = at its true depth (seabed.js cutT); 0 island on
-uniform sampler2D clusterTex;
-uniform vec3 clusterGrid;
-uniform sampler2D seabedLut;
+${ASSETS_OLD ? "uniform sampler2D clusterTex;\n" : ""}uniform vec3 clusterGrid;
+${CLUSTER_DECL_GLSL}uniform sampler2D seabedLut;
 const float SB_N = ${SEABED_LUT.n}.0;
 const float SB_DZ = ${SEABED_LUT.dz};
 const vec3 SB_FOG = ${v3(SEABED_LUT.fog)};
@@ -304,7 +304,7 @@ vec3 sfAlbedo(vec2 q) {
     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
       vec2 c = cell + vec2(float(i), float(j));
       if (c.x < 0.0 || c.y < 0.0 || c.x >= clusterGrid.z || c.y >= clusterGrid.z) continue;
-      vec4 e = texture2D(clusterTex, (c + 0.5) / clusterGrid.z);
+      vec4 e = ${CLUSTER_READ};
       if (e.w < 0.5) continue;
       vec2 ctr = clusterGrid.xx + (c + e.xy) * clusterGrid.y;
       float rad = e.z * 8.0;
@@ -326,7 +326,7 @@ uniform float uHasIsland;
 uniform vec2 uRipC;
 uniform float uRipBank;
 uniform float uRipFace;
-${RIPWRAP_OLD ? "" : "vec2 rot2(vec2 v, float a) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }\n"}vec3 sfSandTex(vec2 sp, float bedY) {
+${SAND_TEX_GLSL}${RIPWRAP_OLD ? "" : "vec2 rot2(vec2 v, float a) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }\n"}vec3 sfSandTex(vec2 sp, float bedY) {
   vec2 worldXZ = vWorld.xz;
   float h = max(0.08, -bedY);
   vec2 travel = uRipDir;
@@ -480,7 +480,7 @@ ${hazeOff("rip") ? "    shadeB = mix(1.0, shadeB, smoothstep(2.0, 2.6, h)); // ?
 #else
   col *= 1.0 + onWall * (0.11 * layer + 0.18 * (sfNoise(sp * gScale * 0.4 + 3.0) - 0.5));
 #endif
-  return col * sfAlbedo(sp) / vec3(0.76, 0.72, 0.64);
+${ASSETS_OLD ? "" : "  col *= sdSandMul(sp, fp, lightDir, dry ? 0.0 : h, onWall); // #116 the photo detail (sandTex.js)\n"}  return col * sfAlbedo(sp) / vec3(0.76, 0.72, 0.64);
 }
 // GAD 2.2 hard cap on sand (floor and the wall's floor slice): no channel above sRGB 194, luma <= 150
 vec3 sfCap(vec3 o) { o = min(o, vec3(194.0 / 255.0)); float l = dot(o, vec3(0.2126, 0.7152, 0.0722)); return l > 150.0 / 255.0 ? o * (150.0 / 255.0) / l : o; }
@@ -541,8 +541,11 @@ ${ROCKY_PAGE ? `vec3 sfRock(vec2 sp, vec3 c, float y) {
   // Dark grey basalt, a little browner in broad patches, with a finer mottle; under water (y, the bed
   // height) cooler and greener (wet, with a film of algae), so the bench reads as rock, not a brown smear.
   float hue = smoothstep(0.3, 0.8, sfNoise(sp * 0.13 + 3.0));
-  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.65 + 0.7 * m);
-  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.7 + 0.6 * m), smoothstep(0.1, -0.6, y));
+${ASSETS_OLD ? `  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.65 + 0.7 * m);
+  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.7 + 0.6 * m), smoothstep(0.1, -0.6, y));` : `  // #116: the broad mottle stays (gentler), the Dark Rock photo carries the cracks, strata and relief
+  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.75 + 0.5 * m);
+  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.78 + 0.44 * m), smoothstep(0.1, -0.6, y));
+  rock *= sdRockMul(sp, y, lightDir, max(-y, 0.0));`}
   return mix(c, rock, 0.85 * w);
 }
 ` : "vec3 sfRock(vec2 sp, vec3 c, float y) { return c; }\n"}vec3 sfSandShore(vec2 sp, float b, float y) {
@@ -3903,7 +3906,7 @@ vec3 uwFloorLin() {
     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
       vec2 c = cell + vec2(float(i), float(j));
       if (c.x < 0.0 || c.y < 0.0 || c.x >= clusterGrid.z || c.y >= clusterGrid.z) continue;
-      vec4 e = texture2D(clusterTex, (c + 0.5) / clusterGrid.z);
+      vec4 e = ${CLUSTER_READ};
       if (e.w < 0.5) continue;
       float rad = e.z * 8.0;
       aoU = min(aoU, 1.0 - UW_BED_AO * (1.0 - smoothstep(rad * 0.2, rad * 0.9, length(w.xz - clusterGrid.xx - (c + e.xy) * clusterGrid.y))));
@@ -4386,6 +4389,8 @@ export function createView(canvas) {
     fftLocs.gridMss = gl.getUniformLocation(fftProgram, "uGridMss"); // (beach page only; null elsewhere)
     fftLocs.meta = gl.getAttribLocation(fftProgram, "meta");
     fftLocs.clusterTex = gl.getUniformLocation(fftProgram, "clusterTex");
+    fftLocs.sandArr = gl.getUniformLocation(fftProgram, "sandArr"); // #116 (null with ?assets=old)
+    fftLocs.uSandOn = gl.getUniformLocation(fftProgram, "uSandOn");
     fftLocs.clusterGrid = gl.getUniformLocation(fftProgram, "clusterGrid");
     fftLocs.seabedLut = gl.getUniformLocation(fftProgram, "seabedLut");
   }
@@ -4453,6 +4458,7 @@ export function createView(canvas) {
   // size always gives the same reef. Visual only: nothing is read back by the physics.
   const CLUSTER_CELL = 9.9; // AO table cell: holds at most one reef patch centre
   const clusters = { key: "", count: 0, grid: [0, CLUSTER_CELL, 0], tex: gl.createTexture(), program: null, vao: null, inst: null, indexCount: 0 };
+  const sandArr = webgl2 ? createSandArray(gl) : null; // #116 the photo detail, and the cluster table's layer
   if (webgl2 && blockOn) {
     const vs = CLUSTER_VS, fs = CLUSTER_FS;
     const prog = gl.createProgram();
@@ -4826,6 +4832,7 @@ export function createView(canvas) {
     }
     gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, cells);
+    if (sandArr) sandArr.setCells(n, cells);
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.activeTexture(gl.TEXTURE0);
     let headN = 0;
@@ -6265,6 +6272,7 @@ export function createView(canvas) {
         if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, rDepth, state.island && state.island.on);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
         gl.uniform1i(locs.clusterTex, 14);
+        if (sandArr && locs.sandArr) { gl.activeTexture(gl.TEXTURE0 + SAND_UNIT); gl.bindTexture(gl.TEXTURE_2D_ARRAY, sandArr.tex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.sandArr, SAND_UNIT); gl.uniform1f(locs.uSandOn, sandArr.ready ? 1 : 0); }
         gl.activeTexture(gl.TEXTURE21); gl.bindTexture(gl.TEXTURE_2D, seabedTex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.seabedLut, 21);
         gl.uniform3f(locs.clusterGrid, clusters.grid[0], clusters.grid[1], clusters.program ? clusters.grid[2] : 0);
         if (webgl2 && !lightMaps) lightMaps = createLightMaps(gl);
