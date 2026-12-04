@@ -53,6 +53,12 @@ export const UW_KNOBS = Object.freeze({
   col: Q().get("uwcol") !== "old",
   colK: num("uwcolk", 4.5, 0.2, 10),
   colSky: num("uwcolsky", 0.012, 0, 0.5), // and the share of the sky's light the sea's colour from above carries (its Fresnel sheen)
+  // #108 (0.11.1): Snell's window shows the scene above the water: the sky dome (its gradient, clouds and sun) and the
+  // boat above the surface, drawn each frame into a cube round the point of the surface over the eye (UW_KNOBS.envN per
+  // face) and read along each pixel's refracted ray. ?uwsee=old: the 0.11 window (the dome's look-alike, no boat).
+  see: Q().get("uwsee") !== "old" && Q().get("uw011") !== "old",
+  envN: Math.round(num("uwenv", 1024, 64, 2048)),
+  seeK: num("uwseek", 1.0, 0.2, 4),       // the window's sky against the sky seen from the air (1: the same on screen)
   cbb: num("uwcbb", 1.0, 0, 20),         // #99 pass 2 the share of backscatter in the image contrast's loss (c ~ a + cbb bb)      // #99 pass 2 the hull's lit wood: radiance = rho E (was 5x: the hull matched the water)
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
@@ -68,6 +74,11 @@ uniform vec3 uUWTint;  // dayTint
 uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floor's gain (SF_GAIN), z: the drawn block's half side (m)
 #define UW_DBG ${UW_KNOBS.dbg}
 #define UW011 ${UW_KNOBS.v011 ? 1 : 0}
+#define UW_SEE ${UW_KNOBS.see ? 1 : 0}
+#if UW_SEE && defined(UW_ENV)
+uniform samplerCube uUWEnv; // #108 the scene above the water (display-encoded), on texture unit UW_ENV_UNIT
+uniform float uUWEnvOn;
+#endif
 uniform vec3 uUWC;     // #99 beam attenuation per channel (1/m): absorption + scattering, red ~0.4 in clear water
 uniform vec3 uUWCld;   // #99 the dome's clouds for the window: xy drift, z cover (0..1)
 uniform vec4 uUWHull;  // #99 pass 2: the hull for the TIR mirror: x, z, cos yaw, sin yaw (bow along (cos, -sin))
@@ -191,6 +202,23 @@ vec3 uwSky(vec3 t) {
   return s + clamp(uUWSun.w, 0.0, 1.0) * (vec3(1.0, 0.97, 0.9) * (40.0 * pow(sd, 1500.0) + 0.5 * pow(sd, 40.0)));
 }
 #endif
+// #108 the window's sky along t: the cube of the scene above the water where it is drawn (the program defines UW_ENV),
+// taken back through uwOut's tint, shoulder and exposure so it shows on screen as the dome and the boat show from the
+// air (the window keeps their contrast), with the refracted sun's glare on top; else the dome's look-alike.
+vec3 uwSkyWin(vec3 t) {
+#if UW_SEE && defined(UW_ENV)
+  if (uUWEnvOn > 0.5) {
+    vec3 y = min(pow(texture(uUWEnv, t).rgb, vec3(2.2)) / max(uUWTint, vec3(0.05)), vec3(0.97));
+    vec3 e = y / (1.0 - 0.35 * y) / max(uUW.w, 1e-3);
+    float sd = max(dot(t, normalize(uUWSun.xyz)), 0.0), day = clamp(uUWSun.w, 0.0, 1.0);
+    // the glare only where the dome's own sun shows (white in the cube: not behind cloud, the boat or the horizon)
+    vec3 sc = texture(uUWEnv, normalize(uUWSun.xyz)).rgb;
+    float vis = smoothstep(0.85, 0.98, min(sc.r, min(sc.g, sc.b)));
+    return ${UW_KNOBS.seeK.toFixed(3)} * e + day * vis * vec3(1.0, 0.97, 0.9) * (40.0 * pow(sd, 1500.0) + 0.5 * pow(sd, 40.0));
+  }
+#endif
+  return uwSky(t);
+}
 // The surface seen from below at p, normal n (up). Linear, before the fog.
 vec3 uwBed(vec3 rho, vec3 p, vec3 caus, float gain);
 vec3 uwSurface(vec3 n, vec3 p) {
@@ -263,7 +291,7 @@ vec3 uwSurface(vec3 n, vec3 p) {
   float F = 0.02 + 0.98 * pow(1.0 - clamp(cT, 0.0, 1.0), 5.0);
   float wT = win * (1.0 - F);
   float rq = (ci - COSC - 0.03) / 0.035; float ring = exp(-rq * rq);
-  vec3 c = mix(refl, uwSky(t), clamp(wT * 1.15, 0.0, 1.0));
+  vec3 c = mix(refl, uwSkyWin(t), clamp(wT * 1.15, 0.0, 1.0));
   uwDbgT = inW * (1.0 - clamp(wT * 1.15, 0.0, 1.0));
   return c + ring * 0.45 * mix(uUWHor, vec3(dot(uUWHor, vec3(0.333))), 0.4) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0));
 }
@@ -354,10 +382,59 @@ export function uwBodyAbove(Kd, bb, sc, o) {
   return b;
 }
 
+// #108 the env cube's texture unit (no other pass uses it), and a program that reads the cube: its sampler is set to the
+// unit once at link time (a samplerCube left on unit 0 next to a sampler2D there is a draw error).
+export const UW_ENV_UNIT = 27;
+export const UW_ENV_DEF = UW_KNOBS.see ? "#define UW_ENV 1\n" : "";
+export function uwEnvSampler(gl, program) {
+  if (!program || !UW_KNOBS.see) return;
+  const l = gl.getUniformLocation(program, "uUWEnv"); if (!l) return;
+  const was = gl.getParameter(gl.CURRENT_PROGRAM); gl.useProgram(program); gl.uniform1i(l, UW_ENV_UNIT); gl.useProgram(was);
+}
+// The cube itself: allocated on first use. render(o, faces) binds each face in turn and calls draw(vp) for it (face 3, -y,
+// is only cleared: a refracted ray always goes up); side faces are scissored to their upper half (and a margin).
+const CUBE_FACES = [[[1, 0, 0], [0, -1, 0]], [[-1, 0, 0], [0, -1, 0]], [[0, 1, 0], [0, 0, 1]], [[0, -1, 0], [0, 0, -1]], [[0, 0, 1], [0, -1, 0]], [[0, 0, -1], [0, -1, 0]]];
+export function createUwEnv(gl, depthFormat) {
+  const N = UW_KNOBS.envN;
+  let tex = null, fb = null, rb = null;
+  return {
+    N,
+    render(o, mkVP, draw) {
+      if (!tex) {
+        tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + UW_ENV_UNIT); gl.bindTexture(gl.TEXTURE_CUBE_MAP, tex);
+        for (let i = 0; i < 6; i++) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, gl.RGBA8, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.activeTexture(gl.TEXTURE0);
+        rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, depthFormat, N, N); gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+        fb = gl.createFramebuffer();
+      }
+      const vpWas = gl.getParameter(gl.VIEWPORT), ccWas = gl.getParameter(gl.COLOR_CLEAR_VALUE), scWas = gl.isEnabled(gl.SCISSOR_TEST), boxWas = gl.getParameter(gl.SCISSOR_BOX);
+      gl.activeTexture(gl.TEXTURE0 + UW_ENV_UNIT); gl.bindTexture(gl.TEXTURE_CUBE_MAP, null); gl.activeTexture(gl.TEXTURE0); // not bound while drawn into
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+      gl.viewport(0, 0, N, N); gl.clearColor(0, 0, 0, 1);
+      for (let i = 0; i < 6; i++) {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + i, tex, 0);
+        gl.disable(gl.SCISSOR_TEST); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        if (i === 3) continue;
+        const [f, up] = CUBE_FACES[i];
+        if (i !== 2) { gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, N, (N >> 1) + 8); } // side faces: world up is screen down
+        draw(mkVP([o[0], o[1], o[2]], [o[0] + f[0], o[1] + f[1], o[2] + f[2]], up));
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(vpWas[0], vpWas[1], vpWas[2], vpWas[3]); gl.clearColor(ccWas[0], ccWas[1], ccWas[2], ccWas[3]);
+      if (scWas) { gl.enable(gl.SCISSOR_TEST); gl.scissor(boxWas[0], boxWas[1], boxWas[2], boxWas[3]); } else gl.disable(gl.SCISSOR_TEST);
+      gl.activeTexture(gl.TEXTURE0 + UW_ENV_UNIT); gl.bindTexture(gl.TEXTURE_CUBE_MAP, tex); gl.activeTexture(gl.TEXTURE0);
+      return true;
+    },
+  };
+}
+
 export function setUwUniforms(gl, program, cache, u) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed", "uUWC", "uUWCld", "uUWHull", "uUWHull2"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed", "uUWC", "uUWCld", "uUWHull", "uUWHull2", "uUWEnv", "uUWEnvOn"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   if (!L.uUW) return;
+  if (L.uUWEnv) { gl.uniform1i(L.uUWEnv, UW_ENV_UNIT); gl.uniform1f(L.uUWEnvOn, u && u.on && u.envOn ? 1 : 0); }
   if (!u || !u.on) { gl.uniform4f(L.uUW, 0, 0, UW_KNOBS.c, UW_KNOBS.expo); return; }
   const p = u.p;
   // #78 addendum: the eye adapts with depth (a diver's eye, a camera's exposure), part of the way: the scene still
@@ -392,7 +469,7 @@ void main() {
 // mode 0: the backdrop (the water past everything drawn, where a ray starts in water); 1: the waterline's meniscus.
 const SCREEN_FS = `#version 300 es
 precision highp float;
-${UW_GLSL}
+${UW_ENV_DEF}${UW_GLSL}
 uniform float uMode; uniform float uPixA; uniform float uT;
 in vec3 vDir;
 out vec4 o;
@@ -479,6 +556,7 @@ function link(gl, vs, fs) {
 
 export function createUnderwater(gl) {
   const screen = link(gl, SCREEN_VS, SCREEN_FS), snow = link(gl, SNOW_VS, SNOW_FS);
+  uwEnvSampler(gl, screen);
   const vao = gl.createVertexArray();
   const cache = new Map();
   const SL = { inv: gl.getUniformLocation(screen, "uInvVP"), mode: gl.getUniformLocation(screen, "uMode"), pixA: gl.getUniformLocation(screen, "uPixA"), t: gl.getUniformLocation(screen, "uT") };

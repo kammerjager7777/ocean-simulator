@@ -21,7 +21,7 @@ import { drawSkyDome, setV23Uniforms, setBedOnly, drawSunLens } from "./v23hooks
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
-import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater } from "./underwater.js";
+import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater, UW_ENV_DEF, uwEnvSampler, createUwEnv } from "./underwater.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
 const R3Q = (name, def, lo, hi) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? NaN : Number(q); return (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def).toFixed(4); };
@@ -3852,7 +3852,7 @@ ${WRAPSEAM_OLD ? "" : `      // (0.10 #98 seam) no stripes where the bake hands 
   gl_FragColor = vec4(color, 1.0);`)
     .replace("void main() {", PHYS_DECL + LACE44_GLSL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + LEE_GLSL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
-${UW_GLSL}
+${UW_ENV_DEF}${UW_GLSL}
 ${uwShaftGlsl()}
 // #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
 float uwRays(float len) { return raysTap(len, 0.0); }
@@ -4288,6 +4288,7 @@ export function createView(canvas) {
   if (gpuProgram) samplerReports.gpu = assertFragmentSamplers(gl, gpuProgram, gpuText, "gpu");
   if (fftProgram) samplerReports.fft = assertFragmentSamplers(gl, fftProgram, fftText, islandDraw ? "fft+island" : "fft");
   globalThis.__samplerBudget = samplerReports;
+  for (const pr of [cpuProgram, gpuProgram, fftProgram]) uwEnvSampler(gl, pr); // #108
   const spray = webgl2 && SEA_PARAMS.get("spray") !== "0" ? createSpray(gl) : null;
   // The plunging curl sheet and the coarse lip ribbon are gone. Breaking stays
   // in the foam field, on the spectral surface.
@@ -5685,6 +5686,7 @@ export function createView(canvas) {
   let lightMaps = null;
   let godRays = null; // v32-realism3 (#37): the in-volume ray pass (godRays.js)
   let uwR = null; // #76 the underwater backdrop, marine snow and waterline (underwater.js)
+  let uwEnv = null; // #108 the scene above the water for Snell's window (underwater.js createUwEnv)
   // Menu ink probe: up to 16 exact screen pixels, every 10th frame. A downscale blit of the
   // default framebuffer came back black on this GL, so these are direct reads (a few hundred bytes).
   const lumProbe = { buf: new Uint8Array(4), n: 0 };
@@ -6035,6 +6037,18 @@ export function createView(canvas) {
     }
     globalThis.__oceanUW = uw ? { h: uw.h, eye: uw.eye.slice(), under: uw.eye[1] < uw.h } : null;
     globalThis.__oceanUWFull = uw; // boatView's fog
+    // #108 under the water: the sky dome and the boat above the surface into the window's cube, from the surface over the eye
+    if (uw && UW_KNOBS.see && uw.eye[1] < uw.h) {
+      if (!uwEnv) uwEnv = createUwEnv(gl, sceneDepthFormat(gl));
+      const projE = perspectiveFor(gl, Math.PI / 2, 1, 0.1, 6000), sunE = globalThis.__oceanSun || sun, oE = [uw.eye[0], uw.h + 0.05, uw.eye[2]];
+      const uwWas = globalThis.__oceanUWFull; globalThis.__oceanUWFull = null; // the boat as seen in the air
+      uw.envOn = uwEnv.render(oE, (e, c, up) => multiply(projE, lookAt(e, c, up)), (vpE) => {
+        drawSkyDome(gl, vpE);
+        if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.setClip(uw.h - 0.02); boatView.draw(state.boat, vpE, sunE, state.fx || null, oE); boatView.setClip(null); }
+      });
+      globalThis.__oceanUWFull = uwWas;
+      gl.useProgram(program); if (vao) gl.bindVertexArray(vao);
+    }
     if (drawSkyDome(gl, vpMat)) { gl.useProgram(program); if (vao) gl.bindVertexArray(vao); } // v30.23 sky dome backdrop
     const vpInv = uw ? invert4(vpMat) : null;
     if (uw && vpInv) { uwR.backdrop(uw, vpInv); gl.useProgram(program); if (vao) gl.bindVertexArray(vao); }

@@ -115,6 +115,7 @@ uniform float uClarK;
 uniform float uTwoSide;
 in vec2 vMat;
 uniform float uLit; uniform vec3 uEye; uniform vec3 uSkyHor; uniform vec3 uSkyZen; uniform vec3 uSunC;
+uniform float uClipY; // #108 the underwater window's cube draws only what is above the water (-1e9 otherwise)
 ${UW_GLSL}
 ${uwShaftGlsl()}
 out vec4 o;
@@ -124,6 +125,7 @@ vec3 envAt(vec3 r) {
   return mix(uSkyHor * 0.35, vec3(0.012, 0.045, 0.06), clamp(-r.y * 4.0, 0.0, 1.0));
 }
 void main() {
+  if (vW.y < uClipY) discard;
   vec3 n = normalize(vN);
   if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;
   vec3 Ld = normalize(lightDir);
@@ -651,7 +653,8 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     if (one > 0) gl.drawArrays(gl.TRIANGLES, 0, one);
     if (one < m.count) { if (U.twoSide) gl.uniform1f(U.twoSide, 1); gl.drawArrays(gl.TRIANGLES, one, m.count - one); }
   };
-  const U = { twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
+  let clipY = -1e9; // #108
+  const U = { clipY: gl.getUniformLocation(prog, "uClipY"), twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
@@ -710,7 +713,8 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     Object.assign(mk, { ok: true, prog: p2, vao: va, vp: gl.getUniformLocation(p2, "vp"), model: gl.getUniformLocation(p2, "model"), count: m.mask.count });
     return true;
   };
-  return { drawMask(boat, vp) {
+  return { setClip(y) { clipY = Number.isFinite(y) ? y : -1e9; },
+  drawMask(boat, vp) {
     if (!maskReady()) return false;
     const blend = gl.isEnabled(gl.BLEND), cull = gl.isEnabled(gl.CULL_FACE);
     gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
@@ -724,6 +728,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     if (!ready()) return;
     const pose = sailPose(boat, fx);
     gl.useProgram(prog); gl.bindVertexArray(vao); gl.enable(gl.DEPTH_TEST); attribGen();
+    if (U.clipY) gl.uniform1f(U.clipY, clipY);
     if (U.lit) gl.uniform1f(U.lit, m.lit ? 1 : 0);
     if (m.lit) {
       const sk = globalThis.__oceanSky, hor = sk && sk.hor || [0.578, 0.723, 0.831], zen = sk && sk.zen || [0.054, 0.188, 0.462], sc = sk && sk.sunC || [1, 1, 1];
