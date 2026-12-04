@@ -1,6 +1,9 @@
 // #57 a small binary glTF 2.0 (.glb) reader for the pirate ship: the JSON and BIN chunks, the node
 // tree (matrix or TRS), mesh primitives (triangles only) with POSITION, NORMAL and indices, and each
-// material's baseColorFactor and doubleSided. No textures, no skins, no animation. Plain arrays out.
+// material's baseColorFactor and doubleSided. No skins, no animation. Plain arrays out.
+// #118 also TEXCOORD_0, TEXCOORD_1 and a per-vertex _AO when present (uv0, uv1, ao), the primitive's and the
+// material's extras, and the file's extras on the returned array (prims.extras). Images are not read here: the
+// galleon names its texture layers in extras and the view fetches them.
 const COMP = { 5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
 const WIDTH = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
 const mul4 = (a, b) => {
@@ -70,11 +73,19 @@ export function parseGLB(buf) {
       else { idx = new Uint32Array(count); for (let i = 0; i < count; i++) idx[i] = i; }
       const mat = p.material !== undefined ? json.materials[p.material] : {};
       const pbr = mat.pbrMetallicRoughness || {};
-      prims.push({ pos, nrm: N ? nrm : null, idx, color: (pbr.baseColorFactor || [1, 1, 1, 1]).slice(), doubleSided: !!mat.doubleSided, name: mat.name || "" });
+      const pr = { pos, nrm: N ? nrm : null, idx, color: (pbr.baseColorFactor || [1, 1, 1, 1]).slice(), doubleSided: !!mat.doubleSided, name: mat.name || "" };
+      const A = p.attributes;
+      if (A.TEXCOORD_0 !== undefined) pr.uv0 = Float32Array.from(read(A.TEXCOORD_0));
+      if (A.TEXCOORD_1 !== undefined) pr.uv1 = Float32Array.from(read(A.TEXCOORD_1));
+      if (A._AO !== undefined) pr.ao = Float32Array.from(read(A._AO));
+      if (p.extras) pr.extras = p.extras;
+      if (mat.extras) pr.matExtras = mat.extras;
+      prims.push(pr);
     }
     for (const c of n.children || []) visit(c, m);
   };
   const scene = json.scenes ? json.scenes[json.scene || 0] : { nodes: json.nodes.map((_, i) => i) };
   for (const ni of scene.nodes) visit(ni, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  if (json.extras) prims.extras = json.extras;
   return prims;
 }

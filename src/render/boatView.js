@@ -8,6 +8,16 @@ import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
 import { UW_GLSL, UW_KNOBS, setUwUniforms } from "./underwater.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, RAYS_ON } from "./godRays.js";
+import { ASSETS_OLD } from "./sandTex.js";
+// #118 the galleon (assets/galleon.glb, tools/build-galleon.mjs) is the default ship; ?ship=old (or ?assets=old)
+// loads the v011 assets/ship.glb with the v011 shaders, unchanged. ?galleonsails=furled shows the model's furled
+// sails instead of the set ones.
+const SHIP_Q = typeof location === "undefined" ? new URLSearchParams() : new URLSearchParams(location.search);
+export const SHIP_OLD = ASSETS_OLD || SHIP_Q.get("ship") === "old";
+const GALLEON_SAILS = SHIP_Q.get("galleonsails") === "furled" ? "furled" : "set";
+const GALLEON_NRM = Number(SHIP_Q.get("galnrm") ?? 1); // tuning: the normal maps' strength
+// the deck camera's helm position, body frame [x, deck y]: v011's poop deck, or the galleon's quarterdeck (5.68 m at x -7, measured on galleon.glb)
+export const SHIP_HELM = SHIP_OLD ? [-10.1, 6.44 - SHIP_DRAFT] : [-7.0, 5.68];
 // #68 the cloth and anchor motion, shared by the boat's draw (VS) and its shadow pass (SHADOW_VS), so the
 // shadow follows the flapping sails, the streaming flag and the swinging anchor the eye sees.
 const DEFORM_GLSL = `in vec3 sail;
@@ -240,6 +250,30 @@ ${RAYS_ON ? `      // and held to the share of an endless path's in-scatter the 
   }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);
 }`;
+// #118 the galleon's textured variants: the same shading with the albedo, AO, roughness, metalness and normal
+// from two texture arrays (albedo sRGB with the map's AO in alpha; surface: normal x, y, roughness, metalness),
+// three layers each (hull, rigging, sails); vTx.z < 0 (the flag, the anchor) keeps the vertex colour. The normal
+// map's frame comes from screen derivatives (no tangents in the mesh); glTF's +Y is up the image, against v.
+const VS_TEX = VS.replace("in vec2 mat;", "in vec2 mat; in vec3 tx; out vec3 vTx;").replace("vMat = mat;", "vMat = mat; vTx = tx;");
+const FS_TEX = FS.replace(/\bvC\b/g, "bC")
+  .replace("in vec3 vN; in vec3 bC; in vec3 vW;", "in vec3 vN; in vec3 vC; in vec3 vW; in vec3 vTx;\nuniform highp sampler2DArray uShipA; uniform highp sampler2DArray uShipS; uniform float uTexOn;")
+  .replace("  if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;\n", `  if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;
+  vec3 bC = vC; float tAO = 1.0, gloss = 1.0, tMetal = 0.0;
+  if (uTexOn > 0.5 && vTx.z > -0.5) {
+    vec4 ta = texture(uShipA, vTx), ts = texture(uShipS, vTx);
+    bC = ta.rgb; tAO = mix(1.0, ta.a, 0.75); gloss = clamp(1.35 - ts.b, 0.1, 1.0); tMetal = ts.a;
+    vec3 dp1 = dFdx(vW), dp2 = dFdy(vW); vec2 du1 = dFdx(vTx.xy), du2 = dFdy(vTx.xy);
+    vec3 dp2p = cross(dp2, n), dp1p = cross(n, dp1);
+    vec3 Tg = dp2p * du1.x + dp1p * du2.x, Bg = dp2p * du1.y + dp1p * du2.y;
+    float inv = inversesqrt(max(max(dot(Tg, Tg), dot(Bg, Bg)), 1e-24));
+    vec2 nxy = (ts.rg * 2.0 - 1.0) * ${GALLEON_NRM.toFixed(3)};
+    vec3 np = normalize(Tg * inv * nxy.x - Bg * inv * nxy.y + n * sqrt(max(1.0 - dot(nxy, nxy), 0.04)));
+    if (all(equal(np, np))) n = np;
+  }
+`)
+  .replace("float cls = vMat.x, ao = vMat.y;", "float cls = vMat.x, ao = vMat.y * tAO;")
+  .replace("glass = cls > 2.5 ? 1.0 : 0.0;", "glass = cls > 2.5 ? 1.0 : 0.0;\n    metal = max(metal, tMetal * (1.0 - cloth - glass));")
+  .replace("wood * (0.05 + 0.35 * wet)", "wood * (0.05 * gloss + 0.35 * wet)");
 // #58 the dry-hull mask's shaders: position only, a near-black hold (no samplers).
 const MASK_VS = `#version 300 es
 layout(location=0) in vec3 pos;
@@ -454,12 +488,47 @@ export const BUOY_LAMP_Y = 4.4;
 // SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
 // keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
 const SHIP_URL = "assets/ship.glb?v=0.11.1", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+const GALLEON_URL = "assets/galleon.glb?v=0.12a";
 let shipMesh = null, shipLoad = null;
 function loadShip() {
   if (shipLoad || typeof fetch !== "function") return;
+  if (!SHIP_OLD) {
+    shipLoad = fetch(GALLEON_URL).then((r) => { if (!r.ok) throw new Error("galleon.glb " + r.status); return r.arrayBuffer(); })
+      .then((buf) => { shipMesh = galleonFromPrims(parseGLB(buf)); })
+      .catch((e) => { console.warn("galleon not loaded:", e && e.message); });
+    return;
+  }
   shipLoad = fetch(SHIP_URL).then((r) => { if (!r.ok) throw new Error("ship.glb " + r.status); return r.arrayBuffer(); })
     .then((buf) => { shipMesh = shipFromPrims(parseGLB(buf)); })
     .catch((e) => { console.warn("pirate ship not loaded:", e && e.message); });
+}
+// #118 the galleon's mesh: already in the body frame (the build tool placed, squeezed and baked AO), every material
+// double-sided. Per vertex: the material's mean colour (until the textures arrive; the flag's red, the anchor's iron),
+// tx = (u, v, texture layer or -1), mat = (class, AO), and the cloth from the primitives' extras: the set sails kind 1
+// (u, v from TEXCOORD_1, height, seed), the pennant kind 2 about its hoist, the anchor kind 3 from its ring.
+export function galleonFromPrims(prims) {
+  const use = prims.filter((p) => p.name === "galleon_furled" ? GALLEON_SAILS === "furled" : p.name === "galleon_sail" ? GALLEON_SAILS === "set" : true);
+  let n = 0; for (const p of use) n += p.idx.length;
+  const P = new Float32Array(n * 3), N = new Float32Array(n * 3), C = new Float32Array(n * 3), T = new Float32Array(n * 3), M = new Float32Array(n * 2), A = new Float32Array(n * 4), B = new Float32Array(n * 4);
+  let o = 0, flagP = null, anchorP = null, anchorSide = 1, anchorL = 1.2;
+  for (const p of use) {
+    const me = p.matExtras || {}, ex = p.extras || {}, kind = ex.kind || 0, layer = me.layer ?? -1, cls = me.class ?? 0, col = me.color || p.color;
+    if (kind === 2) flagP = ex.hoist.slice();
+    if (kind === 3) { anchorP = ex.ring.slice(); anchorSide = Math.sign(ex.ring[2]) || 1; anchorL = ex.length * 0.55; }
+    for (let t = 0; t < p.idx.length; t++, o++) {
+      const i = p.idx[t];
+      for (let k = 0; k < 3; k++) { P[o * 3 + k] = p.pos[i * 3 + k]; N[o * 3 + k] = p.nrm ? p.nrm[i * 3 + k] : k === 1 ? 1 : 0; C[o * 3 + k] = col[k]; }
+      T[o * 3] = p.uv0 ? p.uv0[i * 2] : 0; T[o * 3 + 1] = p.uv0 ? p.uv0[i * 2 + 1] : 0; T[o * 3 + 2] = layer;
+      M[o * 2] = cls; M[o * 2 + 1] = p.ao ? p.ao[i] : 1;
+      if (!kind) continue;
+      A[o * 4 + 3] = kind;
+      if (kind === 1) { A[o * 4] = ex.axis[0]; A[o * 4 + 1] = ex.axis[1]; A[o * 4 + 2] = ex.axis[2]; }
+      if (kind <= 2 && p.uv1) { B[o * 4] = p.uv1[i * 2]; B[o * 4 + 1] = p.uv1[i * 2 + 1]; B[o * 4 + 2] = kind === 1 ? ex.height : ex.length; B[o * 4 + 3] = ex.seed || 0; }
+    }
+  }
+  const hullW = (p, i) => [p.pos[i * 3], p.pos[i * 3 + 1] + SHIP_DRAFT, p.pos[i * 3 + 2]];
+  const layers = prims.extras && prims.extras.layers || [];
+  return { P, N, C, T, M, A, B, count: n, oneSided: 0, mask: shipMask(prims, GALLEON_HULL, hullW), lit: true, flagP, anchorP, anchorSide, anchorL, layers };
 }
 export function shipFromPrims(prims) {
   const order = prims.filter((p) => !p.doubleSided).concat(prims.filter((p) => p.doubleSided));
@@ -560,13 +629,16 @@ function shipCloth(order, n) {
 // pulled in by MASK_IN; a lone narrow station (a port's recessed frame) is widened to its neighbours. A miss between two hits in a column (a gun port) takes their mean; a miss at the
 // bottom or top of a column (the bow's rake, the stern's overhang) closes the section there.
 const MASK_Y0 = 0.3, MASK_TOP = 2.68, MASK_IN = 0.06, MASK_DX = 0.5, MASK_HULL = new Set(["Material", "Material.001"]);
-export function shipMask(prims) {
+const GALLEON_HULL = new Set(["galleon_hull"]);
+const oldKeelW = (p, i) => [(p.pos[i * 3] - SHIP_CX) * SHIP_S, (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S, p.pos[i * 3 + 2] * SHIP_S];
+// #118 names: the hull's materials; keelW(prim, vertex): body x, height over the keel, body z
+export function shipMask(prims, names = MASK_HULL, keelW = oldKeelW) {
   const LV = []; for (let k = 0; k <= 10; k++) LV.push(MASK_Y0 + (MASK_TOP - MASK_Y0) * k / 10);
   const tris = [];
   let x0 = 1e9, x1 = -1e9;
   for (const p of prims) {
-    if (!MASK_HULL.has(p.name)) continue;
-    const W = (i) => [(p.pos[i * 3] - SHIP_CX) * SHIP_S, (p.pos[i * 3 + 1] - SHIP_KEEL) * SHIP_S, p.pos[i * 3 + 2] * SHIP_S];
+    if (!names.has(p.name)) continue;
+    const W = (i) => keelW(p, i);
     for (let t = 0; t + 2 < p.idx.length; t += 3) {
       const a = W(p.idx[t]), b = W(p.idx[t + 1]), c = W(p.idx[t + 2]);
       tris.push([a, b, c]);
@@ -635,10 +707,12 @@ const BOAT_SHADOW_OLD = typeof location !== "undefined" && new URLSearchParams(l
 export function createBuoyView(gl) { return createBoatView(gl, buildBuoyMesh); }
 export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("boat shader: " + gl.getShaderInfoLog(o)); return o; };
-  const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+  const texd = build === buildShip && !SHIP_OLD; // #118 the galleon's textured shaders; the sloop, the buoy and ?ship=old keep v011's
+  const vsSrc = texd ? VS_TEX : VS, fsSrc = texd ? FS_TEX : FS;
+  const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vsSrc)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fsSrc)); gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "boat link failed");
   const uwCache = new Map(); // #76 the underwater uniforms' locations
-  assertFragmentSamplers(gl, prog, FS, "boat");
+  assertFragmentSamplers(gl, prog, fsSrc, "boat");
   // #68 the shadow caster: its attributes at the draw program's locations, so it shares the boat's VAO
   let shP = null;
   if (!BOAT_SHADOW_OLD) {
@@ -663,14 +737,16 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       const l = gl.getAttribLocation(prog, "sail"); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
     }
     // #59/#60 material + AO, and the ship's cloth; a mesh without one gets a constant (attribGen below)
-    for (const [name, d, k] of [["mat", m.M, 2], ["clA", m.A, 4], ["clB", m.B, 4]]) {
+    for (const [name, d, k] of [["mat", m.M, 2], ["clA", m.A, 4], ["clB", m.B, 4], ["tx", m.T, 3]]) {
       const l = gl.getAttribLocation(prog, name); if (l < 0 || !d) continue;
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, k, gl.FLOAT, false, 0, 0);
     }
     gl.bindVertexArray(null);
+    if (texd && m.layers && m.layers.length) shipTex = loadShipTex(gl, m.layers);
     return true;
   };
+  let shipTex = null;
   // one-sided triangles first, then the double-sided ones with their back faces lit as front faces
   const tris = () => {
     const one = m.oneSided === undefined ? m.count : m.oneSided;
@@ -683,12 +759,14 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
-  const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB") };
+  const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB"), tx: gl.getAttribLocation(prog, "tx") };
+  Object.assign(U, { shipA: gl.getUniformLocation(prog, "uShipA"), shipS: gl.getUniformLocation(prog, "uShipS"), texOn: gl.getUniformLocation(prog, "uTexOn") });
   // A disabled attribute reads the generic value, which is global state: set it for meshes without the array.
   const attribGen = () => {
     if (AL.mat >= 0 && !m.M) gl.vertexAttrib2f(AL.mat, 0, 1);
     if (AL.clA >= 0 && !m.A) gl.vertexAttrib4f(AL.clA, 0, 0, 0, 0);
     if (AL.clB >= 0 && !m.B) gl.vertexAttrib4f(AL.clB, 0, 0, 0, 0);
+    if (AL.tx >= 0 && !m.T) gl.vertexAttrib3f(AL.tx, 0, 0, -1);
   };
   // the motion's uniforms (U: the draw's locations or shP's), one pose for the draw and the shadow
   const motion = (L, pose) => {
@@ -780,6 +858,13 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       gl.uniform1f(U.clar, light.clar || 1);
       gl.activeTexture(gl.TEXTURE0);
     }
+    if (U.texOn) { // #118 the galleon's texture arrays (units 27, 28), off until both have arrived
+      const on = !!(shipTex && shipTex.ready);
+      gl.uniform1f(U.texOn, on ? 1 : 0);
+      gl.activeTexture(gl.TEXTURE27); gl.bindTexture(gl.TEXTURE_2D_ARRAY, on ? shipTex.a : null); gl.uniform1i(U.shipA, 27);
+      gl.activeTexture(gl.TEXTURE28); gl.bindTexture(gl.TEXTURE_2D_ARRAY, on ? shipTex.s : null); gl.uniform1i(U.shipS, 28);
+      gl.activeTexture(gl.TEXTURE0);
+    }
     setUwUniforms(gl, prog, uwCache, globalThis.__oceanUWFull); // #76
     if (globalThis.__oceanUWFull && globalThis.__oceanRaysBind) globalThis.__oceanRaysBind(prog); // 34.33: the shafts on the hull
     tris(); gl.bindVertexArray(null);
@@ -805,4 +890,39 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     gl.bindVertexArray(null);
   } };
 }
-export { FS as BOAT_FS };
+// #118 the galleon's texture arrays: the albedo layers (sRGB, AO in alpha) and the surface layers (linear data), from
+// galleon.glb's extras.layers ("galleon/<mat>-a.webp", "-s.webp" by material), decoded without colour conversion or
+// premultiplication, mipmapped, anisotropic. ready once every layer is in.
+function loadShipTex(gl, layers) {
+  const A = layers.filter((f) => /-a\.webp$/.test(f)), S = layers.filter((f) => /-s\.webp$/.test(f)), SZ = 2048, LV = 12;
+  const mk = (fmt, n) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.texStorage3D(gl.TEXTURE_2D_ARRAY, LV, fmt, SZ, SZ, n); return t; };
+  gl.activeTexture(gl.TEXTURE27);
+  const st = { a: mk(gl.SRGB8_ALPHA8, A.length), s: mk(gl.RGBA8, S.length), ready: false, left: A.length + S.length, bytes: 0 };
+  const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+  const finish = () => {
+    gl.activeTexture(gl.TEXTURE27);
+    for (const t of [st.a, st.s]) {
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+    }
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null); gl.activeTexture(gl.TEXTURE0);
+    st.ready = true; globalThis.__galleonTex = { ready: true, bytes: st.bytes };
+  };
+  const put = (tex, layer, url) => fetch(url).then((r) => { if (!r.ok) throw new Error(url + " " + r.status); return r.blob(); })
+    .then((b) => { st.bytes += b.size; return createImageBitmap(b, { premultiplyAlpha: "none", colorSpaceConversion: "none" }); })
+    .then((img) => {
+      gl.activeTexture(gl.TEXTURE27); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, SZ, SZ, 1, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      if (img.close) img.close();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null); gl.activeTexture(gl.TEXTURE0);
+      if (--st.left === 0) finish();
+    });
+  const base = "assets/", v = "?v=0.12a";
+  Promise.all([...A.map((f, i) => put(st.a, i, base + f + v)), ...S.map((f, i) => put(st.s, i, base + f + v))])
+    .catch((e) => console.warn("galleon textures not loaded:", e && e.message));
+  return st;
+}
+export { FS as BOAT_FS, FS_TEX as BOAT_FS_TEX };
