@@ -331,8 +331,8 @@ void main() {
   if (s.str + s.sp <= 0.0) return;
   float H = max(s.H, 0.05), tb = s.tau - age, tl = tb - s.aL;
   float kind = hsh(id * 0.377 + 3.0);
-  float w, xi0, y0, vx, vy;
-  if (kind < 0.15) {
+  float w, xi0, y0, vx, vy, mistK = 0.86;
+  if (kind < 0.12) {
     // off the lip's edge as it falls
     float u = tb / s.aL;
     if (u < 0.25 || u > 1.0) return;
@@ -340,7 +340,15 @@ void main() {
     vec2 nrm; vec2 e = lipTubeAt(lipTubeOf(H, s.k, b, u, th, yc), lipSweep(u), nrm);
     w = s.str * 0.6; xi0 = e.x; y0 = e.y;
     vx = s.c * (0.25 + 0.3 * r4); vy = 0.6 * r5 - 9.81 * tb * 0.7;
-  } else if (kind < 0.72) {
+  } else if (kind < 0.42) {
+    // blown back off the crest while the lip is thrown: the air the wave pushes through tears the top of the lip off
+    // and leaves it behind the crest as a plume
+    float u = tb / s.aL;
+    if (u < 0.05 || u > 1.4) return;
+    w = s.str * smoothstep(0.05, 0.3, u) * (1.0 - smoothstep(1.0, 1.4, u)); mistK = 0.45;
+    xi0 = (-0.1 + 0.3 * r3) * H; y0 = lipBack(0.0, H, s.k, s.str) + 0.02 * H;
+    vx = -s.c * (0.2 + 0.6 * r4); vy = 0.6 + 2.6 * r5 * r5 + 0.6 * sqrt(H);
+  } else if (kind < 0.8) {
     // the splash-up where the lip lands
     if (tl < -0.03 || tl > 0.6) return;
     w = s.str * (1.0 - smoothstep(0.25, 0.6, tl));
@@ -362,7 +370,7 @@ void main() {
   float y = y0 + vy * age - 4.905 * age * age;
   if (y < -0.3 * H) return;
   // drops a few centimetres across; one in seven a puff of mist instead, three times the size and faint
-  float mist = step(0.86, r3);
+  float mist = step(mistK, r3);
   float sizeM = mix(0.025, 0.11, r6 * r6) * (1.0 + 1.5 * age) * (1.0 + 2.0 * mist);
   vec4 q = viewProj * vec4(xz.x, y, xz.y, 1.0);
   float px = sizeM * uPx / max(q.w, 0.05);
