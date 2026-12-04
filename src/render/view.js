@@ -6029,7 +6029,7 @@ export function createView(canvas) {
         // floor under the eye is the true one too.
         const isl0 = !!(state.island && state.island.on), k0 = isl0 ? 1 : cutOf(state.depth);
         const hB = (Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth)) / k0;
-        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, half: (state.size || viewSize) / 2, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
+        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, half: (state.size || viewSize) / 2, boat: state.boat, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
         if (!uwR) uwR = createUnderwater(gl);
       }
     }

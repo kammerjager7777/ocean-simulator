@@ -44,7 +44,9 @@ export const UW_KNOBS = Object.freeze({
   dbg: Math.round(num("uwdbg", 0, 0, 1)), // 1: the surface from below paints foam weight red, a TIR facet inside the window green
   // #99 (0.11): ?uw011=old is the 0.10 underwater look (veil floor, 2.2 Kd beam, two-colour window, hard window edge)
   v011: Q().get("uw011") !== "old",
-  win: num("uwwin", 1.35, 0.3, 4),       // #99 the window's sky against the 0.10 level
+  win: num("uwwin", 2.0, 0.3, 4),        // #99 the window's sky against the 0.10 level (pass 2: 2.0, whiter at the tone map)
+  hull: num("uwhull", 1.6, 0.3, 8),
+  cbb: num("uwcbb", 1.0, 0, 20),         // #99 pass 2 the share of backscatter in the image contrast's loss (c ~ a + cbb bb)      // #99 pass 2 the hull's lit wood: radiance = rho E (was 5x: the hull matched the water)
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
 // style, translated) and the programs below alike.
@@ -61,6 +63,8 @@ uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floo
 #define UW011 ${UW_KNOBS.v011 ? 1 : 0}
 uniform vec3 uUWC;     // #99 beam attenuation per channel (1/m): absorption + scattering, red ~0.4 in clear water
 uniform vec3 uUWCld;   // #99 the dome's clouds for the window: xy drift, z cover (0..1)
+uniform vec4 uUWHull;  // #99 pass 2: the hull for the TIR mirror: x, z, cos yaw, sin yaw (bow along (cos, -sin))
+uniform vec4 uUWHull2; // x: half length, y: half beam, z: draft, w: 1 when there is a boat
 #define UW_GD0 ${(0.30 - UW_KNOBS.nadir).toFixed(4)}
 #define UW_GDK ${UW_KNOBS.downk.toFixed(4)}
 #define UW_GDN ${UW_KNOBS.nadir.toFixed(4)}
@@ -116,11 +120,21 @@ vec3 uwInf(vec3 dir, float y) {
   // ~0.03 at 17, 0.012 floor), so looking down is clearly darker than looking toward the surface; and the down
   // filter takes blue no further than green (blue-green, not royal blue).
   float dn = clamp(-up, 0.0, 1.0);
+#if UW011
+  // #99 pass 2: the horizontal light brighter (0.45, was 0.30: the side view from 2 m read dark) and a gentler fall
+  // below it (half the steepness): near the surface the water all round is lit
+  float gU = 0.45 + 1.85 * up * smoothstep(0.0, 1.0, up);
+#else
   float gU = 0.30 + 2.0 * up * smoothstep(0.0, 1.0, up);
+#endif
   // #78 addendum: straight down was 0.012 (25x under the horizon: black, so from near the surface nothing but the shafts
   // and the unlit reef heads showed). The upwelling of clear water is a few times under the horizontal radiance, not 25:
   // 0.30 at the horizon to 0.055 straight down, still clearly the dark direction. It is the veil that hides a deep floor.
+#if UW011
+  float gD = (0.45 - UW_GDN) * exp(-0.5 * UW_GDK * dn) + UW_GDN; // continuous with gU at the horizon
+#else
   float gD = UW_GD0 * exp(-UW_GDK * dn) + UW_GDN;
+#endif
   vec3 g = up >= 0.0 ? vec3(gU) : gD * exp(-max(uUWKd, vec3(uUWKd.g)) * 4.0 * dn);
   float cs = dot(dir, uwSunDown());
   // #78: Henyey-Greenstein g 0.87 (was 0.75), as the god-ray march: 0.019 at 90 degrees, ~20 toward the sun (held at 6
@@ -187,7 +201,29 @@ vec3 uwSurface(vec3 n, vec3 p) {
   // 34.32 polish: faint moving wave texture on the mirror (the facets that lean toward the light above are lighter),
   // so the water outside the window is not flat patches.
   float sl = n.x * 0.6 + n.z * 0.8;
+#if UW011
+  // #99 pass 2: a gentler swing (it made whole facets flip light and dark: the marble), and option C: the hull
+  // (an ellipsoid of the hull's length, beam and draft) seen in the mirror, a dark shape fogged by the way to it
+  refl *= clamp(1.0 + 0.9 * sl + 0.5 * (1.0 - n.y), 0.85, 1.15);
+  if (uUWHull2.w > 0.5 && r.y < 0.0) {
+    vec2 dq = p.xz - uUWHull.xy;
+    vec2 fw = vec2(uUWHull.z, -uUWHull.w), sd = vec2(uUWHull.w, uUWHull.z);
+    vec3 o3 = vec3(dot(dq, fw) / uUWHull2.x, p.y / uUWHull2.z, dot(dq, sd) / uUWHull2.y);
+    vec3 d3 = vec3(dot(r.xz, fw) / uUWHull2.x, r.y / uUWHull2.z, dot(r.xz, sd) / uUWHull2.y);
+    float qa = dot(d3, d3), qb = dot(o3, d3), qc = dot(o3, o3) - 1.0, disc = qb * qb - qa * qc;
+    if (disc > 0.0) {
+      float th = (-qb - sqrt(disc)) / qa;
+      if (th > 0.0) {
+        vec3 hp = p + r * th;
+        vec3 hullC = vec3(0.07, 0.08, 0.075) * (0.9 * uwInf(vec3(0.0, 1.0, 0.0), hp.y) * 0.5 + 0.5 * uwInf(-r, hp.y)) * ${UW_KNOBS.hull.toFixed(3)};
+        vec3 Th = exp(-uwCK() * th);
+        refl = mix(refl, hullC * Th + uwInf(r, p.y) * (1.0 - Th), smoothstep(0.0, 0.2, disc));
+      }
+    }
+  }
+#else
   refl *= clamp(1.0 + 2.2 * sl + 1.5 * (1.0 - n.y), 0.65, 1.45);
+#endif
   // 34.32 fix: a steep facet inside the flat surface's window (I.y past the critical cosine) that still reflects
   // totally is not a dark hole: it mirrors the bright window round it, so it reads as soft whitish light.
   // 34.33: fully, and as bright as the window's own sky (it was 0.75 x the horizon, darker than the sky round it).
@@ -210,7 +246,10 @@ vec3 uwSurface(vec3 n, vec3 p) {
   // #99 the edge widened by how fast the incidence changes across the pixel, and at least +-3 degrees' worth: a big
   // swell facet near the critical angle blends instead of flipping whole (the marbled swirl)
   float ew = 0.045 + 1.5 * uwCiW; // uwCiW: fwidth of the incidence, set by the sea's fragment shader (0 elsewhere)
-  float win = smoothstep(COSC - ew, COSC + ew, ci);
+  // pass 2: the window's weight from the normal pulled 40% toward flat: big swell facets ripple its edge rather than
+  // flipping whole facets between window and mirror (the refraction itself keeps the full normal)
+  float ciW = dot(I, normalize(mix(n, vec3(0.0, 1.0, 0.0), 0.4)));
+  float win = smoothstep(COSC - ew, COSC + ew, ciW);
 #else
   float win = smoothstep(COSC - 0.012, COSC + 0.02, ci);
 #endif
@@ -270,19 +309,23 @@ export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM
   const Kd = aW.map((a, i) => 1.15 * a + bb[i]);
   const sc = sunC || [1, 1, 1];
   // the wall's topC: 0.54 x 0.33 bb / (1.15 a + bb) x the sun's colour (20%) x 2.2 x (3.2, 3.0, 1.9)
-  const tk = [3.2, 3.0, 1.9];
-  const top = Kd.map((k, i) => UW_KNOBS.lev * 0.54 * 0.33 * bb[i] / k * (0.8 + 0.2 * sc[i]) * 2.2 * tk[i] * Math.max(0.03, day));
+  // #99 pass 2: the water's own light bluer and brighter (it read teal-grey and dark from 2 m): clear-water radiance
+  // peaks in the blue
+  const tk = UW_KNOBS.v011 ? [3.2, 2.8, 2.7] : [3.2, 3.0, 1.9], levK = UW_KNOBS.v011 ? 1.7 : 1;
+  const top = Kd.map((k, i) => levK * UW_KNOBS.lev * 0.54 * 0.33 * bb[i] / k * (0.8 + 0.2 * sc[i]) * 2.2 * tk[i] * Math.max(0.03, day));
   const hor = [0.6627, 0.7961, 0.8784].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyHorM ? skyHorM[i] : 1));
   const zen = [0.3098, 0.5608, 0.7686].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyZenM ? skyZenM[i] : 1));
   // #99 beam attenuation c = a + b per channel: absorption plus a little scattering, no more than the 0.10 2.2 Kd
   // (red ~0.42 /m in clear water, was ~0.9; green and blue as before)
-  const C = aW.map((a, i) => Math.min(UW_KNOBS.c * Kd[i], a + 0.05 + 6 * bb[i]));
+  // pass 2: most scattering is to small angles and keeps the image, so the contrast falls with ~a + 2.5 bb: a dark hull
+  // keeps ~16% (green) to 37% (blue) of its contrast at 20 m in the default water (green 0.093 /m, blue 0.049)
+  const C = aW.map((a, i) => Math.min(UW_KNOBS.c * Kd[i], a + 0.01 + UW_KNOBS.cbb * bb[i]));
   return { Kd, C, top, hor, zen, sun: [sunAir[0], sunAir[1], sunAir[2], day], tint: tint || [1, 1, 1] };
 }
 
 export function setUwUniforms(gl, program, cache, u) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed", "uUWC", "uUWCld"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed", "uUWC", "uUWCld", "uUWHull", "uUWHull2"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   if (!L.uUW) return;
   if (!u || !u.on) { gl.uniform4f(L.uUW, 0, 0, UW_KNOBS.c, UW_KNOBS.expo); return; }
   const p = u.p;
@@ -294,6 +337,11 @@ export function setUwUniforms(gl, program, cache, u) {
   gl.uniform3fv(L.uUWKd, p.Kd); gl.uniform3fv(L.uUWTop, p.top); gl.uniform4fv(L.uUWSun, p.sun);
   if (L.uUWBed) gl.uniform3f(L.uUWBed, u.floorY ?? -40, u.gain ?? 1, u.half ?? 125);
   if (L.uUWC) gl.uniform3fv(L.uUWC, p.C || p.Kd.map((k) => k * UW_KNOBS.c));
+  if (L.uUWHull2) { // #99 pass 2 the hull for the mirror (u.boat: x, z, yaw, length, sloop)
+    const b = u.boat;
+    if (b && UW_KNOBS.v011) { gl.uniform4f(L.uUWHull, b.x, b.z, Math.cos(b.yaw || 0), Math.sin(b.yaw || 0)); gl.uniform4f(L.uUWHull2, b.isSloop ? 4 : 10.25, b.isSloop ? 1.4 : 3.6, b.isSloop ? 1.1 : 2.3, 1); }
+    else gl.uniform4f(L.uUWHull2, 1, 1, 1, 0);
+  }
   if (L.uUWCld) { // the dome's drift (v23hooks.js drawSkyDome) and cover (#105 Weather, 0 when it is not there)
     const s = globalThis.__oceanSky, w = (s && s.wind) || [0.004, 0.0015], T = (typeof performance !== "undefined" ? performance.now() : 0) / 1000;
     gl.uniform3f(L.uUWCld, w[0] * T, w[1] * T, Math.min(1, Math.max(0, (s && s.cloudCover) || 0)));

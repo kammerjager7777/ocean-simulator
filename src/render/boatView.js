@@ -6,7 +6,7 @@ import { lightSampleGlsl, shadowGlsl, SH_FS } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
-import { UW_GLSL, setUwUniforms } from "./underwater.js";
+import { UW_GLSL, UW_KNOBS, setUwUniforms } from "./underwater.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl } from "./godRays.js";
 // #68 the cloth and anchor motion, shared by the boat's draw (VS) and its shadow pass (SHADOW_VS), so the
 // shadow follows the flapping sails, the streaming flag and the swinging anchor the eye sees.
@@ -205,7 +205,7 @@ void main() {
       vec3 rhoH = max(vC, vec3(0.07, 0.08, 0.075));
       vec3 Ed = 0.9 * dayH * exp(-uUWKd * zH / muH) * max(dot(n, sdn) + 0.25, 0.0) * (0.5 + 2.0 * cauH) * mix(0.35, 1.0, sh); // +0.25: the light's spread (a side face still takes some)
       vec3 Es = 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) * clamp(0.5 + 0.5 * n.y, 0.0, 1.0) + 0.5 * uwInf(n, vW.y);
-      hc = rhoH * (Ed + Es) * 5.0 + rimU * 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+      hc = rhoH * (Ed + Es) * ${UW_KNOBS.hull.toFixed(3)} + rimU * 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
       o = vec4(uwOut(uwShaft(uwFog(hc, vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dV)), 1.0); return;
     }
 #endif
