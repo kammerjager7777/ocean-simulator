@@ -7,7 +7,7 @@ const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
 const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
-import { createBoatView, createBuoyView } from "./boatView.js";
+import { createBoatView, createBuoyView, SHIP_HELM } from "./boatView.js";
 import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
 import { buildCoralMeshes, packMesh, VARIANTS as CORAL_VARIANTS } from "./coralMesh.js";
 import { ASSETS_OLD, SAND_UNIT, SAND_TEX_GLSL, CLUSTER_DECL_GLSL, CLUSTER_READ, createSandArray } from "./sandTex.js";
@@ -5445,8 +5445,8 @@ export function createView(canvas) {
   // water), the wheel's hub ~1 m over it at x -9.3, so the eye stands 0.8 m aft of the wheel, 1.68 m over the
   // planking (body frame: the still waterline at y 0). The sloop: the cockpit deck aft of the cabin is 0.63 m
   // (its SEC table), the eye 1.68 m over it, to starboard of the boom as before.
-  const EYE_HUMAN = 1.68, HELM_DECK = 6.44 - SHIP_DRAFT, SLOOP_DECK = 0.63;
-  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [-10.1, HELM_DECK + EYE_HUMAN, 0.0] };
+  const EYE_HUMAN = 1.68, HELM_DECK = SHIP_HELM[1], SLOOP_DECK = 0.63; // #118 the galleon's helm (v011: 6.44 - SHIP_DRAFT at x -10.1)
+  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [SHIP_HELM[0], HELM_DECK + EYE_HUMAN, 0.0] };
   let fovyNow = Math.PI / 4; const HUMAN_FOVY = 62 * Math.PI / 180;
   const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false, free: null, prev: null, fov: Math.PI / 4 };
   // #75 photo mode's free camera: WASD fly in the look frame, Q / E straight down / up, Shift slow, a drag aims
