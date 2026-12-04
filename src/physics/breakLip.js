@@ -283,6 +283,9 @@ vec2 lipTubeAt(LipTube T, float phi, out vec2 nrm) {
   nrm = vec2(m.x * T.cs + m.y * T.sn, -m.x * T.sn + m.y * T.cs);
   return T.c + vec2(p.x * T.cs + p.y * T.sn, -p.x * T.sn + p.y * T.cs);
 }
+// (0.12 #120) the lip's sheet is not one thickness: gLipVar.x scales its edge's thickness (lipView.js sets it per
+// station, from a noise along the crest and in time; 1 anywhere else), gLipVar.y is the phase of the lumps along its length
+vec2 gLipVar = vec2(1.0, 0.0);
 vec2 lipSection(int part, float f, float H, float tau, float k, float c, float aL, float Tb, float str) {
   float b = lipB(H, tau, Tb, aL) * str;
   float yc = lipBack(0.0, H, k, b);
@@ -335,11 +338,14 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
   // the lip's outer side: from the crest over the roof to the edge, the sheet thinning to nothing there (it has
   // been stretching for as long as it has been out)
   vec2 P = lipTubeAt(T, mix(root, sweep, f), nrm); P.x = T.c.x + (P.x - T.c.x) * (P.x > T.c.x ? kx : 1.0);
-  // a fifth of the wave's height thick at its root, drawn out to a thin jet at its edge (rounded off over its last
-  // twentieth); it follows the tube's curve all the way from the root: a round shoulder, not a shelf
-  float nose = max(f - 0.94, 0.0) / 0.06;
+  // as thick at its root as the crest it leaves, drawn out toward its edge, where it is still a rounded lip of water
+  // about 0.04 H thick (ASSUMPTION, not from a source: 0.024 to 0.056 H with gLipVar.x, and lumps of a fifth of that
+  // along its length; it was 0.008 H, a knife edge, the same everywhere); it follows the tube's curve all the way
+  // from the root: a round shoulder, not a shelf. Its end is rounded off over its last twentieth.
+  float nose = max(f - 0.95, 0.0) / 0.05;
+  float edgeT = 0.04 * H * gLipVar.x * (1.0 + 0.22 * sin(7.3 * f + gLipVar.y) + 0.12 * sin(17.1 * f + 2.3 * gLipVar.y)) * smoothstep(0.0, 0.6, u);
   vec2 oP = normalize(vec2(nrm.x * eN, nrm.y * eN + (1.0 - eN)));
-  P += oP * mix(thR, 0.008 * H * smoothstep(0.0, 0.6, u), pow(f, mix(1.0, 0.5, eN))) * sqrt(max(1.0 - nose * nose, 0.0));
+  P += oP * mix(thR, edgeT, pow(f, mix(1.0, 0.5, eN))) * sqrt(max(1.0 - nose * nose, 0.0));
   return mix(vec2(0.0, yc), P, wL);
 }
 `;

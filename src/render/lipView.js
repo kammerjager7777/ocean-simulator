@@ -73,17 +73,23 @@ export function createLipView(gl) {
   const vs = `#version 300 es
 precision highp float;
 uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT;
-out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC; out float vE;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC; out float vE; out float vTh;
 ${LIP_SHAPE_GLSL}
+${NOISE_GLSL}
 const int NS = ${LIP_NS};
 void partOf(int si, out int part, out float f) {
   ${PARTS.map((p, i) => `if (si < ${starts[i] + p}) { part = ${i}; f = float(si - ${starts[i]}) / ${(p - 1).toFixed(1)}; return; }`).join("\n  ")}
   part = 4; f = 1.0;
 }
 ${STATION_GLSL}
-vec3 place(St s, int si) {
+// (#120) the lip's thickness varies along the crest and in time: slow swells of it a couple of metres long, finer ones on them
+vec2 sec(St s, int si) {
   int part; float f; partOf(si, part, f);
-  vec2 p = lipSection(part, f, max(s.H, 0.05), s.tau, s.k, s.c, s.aL, s.Tb, s.str);
+  gLipVar = vec2(mix(0.6, 1.4, 0.7 * vn(vec2(s.arc * 0.45, 1.3 * s.tau)) + 0.3 * vn(vec2(s.arc * 1.9 + 7.0, 2.1 * s.tau))), 6.2832 * vn(vec2(s.arc * 0.8 + 3.0, 0.9 * s.tau)));
+  return lipSection(part, f, max(s.H, 0.05), s.tau, s.k, s.c, s.aL, s.Tb, s.str);
+}
+vec3 place(St s, int si) {
+  vec2 p = sec(s, si);
   vec2 xz = s.x + s.n * (s.d + p.x);
   return vec3(xz.x, p.y + 0.02, xz.y);
 }
@@ -104,6 +110,17 @@ void main() {
   vN = dot(N, N) > 1e-12 ? normalize(N) : vec3(0.0, 1.0, 0.0);
   vW = P;
   float b = lipB(max(s.H, 0.05), s.tau, s.Tb, s.aL) * s.str;
+  // (#122) how much water the light comes through to this point, metres. The body of the wave: level through it to
+  // its back, at this height (nothing at the crest's top, metres at the foot of the face). The lip once it is a
+  // free sheet: the sheet's own thickness, from its outer side to its underside.
+  { vec2 p = sec(s, si); float Hh = max(s.H, 0.05), lo = -3.14159 / s.k, hi = 0.0;
+    for (int i = 0; i < 10; i += 1) { float m = 0.5 * (lo + hi); if (lipBack(m, Hh, s.k, b) < p.y) lo = m; else hi = m; }
+    vTh = max(p.x - hi, 0.0);
+    if (part == 1 || part == 2) {
+      int o1 = ${starts[1]}, o2 = ${starts[2]}, last = ${PARTS[1] - 1};
+      float sheet = distance(P, place(s, part == 1 ? o2 + last - (si - o1) : o1 + last - (si - o2)));
+      vTh = mix(vTh, sheet, smoothstep(0.15, 0.55, s.tau / s.aL));
+    } }
   // a: the skin is there (it comes in as the wave starts to steepen); edge: its back and front ends fade into the sea
   float alpha = smoothstep(0.08, 0.25, b);
   float edge = part == 0 ? smoothstep(0.0, 0.5, f) : part == 4 ? 0.0 : part == 3 ? 1.0 - smoothstep(0.82, 0.985, f) : 1.0;
@@ -115,7 +132,7 @@ void main() {
   const fs = `#version 300 es
 precision highp float;
 uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT; uniform float uPass;
-in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; in float vE; out vec4 o;
+in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; in float vE; in float vTh; out vec4 o;
 ${NOISE_GLSL}vec3 skyAt(vec3 d) {
   float up = clamp(d.y, 0.0, 1.0);
   return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
@@ -165,6 +182,9 @@ void main() {
   vec3 R = reflect(-V, N);
   // how thin the water is here: 0 the foot of the face and the back, 1 the lip's edge
   float thin = face ? 0.65 * pow(1.0 - f, 2.2) : lipOut ? mix(0.3, mix(0.3, 1.0, pow(f, 0.6)), smoothstep(0.0, 0.45, tau / aL)) : roof ? mix(0.65, mix(1.0, 0.5, pow(f, 1.25)), smoothstep(0.15, 0.55, tau / aL)) : part < 0.5 ? 0.3 * smoothstep(0.5, 1.0, f) : 0.0;
+  // (#122) on the wave's own skin (lip, roof, face) it is the real thickness of water behind the point (vTh)
+  bool sheetPart = part > 0.5 && part < 3.5;
+  if (sheetPart) thin = exp(-0.35 * vTh);
   thin *= glass;
   // (a thin sheet lets the light through more than it mirrors the sky)
   if (lipOut) F *= mix(1.0, 0.4, thin);
@@ -185,6 +205,13 @@ void main() {
   vec3 wave = mix(dark, mix(seen, vec3(0.09, 0.42, 0.43), 0.55), smoothstep(0.0, 0.5, thin));
   // the lit sheet: brighter where it is thinner (the streaks are its thickness varying), most looked at against the light
   wave = mix(wave, glow * min(through, 1.4) * (1.0 + 0.3 * comb), smoothstep(0.4, 1.0, thin) * 0.92);
+  // (#122) the light that comes through the water, by how much water it comes through (Beer's law, the sea's own
+  // absorption): bright yellow-green turquoise through the thin lip and the crest, turquoise through a metre or two,
+  // deep blue-green through the thick foot of the face. Opaque: lit from behind, not seen through.
+  // (ASSUMPTION: the light is lost twice as fast as the clear-water absorption alone would take it, for what the
+  // water scatters out of its way; with the absorption alone the foot of a 2 m face was still half lit)
+  if (sheetPart) { vec3 tr = exp(-2.0 * sig * vTh);
+    wave = mix(dark, dark * (1.0 - tr.g) + vec3(0.28, 0.70, 0.63) * min(through, 1.4) * (1.0 + 0.3 * comb) * tr, glass); }
   // looked down into from above, the wave is still shallow water over the bed: the bed shows through it
   float down = smoothstep(0.45, 0.85, -Tr.y) * (lipOut || roof ? 0.35 : 0.8);
   vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
