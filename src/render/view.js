@@ -3505,6 +3505,7 @@ export function seaFragmentSources(derivatives, island) {
   // GPU physics: the patches' slope variance per mip level comes from their stats textures
   // (level L's variance at texel L; kept = level L / level 0, as keptPerLevel computes),
   // so nothing is read back. The rest of the shader is the same text.
+  // (0.12 #119) the lip's shadow on the sea, from the vertex shader (fftView.js vLipSh); not under ?curl=old
   const gpu = toEs3(fragBody
     .replace("uniform float chopKept[8];\nuniform float fineKept[8];", "float chopKept[8];\nfloat fineKept[8];\nuniform highp sampler2D bandStats;")
     .replace("void main() {", `void main() {
@@ -3516,7 +3517,7 @@ export function seaFragmentSources(derivatives, island) {
       fineKept[i] = texelFetch(bandStats, ivec2(i, 1), 0).x / (f0 > 0.0 ? f0 : 1.0);
     }
   }`), "fragment");
-  const fft = toEs3((typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? "#define ISLAND_ON 1\n" : "") + fragBody
+  const fft = toEs3((typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? "#define ISLAND_ON 1\n" : "") + (island && LIP_ON ? fragBody.replace("varying float vBroken;", "varying float vBroken;\nvarying float vLipSh;") : fragBody)
     .replace("uniform float chopKept[8];\nuniform float fineKept[8];", "float chopKept[8];\nfloat fineKept[8];\nuniform highp sampler2D bandStats;")
     .replace("uniform float subMss;", "uniform float subMssU;\nvarying float vLodLost;\nfloat subMss;")
     // v31.8: do not gate vThin through smoothstep(0.14, 0.18) * 4.2. That isosurface was a
@@ -3848,7 +3849,7 @@ ${WRAPSEAM_OLD ? "" : `      // (0.10 #98 seam) no stripes where the bake hands 
       color = mix(color, oW, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
     }
 ` : ""}  }` : ""}
-  color *= dayTint;
+${island && LIP_ON ? "  color *= mix(vec3(1.0), vec3(0.44, 0.62, 0.67), vLipSh); // #119: in the lip's shadow the water is darker and bluer (less of the pale bed's light)\n" : ""}  color *= dayTint;
   color = mix(color, glWhiteC, glWhite); // #89 (0 with ?glint=old)
 #if CAUS_DBG
   if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
@@ -6058,6 +6059,7 @@ export function createView(canvas) {
     gl.uniformMatrix4fv(locs.viewProj, false, vpMat);
     const sunU = globalThis.__oceanSun || sun; // v30.21: time-of-day slider (identity at 11:00)
     gl.uniform3f(locs.lightDir, sunU[0], sunU[1], sunU[2]);
+    if (lipView) { const ls = gl.getUniformLocation(program, "uLipSun"); if (ls) gl.uniform3f(ls, sunU[0], sunU[1], sunU[2]); } // #119
     {
       const bu = gl.getUniformLocation(program, "uBoat");
       const b = state && state.boat;

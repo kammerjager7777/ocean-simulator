@@ -72,8 +72,8 @@ export function createLipView(gl) {
   const starts = []; { let s = 0; for (const p of PARTS) { starts.push(s); s += p; } }
   const vs = `#version 300 es
 precision highp float;
-uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT;
-out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC; out float vE; out float vTh;
+uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT; uniform vec3 uSun;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC; out float vE; out float vTh; out float vSh;
 ${LIP_SHAPE_GLSL}
 ${NOISE_GLSL}
 const int NS = ${LIP_NS};
@@ -85,7 +85,7 @@ ${STATION_GLSL}
 // (#120) the lip's thickness varies along the crest and in time: slow swells of it a couple of metres long, finer ones on them
 vec2 sec(St s, int si) {
   int part; float f; partOf(si, part, f);
-  gLipVar = vec2(mix(0.6, 1.4, 0.7 * vn(vec2(s.arc * 0.45, 1.3 * s.tau)) + 0.3 * vn(vec2(s.arc * 1.9 + 7.0, 2.1 * s.tau))), 6.2832 * vn(vec2(s.arc * 0.8 + 3.0, 0.9 * s.tau)));
+  gLipVar = vec2(mix(0.5, 1.6, smoothstep(0.2, 0.8, 0.7 * vn(vec2(s.arc * 0.45, 1.3 * s.tau)) + 0.3 * vn(vec2(s.arc * 1.9 + 7.0, 2.1 * s.tau)))), 6.2832 * vn(vec2(s.arc * 0.8 + 3.0, 0.9 * s.tau)));
   return lipSection(part, f, max(s.H, 0.05), s.tau, s.k, s.c, s.aL, s.Tb, s.str);
 }
 vec3 place(St s, int si) {
@@ -120,7 +120,10 @@ void main() {
       int o1 = ${starts[1]}, o2 = ${starts[2]}, last = ${PARTS[1] - 1};
       float sheet = distance(P, place(s, part == 1 ? o2 + last - (si - o1) : o1 + last - (si - o2)));
       vTh = mix(vTh, sheet, smoothstep(0.15, 0.55, s.tau / s.aL));
-    } }
+    }
+    // (#119) the lip's shadow on the roof's underside, the face and the trough
+    vSh = 0.0;
+    if (part >= 2) { vec3 Ls = normalize(uSun); vSh = lipShadow(p, Hh, s.tau, s.k, s.c, s.aL, s.Tb, s.str, vec2(dot(Ls.xz, s.n), Ls.y)); } }
   // a: the skin is there (it comes in as the wave starts to steepen); edge: its back and front ends fade into the sea
   float alpha = smoothstep(0.08, 0.25, b);
   float edge = part == 0 ? smoothstep(0.0, 0.5, f) : part == 4 ? 0.0 : part == 3 ? 1.0 - smoothstep(0.82, 0.985, f) : 1.0;
@@ -132,7 +135,7 @@ void main() {
   const fs = `#version 300 es
 precision highp float;
 uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT; uniform float uPass;
-in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; in float vE; in float vTh; out vec4 o;
+in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; in float vE; in float vTh; in float vSh; out vec4 o;
 ${NOISE_GLSL}vec3 skyAt(vec3 d) {
   float up = clamp(d.y, 0.0, 1.0);
   return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
@@ -217,6 +220,9 @@ void main() {
   vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
   body *= roof ? mix(1.0, 0.72 + 0.4 * max(dot(N, L), 0.0), 1.0 - smoothstep(0.15, 0.55, tau / aL)) : 0.72 + 0.4 * max(dot(N, L), 0.0);
   body *= 1.0 + mix(0.5, 3.2, asFace) * comb * glass;
+  // (#119) under the lip: no direct sun, and less of the sky; the thin sheet still glows with what comes through it
+  float shade = part > 1.5 ? vSh : 0.0;
+  body *= 1.0 - shade * mix(0.42, 0.15, thin);
   // what the skin reflects: the sky; under the lip, the water of the face and the trough instead
   vec3 refl = mix(mix(scat, seen, 0.5), skyAt(vec3(R.x, max(R.y, 0.0), R.z)), smoothstep(-0.06, 0.12, R.y));
   float inTube = smoothstep(0.0, 0.7 * aL, tau) * (1.0 - smoothstep(2.0 * aL, 2.0 * aL + 0.5, tau));
@@ -228,9 +234,9 @@ void main() {
   float tubeShade = face ? mix(1.0, 0.5, inTube * smoothstep(0.3, 0.95, 1.0 - f)) : 1.0;
   // (under the lip the face has the roof over it, not the sky: it reflects the roof's lit water)
   if (face) refl = mix(refl, glow * 0.45 * min(through, 1.25), inTube * smoothstep(0.25, 0.8, 1.0 - f));
-  refl *= tubeShade;
+  refl *= tubeShade * (1.0 - 0.3 * shade);
   vec3 col = mix(body, refl, F);
-  col += vec3(1.0, 0.96, 0.88) * 2.2 * pow(max(dot(R, L), 0.0), 380.0) * (roof ? 0.0 : 1.0) * tubeShade;
+  col += vec3(1.0, 0.96, 0.88) * 2.2 * pow(max(dot(R, L), 0.0), 380.0) * (roof ? 0.0 : 1.0) * tubeShade * (1.0 - shade);
   // whitewater. The lip's edge frays; after the landing the lip goes to spray.
   float nz = fbm(vec2(arc * 2.3, flow * 3.1 * H + 1.7 * tau));
   float along = lipOut ? f : roof ? 1.0 - f : 0.0;

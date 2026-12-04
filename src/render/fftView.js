@@ -188,19 +188,26 @@ export const SHORE_SMUDGE = typeof location !== "undefined" && new URLSearchPara
 const LIP_VERT_DECL = FFT_ISLAND && LIP_ON ? `
 uniform highp sampler2D uLip;
 uniform vec4 uLipC;
+uniform vec3 uLipSun; // (#119) the way to the sun
+out float vLipSh;      // (#119) how far in the lip's shadow this vertex is
+float gLipSh = 0.0, gLipShade = 0.0;
 ${LIP_SHAPE_GLSL}
 // how far under a standing barrel this vertex is (0..1): the old shore foam is not drawn on the tube's floor
 float gLipCover = 0.0;
 vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
   q = (q % 720 + 720) % 720;
   vec4 a = texelFetch(uLip, ivec2(q, 0), 0), b = texelFetch(uLip, ivec2(q, 1), 0), c = texelFetch(uLip, ivec2(q, 2), 0), e = texelFetch(uLip, ivec2(q, 3), 0);
-  rst = e.y;
+  rst = e.y; gLipSh = 0.0;
   vec2 rel = p - (a.xy + a.zw * b.x);
   nrm = a.zw; lat = dot(rel, vec2(-a.w, a.z));
   if (b.w <= 0.0) return vec3(0.0);
   { float xi = dot(rel, a.zw), H = max(b.y, 0.05);
     gLipCover = max(gLipCover, b.w * smoothstep(0.0, 0.15, b.z) * (1.0 - smoothstep(c.w, c.w + 0.4, b.z)) * smoothstep(-0.9 * H, -0.6 * H, xi) * (1.0 - smoothstep(1.2 * H, 1.8 * H, xi))); }
   vec2 mv = lipSea(dot(rel, a.zw), b.y, c.x, lipB(b.y, b.z, e.z, c.w) * b.w);
+  { float H = max(b.y, 0.05), xi = dot(rel, a.zw); vec3 Ls = normalize(uLipSun);
+    // (only near the lip: nothing further behind the crest or in front of it can be in its shadow)
+    if (xi > -0.8 * H && xi < 2.6 * H) { vec2 tip; float ytop, w; lipShadowOf(H, b.z, c.x, c.y, c.w, e.z, b.w, tip, ytop, w);
+      if (w > 0.0) gLipSh = w * lipShadeSea(vec2(xi, lipFront(xi, H, c.x, lipB(H, b.z, e.z, c.w) * b.w)), tip, ytop, vec2(dot(Ls.xz, a.zw), Ls.y), H); } }
   return vec3(mv.x * a.z, mv.y, mv.x * a.w);
 }
 vec3 breakerMove(vec2 p) {
@@ -215,12 +222,14 @@ vec3 breakerMove(vec2 p) {
   float along = dot(vec2(-sin(th), cos(th)), vec2(-nrm.y, nrm.x));
   if (abs(along) > 0.3) qf = floor(qf + 0.5) + clamp(lat / (max(rst, 1.0) * 6.28318531 / 720.0 * along), -60.0, 60.0);
   float q0 = floor(qf);
-  vec3 m0 = lipMoveAt(int(q0), p, lat, nrm, rst), m1 = lipMoveAt(int(q0) + 1, p, lat, nrm, rst);
+  vec3 m0 = lipMoveAt(int(q0), p, lat, nrm, rst); float s0 = gLipSh; vec3 m1 = lipMoveAt(int(q0) + 1, p, lat, nrm, rst);
+  gLipShade = mix(s0, gLipSh, qf - q0);
   return mix(m0, m1, qf - q0);
 }
 ` : "";
-const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" && new URLSearchParams(location.search).get("lipsea") === "0") ? `  if (meta.w < 2.5 && uIsland > 0.5) { vWorld += breakerMove(vWorld.xz); float keep = 1.0 - gLipCover; vFoam *= keep; vBroken *= keep; vRecent *= keep; }
-` : "";
+const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" && new URLSearchParams(location.search).get("lipsea") === "0") ? `  vLipSh = 0.0;
+  if (meta.w < 2.5 && uIsland > 0.5) { vWorld += breakerMove(vWorld.xz); vLipSh = gLipShade; float keep = 1.0 - gLipCover; vFoam *= keep; vBroken *= keep; vRecent *= keep; }
+` : (FFT_ISLAND && LIP_ON ? "  vLipSh = 0.0;\n" : "");
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
 uniform vec2 uMapOrigin;

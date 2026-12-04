@@ -334,18 +334,71 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
     vec2 tube = lipTubeAt(T, mix(root, T.phi0, f), nrm);
     return mix(plain, tube, wT) + vec2(0.03, 0.0);
   }
-  if (part == 2) { vec2 Q = lipTubeAt(T, mix(sweep, root - 0.03, f), nrm); Q.x = T.c.x + (Q.x - T.c.x) * (Q.x > T.c.x ? kx : 1.0); return mix(vec2(0.0, yc), Q, wL); }
+  // (0.12 #120) The lip ends in a rounded nose: over the last 22% of its length its two sides come together round a
+  // point half its thickness out from the tube's curve (so the lip's very end is half its edge thickness, 0.02 to
+  // 0.06 H, further out than the curve's own end, which is where the throw puts it). ASSUMPTION: the 22%.
+  float edgeT = 0.08 * H * gLipVar.x * smoothstep(0.0, 0.6, u);
+  if (part == 2) { vec2 Q = lipTubeAt(T, mix(sweep, root - 0.03, f), nrm); Q.x = T.c.x + (Q.x - T.c.x) * (Q.x > T.c.x ? kx : 1.0);
+    float ns = max(0.22 - f, 0.0) / 0.22, ns3 = ns * ns * ns, round2 = pow(max(1.0 - ns3 * ns3, 0.0), 0.1667);
+    Q += normalize(vec2(nrm.x * eN, nrm.y * eN + (1.0 - eN))) * 0.5 * edgeT * (1.0 - round2);
+    return mix(vec2(0.0, yc), Q, wL); }
   // the lip's outer side: from the crest over the roof to the edge, the sheet thinning to nothing there (it has
   // been stretching for as long as it has been out)
   vec2 P = lipTubeAt(T, mix(root, sweep, f), nrm); P.x = T.c.x + (P.x - T.c.x) * (P.x > T.c.x ? kx : 1.0);
   // as thick at its root as the crest it leaves, drawn out toward its edge, where it is still a rounded lip of water
-  // about 0.04 H thick (ASSUMPTION, not from a source: 0.024 to 0.056 H with gLipVar.x, and lumps of a fifth of that
+  // about 0.08 H thick (ASSUMPTION, not from a source: 0.048 to 0.112 H with gLipVar.x, and lumps of a fifth of that
   // along its length; it was 0.008 H, a knife edge, the same everywhere); it follows the tube's curve all the way
   // from the root: a round shoulder, not a shelf. Its end is rounded off over its last twentieth.
-  float nose = max(f - 0.95, 0.0) / 0.05;
-  float edgeT = 0.04 * H * gLipVar.x * (1.0 + 0.22 * sin(7.3 * f + gLipVar.y) + 0.12 * sin(17.1 * f + 2.3 * gLipVar.y)) * smoothstep(0.0, 0.6, u);
+  float nose = max(f - 0.78, 0.0) / 0.22, nose3 = nose * nose * nose, round1 = pow(max(1.0 - nose3 * nose3, 0.0), 0.1667);
+  float lumps = 1.0 + 0.22 * sin(7.3 * f + gLipVar.y) + 0.12 * sin(17.1 * f + 2.3 * gLipVar.y);
   vec2 oP = normalize(vec2(nrm.x * eN, nrm.y * eN + (1.0 - eN)));
-  P += oP * mix(thR, edgeT, pow(f, mix(1.0, 0.5, eN))) * sqrt(max(1.0 - nose * nose, 0.0));
+  P += oP * mix(thR, edgeT * lumps, pow(f, mix(1.0, 0.5, eN))) * 0.5 * (1.0 + round1);
   return mix(vec2(0.0, yc), P, wL);
+}
+// (0.12 #119) The lip's shadow, in a station's own section plane (the wave taken as the same along its crest for as far
+// as the sun's ray runs along it: an approximation). p: the point, tip: the lip's edge, ytop: the top of the lip,
+// l2: the way to the sun in the plane (forward, up). Under the lip (behind its edge) the sun reaches a point only
+// from the front and only under the edge; in front of the edge the lip shades what the sun's ray, going back up
+// from it, does not clear the top of the wave. 1: in shadow.
+float lipShadeAt(vec2 p, vec2 tip, float ytop, vec2 l2, float H) {
+  if (l2.y < 0.02) return 0.0;
+  float e = 0.12 * H;
+  if (p.x < tip.x) {
+    // (only what is under the lip: the back of the wave, behind the tube, is in the open)
+    float under = smoothstep(-0.7 * H, -0.35 * H, p.x);
+    if (l2.x <= 1e-3) return under;
+    return under * smoothstep(tip.y - e, tip.y + e, p.y + (tip.x - p.x) * l2.y / l2.x);
+  }
+  if (l2.x >= -1e-3) return 0.0;
+  return 1.0 - smoothstep(ytop - e, ytop + e, p.y + (p.x - tip.x) * l2.y / -l2.x);
+}
+// The same on the sea's sheet, where it is worked out at the sheet's vertices only (fftView.js): soft, at least half
+// a wave height across on level water however high the sun, and gone within a wave height in front of the lip's
+// edge (ASSUMPTIONS, both: a sharp edge showed the sheet's triangles, and a low sun from behind laid a dark band
+// far over the open water).
+float lipShadeSea(vec2 p, vec2 tip, float ytop, vec2 l2, float H) {
+  if (l2.y < 0.02) return 0.0;
+  float e = 0.12 * H, under = p.x < tip.x ? smoothstep(-0.7 * H, -0.35 * H, p.x) : 1.0;
+  float reach = 1.0 - smoothstep(0.2 * H, 1.0 * H, p.x - tip.x);
+  if (l2.x > 1e-3) {
+    float ey = max(e, 0.5 * H * l2.y / l2.x);
+    return under * reach * smoothstep(tip.y - ey, tip.y + ey, p.y + (tip.x - p.x) * l2.y / l2.x);
+  }
+  if (p.x < tip.x) return under;
+  float lx = max(-l2.x, 1e-3), ey = max(e, 0.5 * H * l2.y / lx);
+  return reach * (1.0 - smoothstep(ytop, ytop + 2.0 * ey, p.y + (p.x - tip.x) * l2.y / lx));
+}
+// (only while there is a lip out over the face: from when its edge is well in front of the crest until it breaks up)
+// the lip's edge, its top, and how much of a lip there is (0: none, no shadow)
+void lipShadowOf(float H, float tau, float k, float c, float aL, float Tb, float str, out vec2 tip, out float ytop, out float w) {
+  tip = vec2(0.0); ytop = 0.0; w = 0.0;
+  if (tau <= 0.0 || str <= 0.0) return;
+  tip = lipSection(2, 0.0, H, tau, k, c, aL, Tb, str);
+  w = smoothstep(0.0, 0.2, str) * smoothstep(0.1, 0.35, tip.x / H) * (1.0 - smoothstep(2.0 * aL, 2.0 * aL + 0.3, tau));
+  ytop = lipBack(0.0, H, k, lipB(H, tau, Tb, aL) * str) + 0.1 * H;
+}
+float lipShadow(vec2 p, float H, float tau, float k, float c, float aL, float Tb, float str, vec2 l2) {
+  vec2 tip; float ytop, w; lipShadowOf(H, tau, k, c, aL, Tb, str, tip, ytop, w);
+  return w > 0.0 ? w * lipShadeAt(p, tip, ytop, l2, H) : 0.0;
 }
 `;
