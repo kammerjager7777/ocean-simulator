@@ -34,6 +34,8 @@ const BEACH_MODE = (() => {
 import { SEABED_LUT } from "./seabedLut.js";
 import { revzWanted, enableRevz, bindMain, presentMain, perspectiveFor, polyOffset, sceneDepthFormat } from "./depth.js";
 import { CURL_SHAPE_GLSL, CURL_SLOTS, curlX } from "../physics/gpuSurface.js";
+import { CURL_DBG } from "../physics/breakers.js";
+import { createBreakDebug } from "./breakDebug.js";
 const FAR_HALVE_DEFAULT = 0; // 05:16 horizon bar: quarter-density far rings flattened the sun25 silhouette (?farhalve=1 to test)
 const CHUNK_DEFAULT = 1; // v28 chunk (Michael 09:23): only the one square tile of sea (size slider), no horizon rings (?chunk=0 for the full sea)
 const ONE_COPY_DEFAULT = 0; // GAD 01:08: onecopy=0 (all three FFT copies at every distance)
@@ -4292,6 +4294,8 @@ export function createView(canvas) {
   // The plunging curl sheet and the coarse lip ribbon are gone. Breaking stays
   // in the foam field, on the spectral surface.
   const curlSheet = null;
+  // 0.12 #112, ?curldbg=1: the break lines on the island's bed, by kind of breaker (breakDebug.js)
+  const breakDbg = webgl2 && CURL_DBG ? createBreakDebug(gl) : null;
   const lip = null;
   // v29.1 fix5 review check (?edgecheck=1, off by default): runs the SAME vertex shader with the
   // same uniforms and textures over the surface tile vertices and the wall-top vertices through
@@ -6455,6 +6459,7 @@ export function createView(canvas) {
       timed("render:fftMesh", SKIPPASS.includes("fftMesh") ? () => {} : () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.draw(state.boat, vpMat, sunU, state.fx || null, eye); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (globalThis.__oceanBuoy && webgl2) { if (!buoyView) buoyView = createBuoyView(gl); buoyView.draw(globalThis.__oceanBuoy, vpMat, sunU); gl.bindVertexArray(vao); gl.useProgram(program); } // v30.21

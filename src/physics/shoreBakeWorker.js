@@ -5,7 +5,7 @@ import { bakeShore } from "./shoreBake.js";
 self.onmessage = (e) => {
   try {
     const r = bakeShore(e.data);
-    self.postMessage(r, [r.tiles.buffer]);
+    self.postMessage(r, r.swellA0 ? [r.tiles.buffer, r.swellA0.buffer] : [r.tiles.buffer]);
   } catch (err) {
     self.postMessage({ key: e.data && e.data.key, error: String((err && err.stack) || err) });
   }

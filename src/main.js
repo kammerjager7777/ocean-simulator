@@ -5,6 +5,7 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea, swellDerived, swellUser, resolveSwell } from "./physics/shoreWaves.js";
+import { createBreakers, CURL_ON } from "./physics/breakers.js";
 import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, OPEN_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -289,6 +290,8 @@ if (islandOn && view.gl && !islandGlProblem(view.gl)) {
 }
 // The shore-wave layer: baked crest phase and amplitude over the island's bed (off with ?shore=0).
 const shoreWaves = islandGpu && SHORE_ON ? createShoreWaves() : null;
+// 0.12 #66/#112: where the shore layer's waves break on the island, and how (breakers.js). ?curl=old: not at all.
+const breakers = shoreWaves && CURL_ON ? createBreakers() : null;
 function frame(now) {
   // Next frame first: an exception in this one must not stop the loop (v27.1; a stopped
   // loop is why a ?perf=1 run could end without its __perf line).
@@ -382,6 +385,10 @@ function frame(now) {
       simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(state.fx ? state.fx.dir : Math.PI / 2), tide: islandGpu.profile.tide || 0,
     }) : null;
     islandGpu.setShoreWaves(shoreU);
+    if (breakers) {
+      const v = shoreU && shoreWaves.stats.variance;
+      state.breakers = shoreU ? breakers.update({ bake: shoreWaves.bake, I: islandGpu.profile, swellHs: shoreU.swellHs, windHs: v ? 4 * Math.sqrt(v[0] + v[1] + v[2]) : 0, now: performance.now() }) : null;
+    }
     // the chop card's swell line shows the swell that is drawn (metres, significant)
     if (window.__steep) window.__steep.swellHs = shoreU ? shoreU.swellHs : 0;
     const sun = globalThis.__oceanShadeSun;
