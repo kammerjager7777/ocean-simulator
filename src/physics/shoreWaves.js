@@ -17,6 +17,7 @@ import { wavenumber, peakAngularFrequency } from "./spectrum.js";
 import { peakScale } from "./steepness.js";
 import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, SHORE_SWELL, SHORE_TILE_BANDS, SWELL_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
 import { REEF_MODE } from "./island.js";
+import { CURL_ON } from "./breakers.js";
 
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 // ?island=1 only, and on unless ?shore=0. Off, every shader and the atlas are as they were.
@@ -332,7 +333,7 @@ export function createShoreWaves() {
     busy = false;
     if (!r || r.error) { if (r && r.error) console.error("shore bake:", r.error); return; }
     upload(r.tiles, r.n);
-    bake = { key: r.key, tiles: r.tiles, n: r.n, rayR: r.rayR || 0, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, tide: r.tide || 0, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
+    bake = { key: r.key, swellA0: r.swellA0 || null, hsOpen: r.hsOpen || 0, tiles: r.tiles, n: r.n, rayR: r.rayR || 0, periods: r.periods, depth: r.depth, dir: r.dir, spread: r.spread, swell: r.swell || null, tide: r.tide || 0, comps: componentsFor(r.periods, r.depth, r.dir, r.spread, r.swell || null), bands: r.bands };
     stats.bakes += 1; stats.ms = r.ms; stats.key = r.key; stats.bands = r.bands; stats.periods = r.periods;
     stats.roundTripMs = performance.now() - stats.askedAt;
     if (mixAt === 0) mixAt = performance.now();
@@ -372,7 +373,7 @@ export function createShoreWaves() {
     const tideM = Number(tide) || 0;
     const key = `${size}|${Number(depth).toFixed(2)}|${type}|${((dir * 180) / Math.PI).toFixed(1)}|${periods.map((p) => p.toFixed(2)).join(",")}${swOn ? `|swell ${((swell.dir * 180) / Math.PI).toFixed(1)},${swell.period.toFixed(2)}${swH ? `,${swH.toFixed(2)}` : ""}${swSp ? `,sp${swSp.toFixed(3)}` : ""}` : ""}${tideM ? `|tide ${tideM.toFixed(2)}` : ""}`;
     const now = performance.now();
-    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, soft: !SURFFOAM_OLD, swellWrap: !SWELLWRAP_OLD, seam: !WRAPSEAM_OLD, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
+    if (key !== wantKey) { wantKey = key; pending = { key, size, depth, type, dir, periods, tide: tideM, reef: REEF_MODE, wrap: !WRAP_OLD, soft: !SURFFOAM_OLD, swellWrap: !SWELLWRAP_OLD, seam: !WRAPSEAM_OLD, curl: CURL_ON /* 0.12 #112: the swell's unbroken height too (breakers.js) */, swell: swOn ? { dir: swell.dir, period: swell.period, height: swH, spread: swSp || SWELL_SPREAD } : null }; dueAt = bake ? now + 150 : now; }
     if (pending && !busy && now >= dueAt && pending.key !== askedKey) { const p = pending; pending = null; ask(p, upload); }
     else if (pending && pending.key === askedKey) pending = null;
     if (!bake) return null;
