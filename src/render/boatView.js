@@ -761,6 +761,15 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
   const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB"), tx: gl.getAttribLocation(prog, "tx") };
   Object.assign(U, { shipA: gl.getUniformLocation(prog, "uShipA"), shipS: gl.getUniformLocation(prog, "uShipS"), texOn: gl.getUniformLocation(prog, "uTexOn") });
+  // Units 27 and 28 at link, so an undrawn galleon program does not leave these
+  // sampler2DArrays on the default unit 0 beside a sampler2D.
+  if (U.shipA || U.shipS) {
+    const was = gl.getParameter(gl.CURRENT_PROGRAM);
+    gl.useProgram(prog);
+    if (U.shipA) gl.uniform1i(U.shipA, 27);
+    if (U.shipS) gl.uniform1i(U.shipS, 28);
+    gl.useProgram(was);
+  }
   // A disabled attribute reads the generic value, which is global state: set it for meshes without the array.
   const attribGen = () => {
     if (AL.mat >= 0 && !m.M) gl.vertexAttrib2f(AL.mat, 0, 1);

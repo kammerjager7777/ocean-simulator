@@ -1,3 +1,4 @@
+import "./render/samplerCheck.js"; // dev: ?samplercheck=1 logs sampler units and flags different types on one unit
 import { GRAVITY_NOTE } from "./physics/gravity.js";
 import { scenario } from "./physics/scenario.js";
 import { createWind } from "./physics/wind.js";

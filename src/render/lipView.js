@@ -486,6 +486,17 @@ void main() {
   const RU = {}, SU = {};
   if (rprog) for (const k of ["uLip", "viewProj", "uT", "uSun", "dayTint"]) RU[k] = gl.getUniformLocation(rprog, k);
   if (sprog) for (const k of ["uLip", "viewProj", "uT", "uPx", "dayTint"]) SU[k] = gl.getUniformLocation(sprog, k);
+  // Assign the station sampler now, not only when the lip is drawn. A sampler left at
+  // its default unit 0 can share that unit with a sampler of another type.
+  {
+    const was = gl.getParameter(gl.CURRENT_PROGRAM);
+    for (const [pg, loc] of [[prog, U.uLip], [rprog, RU.uLip], [sprog, SU.uLip]]) {
+      if (!pg || !loc) continue;
+      gl.useProgram(pg);
+      gl.uniform1i(loc, LIP_TEX_UNIT);
+    }
+    gl.useProgram(was);
+  }
   // the stations' texture
   const tex = gl.createTexture();
   gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, tex);

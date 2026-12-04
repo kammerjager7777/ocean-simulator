@@ -4584,6 +4584,24 @@ export function createView(canvas) {
     fftLocs.clusterGrid = gl.getUniformLocation(fftProgram, "clusterGrid");
     fftLocs.seabedLut = gl.getUniformLocation(fftProgram, "seabedLut");
   }
+  // Explicit sampler units at link, including programs that are not drawn yet and the
+  // ?assets=old / ?curl=old variants (the location is null when that sampler is compiled out).
+  // sandArr is a sampler2DArray on SAND_UNIT (25). uLip is a sampler2D on LIP_TEX_UNIT (26).
+  {
+    const was = gl.getParameter(gl.CURRENT_PROGRAM);
+    for (const pr of [cpuProgram, gpuProgram, fftProgram]) {
+      if (!pr) continue;
+      gl.useProgram(pr);
+      const sand = gl.getUniformLocation(pr, "sandArr");
+      if (sand) gl.uniform1i(sand, SAND_UNIT);
+      const lip = gl.getUniformLocation(pr, "uLip");
+      if (lip) gl.uniform1i(lip, LIP_TEX_UNIT);
+      // sceneTex lives on unit 16 (see the scene pass). Left at 0 it shares chopTex's unit.
+      const sceneU = gl.getUniformLocation(pr, "sceneTex");
+      if (sceneU) gl.uniform1i(sceneU, 16);
+    }
+    gl.useProgram(was);
+  }
   const fftMesh = { xz: gl.createBuffer(), meta: gl.createBuffer(), index: gl.createBuffer(), count: 0, key: "" };
   const fftParams = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
   const lodBias = Number(fftParams.get("lodBias") || 1);
