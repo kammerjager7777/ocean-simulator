@@ -42,6 +42,9 @@ export const UW_KNOBS = Object.freeze({
   nadir: num("uwnadir", 0.055, 0, 0.3),   // #78 addendum: the path radiance straight down, against 0.30 at the horizon (was 0.012)
   downk: num("uwdownk", 5.0, 0.5, 20),     // and how fast it falls below the horizon (was 9)
   dbg: Math.round(num("uwdbg", 0, 0, 1)), // 1: the surface from below paints foam weight red, a TIR facet inside the window green
+  // #99 (0.11): ?uw011=old is the 0.10 underwater look (veil floor, 2.2 Kd beam, two-colour window, hard window edge)
+  v011: Q().get("uw011") !== "old",
+  win: num("uwwin", 1.35, 0.3, 4),       // #99 the window's sky against the 0.10 level
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
 // style, translated) and the programs below alike.
@@ -55,12 +58,16 @@ uniform vec3 uUWHor; uniform vec3 uUWZen; // the sky seen out through the window
 uniform vec3 uUWTint;  // dayTint
 uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floor's gain (SF_GAIN), z: the drawn block's half side (m)
 #define UW_DBG ${UW_KNOBS.dbg}
+#define UW011 ${UW_KNOBS.v011 ? 1 : 0}
+uniform vec3 uUWC;     // #99 beam attenuation per channel (1/m): absorption + scattering, red ~0.4 in clear water
+uniform vec3 uUWCld;   // #99 the dome's clouds for the window: xy drift, z cover (0..1)
 #define UW_GD0 ${(0.30 - UW_KNOBS.nadir).toFixed(4)}
 #define UW_GDK ${UW_KNOBS.downk.toFixed(4)}
 #define UW_GDN ${UW_KNOBS.nadir.toFixed(4)}
 #define UW_BED_RELIEF ${UW_KNOBS.bedRelief.toFixed(4)}
 #define UW_BED_AO ${UW_KNOBS.bedAo.toFixed(4)}
 #define UW_DEEP_G ${UW_KNOBS.deepG.toFixed(4)}
+float uwCiW = 0.0;     // #99 the incidence's change across the pixel (the sea fragment sets it before uwSurface)
 float uwDbgT;          // uwdbg=1: how much of the pixel is a TIR facet inside the window
 // 34.33: the god-ray shafts fade out along each view ray as it nears the drawn block's edge (from 30% of the way to
 // it), so the floor and the surface meet the backdrop past them (which has no shafts) without a dark band where the
@@ -84,6 +91,14 @@ vec3 uwSunDown() {
   vec3 Ls = normalize(uUWSun.xyz);
   vec3 r = refract(-Ls, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
   return r.y < -0.02 ? -r : vec3(0.0, 1.0, 0.0);
+}
+// #99 beam attenuation per channel
+vec3 uwCK() {
+#if UW011
+  return uUWC;
+#else
+  return uUWKd * uUW.z;
+#endif
 }
 // The water's path radiance seen along dir from depth y (what an endless path of it looks like).
 vec3 uwInf(vec3 dir, float y) {
@@ -111,7 +126,12 @@ vec3 uwInf(vec3 dir, float y) {
   // #78: Henyey-Greenstein g 0.87 (was 0.75), as the god-ray march: 0.019 at 90 degrees, ~20 toward the sun (held at 6
   // below), on the same 0.1792 (1 - g^2) scale as before.
   float ph = 0.04357 / pow(1.7569 - 1.74 * cs, 1.5);
+#if UW011
+  // #99 the up-looking glow is capped (3, was 6) so a near object against the window stays darker than the window
+  return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 3.0) * mix(1.0, 0.3, dn));
+#else
   return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0) * mix(1.0, 0.3, dn));
+#endif
 }
 // What lies at p, of linear colour lin, seen from the eye through the water.
 vec3 uwFog(vec3 lin, vec3 p) {
@@ -119,17 +139,37 @@ vec3 uwFog(vec3 lin, vec3 p) {
   vec3 dir = d / max(L, 1e-4);
   // looking down, blue is lost as fast as green (the deep's blue-green), so the far floor fades into the dark
   // down path instead of keeping a royal-blue tint through 20 m of water.
-  vec3 cK = mix(uUWKd, max(uUWKd, vec3(uUWKd.g)), clamp(-dir.y * 3.0, 0.0, 1.0));
-  vec3 T = exp(-cK * uUW.z * L);
+  vec3 cB = uwCK();
+  vec3 T = exp(-mix(cB, max(cB, vec3(cB.g)), clamp(-dir.y * 3.0, 0.0, 1.0)) * L);
   float yS = uUWEye.y + dir.y * min(L, 4.0);       // the path radiance is mostly the first few metres'
   return lin * T + uwInf(dir, yS) * (1.0 - T);
 }
 // The sky outside, seen through Snell's window along t (in the air, upward).
+#if UW011
+// #99 the dome's own sky: its gradient (pow 0.55) and its drifting clouds (the same fbm on t.xz / (0.35 + y), sky.js
+// SKY_FS), brighter overall (UW_WIN) so the window is the brightest thing under the water
+float uwH(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float uwVn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(uwH(i), uwH(i + vec2(1.0, 0.0)), f.x), mix(uwH(i + vec2(0.0, 1.0)), uwH(i + vec2(1.0, 1.0)), f.x), f.y); }
+float uwFbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { s += a * uwVn(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p + 3.1; a *= 0.5; } return s; }
+vec3 uwSky(vec3 t) {
+  float y = clamp(t.y, 0.0, 1.0);
+  vec3 s = mix(uUWHor, uUWZen, pow(y, 0.55));
+  vec2 cp = t.xz / (0.35 + y) * 1.6 - uUWCld.xy;
+  float n = uwFbm(cp + 0.25 * vec2(uwFbm(cp * 0.7 + 5.0), uwFbm(cp * 0.7 + 9.0)));
+  float th = mix(0.52, 0.2, uUWCld.z);
+  float cov = smoothstep(th, th + 0.28, n);
+  float sd = max(dot(t, normalize(uUWSun.xyz)), 0.0), day = clamp(uUWSun.w, 0.0, 1.0);
+  vec3 lit = mix(uUWHor * 1.08 + 0.05 * day, vec3(0.92, 0.94, 0.97) * (0.3 + 0.7 * day), 0.35) * (1.0 + 0.6 * pow(sd, 6.0));
+  s = mix(s, lit, cov * mix(0.32, 0.6, uUWCld.z));
+  return ${UW_KNOBS.win.toFixed(3)} * s + day * (1.0 - 0.8 * cov) * (vec3(1.0, 0.97, 0.9) * (40.0 * pow(sd, 1500.0) + 0.5 * pow(sd, 40.0)));
+}
+#else
 vec3 uwSky(vec3 t) {
   vec3 s = mix(uUWHor, uUWZen, sqrt(clamp(t.y, 0.0, 1.0)));
   float sd = max(dot(t, normalize(uUWSun.xyz)), 0.0);
   return s + clamp(uUWSun.w, 0.0, 1.0) * (vec3(1.0, 0.97, 0.9) * (40.0 * pow(sd, 1500.0) + 0.5 * pow(sd, 40.0)));
 }
+#endif
 // The surface seen from below at p, normal n (up). Linear, before the fog.
 vec3 uwBed(vec3 rho, vec3 p, vec3 caus, float gain);
 vec3 uwSurface(vec3 n, vec3 p) {
@@ -141,7 +181,7 @@ vec3 uwSurface(vec3 n, vec3 p) {
   if (r.y < -0.02) {
     float tb = max(p.y - uUWBed.x, 0.0) / -r.y;
     vec3 q = p + r * tb;
-    vec3 T = exp(-uUWKd * uUW.z * tb);
+    vec3 T = exp(-uwCK() * tb);
     refl = uwBed(vec3(0.42, 0.40, 0.33), q, vec3(1.0), uUWBed.y) * T + refl * (1.0 - T);
   }
   // 34.32 polish: faint moving wave texture on the mirror (the facets that lean toward the light above are lighter),
@@ -151,7 +191,11 @@ vec3 uwSurface(vec3 n, vec3 p) {
   // 34.32 fix: a steep facet inside the flat surface's window (I.y past the critical cosine) that still reflects
   // totally is not a dark hole: it mirrors the bright window round it, so it reads as soft whitish light.
   // 34.33: fully, and as bright as the window's own sky (it was 0.75 x the horizon, darker than the sky round it).
+#if UW011
+  float inW = 0.0; // #99 no flat whitish patches: the softened edge below does that job
+#else
   float inW = smoothstep(0.69, 0.80, I.y);
+#endif
   vec3 skyW = mix(uUWHor, uUWZen, 0.5);
   refl = mix(refl, mix(skyW, vec3(dot(skyW, vec3(0.333))), 0.4) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0)), inW);
   // Snell's window, soft: the refracted ray by hand, with k clamped at the critical angle (the ray grazes the
@@ -162,7 +206,14 @@ vec3 uwSurface(vec3 n, vec3 p) {
   float k = 1.0 - ETA * ETA * (1.0 - ci * ci);
   float cT = sqrt(max(k, 0.0));
   vec3 t = normalize(ETA * I + (cT - ETA * ci) * n + vec3(0.0, 1e-3, 0.0));
+#if UW011
+  // #99 the edge widened by how fast the incidence changes across the pixel, and at least +-3 degrees' worth: a big
+  // swell facet near the critical angle blends instead of flipping whole (the marbled swirl)
+  float ew = 0.045 + 1.5 * uwCiW; // uwCiW: fwidth of the incidence, set by the sea's fragment shader (0 elsewhere)
+  float win = smoothstep(COSC - ew, COSC + ew, ci);
+#else
   float win = smoothstep(COSC - 0.012, COSC + 0.02, ci);
+#endif
   float F = 0.02 + 0.98 * pow(1.0 - clamp(cT, 0.0, 1.0), 5.0);
   float wT = win * (1.0 - F);
   float rq = (ci - COSC - 0.03) / 0.035; float ring = exp(-rq * rq);
@@ -223,12 +274,15 @@ export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM
   const top = Kd.map((k, i) => UW_KNOBS.lev * 0.54 * 0.33 * bb[i] / k * (0.8 + 0.2 * sc[i]) * 2.2 * tk[i] * Math.max(0.03, day));
   const hor = [0.6627, 0.7961, 0.8784].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyHorM ? skyHorM[i] : 1));
   const zen = [0.3098, 0.5608, 0.7686].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyZenM ? skyZenM[i] : 1));
-  return { Kd, top, hor, zen, sun: [sunAir[0], sunAir[1], sunAir[2], day], tint: tint || [1, 1, 1] };
+  // #99 beam attenuation c = a + b per channel: absorption plus a little scattering, no more than the 0.10 2.2 Kd
+  // (red ~0.42 /m in clear water, was ~0.9; green and blue as before)
+  const C = aW.map((a, i) => Math.min(UW_KNOBS.c * Kd[i], a + 0.05 + 6 * bb[i]));
+  return { Kd, C, top, hor, zen, sun: [sunAir[0], sunAir[1], sunAir[2], day], tint: tint || [1, 1, 1] };
 }
 
 export function setUwUniforms(gl, program, cache, u) {
   let L = cache.get(program);
-  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
+  if (!L) { L = {}; for (const n of ["uUW", "uUWKd", "uUWTop", "uUWSun", "uUWEye", "uUWHor", "uUWZen", "uUWTint", "uUWBed", "uUWC", "uUWCld"]) L[n] = gl.getUniformLocation(program, n); cache.set(program, L); }
   if (!L.uUW) return;
   if (!u || !u.on) { gl.uniform4f(L.uUW, 0, 0, UW_KNOBS.c, UW_KNOBS.expo); return; }
   const p = u.p;
@@ -239,6 +293,11 @@ export function setUwUniforms(gl, program, cache, u) {
   gl.uniform4f(L.uUW, 1, u.h, UW_KNOBS.c, UW_KNOBS.expo * ad);
   gl.uniform3fv(L.uUWKd, p.Kd); gl.uniform3fv(L.uUWTop, p.top); gl.uniform4fv(L.uUWSun, p.sun);
   if (L.uUWBed) gl.uniform3f(L.uUWBed, u.floorY ?? -40, u.gain ?? 1, u.half ?? 125);
+  if (L.uUWC) gl.uniform3fv(L.uUWC, p.C || p.Kd.map((k) => k * UW_KNOBS.c));
+  if (L.uUWCld) { // the dome's drift (v23hooks.js drawSkyDome) and cover (#105 Weather, 0 when it is not there)
+    const s = globalThis.__oceanSky, w = (s && s.wind) || [0.004, 0.0015], T = (typeof performance !== "undefined" ? performance.now() : 0) / 1000;
+    gl.uniform3f(L.uUWCld, w[0] * T, w[1] * T, Math.min(1, Math.max(0, (s && s.cloudCover) || 0)));
+  }
   gl.uniform3fv(L.uUWEye, u.eye); gl.uniform3fv(L.uUWHor, p.hor); gl.uniform3fv(L.uUWZen, p.zen); gl.uniform3fv(L.uUWTint, p.tint);
 }
 
@@ -311,7 +370,7 @@ void main() {
   float cs = dot(-dir, -uwSunDown());
   float phs = 0.0784 / pow(1.5625 - 1.5 * cs, 1.5);
   vec3 lit = uUWTop * exp(-uUWKd * z) * (1.2 + 3.0 * clamp(uUWSun.w, 0.0, 1.0) * min(phs, 6.0)) * 2.5;
-  vec3 T = exp(-uUWKd * uUW.z * d);
+  vec3 T = exp(-uwCK() * d);
   vC = lit;
   vA = fadeEdge * under * min(1.0, sz * sz) * dot(T, vec3(0.2, 0.5, 0.3)) * 1.15 * mix(1.0, 0.45, vSoft) * (1.0 + 0.6 * (1.0 - smoothstep(0.5, 3.0, d)));
   if (under < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);

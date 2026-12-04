@@ -192,6 +192,23 @@ void main() {
     // and the god-ray shafts in the water between (the sea's own buffer, through the uLight atlas the hull already
     // samples): the surface round the hull carries them, so without them the hull read as a dark cutout.
     // #78: as a lift of what is seen there (uwShaft), not an overlay
+#if UW011
+    // #99 (0.11): the hull lit by what reaches it under the water: the refracted sun left at its depth on faces turned
+    // to it (with the moving caustic), the water's light from above and from where the face points; a little
+    // reflectance even on the near-black paint (growth, scatter). No veil floor: the water between is uwFog's alone
+    // (1 - T), so near the eye the hull is a dark, crisp silhouette against the window.
+    {
+      vec3 sdn = uwSunDown();
+      float zH = max(uUW.y - vW.y, 0.0), muH = max(sdn.y, 0.25), dayH = clamp(uUWSun.w, 0.0, 1.0);
+      float cauH = 0.0;
+      if (uCausDay > 0.01) { vec2 uvH = (vW.xz - uCaustO) / max(uCaustTile, 1.0); cauH = lightCau(uvH) * cauEdge(uvH); }
+      vec3 rhoH = max(vC, vec3(0.07, 0.08, 0.075));
+      vec3 Ed = 0.9 * dayH * exp(-uUWKd * zH / muH) * max(dot(n, sdn) + 0.25, 0.0) * (0.5 + 2.0 * cauH) * mix(0.35, 1.0, sh); // +0.25: the light's spread (a side face still takes some)
+      vec3 Es = 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) * clamp(0.5 + 0.5 * n.y, 0.0, 1.0) + 0.5 * uwInf(n, vW.y);
+      hc = rhoH * (Ed + Es) * 5.0 + rimU * 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+      o = vec4(uwOut(uwShaft(uwFog(hc, vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dV)), 1.0); return;
+    }
+#endif
     o = vec4(uwOut(uwShaft(mix(uwFog(hc, vW), bg, 0.3 + 0.6 * edgeV), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dV)), 1.0); return;
   }
   o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);

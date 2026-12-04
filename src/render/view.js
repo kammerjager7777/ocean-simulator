@@ -4029,14 +4029,17 @@ void main() {
     vFoam = pf.x * kp; vFade = pf.y * kp; vAge = pf.z; vAhead = pg.x; vRun = pg.y; vRecent = pg.z * kp; vFlag = pg.w * kp;
   } else { vFoam = rawFoam(); vFlag = rawFlag(); vRecent = rawRecent(); vFade = rawFade(); vAge = rawAge(); vAhead = rawAhead(); vRun = rawRun(); }
   if (uwP > 0.5) {
-    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(30.0, 120.0, length(vWorld - uUWEye)));
+    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(${UW_KNOBS.v011 ? "60.0, 200.0" : "30.0, 120.0"}, length(vWorld - uUWEye))); // #99: further out (the window's ripple)
     vec3 nG = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0))); // the sea's own per-pixel normal
     vec3 nU = normalize(vec3(nG.x / max(nG.y, 0.2) - sU.x, 1.0, nG.z / max(nG.y, 0.2) - sU.y));
     float dU = length(vWorld - uUWEye);
     // the foam seen from below: soft and whitish (the daylight diffused through it), over the window and the mirror
     float fmU = smoothstep(0.05, 0.9, clamp(vFoam, 0.0, 1.0)) * 0.85;
     vec3 dirU = normalize(vWorld - uUWEye);
-    vec3 lin = uwShaft(uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld), dirU);
+${UW_KNOBS.v011 ? `#ifdef HAS_DERIV
+    uwCiW = fwidth(dot(dirU, nU));
+#endif
+` : ""}    vec3 lin = uwShaft(uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld), dirU);
     gl_FragColor = vec4(uwOut(lin), 1.0);
     if (UW_DBG > 0) gl_FragColor = vec4(fmU, uwDbgT, sqrt(raysTap(dU, 0.0) * 4.0), 1.0);
     return;
