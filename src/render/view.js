@@ -1214,6 +1214,11 @@ const LACE2 = LACE10 && PHYS_Q.get("lace2") !== "old";
 // footprint; the band and the up-rush flecks are drawn only over visible water (1 - cover), so they drain with the
 // backwash and none sit on sand drawn dry. ?foam011=old: as 0.10.
 const FOAM011 = LACE2 && PHYS_Q.get("foam011") !== "old";
+// #110 (0.11.1) the shore's foam (the waterline, its lace band and the up-rush sheet) in the whitecaps' own white: the
+// lit fresh-foam colour (before the open sea's bubble pits and thin-foam dulling, which the shore lace has its own
+// pattern for), laid fully opaque at the lace's core (it was 0.95 x that colour at 64% (band) or 90% (sheet) over the
+// water: grey-green), and not darkened by the deepening-water edge band under it. ?shorefoam=old: the 0.11 shore foam.
+const SHOREFOAM = PHYS_Q.get("shorefoam") !== "old";
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -1279,6 +1284,7 @@ const PHYS_SEA = String.raw`
   // ===== v30c physical sea colour + physics foam (replaces the v30a grade and v30b foam look) =====
   float glWhite = 0.0; vec3 glWhiteC = vec3(1.0); // #89 the glint core, whitened after dayTint
   float foamDetailG = 0.5; vec3 foamWhiteG = vec3(0.9); // v32: the foam's detail and lit white, for the shore surf
+  vec3 foamWhiteS = vec3(0.9); float shoreFoamW = 0.0; // #110 the shore foam's white, and how much of the pixel it covers
   {
     float spK = fftL / float(physN);
     vec2 pk = vSea.xy - foamOff;
@@ -1888,6 +1894,7 @@ ${CRESTFOAM_LACE ? `    // #44 (34.35, Michael's call: new shapes, not less foam
     float sunT = clamp(dot(nF, L), 0.0, 1.0);
     vec3 foamC = mix(vec3(0.84, 0.87, 0.89), vec3(0.98, 0.99, 1.0) * mix(vec3(1.0), uSunC, 0.45), 0.55 + 0.45 * sunT);
     foamC = mix(foamC, foamC * (0.55 + 0.9 * uWarm.rgb * vec3(0.58, 0.72, 0.83)), 0.3 * uWarm.w); // a pink/orange cast at sunset
+    foamWhiteS = foamC; // #110
     foamC *= 1.0 - 0.22 * t3.a * o3 * freshV;                       // 1-3 cm bubble pits
 ${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}${CRESTFOAM_LACE ? "    foamC *= mix(1.0, (0.88 + 0.12 * lIn) * (0.94 + 0.06 * detail), lK); // #44 streaks: edges a little greyer than their middles\n" : ""}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
     // brighter (~0.85). foamC above is the lit colour at fresh albedo, in display space.
@@ -3788,8 +3795,10 @@ ${FOAM011 ? `        float fpL = max(length(dFdx(rest)), length(dFdy(rest)));
         float laceL = smoothstep(thL - fnL, thL + fnL, nL) * mix(0.55, 1.0, smoothstep(0.25, 0.7, nL));
         wl = max(wl * mix(0.3, 1.0, brk), 0.85 * envL * laceL);
       }
-      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * keep, 0.0, 0.85));
-` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+${SHOREFOAM ? `      shoreFoamW = clamp(1.25 * wl * keep, 0.0, 1.0); // #110: the lace's core (0.85) fully white
+      color = mix(color, foamWhiteS, shoreFoamW);
+` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * keep, 0.0, 0.85));
+`}` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
 `}
 ${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collapses on the face runs up as a thin sheet with a
       // foaming front: lace, thick at the leading edge and thinning back to where the sheet is ~25 cm deep, there
@@ -3809,11 +3818,13 @@ ${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collap
         lace = 0.7 * lace + 0.3 * sfNoise(rest * 0.9 + vec2(foamT * 0.13, -foamT * 0.08));
         float th = mix(0.8, 0.22, sheetF * mix(0.5, 1.0, nearE));
         float lw = 0.08 + 1.5 * fwidth(lace);
-        color = mix(color, foamWhiteG * 0.95, 0.9 * smoothstep(0.0, 0.15, sheetF) * smoothstep(th - lw, th + lw, lace));
+${SHOREFOAM ? `        { float sw = smoothstep(0.0, 0.15, sheetF) * smoothstep(th - lw, th + lw, lace); shoreFoamW = max(shoreFoamW, sw); color = mix(color, foamWhiteS, sw); } // #110
+` : `        color = mix(color, foamWhiteG * 0.95, 0.9 * smoothstep(0.0, 0.15, sheetF) * smoothstep(th - lw, th + lw, lace));
+`}
       }
 ` : ""}
       float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(${SHORE091 ? "-0.05 - aw, -0.015 + aw" : "-0.05, -0.015"}, rel));
-      color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland);
+      color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland)${SHOREFOAM ? " * (1.0 - shoreFoamW)" : ""};
     }
 `}${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope direction so reef-crest bending is obvious.
     {
