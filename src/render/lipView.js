@@ -64,7 +64,7 @@ float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
 float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.3 * x + 1.3); }
 `;
 // #114 the whitewater: points of the roller's section, and the spray's points
-const ROLL_NS = 26, SPRAY_N = 120000;
+const ROLL_NS = 26, SPRAY_N = 400000;
 const WW_ON = Q.get("ww") !== "0";
 
 export function createLipView(gl) {
@@ -73,7 +73,7 @@ export function createLipView(gl) {
   const vs = `#version 300 es
 precision highp float;
 uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT;
-out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC; out float vE;
 ${LIP_SHAPE_GLSL}
 const int NS = ${LIP_NS};
 void partOf(int si, out int part, out float f) {
@@ -105,17 +105,17 @@ void main() {
   vW = P;
   float b = lipB(max(s.H, 0.05), s.tau, s.Tb, s.aL) * s.str;
   // a: the skin is there (it comes in as the wave starts to steepen); edge: its back and front ends fade into the sea
-  float alpha = smoothstep(0.4, 0.75, b);
-  float edge = part == 0 ? smoothstep(0.0, 0.5, f) : part == 4 ? 0.0 : part == 3 ? 1.0 - smoothstep(0.8, 0.98, f) : 1.0;
-  vA = vec4(float(part), f, alpha * edge, b);
+  float alpha = smoothstep(0.08, 0.25, b);
+  float edge = part == 0 ? smoothstep(0.0, 0.5, f) : part == 4 ? 0.0 : part == 3 ? 1.0 - smoothstep(0.82, 0.985, f) : 1.0;
+  vA = vec4(float(part), f, alpha * edge, b); vE = min(edge, smoothstep(0.2, 0.25, b));
   vB = vec4(s.arc, s.tau, s.aL, max(s.H, 0.05));
   vC = vec3(s.n, s.hb);
   gl_Position = viewProj * vec4(P, 1.0);
 }`;
   const fs = `#version 300 es
 precision highp float;
-uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT;
-in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; out vec4 o;
+uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT; uniform float uPass;
+in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; in float vE; out vec4 o;
 ${NOISE_GLSL}vec3 skyAt(vec3 d) {
   float up = clamp(d.y, 0.0, 1.0);
   return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
@@ -124,6 +124,9 @@ void main() {
   float part = vA.x, f = vA.y, b = vA.w;
   float arc = vB.x, tau = vB.y, aL = vB.z, H = vB.w;
   if (vA.z <= 0.003) discard;
+  // two passes: where the skin is all there it writes depth; where it is fading into the sea (its foot, its ends)
+  // it does not, so what the sea draws later (its foam) is not cut off along the skin's edge
+  if ((vE >= 0.999) != (uPass < 0.5)) discard;
   vec3 V = normalize(eye - vW), L = normalize(uSun), N = normalize(vN);
   if (dot(N, V) < 0.0) N = -N;
   bool lipOut = part > 0.5 && part < 1.5, roof = part > 1.5 && part < 2.5, face = part > 2.5 && part < 3.5;
@@ -139,13 +142,13 @@ void main() {
   float px = fwidth(arc);
   // (no one frequency along the crest: each octave's lines are bent by a slow drift, and they come in patches)
   float w1 = fbm(vec2(arc * 0.61, sl * 0.21 + 2.0)), w2 = fbm(vec2(arc * 1.37 + 5.0, sl * 0.33));
-  float c1 = (fbm(vec2((arc + 0.9 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.006, 0.02, px));
-  float c2 = (fbm(vec2((arc + 0.45 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.003, 0.009, px));
-  float c3 = (fbm(vec2((arc + 0.3 * w1) * 23.1 + 3.0 * w2, sl * 0.62 + 9.0)) - 0.5) * (1.0 - smoothstep(0.002, 0.007, px));
+  float c1 = (fbm(vec2((arc + 0.9 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.05, 0.15, px));
+  float c2 = (fbm(vec2((arc + 0.45 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
+  float c3 = (fbm(vec2((arc + 0.3 * w1) * 23.1 + 3.0 * w2, sl * 0.62 + 9.0)) - 0.5) * (1.0 - smoothstep(0.004, 0.012, px));
   float clump = 0.35 + 0.65 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)));
-  float comb = (0.6 * c1 + 0.45 * c2 + 0.3 * c3) * clump * own * (roof ? 0.5 : 1.0);
+  float comb = (0.6 * c1 + 0.45 * c2 + 0.3 * c3) * clump * own;
   float glass = smoothstep(0.5, 0.9, b);
-  N = normalize(N + Tc * comb * 0.16 * glass);
+  N = normalize(N + Tc * comb * 0.22 * glass);
   // the sea's own surface: its ripples
   { vec2 rp = vW.xz * 1.7 + vec2(0.31, -0.23) * uT;
     N = normalize(N + (1.0 - own) * 0.22 * vec3(vn(rp) + 0.5 * vn(2.3 * rp + 5.0) - 0.75, 0.0, vn(rp + 17.0) + 0.5 * vn(2.3 * rp + 11.0) - 0.75)); }
@@ -153,7 +156,7 @@ void main() {
   float F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
   vec3 R = reflect(-V, N);
   // how thin the water is here: 0 the foot of the face and the back, 1 the lip's edge
-  float thin = face ? 0.7 * pow(1.0 - f, 1.3) : lipOut ? mix(0.5, 1.0, pow(f, 0.8)) : roof ? mix(1.0, 0.5, pow(f, 1.25)) : part < 0.5 ? 0.3 * smoothstep(0.5, 1.0, f) : 0.0;
+  float thin = face ? 0.65 * pow(1.0 - f, 2.2) : lipOut ? mix(0.7, 1.0, pow(f, 0.5)) : roof ? mix(1.0, 0.5, pow(f, 1.25)) : part < 0.5 ? 0.3 * smoothstep(0.5, 1.0, f) : 0.0;
   thin *= glass;
   // the water's own colour: what comes back from the bed through the water in the way, and what the water scatters
   // instead. Looking down into shallow water over the reef that is the bed's pale turquoise; looking level into the
@@ -168,31 +171,36 @@ void main() {
   // above always; the sun's most where it is looked toward through the lip.
   float toward = pow(max(dot(V, -normalize(vec3(L.x, 0.25 * L.y, L.z))), 0.0), 3.0);
   float through = 0.6 + 0.5 * clamp(L.y * 1.6, 0.0, 1.0) + 1.2 * toward;
-  vec3 dark = mix(scat, seen, 0.3) * 0.8, glow = vec3(0.20, 0.64, 0.58);
+  vec3 dark = mix(scat, seen, 0.15) * 0.62, glow = vec3(0.20, 0.64, 0.58);
   vec3 wave = mix(dark, mix(seen, vec3(0.09, 0.42, 0.43), 0.55), smoothstep(0.0, 0.5, thin));
-  wave = mix(wave, glow * min(through, 1.25), smoothstep(0.4, 1.0, thin) * 0.7);
+  wave = mix(wave, glow * min(through, 1.25), smoothstep(0.4, 1.0, thin) * 0.9);
   // looked down into from above, the wave is still shallow water over the bed: the bed shows through it
   float down = smoothstep(0.45, 0.85, -Tr.y) * (lipOut || roof ? 0.35 : 0.8);
   vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
   body *= roof ? 1.0 : 0.72 + 0.4 * max(dot(N, L), 0.0);
-  body *= 1.0 + 0.3 * comb * glass;
+  body *= 1.0 + 0.5 * comb * glass;
   // what the skin reflects: the sky; under the lip, the water of the face and the trough instead
-  vec3 refl = R.y > 0.0 ? skyAt(R) : mix(scat, seen, 0.5);
+  vec3 refl = mix(mix(scat, seen, 0.5), skyAt(vec3(R.x, max(R.y, 0.0), R.z)), smoothstep(-0.06, 0.12, R.y));
   float inTube = smoothstep(0.0, 0.7 * aL, tau) * (1.0 - smoothstep(aL, aL + 0.5, tau));
   // the roof of the barrel, from inside: no sky to reflect (the dark water under it instead); its own light is what
   // comes through the sheet, most near its thin edge
   if (roof) { refl = mix(scat, seen, 0.45); F *= 0.5; body = mix(body, glow * through, 0.3 * (1.0 - f)) * (1.0 + 0.2 * (1.0 - f)); }
   float tubeShade = face ? mix(1.0, 0.5, inTube * smoothstep(0.3, 0.95, 1.0 - f)) : 1.0;
+  // (under the lip the face has the roof over it, not the sky: it reflects the roof's lit water)
+  if (face) refl = mix(refl, glow * 0.45 * min(through, 1.25), inTube * smoothstep(0.25, 0.8, 1.0 - f));
   refl *= tubeShade;
   vec3 col = mix(body, refl, F);
   col += vec3(1.0, 0.96, 0.88) * 2.2 * pow(max(dot(R, L), 0.0), 380.0) * (roof ? 0.0 : 1.0) * tubeShade;
   // whitewater. The lip's edge frays; after the landing the lip goes to spray.
   float nz = fbm(vec2(arc * 2.3, flow * 3.1 * H + 1.7 * tau));
   float along = lipOut ? f : roof ? 1.0 - f : 0.0;
-  float nzf = 0.6 * vn(vec2(arc * 9.0, flow * 7.0 * H + 2.5 * tau)) + 0.4 * vn(vec2(arc * 23.0, flow * 15.0 * H + 4.0 * tau));
-  float fray = (lipOut || roof) ? smoothstep(roof ? 0.93 : 0.84, roof ? 1.06 : 1.02, along + 0.22 * (nzf - 0.5)) * smoothstep(0.6 * aL, aL, tau) : 0.0;
-  float landed = smoothstep(aL - 0.03, aL + 0.22, tau);
-  float crash = (lipOut || roof) ? landed : face ? landed * smoothstep(0.75, 0.35, f + 0.5 * (nz - 0.5)) : 0.0;
+  // (bent and of no one size along the crest: an edge torn by the fall, not a row of teeth)
+  float nzw = fbm(vec2(arc * 0.9, 3.0 + tau));
+  float nzf = fbm(vec2((arc + 1.3 * nzw) * 3.3, flow * 2.4 * H + 1.5 * tau)) * 0.65 + 0.35 * fbm(vec2((arc + 0.6 * nzw) * 11.7 + 5.0, flow * 6.0 * H + 3.0 * tau));
+  float fray = (lipOut || roof) ? smoothstep(roof ? 0.97 : 0.93, roof ? 1.05 : 1.03, along + 0.09 * (fbm(vec2(arc * 6.3 + 2.0 * nzw, flow * 13.0 * H + 2.0 * tau)) - 0.5)) * smoothstep(0.6 * aL, aL, tau) : 0.0;
+  float landed = smoothstep(aL - 0.03, aL + 0.13, tau);
+  // (the face is not painted white: the roller's foam is what covers it once the lip is down)
+  float crash = (lipOut || roof) ? 0.5 * landed : 0.0;
   float ww = clamp(max(fray, crash * smoothstep(0.2, 0.6, nz + 0.6 * landed)), 0.0, 1.0);
   vec3 white = vec3(0.93, 0.96, 0.97) * (0.84 + 0.16 * max(dot(normalize(vN + vec3(0.0, 0.6, 0.0)), L), 0.0));
   col = mix(col, white, ww);
@@ -200,15 +208,17 @@ void main() {
   // the lip's very edge is drops, not a sheet; and once it has landed the sheet breaks up
   if (lipOut || roof) {
     // once it has landed it goes to whitewater from its edge back to its root, as one piece (no scraps left hanging)
-    a *= 1.0 - smoothstep(0.0, 0.22, along - (1.0 - 1.35 * landed) + 0.12 * (nzf - 0.5));
+    a *= 1.0 - smoothstep(0.0, 0.22, along - (1.0 - 1.75 * landed) + 0.3 * (nzf - 0.5) * landed);
   }
+  // (what has dissolved must not write depth either: the roller and the spray are drawn after, behind where it was)
+  if (a < 0.03) discard;
   o = vec4(col * dayTint, a);
-  ${LIP_DBG ? "o = vec4(part < 0.5 ? vec3(0.2, 0.2, 1.0) : part < 1.5 ? vec3(1.0, 0.2, 0.2) : part < 2.5 ? vec3(1.0, 1.0, 0.2) : part < 3.5 ? vec3(0.2, 1.0, 0.2) : vec3(1.0, 0.2, 1.0), 1.0);" : ""}
+  ${LIP_DBG ? "o = vec4(part < 0.5 ? vec3(0.2, 0.2, 1.0) : part < 1.5 ? vec3(1.0, 0.2, 0.2) : part < 2.5 ? vec3(1.0, 1.0, 0.2) : part < 3.5 ? vec3(0.2, 1.0, 0.2) : vec3(1.0, 0.2, 1.0), a);" : ""}
 }`;
   const sh = (t, src) => { const x = gl.createShader(t); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.error("lip compile fail", gl.getShaderInfoLog(x)); return x; };
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.error("lip link fail", gl.getProgramInfoLog(prog)); return null; }
-  const U = {}; for (const k of ["uLip", "viewProj", "uCell", "uT", "eye", "uSun", "dayTint"]) U[k] = gl.getUniformLocation(prog, k);
+  const U = {}; for (const k of ["uLip", "viewProj", "uCell", "uT", "eye", "uSun", "dayTint", "uPass"]) U[k] = gl.getUniformLocation(prog, k);
   // ---- #114 the whitewater. Where the lip has landed the wave goes on as a bore: a roller of foam from the crest
   // down what was the face to a toe in front, piled highest just after the landing and sinking as the bore spends
   // itself, gone before the next crest is half a period behind. On a spilling stretch (a gentle bed: no lip) the
@@ -218,13 +228,13 @@ void main() {
 struct Roll { float amt; float xb; float xt; float amp; float wP; };
 Roll rollOf(St s) {
   float H = max(s.H, 0.05), tEnd = 0.4 * 6.28318 / (s.k * s.c), tl = s.tau - s.aL;
-  float pl = s.str * smoothstep(-0.02, 0.25, tl), sl = s.sp * smoothstep(0.0, 0.5, s.tau);
+  float pl = s.str * smoothstep(-0.02, 0.12, tl), sl = s.sp * smoothstep(0.0, 0.5, s.tau);
   Roll R; R.wP = pl / (pl + sl + 1e-5);
   R.amt = max(pl, sl) * (1.0 - smoothstep(tEnd - 1.0, tEnd, s.tau));
   float sink = 1.0 - 0.5 * smoothstep(0.0, tEnd, s.tau);
   R.xb = mix(-0.15 * H, mix(0.55 * H, -0.3 * H, smoothstep(0.0, 0.35, tl)), R.wP);
-  R.xt = mix(mix(0.15 * H, 1.8 * H, smoothstep(0.0, 2.5, s.tau)), mix(1.05 * H, 1.8 * H, smoothstep(0.0, 0.9, tl)), R.wP);
-  R.amp = sink * H * mix(0.04 + 0.09 * smoothstep(0.0, 1.2, s.tau), mix(0.36, 0.2, smoothstep(0.1, 0.9, tl)), R.wP);
+  R.xt = mix(mix(0.15 * H, 1.8 * H, smoothstep(0.0, 2.5, s.tau)), mix(1.55 * H, 2.2 * H, smoothstep(0.0, 0.9, tl)), R.wP);
+  R.amp = sink * H * mix(0.04 + 0.09 * smoothstep(0.0, 1.2, s.tau), mix(0.42, 0.22, smoothstep(0.05, 0.9, tl)), R.wP);
   return R;
 }
 // the water the roller lies on at xi: the back of the crest, the straight run from the crest to the foot of what
@@ -232,8 +242,10 @@ Roll rollOf(St s) {
 float rollBase(St s, float xi) {
   float H = max(s.H, 0.05), b = lipB(H, s.tau, s.Tb, s.aL) * s.str;
   if (xi <= 0.0) return lipBack(xi, H, s.k, b);
-  float foot = lipFootXi(H, s.k, b);
-  return max(xi < foot ? mix(lipBack(0.0, H, s.k, b), lipFront(foot, H, s.k, b), xi / foot) : lipFront(xi, H, s.k, b), lipLin(xi, H, s.k));
+  // (out to 1.5 H in front where a lip has landed: the barrel's back stood forward of the face's foot, and the foam
+  // fills the hollow over it)
+  float foot = max(lipFootXi(H, s.k, b), 1.5 * H * s.str);
+  return xi < foot ? mix(lipBack(0.0, H, s.k, b), lipFront(foot, H, s.k, b), xi / foot) : lipFront(xi, H, s.k, b);
 }
 `;
   const rvs = `#version 300 es
@@ -249,8 +261,9 @@ vec3 rplace(St s, float f) {
   Roll R = rollOf(s);
   float xi = mix(R.xb, R.xt, f);
   // lumps of foam, tumbling forward down the roller
-  float lump = fbm(vec2(s.arc * 2.1, f * 3.2 - uT * 0.9)) + 0.5 * vn(vec2(s.arc * 5.3 + 3.0, f * 7.0 - uT * 1.7));
-  float h = R.amp * pow(max(sin(3.14159 * f), 0.0), 0.55) * (0.55 + 0.6 * lump) * sqrt(R.amt);
+  // (broad ones only: the mesh is too coarse to carry small ones, the foam's texture has those)
+  float lump = fbm(vec2(s.arc * 1.1, f * 2.2 - uT * 0.6));
+  float h = R.amp * pow(max(sin(3.14159 * f), 0.0), 0.55) * (0.65 + 0.7 * lump) * sqrt(R.amt);
   vec2 xz = s.x + s.n * (s.d + xi);
   return vec3(xz.x, rollBase(s, xi) + h + 0.04, xz.y);
 }
@@ -279,19 +292,21 @@ ${NOISE_GLSL}
 void main() {
   float f = vA.x, amt = vA.y, arc = vA.z;
   if (amt <= 0.004) discard;
+  ${LIP_DBG ? "o = vec4(1.0, 0.0, 1.0, 0.6); return;" : ""}
   // the foam: churned, in lumps that tumble down the roller; thick and white in its body, torn to lace at its toe
   // and behind the crest, where it is left on the water in streaks
   vec2 uv = vec2(arc * 1.7, f * 4.5 - uT * 0.8);
   float n1 = fbm(uv), n2 = fbm(uv * 3.1 + vec2(7.0, -uT * 0.7)), n3 = vn(uv * 9.0 + vec2(1.0, -uT * 1.5));
   float toe = smoothstep(0.0, 0.2, 1.0 - f + 0.25 * (n1 - 0.5) + 0.1 * (n2 - 0.5));
   float back = smoothstep(0.0, 0.3, f + 0.3 * (n2 - 0.5));
-  float lace = mix(smoothstep(0.38, 0.62, n2 + 0.35 * (n3 - 0.5)), 1.0, smoothstep(0.2, 0.5, f) * smoothstep(0.0, 0.25, 1.0 - f));
+  float lace = mix(smoothstep(0.24, 0.5, n2 + 0.35 * (n3 - 0.5)), 1.0, 0.85 * smoothstep(0.1, 0.4, f) * smoothstep(0.0, 0.3, 1.0 - f));
   float a = toe * back * lace * smoothstep(0.0, 0.5, amt + 0.5 * (n1 - 0.5) * (1.0 - amt));
   if (a < 0.01) discard;
   vec3 L = normalize(uSun), N = normalize(vN + 0.7 * vec3(n2 - 0.5, 0.0, n3 - 0.5));
   float lit = clamp(0.3 + 0.7 * max(dot(N, L), 0.0) + 0.7 * (n2 - 0.5) + 0.35 * (n3 - 0.5), 0.0, 1.0);
   vec3 col = mix(vec3(0.60, 0.71, 0.77), vec3(0.97, 0.98, 0.98), lit);
-  o = vec4(col * dayTint, a * 0.96);
+  // (thinner between its lumps: the water shows through the churn)
+  o = vec4(col * dayTint, a * mix(0.86, 0.98, smoothstep(0.3, 0.7, n1 + 0.4 * (n3 - 0.5))));
 }`;
   // The spray: drops and mist thrown where the water is, stateless (each point lives one life after another, each
   // from a place along the line picked by a hash; a station's clock runs a second a second, so where it was when
@@ -317,20 +332,20 @@ void main() {
   float H = max(s.H, 0.05), tb = s.tau - age, tl = tb - s.aL;
   float kind = hsh(id * 0.377 + 3.0);
   float w, xi0, y0, vx, vy;
-  if (kind < 0.22) {
+  if (kind < 0.15) {
     // off the lip's edge as it falls
     float u = tb / s.aL;
     if (u < 0.25 || u > 1.0) return;
-    float th = 0.22 * H, b = s.str, yc = lipBack(0.0, H, s.k, b);
+    float th = 0.06 * H, b = s.str, yc = lipBack(0.0, H, s.k, b);
     vec2 nrm; vec2 e = lipTubeAt(lipTubeOf(H, s.k, b, u, th, yc), lipSweep(u), nrm);
     w = s.str * 0.6; xi0 = e.x; y0 = e.y;
     vx = s.c * (0.25 + 0.3 * r4); vy = 0.6 * r5 - 9.81 * tb * 0.7;
-  } else if (kind < 0.68) {
+  } else if (kind < 0.72) {
     // the splash-up where the lip lands
-    if (tl < -0.03 || tl > 0.5) return;
-    w = s.str * (1.0 - smoothstep(0.2, 0.5, tl));
+    if (tl < -0.03 || tl > 0.6) return;
+    w = s.str * (1.0 - smoothstep(0.25, 0.6, tl));
     xi0 = (0.95 + 0.4 * (r3 - 0.5) + 0.6 * tl) * H; y0 = -0.1 * H;
-    vx = s.c * (0.1 + 0.55 * r4); vy = sqrt(2.0 * 9.81 * H * (0.15 + 0.95 * r5 * r5));
+    vx = s.c * (0.1 + 0.55 * r4); vy = sqrt(2.0 * 9.81 * H * (0.1 + 1.3 * r5 * r5));
   } else {
     // off the roller's top
     St sb = s; sb.tau = tb; Roll R = rollOf(sb);
@@ -346,11 +361,13 @@ void main() {
   vec2 xz = s.x + s.n * along + side * (r6 - 0.5) * (0.5 + 1.2 * age);
   float y = y0 + vy * age - 4.905 * age * age;
   if (y < -0.3 * H) return;
-  float sizeM = mix(0.05, 0.2, r6 * r6) * (1.0 + 1.5 * age);
+  // drops a few centimetres across; one in seven a puff of mist instead, three times the size and faint
+  float mist = step(0.86, r3);
+  float sizeM = mix(0.025, 0.11, r6 * r6) * (1.0 + 1.5 * age) * (1.0 + 2.0 * mist);
   vec4 q = viewProj * vec4(xz.x, y, xz.y, 1.0);
   float px = sizeM * uPx / max(q.w, 0.05);
   gl_PointSize = clamp(px, 1.5, 64.0);
-  vAl = 0.42 * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.55 * life, life, age));
+  vAl = mix(0.8, 0.28, mist) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.55 * life, life, age));
   vSeed = r5;
   gl_Position = q;
 }`;
@@ -413,14 +430,17 @@ void main() {
       { const d = globalThis.__oceanDay; gl.uniform3f(U.dayTint, d ? d[0] : 1, d ? d[1] : 1, d ? d[2] : 1); }
       gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0);
+      gl.uniform1f(U.uPass, 0); gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0);
+      gl.depthMask(false); gl.uniform1f(U.uPass, 1); gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0); gl.depthMask(true);
       // #114 the whitewater over it, then the spray (neither writes depth: foam over foam does not cut itself)
       const day = globalThis.__oceanDay, d0 = day ? day[0] : 1, d1 = day ? day[1] : 1, d2 = day ? day[2] : 1;
       gl.depthMask(false);
       if (rprog) {
         gl.useProgram(rprog); gl.bindVertexArray(rvao); gl.uniform1i(RU.uLip, LIP_TEX_UNIT);
         gl.uniformMatrix4fv(RU.viewProj, false, vp); gl.uniform1f(RU.uT, time); gl.uniform3f(RU.uSun, sun[0], sun[1], sun[2]); gl.uniform3f(RU.dayTint, d0, d1, d2);
+        if (LIP_DBG) gl.disable(gl.DEPTH_TEST);
         gl.drawElements(gl.TRIANGLES, ridx.length, gl.UNSIGNED_INT, 0);
+        if (LIP_DBG) gl.enable(gl.DEPTH_TEST);
       }
       if (sprog) {
         gl.useProgram(sprog); gl.bindVertexArray(svao); gl.uniform1i(SU.uLip, LIP_TEX_UNIT);

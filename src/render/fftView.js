@@ -189,6 +189,8 @@ const LIP_VERT_DECL = FFT_ISLAND && LIP_ON ? `
 uniform highp sampler2D uLip;
 uniform vec4 uLipC;
 ${LIP_SHAPE_GLSL}
+// how far under a standing barrel this vertex is (0..1): the old shore foam is not drawn on the tube's floor
+float gLipCover = 0.0;
 vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
   q = (q % 720 + 720) % 720;
   vec4 a = texelFetch(uLip, ivec2(q, 0), 0), b = texelFetch(uLip, ivec2(q, 1), 0), c = texelFetch(uLip, ivec2(q, 2), 0), e = texelFetch(uLip, ivec2(q, 3), 0);
@@ -196,6 +198,8 @@ vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
   vec2 rel = p - (a.xy + a.zw * b.x);
   nrm = a.zw; lat = dot(rel, vec2(-a.w, a.z));
   if (b.w <= 0.0) return vec3(0.0);
+  { float xi = dot(rel, a.zw), H = max(b.y, 0.05);
+    gLipCover = max(gLipCover, b.w * smoothstep(0.0, 0.15, b.z) * (1.0 - smoothstep(c.w, c.w + 0.4, b.z)) * smoothstep(-0.9 * H, -0.6 * H, xi) * (1.0 - smoothstep(1.2 * H, 1.8 * H, xi))); }
   vec2 mv = lipSea(dot(rel, a.zw), b.y, c.x, lipB(b.y, b.z, e.z, c.w) * b.w);
   return vec3(mv.x * a.z, mv.y, mv.x * a.w);
 }
@@ -215,7 +219,7 @@ vec3 breakerMove(vec2 p) {
   return mix(m0, m1, qf - q0);
 }
 ` : "";
-const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON ? `  if (meta.w < 2.5 && uIsland > 0.5) vWorld += breakerMove(vWorld.xz);
+const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" && new URLSearchParams(location.search).get("lipsea") === "0") ? `  if (meta.w < 2.5 && uIsland > 0.5) { vWorld += breakerMove(vWorld.xz); float keep = 1.0 - gLipCover; vFoam *= keep; vBroken *= keep; vRecent *= keep; }
 ` : "";
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;

@@ -199,7 +199,7 @@ export function createLipTracker() {
 //   lipW(b): how far the sea's own sheet has stood its face up and got out from under the breaker's skin (0..1)
 //   lipSea(xi, ...): what the sea's sheet is moved by at xi: (along the heading, up). Up to lipW's start the sheet
 //     alone is the steepening wave (the peaked crest, the face, the flattened trough: a heightfield still can);
-//     from there its face is squeezed back to a wall 0.3 H behind the crest, under the skin's cap.
+//     from there it drops to the trough's level under the skin (the flat water under the barrel).
 //   lipSection(part, f, ...): a point of the breaker's skin, (xi, y). part 0 the cap behind the crest, 1 the
 //     lip's outer side, 2 its inner side (the roof of the barrel), 3 the face, 4 the trough in front; f 0..1.
 export const LIP_SHAPE_GLSL = `
@@ -207,7 +207,9 @@ const float LIP_G = ${GRAVITY.toFixed(4)};
 float lipB(float H, float tau, float Tb, float aL) {
   return smoothstep(-Tb, 0.0, tau) * (1.0 - smoothstep(aL + 0.25, aL + 1.3, tau));
 }
-float lipW(float b) { return smoothstep(0.75, 0.95, b); }
+// (it starts once the skin is all there, lipView.js: the sheet's cells are half a metre and more, and their straight
+// chords would stand through the skin's hollow face)
+float lipW(float b) { return smoothstep(0.25, 0.5, b); }
 // the trough's weight: the water in front of the wave is drawn down as it steepens
 float lipBd(float b) { return smoothstep(0.1, 0.6, b); }
 float lipLin(float xi, float H, float k) { return 0.5 * H * cos(clamp(k * xi, -3.14159, 3.14159)); }
@@ -234,56 +236,74 @@ vec2 lipSea(float xi, float H, float k, float b) {
     for (int i = 0; i < 10; i += 1) { float mid = 0.5 * (lo + hi); if (lipFaceX(mid, H, k, b) < xi) lo = mid; else hi = mid; }
     y = mix(lipBack(0.0, H, k, b), lipFront(foot, H, k, b), 0.5 * (lo + hi));
   }
-  float xw = -0.3 * H;
-  return vec2(xi > xw && xi < foot - 0.02 ? lipW(b) * (xw - xi) : 0.0, y - lipLin(xi, H, k));
+  // under the breaker's skin the sheet drops to the trough's level: the flat water under the barrel
+  // (from well behind the barrel's back, 0.25 H behind the crest: the sheet's coarse cells must not cut through it)
+  if (xi > -0.8 * H && xi < foot - 0.02) y = mix(y, lipFront(foot, H, k, b), lipW(b));
+  return vec2(0.0, y - lipLin(xi, H, k));
 }
 // The barrel. Once the crest has broken (tau > 0) the face and the underside of the lip are one curve: an ellipse
 // that the water runs round, up its back (the face), over its top (the roof) and down its front (the falling lip).
 // phi is the angle round it; the face's foot is at lipPhi0 (the ellipse's lowest point), the lip's edge at lipSweep:
 // a quarter of the way round as the crest breaks (the upright face), 300 degrees as the lip lands on the trough at
 // aL, the fall time of a jet thrown from the crest (lipLandTime). The ellipse starts as the face's own quarter
-// (0.9 H long, the crest to the trough high, upright) and closes to one 1.36 H long and under half that across,
+// (0.9 H long, the crest to the trough high, upright) and closes to one 1.1 H long and 0.76 H across,
 // tipped 25 degrees forward and down (the long, tilted tube of an overturning wave: Longuet-Higgins 1982), its
-// back 0.15 H behind the crest and its top just in front of it: the roof falls away forward from the crest, and the
-// lip's edge lands 0.95 H in front of it. u: tau / aL, 0..1; th: the sheet's thickness over the roof.
-float lipSweep(float u) { return 1.5708 + 3.6652 * pow(u, 0.65); }
+// back 0.25 H behind the crest and its top just in front of it: the roof falls away forward from the crest, and the
+// lip's edge lands 0.75 H in front of it (where the jet's own 0.45 c carries it in its fall time). u: tau / aL, 0..1; th: the sheet's thickness over the roof.
+// (eased in from nothing as the crest breaks, so the lip grows out of the crest along the line without a shoulder,
+// then quickly over the top: three quarters of the way by half the fall time. Past LIP_JET, 240 degrees, the lip has
+// left the tube: it is a jet falling forward and down along the tube's tangent there, bending down a little more as
+// it goes; it reaches the trough at 339 degrees' worth of arc.)
+const float LIP_JET = 3.7525;
+float lipSweep(float u) { return 1.5708 + 4.095 * pow(smoothstep(0.0, 1.0, u), 0.6); }
 struct LipTube { vec2 c; float a; float bv; float cs; float sn; float phi0; };
 LipTube lipTubeOf(float H, float k, float b, float u, float th, float yc) {
-  float s = smoothstep(0.0, 0.6, u);
-  float tilt = 0.4363 * s;
+  float s = smoothstep(0.0, 0.7, u);
+  float tilt = 0.2967 * s;
   LipTube T; T.cs = cos(tilt); T.sn = sin(tilt);
-  T.a = mix(0.9, 0.68, s) * H;
+  T.a = mix(0.9, 0.34, s) * H;
   // its half height: the crest to the trough while the lip's edge is still on its way up to the top, half that after
   float hy = (yc - th + ${LIP_TROUGH.toFixed(3)} * H) / (1.0 - cos(clamp(lipSweep(u), 1.5708, 3.14159)));
   T.bv = sqrt(max(hy * hy - T.a * T.a * T.sn * T.sn, 0.04 * H * H)) / T.cs;
   float hx = sqrt(T.a * T.a * T.cs * T.cs + T.bv * T.bv * T.sn * T.sn);
   hy = sqrt(T.a * T.a * T.sn * T.sn + T.bv * T.bv * T.cs * T.cs);
-  T.c = vec2(hx - 0.15 * H * s, hy - ${LIP_TROUGH.toFixed(3)} * H);
+  T.c = vec2(hx - 0.25 * H * s, hy - ${LIP_TROUGH.toFixed(3)} * H);
   T.phi0 = -atan(T.a * T.sn, T.bv * T.cs);
   return T;
 }
 vec2 lipTubeAt(LipTube T, float phi, out vec2 nrm) {
+  float d = max(phi - LIP_JET, 0.0); phi = min(phi, LIP_JET);
   vec2 p = vec2(-T.a * sin(phi), -T.bv * cos(phi)), m = normalize(vec2(-sin(phi) / T.a, -cos(phi) / T.bv));
+  // the jet: on along the tangent, falling away under it
+  if (d > 0.0) {
+    vec2 tg = vec2(-T.a * cos(phi), T.bv * sin(phi));
+    p += tg * d + vec2(0.0, -0.2 * T.bv * d * d);
+    m = normalize(vec2(-(tg.y - 0.4 * T.bv * d), tg.x));
+  }
   nrm = vec2(m.x * T.cs + m.y * T.sn, -m.x * T.sn + m.y * T.cs);
   return T.c + vec2(p.x * T.cs + p.y * T.sn, -p.x * T.sn + p.y * T.cs);
 }
 vec2 lipSection(int part, float f, float H, float tau, float k, float c, float aL, float Tb, float str) {
   float b = lipB(H, tau, Tb, aL) * str;
   float yc = lipBack(0.0, H, k, b);
-  if (part == 0) {
-    float xi = mix(-(0.3 * lipW(b) + 0.55) * H, 0.0, f);
-    return vec2(xi, lipBack(xi, H, k, b));
-  }
-  float xFoot = lipFootXi(H, k, b);
-  if (part == 4) { float xi = mix(xFoot, xFoot + 0.7 * H, f); return vec2(xi + 0.03, lipFront(xi, H, k, b)); }
   // how much of the barrel there is: none before the crest breaks. The face folds back to the sheet's once the lip
   // has landed; the lip itself does not go back (it breaks up where it is: lipView.js)
   float wL = step(0.0, tau) * str, wT = wL * (1.0 - smoothstep(aL + 0.05, aL + 0.65, tau));
   float u = clamp(tau / aL, 0.0, 1.0);
-  float th = 0.22 * H * smoothstep(0.0, 0.25, u);
+  float th = 0.06 * H * smoothstep(0.0, 0.25, u);
   LipTube T = lipTubeOf(H, k, b, u, th, yc);
   float sweep = lipSweep(u), root = min(sweep, 2.18);
   vec2 nrm;
+  // where the lip's outer side leaves the back of the wave: over the tube's back, its root's thickness out from it
+  float thR = 0.1 * H * smoothstep(0.0, 0.6, u);
+  vec2 crest = mix(vec2(0.0, yc), lipTubeAt(T, root, nrm) + nrm * thR, wL);
+  if (part == 0) {
+    // the cap behind the crest, bent up to the lip's root over its last third
+    float xi = mix(-(0.6 * lipW(b) + 0.55) * H, 0.0, f);
+    return mix(vec2(xi, lipBack(xi, H, k, b)), crest, smoothstep(0.65, 1.0, f));
+  }
+  float xFoot = lipFootXi(H, k, b);
+  if (part == 4) { float xi = mix(xFoot, xFoot + 0.7 * H, f); return vec2(xi + 0.03, lipFront(xi, H, k, b)); }
   if (part == 3) {
     // the face: before the break the steepening sheet's; after it the barrel's back, from under the lip's root down
     float t = mix(f, sin(1.5708 * f), b);
@@ -291,14 +311,14 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
     vec2 tube = lipTubeAt(T, mix(root, T.phi0, f), nrm);
     return mix(plain, tube, wT) + vec2(0.03, 0.0);
   }
-  vec2 crest = vec2(0.0, yc);
-  if (part == 2) return mix(crest, lipTubeAt(T, mix(sweep, root, f), nrm), wL);
+  if (part == 2) return mix(vec2(0.0, yc), lipTubeAt(T, mix(sweep, root, f), nrm), wL);
   // the lip's outer side: from the crest over the roof to the edge, the sheet thinning to nothing there (it has
   // been stretching for as long as it has been out)
   vec2 P = lipTubeAt(T, mix(root, sweep, f), nrm);
-  // (to half its root's thickness, and round at the edge: a lip, not a blade)
-  float nose = max(f - 0.8, 0.0) / 0.2;
-  P += nrm * th * (1.0 - 0.5 * f) * sqrt(max(1.0 - nose * nose, 0.0));
-  return mix(crest, P, wL * smoothstep(0.0, 0.3, f));
+  // a fifth of the wave's height thick at its root, drawn out to a thin jet at its edge (rounded off over its last
+  // twentieth); it follows the tube's curve all the way from the root: a round shoulder, not a shelf
+  float nose = max(f - 0.94, 0.0) / 0.06;
+  P += nrm * mix(thR, 0.008 * H * smoothstep(0.0, 0.6, u), pow(f, 0.5)) * sqrt(max(1.0 - nose * nose, 0.0));
+  return mix(vec2(0.0, yc), P, wL);
 }
 `;
