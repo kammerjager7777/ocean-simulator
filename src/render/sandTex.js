@@ -12,7 +12,11 @@
 // ?assets=old: none of it compiled (the v011 shaders, clusterTex as it was).
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 export const ASSETS_OLD = Q.get("assets") === "old";
-export const SAND_UNIT = 26;
+// Unit 25, not 26: the lip's station texture (lipView.js LIP_TEX_UNIT) is a sampler2D on 26, and the
+// island sea program samples both. Two samplers of different types on one texture unit make
+// glDrawElements INVALID_OPERATION ("Two textures of different types use the same sampler location"),
+// so the sea, the sand, the island and the seabed were not drawn when the island was on.
+export const SAND_UNIT = 25;
 export const SAND_N = 2048;
 export const SAND_LAYERS = 7;
 export const CLUSTER_LAYER = 6;
@@ -141,7 +145,7 @@ export function createSandArray(gl) {
   const S = { tex, ready: false, loaded: 0, error: null };
   const files = ["coast_sand_04-a", "coast_sand_04-n", "aerial_beach_02-a", "aerial_beach_02-n", "dark_rock-a", "dark_rock-n"];
   const load = async (name, layer) => {
-    const res = await fetch(`assets/sand/${name}.webp?v=0.12.0`);
+    const res = await fetch(`assets/sand/${name}.webp?v=0.12.1`);
     if (!res.ok) throw new Error(`${name}: ${res.status}`);
     const bmp = await createImageBitmap(await res.blob(), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
     gl.activeTexture(gl.TEXTURE0 + SAND_UNIT);

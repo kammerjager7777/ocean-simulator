@@ -3505,7 +3505,9 @@ function compile(gl, type, source) {
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(shader) || "shader compile failed");
+    const log = gl.getShaderInfoLog(shader) || "shader compile failed";
+    console.error("sea shader compile failed:", log);
+    throw new Error(log);
   }
   return shader;
 }
@@ -4454,7 +4456,9 @@ export function createView(canvas) {
     gl.attachShader(program, frag);
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(program) || "program link failed");
+      const log = gl.getProgramInfoLog(program) || "program link failed";
+      console.error("sea program link failed:", log);
+      throw new Error(log);
     }
     return program;
   }
@@ -5310,7 +5314,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=0.12.0";
+    img.src = "assets/foam-lace.png?v=0.12.1";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
