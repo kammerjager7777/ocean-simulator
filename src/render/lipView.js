@@ -12,7 +12,8 @@
 // but not smooth: the water drawn up it is combed into fine lines up and over (a normal that leans from side to
 // side along the crest, stretched along the flow, sliding up the face).
 // The lip's edge frays to white, and once it lands the whole piece goes to whitewater as it folds away.
-import { LIP_SHAPE_GLSL, LIP_ROWS } from "../physics/breakLip.js";
+import { LIP_SHAPE_GLSL, LIP_ROWS, ROCK_ON } from "../physics/breakLip.js";
+import { GRAVITY } from "../physics/gravity.js";
 import { BREAK_RAYS } from "../physics/breakers.js";
 
 // points of the cross-section by part: the back, the lip's outer side, its inner side, the face, the trough
@@ -66,6 +67,10 @@ float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.
 // #114 the whitewater: points of the roller's section, and the spray's points
 const ROLL_NS = 26, SPRAY_N = 600000;
 const WW_ON = Q.get("ww") !== "0";
+// 0.13 #129 stage 2: the collapse and the bore's roller of the surging stretches (breakRock.js): points of its
+// section, slices to a station. ?rockbore=0: not drawn.
+const BORE_NS = 14, BORE_SUB = 2;
+const BORE_ON = ROCK_ON && WW_ON && Q.get("rockbore") !== "0";
 
 export function createLipView(gl) {
   const n = BREAK_RAYS;
@@ -481,16 +486,89 @@ void main() {
   vec3 col = mix(vec3(0.70, 0.78, 0.84), vec3(0.97, 0.98, 0.98), 0.5 + 0.5 * clamp(0.5 - 0.5 * c.y, 0.0, 1.0));
   o = vec4(col * dayTint, vAl * exp(-2.5 * r2) * (1.0 - r2));
 }`;
+  // ---- 0.13 #129 stage 2: the collapsing breaker and its bore. A surging stretch throws no lip: the foot of the
+  // wave's face collapses where it breaks, whitewater rises there to about half the break height over the collapse
+  // time sqrt(Hb / g), and it goes on as a bore: a roller of foam whose front runs along the station's path over the
+  // bench at the bore's own speed, half as high as the bore is there (Dally, Dean & Dalrymple's decay, breakRock.js),
+  // to the cliff, where it arrives at tauW = 0 (stage 3's impact), or up a gentle shore until it has spent itself.
+  // Everything from the stations' rows 5 and 7 to 10; the roller's own foam (rfs). ASSUMPTIONS, not from a source:
+  // the roller's length (1.5 bore heights + 1 m behind the front), its skew, and the water it is laid on (the
+  // swell's own sine about its crest: the sea's real sheet, with the wind sea and the bake's losses, is not known here).
+  const bvs = `#version 300 es
+precision highp float;
+uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uT;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec2 vB;
+${NOISE_GLSL}
+const int NR = ${BORE_NS}; const int SUBB = ${BORE_SUB};
+struct Bo { vec2 x0; vec2 n; float tauW; float Tp; float arc; float amt; float H0; vec4 S; vec4 Hs; float k; float c; };
+Bo boreSt(int q) {
+  q = (q % ${BREAK_RAYS} + ${BREAK_RAYS}) % ${BREAK_RAYS};
+  vec4 r5 = texelFetch(uLip, ivec2(q, 5), 0), a = texelFetch(uLip, ivec2(q, 7), 0), b = texelFetch(uLip, ivec2(q, 8), 0);
+  vec4 r2 = texelFetch(uLip, ivec2(q, 2), 0);
+  return Bo(a.xy, a.zw, r5.x, b.x, b.y, b.z, b.w, texelFetch(uLip, ivec2(q, 9), 0), texelFetch(uLip, ivec2(q, 10), 0), max(r2.x, 1e-3), r2.y);
+}
+// where the front is along the path (m) and the bore's height there, tb seconds after the wave broke: straight
+// between the path's samples (breakRock.js, rockFrontAt: the same)
+vec2 boreFront(Bo B, float tb) {
+  float u = clamp(tb / max(B.Tp, 1e-3), 0.0, 1.0) * 4.0, i = min(floor(u), 3.0), f = u - i;
+  float s0 = i < 0.5 ? 0.0 : i < 1.5 ? B.S.x : i < 2.5 ? B.S.y : B.S.z, s1 = i < 0.5 ? B.S.x : i < 1.5 ? B.S.y : i < 2.5 ? B.S.z : B.S.w;
+  float h0 = i < 0.5 ? B.H0 : i < 1.5 ? B.Hs.x : i < 2.5 ? B.Hs.y : B.Hs.z, h1 = i < 0.5 ? B.Hs.x : i < 1.5 ? B.Hs.y : i < 2.5 ? B.Hs.z : B.Hs.w;
+  return vec2(mix(s0, s1, f), mix(h0, h1, f));
+}
+// a point of the roller's section, f 0 its back .. 1 its front; w: how much of it there is
+vec4 bplace(Bo B, float f) {
+  float tb = B.tauW + B.Tp;
+  vec2 fr = boreFront(B, tb);
+  float H = max(fr.y, 0.02), Tc = sqrt(max(B.H0, 0.05) / ${GRAVITY.toFixed(3)});
+  // rising as the foot collapses; gone as the front meets the cliff (or the shore)
+  float amt = B.amt * smoothstep(-Tc, 0.0, tb) * (1.0 - smoothstep(0.0, 0.35, B.tauW));
+  // (as it collapses the whitewater is at the foot of the face, 0.9 break heights in front of the crest; the bore's
+  // front takes over from there within the first half of its run)
+  float sp = fr.x + 0.9 * B.H0 * (1.0 - smoothstep(0.0, 0.5 * B.Tp, tb)) * step(0.5, B.Tp) - (1.5 * H + 1.0) * (1.0 - f);
+  float lump = fbm(vec2(B.arc * 1.1, f * 2.2 - uT * 0.6));
+  float h = 0.5 * H * pow(max(sin(3.14159 * pow(f, 1.4)), 0.0), 0.55) * (0.65 + 0.7 * lump) * amt;
+  // the sea's sheet under it, as well as it is known here: the swell's own wave about its crest (C tb along the
+  // path from the break point), as high as the bore is there
+  float base = 0.5 * H * cos(clamp(B.k * (sp - B.c * tb), -3.14159, 3.14159));
+  vec2 xz = B.x0 + B.n * sp;
+  return vec4(xz.x, base + h + 0.04, xz.y, amt);
+}
+void main() {
+  int col = gl_VertexID / NR, si = gl_VertexID - col * NR;
+  float f = float(si) / float(NR - 1), df = 1.0 / float(NR - 1);
+  int q = int(floor(float(col) / float(SUBB)));
+  float t = float(col - q * SUBB) / float(SUBB);
+  Bo B = boreSt(q);
+  vec4 P = bplace(B, f);
+  vec3 dS = bplace(B, min(f + df, 1.0)).xyz - bplace(B, max(f - df, 0.0)).xyz;
+  float arc = B.arc;
+  // between two stations: straight from the one's roller to the next's. Where the next is another wave's, or its
+  // path ends somewhere else (one runs on past a point of the shore, across a lagoon), nothing: on either side
+  if (t > 0.0) {
+    Bo C = boreSt(q + 1); vec4 Pc = bplace(C, f);
+    if (abs(C.tauW - B.tauW) > 1.5 || distance(Pc.xz, P.xz) > 5.0) P.w = 0.0; else { P = mix(P, Pc, t); arc = mix(B.arc, C.arc, t); }
+  } else {
+    Bo A = boreSt(q - 1);
+    if (abs(A.tauW - B.tauW) > 1.5 || distance(bplace(A, f).xz, P.xz) > 5.0) P.w = 0.0;
+  }
+  vec3 N = cross(dS, vec3(-B.n.y, 0.0, B.n.x));
+  vN = dot(N, N) > 1e-12 ? normalize(N) : vec3(0.0, 1.0, 0.0);
+  if (vN.y < 0.0) vN = -vN;
+  vW = P.xyz; vA = vec4(f, P.w, arc, B.tauW + B.Tp); vB = vec2(0.0, boreFront(B, B.tauW + B.Tp).y);
+  gl_Position = viewProj * vec4(P.xyz, 1.0);
+}`;
   const link = (v, f, name) => { const pg = gl.createProgram(); gl.attachShader(pg, sh(gl.VERTEX_SHADER, v)); gl.attachShader(pg, sh(gl.FRAGMENT_SHADER, f)); gl.linkProgram(pg); if (!gl.getProgramParameter(pg, gl.LINK_STATUS)) { console.error(name + " link fail", gl.getProgramInfoLog(pg)); return null; } return pg; };
   const rprog = WW_ON ? link(rvs, rfs, "roller") : null, sprog = WW_ON ? link(svs, sfs, "lip spray") : null;
-  const RU = {}, SU = {};
+  const bprog = BORE_ON ? link(bvs, rfs, "bore roller") : null;
+  const RU = {}, SU = {}, BU = {};
+  if (bprog) for (const k of ["uLip", "viewProj", "uT", "uSun", "dayTint"]) BU[k] = gl.getUniformLocation(bprog, k);
   if (rprog) for (const k of ["uLip", "viewProj", "uT", "uSun", "dayTint"]) RU[k] = gl.getUniformLocation(rprog, k);
   if (sprog) for (const k of ["uLip", "viewProj", "uT", "uPx", "dayTint"]) SU[k] = gl.getUniformLocation(sprog, k);
   // Assign the station sampler now, not only when the lip is drawn. A sampler left at
   // its default unit 0 can share that unit with a sampler of another type.
   {
     const was = gl.getParameter(gl.CURRENT_PROGRAM);
-    for (const [pg, loc] of [[prog, U.uLip], [rprog, RU.uLip], [sprog, SU.uLip]]) {
+    for (const [pg, loc] of [[prog, U.uLip], [rprog, RU.uLip], [sprog, SU.uLip], [bprog, BU.uLip]]) {
       if (!pg || !loc) continue;
       gl.useProgram(pg);
       gl.uniform1i(loc, LIP_TEX_UNIT);
@@ -514,6 +592,10 @@ void main() {
   { let o = 0; for (let q = 0; q < cols; q += 1) { const q1 = (q + 1) % cols; for (let s = 0; s < ROLL_NS - 1; s += 1) { const a = q * ROLL_NS + s, b = q1 * ROLL_NS + s; ridx[o++] = a; ridx[o++] = b; ridx[o++] = a + 1; ridx[o++] = b; ridx[o++] = b + 1; ridx[o++] = a + 1; } } }
   const rvao = gl.createVertexArray(), ribo = gl.createBuffer(), svao = gl.createVertexArray();
   gl.bindVertexArray(rvao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ribo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, ridx, gl.STATIC_DRAW); gl.bindVertexArray(null);
+  const bcols = n * BORE_SUB, bidx = new Uint32Array(bprog ? bcols * (BORE_NS - 1) * 6 : 0);
+  if (bprog) { let o = 0; for (let q = 0; q < bcols; q += 1) { const q1 = (q + 1) % bcols; for (let s = 0; s < BORE_NS - 1; s += 1) { const a = q * BORE_NS + s, b = q1 * BORE_NS + s; bidx[o++] = a; bidx[o++] = b; bidx[o++] = a + 1; bidx[o++] = b; bidx[o++] = b + 1; bidx[o++] = a + 1; } } }
+  const bvao = gl.createVertexArray(), bibo = gl.createBuffer();
+  if (bprog) { gl.bindVertexArray(bvao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, bidx, gl.STATIC_DRAW); gl.bindVertexArray(null); }
   let have = false, rowsData = null;
 
   return {
@@ -552,6 +634,11 @@ void main() {
         if (LIP_DBG) gl.disable(gl.DEPTH_TEST);
         gl.drawElements(gl.TRIANGLES, ridx.length, gl.UNSIGNED_INT, 0);
         if (LIP_DBG) gl.enable(gl.DEPTH_TEST);
+      }
+      if (bprog) { // #129: the surging stretches' collapse and bore
+        gl.useProgram(bprog); gl.bindVertexArray(bvao); gl.uniform1i(BU.uLip, LIP_TEX_UNIT);
+        gl.uniformMatrix4fv(BU.viewProj, false, vp); gl.uniform1f(BU.uT, time); gl.uniform3f(BU.uSun, sun[0], sun[1], sun[2]); gl.uniform3f(BU.dayTint, d0, d1, d2);
+        gl.drawElements(gl.TRIANGLES, bidx.length, gl.UNSIGNED_INT, 0);
       }
       if (sprog) {
         gl.useProgram(sprog); gl.bindVertexArray(svao); gl.uniform1i(SU.uLip, LIP_TEX_UNIT);

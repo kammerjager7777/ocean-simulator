@@ -136,7 +136,7 @@ void main() {
       const s = rock && rock.summary, m = s && s.front;
       if (!s) lines.push("rock ━━      no swell line");
       else {
-        lines.push(`rock ━━   ${s.cliff} cliff stations of ${s.surging} surging, ${m.count} facing the swell   bore height at the cliff: ${[0, 0.6, 1.2, 1.9, 2.5].map(sw2).join(" ")} m`);
+        lines.push(`rock ━━   ${s.cliff} cliff stations of ${s.breaking} breaking (surge/plunge/spill ${s.cliffKinds.join("/")}), ${m.count} facing the swell; collapse on ${s.collapse}   bore height at the cliff: ${[0, 0.6, 1.2, 1.9, 2.5].map(sw2).join(" ")} m`);
         lines.push(`  facing side, at the cliff: h1 ${f(m.h1)}  Hw ${f(m.Hw)}  c ${f(m.c)}  u ${f(m.u)}  Fr ${f(m.Fr)}  | R_green ${f(m.R_green)} (cliff top ${f(s.yTop)})  v0 ${f(m.v0)}  | path ${f(m.Lp, 1)} m, ${f(m.Tp)} s  Kr ${f(m.Kr)}`);
       }
     }

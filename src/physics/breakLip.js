@@ -32,9 +32,9 @@ const Q = typeof location !== "undefined" ? new URLSearchParams(location.search)
 const num = (name, d) => { const v = Q.get(name); const x = Number(v); return v !== null && v !== "" && Number.isFinite(x) ? x : d; };
 // The breaker layer is drawn (the island and its shore layer on, not ?curl=old; ?lip=0 leaves the detection only).
 export const LIP_ON = CURL_ON && Q.get("island") === "1" && Q.get("shore") !== "0" && Q.get("lip") !== "0";
-// 0.13 #129: breakRock.js writes rows 4 to 6 (the rock stations). ?rock=0: none, 4 rows, the page as 0.12.1.
+// 0.13 #129: breakRock.js writes rows 4 to 10 (the rock stations and their bores' paths). ?rock=0: none, 4 rows, the page as 0.12.1.
 export const ROCK_ON = LIP_ON && Q.get("rock") !== "0";
-export const LIP_ROWS = ROCK_ON ? 7 : 4; // texel rows a station (lipView.js uploads them as they are)
+export const LIP_ROWS = ROCK_ON ? 11 : 4; // texel rows a station (lipView.js uploads them as they are)
 export const LIP_JET = 1.45;          // the lip's speed as it leaves the crest, in wave speeds (0.45 c faster than the crest)
 export const LIP_UP = 0.11;           // and its upward speed then, in wave speeds (the crest is still rising)
 export const LIP_CREST = 0.25;        // how much higher than the linear sheet the breaking crest stands, in wave heights

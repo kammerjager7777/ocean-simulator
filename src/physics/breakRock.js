@@ -16,21 +16,30 @@
 //      On the wall: green water to R_green = Hw + u^2 / g (a model choice, PLAN 1.4), a jet of v0 = u f(Fr),
 //      f = smoothstep(1.25, 1.8, Fr) (times kappa, stage 3's). What goes back out to sea off the drop:
 //      Kr = tanh(a xi0^b) (Zanuttigh & van der Meer 2008), roughness factor 0.7 (rough, impermeable rock).
-//  - createRockTracker(): once a frame, for each cliff station, the time since the bore of the last wave reached the
-//    cliff: tauW = tau - Tp, tau the time since that wave's crest passed its break point (the lip tracker's crest
-//    phase: Z = sum a e^(i phase) of the swell's eight sines) and Tp the bore's travel time along the path (the sum
-//    of dx / c). It runs from -0.3 T (the next bore on its way) to 0.7 T. The wave's own height scales Hw, v0 and
-//    R_green (H / Hb of the line), held from the moment of the impact so that a burst does not change under way.
-//    Written into the lip tracker's array as rows 4 to 6 of a station (lipView.js uploads them with the rest):
-//      row 4: the cliff point x, z; the face's outward normal x, z
+//  - createRockTracker(): once a frame, for each station with a path, the time since the bore of the last wave reached
+//    the path's end: tauW = tau - Tp, tau the time since that wave's crest passed its break point (the lip tracker's
+//    crest phase: Z = sum a e^(i phase) of the swell's eight sines) and Tp the bore's travel time along the path (the
+//    sum of dx / c). It runs from -a (the next bore: from 0.7 s before it breaks, or 0.3 T) to T - a. The wave's
+//    own height scales Hw, v0, R_green and the path's heights (H / Hb of the line), held from the moment it breaks so
+//    that a bore or a burst does not change under way.
+//    Written into the lip tracker's array as rows 4 to 10 of a station (lipView.js uploads them with the rest):
+//      row 4: the cliff point (or the waterline) x, z; the face's outward normal x, z
 //      row 5: tauW, Hw, v0, strength (0: no impact here)
 //      row 6: R_green, Lp (the path's length), yTop (the cliff's top), Kr
+//      row 7: the path's start x, z; its heading x, z
+//      row 8: Tp; metres along the line; the collapse's strength (surging stretches only); this wave's break height
+//      row 9: where the bore's front is along the path at Tp / 4, Tp / 2, 3 Tp / 4 and Tp after the break (m)
+//      row 10: the bore's height there (m, this wave's)
+// Stage 2: which stations. Every breaking stretch of the line is followed in (not the surging ones alone): a
+// plunging or spilling wave whose path ends on a cliff keeps its lip and roller at the break point and then hits the
+// cliff as a bore like the rest (rows 4 to 6). The collapse (the whitewater from the face's foot, then the bore's
+// roller across the bench: lipView.js, bvs) is the surging stretches' alone, cliff or gentle shore.
 // ?rock=0: none of it (LIP_ROWS stays 4, the page is 0.12.1's). ?curl=old: never built.
 import { GRAVITY } from "./gravity.js";
 import { wavenumber } from "./spectrum.js";
 import { sandbarBed } from "./island.js";
 import { SHORE_ARRIVALS, SHORE_SWELL } from "./shoreBake.js";
-import { BREAK_STRIDE, BREAK_NONE, BREAK_RAYS, BREAK_GAMMA, XI_PLUNGE, CURL_DBG } from "./breakers.js";
+import { BREAK_STRIDE, BREAK_NONE, BREAK_RAYS, BREAK_GAMMA, XI_PLUNGE, XI_SPILL, CURL_DBG } from "./breakers.js";
 import { LIP_ROWS, ROCK_ON } from "./breakLip.js";
 
 export { ROCK_ON };
@@ -45,7 +54,8 @@ export const ROCK_CLIFF = 1;                     // a cliff: the bed at the wate
 export const ROCK_STEP = 0.25;                   // the march's step, m
 export const ROCK_FR0 = 1.25, ROCK_FR1 = 1.8;    // no jet off an undular bore; a full one off a turbulent front
 export const ROCK_SHOAL = false;                 // true: E cg with cg = sqrt(g h), the bore shoals as the bed comes up; false: cg constant, the plan's numbers (tools/bore.py)
-export const ROCK_WIN = 0.3;                     // tauW runs from -ROCK_WIN T to (1 - ROCK_WIN) T
+export const ROCK_WIN = 0.3, ROCK_LEAD = 0.7;    // tauW runs from -a: a = the larger of ROCK_WIN T and Tp + ROCK_LEAD s (at most 0.85 T)
+export const ROCK_SAMPLES = 4;                   // the path's samples in the texture (rows 9 and 10)
 
 const sstep = (a, b, x) => { const u = Math.min(1, Math.max(0, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
 // The bore of height H on water h deep (a hydraulic jump): its speed, the speed of the water behind it, its Froude number.
@@ -57,6 +67,13 @@ export function rockKr(xi, gf = ROCK_GF) {
   const a = 0.167 * (1 - Math.exp(-3.2 * gf)), b = 1.49 * (gf - 0.38) ** 2 + 0.86;
   return Math.tanh(a * Math.min(xi, 50) ** b);
 }
+// Where the bore's front is along a station's path, and how high it is, tb seconds after the wave broke: straight
+// between the path's samples (the roller's vertex shader, lipView.js boreFront, is the same). R: buildRock's result.
+export function rockFrontAt(R, q, tb) {
+  const N = ROCK_SAMPLES, u = Math.min(1, Math.max(0, tb / Math.max(R.Tp[q], 1e-3))) * N, i = Math.min(Math.floor(u), N - 1), f = u - i;
+  const s0 = i === 0 ? 0 : R.PS[q * N + i - 1], H0 = i === 0 ? R.HBW[q] : R.PHH[q * N + i - 1];
+  return [s0 + (R.PS[q * N + i] - s0) * f, H0 + (R.PHH[q * N + i] - H0) * f];
+}
 const median = (a) => { if (!a.length) return null; const s = a.slice().sort((p, q) => p - q); return s[s.length >> 1]; };
 
 // The rock stations of a break line. B: detectBreakers' result; bake: the shore bake; I: the island.
@@ -66,7 +83,7 @@ export function buildRock(B, bake, I, opts = {}) {
   if (!t || !bake.swell) return null;
   const shoal = opts.shoal === undefined ? ROCK_SHOAL : !!opts.shoal;
   const n = BREAK_RAYS, P = t.pts, S = BREAK_STRIDE, N = bake.n, nn = N * N, D = bake.depth;
-  const w = new Float32Array(n), r = new Float32Array(n), xiM = new Float32Array(n);
+  const w = new Float32Array(n), r = new Float32Array(n), xiM = new Float32Array(n), kind = new Uint8Array(n); // kind: 0 surging, 1 plunging, 2 spilling
   for (let q = 0; q < n; q += 1) r[q] = P[q * S + 11];
   const step = (a, b) => Math.abs(r[a] - r[b]) > 1.5 + 6 * ((2 * Math.PI) / n) * Math.max(r[a], r[b]);
   // the kind of a stretch: the median Iribarren number over 6 stations either side (breakLip.js, the same)
@@ -81,7 +98,7 @@ export function buildRock(B, bake, I, opts = {}) {
     }
     med.sort((x, y) => x - y);
     xiM[q] = med[med.length >> 1];
-    w[q] = xiM[q] > XI_PLUNGE ? 1 : 0;
+    kind[q] = xiM[q] < XI_SPILL ? 2 : xiM[q] <= XI_PLUNGE ? 1 : 0; w[q] = 1;
   }
   for (let q = 0; q < n; q += 1) if (step(q, (q + 1) % n)) { w[q] = 0; w[(q + 1) % n] = 0; }
   for (let q = 0; q < n; q += 1) {
@@ -96,12 +113,17 @@ export function buildRock(B, bake, I, opts = {}) {
     for (let k = 1; k <= 6; k += 1) if (!w[(q + k) % n] || !w[(q - k + n) % n]) { d = k; break; }
     const u = Math.min(1, (d - 0.5) / 6); str[q] = u * u * (3 - 2 * u);
   }
+  // the collapse is the surging stretches': its share eases over 4 stations either side where the kind changes
+  const mC = new Float32Array(n);
+  for (let q = 0; q < n; q += 1) { if (!w[q]) continue; let a = 0, m = 0; for (let j = -4; j <= 4; j += 1) { const i = (q + j + n) % n; if (!w[i]) continue; a += kind[i] === 0 ? 1 : 0; m += 1; } mC[q] = a / m; }
   const sm = (k) => { const out = new Float32Array(n); for (let q = 0; q < n; q += 1) { let acc = P[q * S + k], m = 1;
     if (w[q]) for (const dir of [-1, 1]) for (let j = 1; j <= 12; j += 1) { const a = (q + dir * j + n) % n; if (!w[a]) break; const g = Math.exp(-(j * j) / 50); acc += g * P[a * S + k]; m += g; }
     out[q] = acc / m; } return out; };
   const X = sm(0), Z = sm(1), HX = sm(5), HZ = sm(6), HB = sm(3), HBW = sm(4), SL = sm(7);
   const omega = (2 * Math.PI) / t.T;
-  const A = new Float32Array(n * 8), PH = new Float32Array(n * 8), K = new Float32Array(n), C = new Float32Array(n);
+  const A = new Float32Array(n * 8), PH = new Float32Array(n * 8), K = new Float32Array(n), C = new Float32Array(n), arc = new Float32Array(n);
+  const path = new Uint8Array(n), PS = new Float32Array(n * ROCK_SAMPLES), PHH = new Float32Array(n * ROCK_SAMPLES);
+  let total = 0;
   const tileAt = (tile, c, ch) => bake.tiles[((tile * nn) + c) * 4 + ch];
   // per station: is it a cliff; the cliff point and the face's normal; the path; the bore at the cliff's foot
   const cliff = new Uint8Array(n), CX = new Float32Array(n), CZ = new Float32Array(n), NX = new Float32Array(n), NZ = new Float32Array(n);
@@ -113,6 +135,8 @@ export function buildRock(B, bake, I, opts = {}) {
   for (let q = 0; q < n; q += 1) {
     const hl = Math.hypot(HX[q], HZ[q]) || 1; HX[q] /= hl; HZ[q] /= hl;
     K[q] = wavenumber(omega, Math.max(HB[q], 0.3), GRAVITY); C[q] = omega / K[q];
+    if (q > 0) total += Math.hypot(X[q] - X[q - 1], Z[q] - Z[q - 1]);
+    arc[q] = total;
     if (!w[q]) continue;
     Kr[q] = rockKr(xiM[q]);
     // the bake's phase and height at the station, bilinear (breakLip.js, the same)
@@ -150,34 +174,49 @@ export function buildRock(B, bake, I, opts = {}) {
     const cx = X[q] + hx * s, cz = Z[q] + hz * s;
     const slope = grad(cx, cz, g2);
     faceDeg[q] = (Math.atan(slope) * 180) / Math.PI;
-    CX[q] = cx; CZ[q] = cz; Lp[q] = s;
+    CX[q] = cx; CZ[q] = cz; Lp[q] = s; path[q] = 1;
     if (slope > 1e-6) { NX[q] = -g2[0] / slope; NZ[q] = -g2[1] / slope; }
-    if (!(slope > ROCK_CLIFF)) continue;
-    // the cliff's foot: back along the path to where the bed is no steeper than 45 degrees
-    let i = hs.length - 1;
-    while (i > 0 && grad(X[q] + hx * i * ROCK_STEP, Z[q] + hz * i * ROCK_STEP, g2) > ROCK_CLIFF) i -= 1;
-    let hFoot = hs[i];
-    // (a low wave's break point is on the face itself: it has not broken when it gets there. Its foot is behind it,
-    // out along the path, and the wave arrives at its break height)
-    if (i === 0) for (let m = 0; m >= -40; m -= 1) { const x = X[q] + hx * m * ROCK_STEP, z = Z[q] + hz * m * ROCK_STEP; hFoot = -bed(x, z); if (!(grad(x, z, g2) > ROCK_CLIFF)) break; }
-    const h1 = Math.max(hFoot, 0.05), b = boreOf(h1, Hs[i]);
-    cliff[q] = 1; H1[q] = h1; Hw[q] = Hs[i]; Cb[q] = b.c; Ub[q] = b.u; Fr[q] = b.Fr;
-    Tp[q] = ts[i] + Math.max(0, s - i * ROCK_STEP) / b.c;
-    Rg[q] = Hs[i] + (b.u * b.u) / GRAVITY;
-    V0[q] = b.u * sstep(ROCK_FR0, ROCK_FR1, b.Fr);
+    // where the bore's run ends: at a cliff its foot (back along the path to where the bed is no steeper than 45
+    // degrees), on a gentle shore the last step before the waterline
+    let i = hs.length - 1, cEnd = boreOf(Math.max(hs[i], 0.02), Hs[i]).c;
+    if (slope > ROCK_CLIFF) {
+      while (i > 0 && grad(X[q] + hx * i * ROCK_STEP, Z[q] + hz * i * ROCK_STEP, g2) > ROCK_CLIFF) i -= 1;
+      let hFoot = hs[i];
+      // (a low wave's break point is on the face itself: it has not broken when it gets there. Its foot is behind it,
+      // out along the path, and the wave arrives at its break height)
+      if (i === 0) for (let m = 0; m >= -40; m -= 1) { const x = X[q] + hx * m * ROCK_STEP, z = Z[q] + hz * m * ROCK_STEP; hFoot = -bed(x, z); if (!(grad(x, z, g2) > ROCK_CLIFF)) break; }
+      const h1 = Math.max(hFoot, 0.05), b = boreOf(h1, Hs[i]);
+      cliff[q] = 1; H1[q] = h1; Hw[q] = Hs[i]; Cb[q] = b.c; Ub[q] = b.u; Fr[q] = b.Fr; cEnd = b.c;
+      Rg[q] = Hs[i] + (b.u * b.u) / GRAVITY;
+      V0[q] = b.u * sstep(ROCK_FR0, ROCK_FR1, b.Fr);
+    }
+    Tp[q] = ts[i] + Math.max(0, s - i * ROCK_STEP) / cEnd;
+    // the front's place and height at equal times along the way (the roller's shader goes straight between them)
+    for (let j = 1, m = 0; j <= ROCK_SAMPLES; j += 1) {
+      const tj = (Tp[q] * j) / ROCK_SAMPLES;
+      while (m < i && ts[m + 1] <= tj) m += 1;
+      let sj, Hj;
+      if (m >= i) { sj = Math.min(s, i * ROCK_STEP + (tj - ts[i]) * cEnd); Hj = Hs[i]; }
+      else { const f = (tj - ts[m]) / Math.max(ts[m + 1] - ts[m], 1e-6); sj = (m + f) * ROCK_STEP; Hj = Hs[m] + (Hs[m + 1] - Hs[m]) * f; }
+      PS[q * ROCK_SAMPLES + j - 1] = j === ROCK_SAMPLES ? s : sj; PHH[q * ROCK_SAMPLES + j - 1] = Hj;
+    }
   }
   // the table: one row a cliff station, and the medians of the side facing the swell (within 60 degrees), and of all
   const stations = [];
   for (let q = 0; q < n; q += 1) {
     if (!cliff[q]) continue;
     const x = CX[q] - I.cx, z = CZ[q] - I.cz, l = Math.hypot(x, z) || 1;
-    stations.push({ q, x: CX[q], z: CZ[q], nx: NX[q], nz: NZ[q], front: -(x * Math.cos(t.dir) + z * Math.sin(t.dir)) / l > 0.5, str: str[q], faceDeg: faceDeg[q], xi0: xiM[q],
+    stations.push({ q, x: CX[q], z: CZ[q], nx: NX[q], nz: NZ[q], front: -(x * Math.cos(t.dir) + z * Math.sin(t.dir)) / l > 0.5, kind: kind[q], str: str[q], faceDeg: faceDeg[q], xi0: xiM[q],
       hb: HB[q], Hb: HBW[q], h1: H1[q], Lp: Lp[q], Tp: Tp[q], Hw: Hw[q], c: Cb[q], u: Ub[q], Fr: Fr[q], R_green: Rg[q], v0: V0[q], Kr: Kr[q] });
   }
   const row = (list) => { const o = { count: list.length }; for (const k of ["hb", "Hb", "h1", "Lp", "Tp", "Hw", "c", "u", "Fr", "R_green", "v0", "Kr", "faceDeg", "xi0"]) o[k] = median(list.map((s) => s[k])); return o; };
-  let surging = 0; for (let q = 0; q < n; q += 1) if (w[q]) surging += 1;
-  const summary = { H: t.H, T: t.T, yTop: I.yBerm, shoal, surging, cliff: stations.length, front: row(stations.filter((s) => s.front)), all: row(stations) };
-  return { t, w, str, cliff, X, Z, HX, HZ, HB, HBW, SL, K, C, A, PH, CX, CZ, NX, NZ, Lp, Tp, H1, Hw, Cb, Ub, Fr, Rg, V0, Kr, yTop: I.yBerm, stations, summary };
+  let surging = 0, breaking = 0, paths = 0, collapse = 0;
+  for (let q = 0; q < n; q += 1) if (w[q]) { breaking += 1; if (kind[q] === 0) surging += 1; if (path[q]) { paths += 1; if (mC[q] > 0 && str[q] > 0) collapse += 1; } }
+  const fr = stations.filter((s) => s.front), kinds = (list) => [0, 1, 2].map((k) => list.filter((s) => s.kind === k).length);
+  // the front's place at tauW = 0 (tb = Tp) by the shader's own rule, for three stations of the side facing the swell
+  const frontCheck = [fr[0], fr[fr.length >> 1], fr[fr.length - 1]].filter(Boolean).map((s) => ({ q: s.q, Lp: s.Lp, Tp: s.Tp, front: rockFrontAt({ Tp, PS, PHH, HBW }, s.q, s.Tp)[0], frontHalfway: rockFrontAt({ Tp, PS, PHH, HBW }, s.q, 0.5 * s.Tp)[0] }));
+  const summary = { H: t.H, T: t.T, yTop: I.yBerm, shoal, breaking, surging, paths, collapse, cliff: stations.length, cliffKinds: kinds(stations), frontKinds: kinds(fr), front: row(fr), all: row(stations), frontCheck };
+  return { t, w, str, mC, kind, path, arc, PS, PHH, cliff, X, Z, HX, HZ, HB, HBW, SL, K, C, A, PH, CX, CZ, NX, NZ, Lp, Tp, H1, Hw, Cb, Ub, Fr, Rg, V0, Kr, yTop: I.yBerm, stations, summary };
 }
 
 // The page's tracker. update() writes rows 4 to 6 into the lip tracker's array (lip.data) and returns the stations
@@ -185,24 +224,24 @@ export function buildRock(B, bake, I, opts = {}) {
 export function createRockTracker() {
   const n = BREAK_RAYS;
   let version = -1, st = null;
-  const held = new Float32Array(n).fill(1);
-  const stats = { version: 0, stations: [], summary: null, live: 0, maxHw: 0 };
+  const held = new Float32Array(n).fill(1), last = new Float32Array(n).fill(-99), arrivals = {};
+  const stats = { version: 0, stations: [], summary: null, live: 0, maxHw: 0, arrivals };
   if (typeof globalThis !== "undefined") globalThis.__rock = stats;
   function update({ B, bake, shoreU, I, lip }) {
-    if (!ROCK_ON || !B || !bake || !shoreU || !I || !lip || LIP_ROWS < 7) return null;
+    if (!ROCK_ON || !B || !bake || !shoreU || !I || !lip || LIP_ROWS < 11) return null;
     if (B.version !== version) {
-      st = buildRock(B, bake, I); version = B.version; held.fill(1);
+      st = buildRock(B, bake, I); version = B.version; held.fill(1); last.fill(-99);
       stats.version = version; stats.stations = st ? st.stations : []; stats.summary = st ? st.summary : null;
       if (st) st.version = version;
     }
-    const data = lip.data, R = LIP_ROWS * 4;
-    if (!st) { for (let q = 0; q < n; q += 1) data.fill(0, q * R + 16, q * R + 28); return null; }
-    const { str, cliff, X, Z, HB, HBW, SL, K, C, A, PH, CX, CZ, NX, NZ, Lp, Tp, Hw, Rg, V0, Kr, yTop, t } = st;
+    const data = lip.data, R = LIP_ROWS * 4, RW = R - 16;
+    if (!st) { for (let q = 0; q < n; q += 1) data.fill(0, q * R + 16, q * R + R); return null; }
+    const { str, mC, path, arc, PS, PHH, cliff, X, Z, HX, HZ, HB, HBW, SL, K, C, A, PH, CX, CZ, NX, NZ, Lp, Tp, Hw, Rg, V0, Kr, yTop, t } = st;
     const sw0 = shoreU.sw0, sw1 = shoreU.sw1, wW = shoreU.swell * shoreU.mix, T = t.T;
     let live = 0, maxHw = 0;
     for (let q = 0; q < n; q += 1) {
       const o = q * R + 16;
-      if (!cliff[q] || !(wW > 0)) { data.fill(0, o, o + 12); data[o + 4] = -99; continue; }
+      if (!path[q] || !(wW > 0)) { data.fill(0, o, o + RW); data[o + 4] = -99; last[q] = -99; continue; }
       // the swell's wave at the station's break point: breakLip.js's sum, the same
       const x = X[q], z = Z[q];
       let re = 0, im = 0, vr = 0;
@@ -220,18 +259,26 @@ export function createRockTracker() {
       const hbW = hb * Math.min(1.6, H / Hb);
       const shift = Math.min(8, Math.max(-8, (hb - hbW) / slope));
       const tau = (dth / K[q] - shift) / C[q];
-      // since the bore reached the cliff: the wave that last did (or the next, from 0.3 T before it does)
+      // since the bore reached the path's end: the wave that last did, or the next one from a little before it breaks
+      const lead = Math.min(Math.max(ROCK_WIN * T, Tp[q] + ROCK_LEAD), 0.85 * T);
       let tauW = tau - Tp[q];
-      tauW -= T * Math.floor((tauW + ROCK_WIN * T) / T);
-      // this wave against the line's: held from the impact on
-      if (tauW < 0) held[q] = Math.min(1.6, H / Hb);
-      const sc = held[q], strength = str[q] * sstep(0.25, 0.6, sc);
+      tauW -= T * Math.floor((tauW + lead) / T);
+      // this wave against the line's: held from when it breaks
+      if (tauW + Tp[q] < 0) held[q] = Math.min(1.6, H / Hb);
+      const sc = held[q], big = sstep(0.25, 0.6, sc), strength = cliff[q] ? str[q] * big : 0;
       if (strength > 0 && tauW >= 0 && tauW < 2) { live += 1; if (Hw[q] * sc > maxHw) maxHw = Hw[q] * sc; }
+      // (the gate's check: the front's place by the shader's rule on the frame the clock passes 0)
+      if (cliff[q] && last[q] < 0 && tauW >= 0 && tauW - last[q] < 0.5) arrivals[q] = { q, tauW, front: rockFrontAt(st, q, tauW + Tp[q])[0], frontBefore: rockFrontAt(st, q, last[q] + Tp[q])[0], tauWBefore: last[q], Lp: Lp[q] };
+      last[q] = tauW;
       data[o] = CX[q]; data[o + 1] = CZ[q]; data[o + 2] = NX[q]; data[o + 3] = NZ[q];
       data[o + 4] = tauW; data[o + 5] = Hw[q] * sc; data[o + 6] = V0[q] * sc; data[o + 7] = strength;
       data[o + 8] = Rg[q] * sc; data[o + 9] = Lp[q]; data[o + 10] = yTop; data[o + 11] = Kr[q];
+      data[o + 12] = x; data[o + 13] = z; data[o + 14] = HX[q]; data[o + 15] = HZ[q];
+      data[o + 16] = Tp[q]; data[o + 17] = arc[q]; data[o + 18] = str[q] * mC[q] * big; data[o + 19] = Hb * sc;
+      for (let j = 0; j < ROCK_SAMPLES; j += 1) { data[o + 20 + j] = PS[q * ROCK_SAMPLES + j]; data[o + 24 + j] = PHH[q * ROCK_SAMPLES + j] * sc; }
     }
     stats.live = live; stats.maxHw = maxHw;
+    { const fc = st.summary.frontCheck[1]; stats.frontTauW = fc ? data[fc.q * R + 20] : null; } // the clock of the middle station of the facing side (probes)
     return st;
   }
   return { update, stats };
