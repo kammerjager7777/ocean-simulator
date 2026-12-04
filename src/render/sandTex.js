@@ -168,12 +168,13 @@ export function createSandArray(gl) {
   }).catch((e) => { S.error = String(e); console.warn("sand textures:", e); });
   // the cluster cell table (n x n RGBA8) into its layer, level 0 (texelFetch reads only that level)
   S.setCells = (n, cells) => {
+    const prev = gl.getParameter(gl.ACTIVE_TEXTURE);
     gl.activeTexture(gl.TEXTURE0 + SAND_UNIT);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, CLUSTER_LAYER, n, n, 1, gl.RGBA, gl.UNSIGNED_BYTE, cells);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(prev);
   };
   globalThis.__sandTex = S;
   return S;

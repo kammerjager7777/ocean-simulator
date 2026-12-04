@@ -5115,8 +5115,12 @@ export function createView(canvas) {
     }
     gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, cells);
-    if (sandArr) sandArr.setCells(n, cells);
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    // #116 set the 2D table's filters while it is still bound. sandArr.setCells()
+    // switches the active unit, and these texParameteri calls would then hit
+    // whatever 2D texture is on unit 0 (the sea's per-pixel normals), so Snell's
+    // window followed the coarse mesh facets.
+    if (sandArr) sandArr.setCells(n, cells);
     gl.activeTexture(gl.TEXTURE0);
     let headN = 0;
     if (clusters.coral) { // #117: every instance kept per mesh key; the near / far lists are cut round the eye (coralLod)
