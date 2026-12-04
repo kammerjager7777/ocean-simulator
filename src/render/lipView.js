@@ -162,14 +162,18 @@ void main() {
   float px = fwidth(arc);
   // (no one frequency along the crest: each octave's lines are bent by a slow drift, and they come in patches)
   float w1 = fbm(vec2(arc * 0.61, sl * 0.21 + 2.0)), w2 = fbm(vec2(arc * 1.37 + 5.0, sl * 0.33));
-  float c1 = (fbm(vec2((arc + 1.6 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.05, 0.15, px));
-  float c2 = (fbm(vec2((arc + 0.8 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
+  // (0.12 #127: the lines came at one even spacing, corduroy. Each octave is now bent twice as far by its drift, and
+  // by a second, slower one: the spacing opens and closes along the crest)
+  float w3 = fbm(vec2(arc * 0.23 + 13.0, sl * 0.07));
+  float c1 = (fbm(vec2((arc + 3.2 * w1 + 2.5 * w3) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.05, 0.15, px));
+  float c2 = (fbm(vec2((arc + 1.7 * w2 + 1.2 * w3) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
   float c3 = (fbm(vec2((arc + 0.3 * w1) * 23.1 + 3.0 * w2, sl * 0.62 + 9.0)) - 0.5) * (1.0 - smoothstep(0.004, 0.012, px));
   // (flow lines, not stripes: each line starts and ends along the flow, and whole patches of the sheet have none)
   c1 *= smoothstep(0.3, 0.6, fbm(vec2(arc * 1.9 + 3.0, sl * 0.55)));
   c2 *= smoothstep(0.35, 0.6, fbm(vec2(arc * 4.3 + 11.0, sl * 0.8 + 2.0)));
   c3 *= smoothstep(0.4, 0.6, fbm(vec2(arc * 9.7 + 5.0, sl * 1.1)));
-  float clump = 0.1 + 0.9 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)));
+  // (and their strength: whole stretches of the face are nearly smooth)
+  float clump = (0.1 + 0.9 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)))) * (0.25 + 0.75 * smoothstep(0.3, 0.7, fbm(vec2(arc * 0.19 + 41.0, sl * 0.05))));
   float comb = (0.6 * c1 + 0.45 * c2 + 0.3 * c3) * clump * own;
   float glass = smoothstep(0.5, 0.9, b);
   // (strongest on the face: the water drawn up it shows as fine upright lines in what it reflects, ref A)
@@ -191,6 +195,10 @@ void main() {
   thin *= glass;
   // (a thin sheet lets the light through more than it mirrors the sky)
   if (lipOut) F *= mix(1.0, 0.4, thin);
+  // (0.12 #126: seen along the crest the face and the shoulder mirrored the pale sky at the horizon almost wholly: a
+  // flat grey-cyan wall. A wave's face is not a mirror at a glancing look: it is rough with the water drawn up it.
+  // ASSUMPTION: no more than 0.3 of the sky, so the body's deep blue-green shows.)
+  if (face) F = mix(F, min(F, 0.3), own);
   // the water's own colour: what comes back from the bed through the water in the way, and what the water scatters
   // instead. Looking down into shallow water over the reef that is the bed's pale turquoise; looking level into the
   // body of the wave, or down into deep water, the scatter alone.
@@ -219,7 +227,7 @@ void main() {
   float down = smoothstep(0.45, 0.85, -Tr.y) * (lipOut || roof ? 0.35 : 0.8);
   vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
   body *= roof ? mix(1.0, 0.72 + 0.4 * max(dot(N, L), 0.0), 1.0 - smoothstep(0.15, 0.55, tau / aL)) : 0.72 + 0.4 * max(dot(N, L), 0.0);
-  body *= 1.0 + mix(0.5, 3.2, asFace) * comb * glass;
+  body *= 1.0 + mix(0.5, 2.2, asFace) * comb * glass;
   // (#119) under the lip: no direct sun, and less of the sky; the thin sheet still glows with what comes through it
   float shade = part > 1.5 ? vSh : 0.0;
   body *= 1.0 - shade * mix(0.42, 0.15, thin);
@@ -237,6 +245,11 @@ void main() {
   refl *= tubeShade * (1.0 - 0.3 * shade);
   vec3 col = mix(body, refl, F);
   col += vec3(1.0, 0.96, 0.88) * 2.2 * pow(max(dot(R, L), 0.0), 380.0) * (roof ? 0.0 : 1.0) * tubeShade * (1.0 - shade);
+  // (0.12 #121) the sun's broader gloss on the wet skin where it turns toward the sky: the outer curve of the lip, the
+  // crest line (the top of the face, the end of the cap). Restrained: a sheen, not a second sun. ASSUMPTION: its
+  // width (exponent 32) and strength (0.4).
+  { float gl = lipOut ? 1.0 - 0.6 * smoothstep(0.5, 1.0, f) : face ? 1.0 - smoothstep(0.0, 0.3, f) : part < 0.5 ? smoothstep(0.7, 1.0, f) : 0.0;
+    col += vec3(1.0, 0.97, 0.9) * 0.4 * gl * pow(max(dot(reflect(-V, normalize(vN)), L), 0.0), 32.0) * tubeShade * (1.0 - shade); }
   // whitewater. The lip's edge frays; after the landing the lip goes to spray.
   float nz = fbm(vec2(arc * 2.3, flow * 3.1 * H + 1.7 * tau));
   float along = lipOut ? f : roof ? 1.0 - f : 0.0;
