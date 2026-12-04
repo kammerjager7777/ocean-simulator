@@ -1,7 +1,7 @@
 // v30.23 HUD, the Hairline layer (modern-ui-spec §6): settings column (Open / Minimised / Layers sheet; H, Esc),
 // pause button (Space), stats line (S, 2 Hz), version, toast. DOM only; the look is v23.css. The old glass panel
 // and strip stay hidden in the DOM because their inputs (#boat, #flags, #pause) and stat ids stay the source of truth.
-import { ui, LAYERS, store, $ } from "./core.js";
+import { ui, LAYERS, MENU_OLD, store, $ } from "./core.js";
 import { shareSettingsFromPage, shareUrl, reshare } from "./share.js";
 const hud = document.createElement("div"); hud.id = "v23-hud"; document.body.appendChild(hud);
 const vg = document.createElement("div"); vg.id = "v23-vignette"; document.body.appendChild(vg);
@@ -34,6 +34,7 @@ const KEYS = [
     [["Shift", "4"], "Ripple touch layer on / off"],
     [["Shift", "5"], "Sky & time layer on / off"],
     [["Shift", "6"], "Block handles layer on / off"],
+    ...(MENU_OLD ? [] : [[["Shift", "7"], "Presets card on / off"], [["Shift", "8"], "Sea state card on / off"], [["Shift", "9"], "Water card on / off"], [["Shift", "0"], "Weather card on / off"]]),
     [["U"], "Clean view on / off"],
     [["H"], "Open or minimise settings"],
     [["S"], "Show or hide the stats line (not while the free camera flies)"],
@@ -85,24 +86,33 @@ const slideRowHtml = (id, name, label) => `<div class="hrow hsl" id="${id}" role
 // #52 the settings groups: the top level is these rows; each opens its own panel over the whole column
 const GROUPS = [["view", "View"], ["island", "Island"], ["ocean", "Ocean"], ["boat", "Boat"], ["info", "Info"]];
 const backRow = (g, name) => `<div class="hrow hg-back" id="hg-${g}-back" role="button" tabindex="0" aria-label="Back to settings"><span class="nm l1"><span class="plate">${BACK}${name}</span></span></div>`;
+// #109 (0.11.1) the tidier menu: Layers is a top-level row (it opens the sheet; the Ocean group held nothing else), the
+// View group in three short sections, and the Layers sheet in two: what is drawn on the water, and the cards. No Solo.
+const sub = (t) => MENU_OLD ? "" : `<div class="hsub l2 plate" aria-hidden="true">${t}</div>`;
+const HAS_WX = new URLSearchParams(location.search).get("weather011") !== "old";
+const layerRow = ([k, n, , d]) => `<div class="hrow" id="hl-${k}" role="switch" tabindex="0"${k === "weather" && !HAS_WX ? " hidden" : ""}><span class="dg n4 tx plate">${d === null ? "S" : d}</span><span class="nm l1"><span class="plate">${n}</span></span>${MENU_OLD ? `<span class="solo n4 plate" role="button" tabindex="0" data-k="${k}" aria-pressed="false" title="Show only ${n}">Solo</span>` : ""}<span class="tg"></span></div>`;
 const row = (id, name, right, extra = "") => `<div class="hrow" id="${id}" role="switch" tabindex="0" ${extra}><span class="nm l1"><span class="plate">${name}</span></span>${right}</div>`;
 hud.innerHTML = `
   <button class="hb" id="hb-set" type="button" aria-label="Settings" title="Settings" aria-expanded="true">${SVG_SET}</button>
   <div id="hud-head"><div id="hud-title">Ocean Simulator</div><div id="hud-ver">v0.11.0 alpha</div></div>
   <div id="hud-rows">
     <div id="hg-top">
-      ${GROUPS.map(([g, n]) => `<div class="hrow hgrp" id="hg-${g}-row" data-g="${g}" role="button" tabindex="0" aria-haspopup="true" aria-controls="hg-${g}"><span class="nm l1"><span class="plate">${n}</span></span><span class="sum n4 plate" id="hg-${g}-sum"></span>${CHEV}</div>`).join("")}
+      ${GROUPS.map(([g, n]) => `<div class="hrow hgrp" id="hg-${g}-row" data-g="${g}" role="button" tabindex="0" aria-haspopup="true" aria-controls="hg-${g}"${g === "ocean" && !MENU_OLD ? " hidden" : ""}><span class="nm l1"><span class="plate">${n}</span></span><span class="sum n4 plate" id="hg-${g}-sum"></span>${CHEV}</div>` + (g === "view" && !MENU_OLD ? `<div class="hrow hgrp" id="hg-layers-row" role="button" tabindex="0" aria-haspopup="true" aria-controls="hud-sheet"><span class="nm l1"><span class="plate">Layers</span></span><span class="sum n4 plate" id="hg-layers-sum"></span>${CHEV}</div>` : "")).join("")}
     </div>
     <div class="hgrp-panel" id="hg-view" hidden>
       ${backRow("view", "View")}
+      ${sub("Camera &amp; view")}
       <div class="hrow hcam" id="hr-cam" role="radiogroup" aria-label="Camera"><span class="nm l1"><span class="plate">Camera</span></span><span class="cms">${RADIO_CAMS.map(([m, n]) => `<span class="ity n4 plate" role="radio" tabindex="0" data-cam="${m}">${n}</span>`).join("")}</span></div>
       <div class="hrow" id="hr-invert" role="radiogroup" aria-label="Invert drag" title="Inverted: the camera turns with the pointer. Normal: the scene follows the pointer. The boat deck and chase cameras drag the other way"><span class="nm l1"><span class="plate">Invert drag</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-v="1">Inverted</span><span class="ity n4 plate" role="radio" tabindex="0" data-v="0">Normal</span></div>
       <div class="hrow" id="hr-skyauto" role="radiogroup" aria-label="Automatic sun follow" title="On: while the time of day is scrubbed, the orbit view turns to follow the sun (its glitter when it is high). Off: the view stays put"><span class="nm l1"><span class="plate">Automatic</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-v="0">Off</span><span class="ity n4 plate" role="radio" tabindex="0" data-v="1">On</span></div>
       <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
-      ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
+      ${MENU_OLD ? row("hr-clean", "Clean view", '<span class="tg"></span>') : ""}
+      ${sub("Detail")}
       ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 6 times")}
       ${row("hr-lod-auto", "Auto detail", '<span class="tg"></span>', 'title="Move Detail distance to keep the frame rate at about 50 or above" aria-label="Auto detail distance"')}
+      ${sub("Screen")}
+      ${MENU_OLD ? "" : row("hr-clean", "Clean view", '<span class="tg"></span>')}
       <div class="hrow" id="hr-photo" role="button" tabindex="0" aria-label="Photo mode: hide all the controls"><span class="nm l1"><span class="plate">Photo mode</span></span>${CHEV}</div>
     </div>
     <div class="hgrp-panel" id="hg-island" hidden>
@@ -135,8 +145,11 @@ hud.innerHTML = `
   </div>
   <div id="hud-sheet" class="sheet-off">
     <div class="hrow" id="hs-back" role="button" tabindex="0" aria-label="Back"><span class="nm l1"><span class="plate">${BACK}Layers</span></span><span class="l2 plate" id="hs-hide">Hide all <span class="n4">U</span></span></div>
-    <div class="hrow" id="hs-all" role="button" tabindex="0" hidden title="Leave solo: the layers as they were"><span class="nm l1"><span class="plate">Show all</span></span><span class="n4 plate" id="hs-solo-n"></span></div>
-    ${LAYERS.map(([k, n, , d]) => `<div class="hrow" id="hl-${k}" role="switch" tabindex="0"><span class="dg n4 tx plate">${d}</span><span class="nm l1"><span class="plate">${n}</span></span><span class="solo n4 plate" role="button" tabindex="0" data-k="${k}" aria-pressed="false" title="Show only ${n}">Solo</span><span class="tg"></span></div>`).join("")}
+${MENU_OLD ? `    <div class="hrow" id="hs-all" role="button" tabindex="0" hidden title="Leave solo: the layers as they were"><span class="nm l1"><span class="plate">Show all</span></span><span class="n4 plate" id="hs-solo-n"></span></div>
+    ${LAYERS.map(layerRow).join("")}` : `    ${sub("On the water")}
+    ${LAYERS.filter((l) => l[4] === "water").map(layerRow).join("")}
+    ${sub("Cards")}
+    ${LAYERS.filter((l) => l[4] === "card").map(layerRow).join("")}`}
     <div class="hrows-end"></div>
   </div>
   <button class="hb" id="hb-pause" type="button">${SVG_PAUSE}</button>
@@ -164,7 +177,7 @@ const q = (s) => hud.querySelector(s);
 // ---------- panel state: open | min, plus the Layers sheet ----------
 let panel = store.get("ocean.ui.panel", matchMedia("(max-width: 899px), (pointer: coarse)").matches ? "min" : "open") === "min" ? "min" : "open", sheet = false, group = null;
 function syncPanel() {
-  if (group !== "ocean") sheet = false; // the Layers sheet only ever opens from the Ocean group
+  if (group !== (MENU_OLD ? "ocean" : null)) sheet = false; // the Layers sheet only ever opens from the Ocean group (#109: the top level)
   if (!sheet && ui.soloLayer && ui.solo) ui.soloLayer(null); // #55 leaving the Layers sheet puts the layer set back
   q("#hg-top").hidden = !!group;
   for (const [g] of GROUPS) q("#hg-" + g).hidden = group !== g;
@@ -184,7 +197,7 @@ ui.hudH = () => setPanel(panel === "min" ? "open" : "min");
 ui.hudEsc = () => {
   if (ui.photo) { setPhoto(false); return true; }
   if (keysOpen) { setKeys(false); return true; }
-  if (sheet) { sheet = false; syncPanel(); q("#hr-layers").focus({ preventScroll: true }); return true; }
+  if (sheet) { sheet = false; syncPanel(); layersRow().focus({ preventScroll: true }); return true; }
   if (group && panel !== "min") { setGroup(null); return true; }
   // the group's row now has the focus, which view.js leaves alone: the next Esc still takes a low camera home
   if (/^(deck|chase|beach)$/.test(globalThis.__oceanCamMode || "") && hud.contains(document.activeElement)) { camPick("orbit"); return true; }
@@ -193,7 +206,9 @@ ui.hudEsc = () => {
 // view.js asks this before Esc takes a first-person camera back to the orbit, so the HUD closes first
 globalThis.__oceanHudBusy = () => !!(ui.photo || keysOpen || (panel !== "min" && (sheet || group)));
 const act = (el, fn) => { el.addEventListener("click", fn); el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { fn(e); e.preventDefault(); e.stopPropagation(); } }); };
+const layersRow = () => q(MENU_OLD ? "#hr-layers" : "#hg-layers-row");
 act(q("#hr-layers"), () => { sheet = true; syncPanel(); });
+if (!MENU_OLD) act(q("#hg-layers-row"), () => { group = null; sheet = true; syncPanel(); const b = q("#hs-back"); if (b) b.focus({ preventScroll: true }); });
 for (const [g] of GROUPS) { act(q(`#hg-${g}-row`), () => setGroup(g)); act(q(`#hg-${g}-back`), () => setGroup(null)); }
 // ---------- keyboard controls list (#33): opens beside the settings column; Esc or a press outside closes it ----------
 let keysOpen = false;
@@ -212,7 +227,7 @@ document.addEventListener("pointerdown", (e) => {
   if (q("#hud-keys").contains(e.target) || q("#hr-keys").contains(e.target)) return;
   setKeys(false);
 }, true);
-act(q("#hs-back"), (e) => { sheet = false; syncPanel(); q("#hr-layers").focus({ preventScroll: true }); });
+act(q("#hs-back"), (e) => { sheet = false; syncPanel(); layersRow().focus({ preventScroll: true }); });
 q("#hs-hide").addEventListener("click", (e) => { e.stopPropagation(); ui.setClean(!ui.clean); });
 const flip = (inp) => { inp.checked = !inp.checked; inp.dispatchEvent(new Event("change", { bubbles: true })); syncHud(); };
 act(q("#hr-boat"), () => flip(ui.inputs.boat)); act(q("#hr-flags"), () => flip(ui.inputs.flags));
@@ -573,7 +588,7 @@ act(q("#hr-reset"), () => { const cmd = globalThis.__oceanViewCmd; if (cmd) cmd.
 for (const [k] of LAYERS) act(q("#hl-" + k), () => ui.setLayer(k, !ui.layers[k]));
 // #55 Solo on each layer row; Show all (or leaving the sheet) puts the set back
 for (const el of hud.querySelectorAll("#hud-sheet .solo")) act(el, (e) => { if (e) e.stopPropagation(); ui.soloLayer(ui.solo === el.dataset.k ? null : el.dataset.k); });
-act(q("#hs-all"), () => { ui.soloLayer(null); q("#hs-back").focus({ preventScroll: true }); });
+if (q("#hs-all")) act(q("#hs-all"), () => { ui.soloLayer(null); q("#hs-back").focus({ preventScroll: true }); });
 q("#hb-pause").addEventListener("click", () => ui.togglePause());
 // ---------- #53 photo mode: every piece of UI goes (body.photo, v23.css); the sea keeps running ----------
 // A small chrome stays: Exit, Save image, Slow orbit. Esc leaves. The camera keys and the dock's glide still work.
@@ -644,9 +659,10 @@ function syncHud() {
   { const t = islandTypeNow(); for (const el of hud.querySelectorAll("#hr-itype .ity")) { const on = el.dataset.t === t; el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); } }
   hud.classList.toggle("clean", ui.clean); // #31: #v23-hud is not under #onsea-ui, so it carries its own clean class
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
+  if ("stats" in ui.layers) ui.layers.stats = statsOn; // #109 the Stats layer is the strip (S, Info > Stats)
   const n = LAYERS.filter(([k]) => ui.layers[k]).length, cnt = q("#hr-cnt"); cnt.textContent = ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`; // the count is always --hud-text (§9.3; accent "CLEAN" measured 4.09:1 at dusk)
   for (const [k] of LAYERS) setOn(q("#hl-" + k), ui.layers[k]);
-  { const so = ui.solo; q("#hs-all").hidden = !so; q("#hs-solo-n").textContent = so ? ui.LNAME[so].toUpperCase() : "";
+  if (q("#hs-all")) { const so = ui.solo; q("#hs-all").hidden = !so; q("#hs-solo-n").textContent = so ? ui.LNAME[so].toUpperCase() : "";
     for (const el of hud.querySelectorAll("#hud-sheet .solo")) { const on = el.dataset.k === so; el.classList.toggle("on", on); el.setAttribute("aria-pressed", String(on)); } }
   syncSums(n);
   const p = ui.inputs.pause.checked; hud.classList.toggle("paused", p); const pb = q("#hb-pause"); pb.setAttribute("aria-pressed", String(p)); const pl = p ? "Resume simulation" : "Pause simulation";
@@ -660,6 +676,7 @@ function syncSums(n) {
   put("view", CAM_NAME[m === "boat" ? "orbit" : m] || "Orbit");
   put("island", islandOn() ? `On · ${{ reef: "Reef", beach: "Beach", rocky: "Rocky" }[islandTypeNow()]}` : "Off");
   put("ocean", ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`);
+  put("layers", ui.clean ? "CLEAN" : `${n}/${LAYERS.length}`);
   put("boat", ui.inputs.boat.checked ? (boatTypeNow() === "sloop" ? "Sloop" : "Ship") : "Off");
 }
 ui.syncHud = syncHud; ui.inputs.pause.addEventListener("change", syncHud);

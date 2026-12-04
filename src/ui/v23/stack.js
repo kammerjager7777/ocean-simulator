@@ -143,4 +143,18 @@ for (const s of slots) {
 }
 paintAll();
 
-ui.register({ update() { sync(); } });
+// #109 each card of the sea-state stack is a layer of its own (core.js LAYERS, "card"): off, it leaves the column and
+// the cards over it close up (the column is anchored at its foot)
+const CARDS = [["presets", ".ss-presets"], ["sea", ".ss-sea"], ["water", ".ss-water"], ["weather", ".ss-weather"]];
+const cardOn = {};
+function syncCards() {
+  for (const [k, sel] of CARDS) {
+    if (!(k in ui.layers)) continue;
+    const on = !!ui.layers[k];
+    if (cardOn[k] === on) continue;
+    const el = document.querySelector("#sea-stack " + sel); if (!el) continue;
+    cardOn[k] = on; el.classList.toggle("ly-off", !on); el.setAttribute("aria-hidden", on ? "false" : "true");
+  }
+}
+
+ui.register({ update() { syncCards(); sync(); } });
