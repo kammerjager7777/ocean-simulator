@@ -39,6 +39,35 @@ const STORM_SKY = { hor: lin(STORM_DISP.hor), zen: lin(STORM_DISP.zen), disp: ST
 let stormSky = typeof location !== "undefined" && new URLSearchParams(location.search).get("sky") === "storm";
 export const isStormSky = () => stormSky;
 export function setStormSky(on) { stormSky = !!on; }
+// #105 (0.11) Weather: cloud cover in okta (0-8, the dome's clouds) and a continuous storm 0-1 (the overcast grey,
+// no sun, the sea's slate water, no glitter, caustics or shafts, by degrees: what the storm switch did at 1). Weather
+// never touches the wind or the swell. ?weather011=old: the 0.10 sky (its clouds, the storm on or off only).
+// ?wx=<preset> / ?okta= / ?wxstorm= set it at load.
+export const WX_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("weather011") === "old";
+export const WX_PRESETS = {
+  clear: { name: "Clear", okta: 0, storm: 0 },
+  fair: { name: "Fair", okta: 3, storm: 0 },
+  overcast: { name: "Overcast", okta: 8, storm: 0.5 },
+  showers: { name: "Showers", okta: 6, storm: 0.3 },
+  squall: { name: "Squall", okta: 7, storm: 0.75 },
+  storm: { name: "Storm", okta: 8, storm: 1 },
+};
+const wx = { okta: 3, storm: 0 };
+{
+  const q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+  const p = WX_PRESETS[q.get("wx")]; if (p) { wx.okta = p.okta; wx.storm = p.storm; }
+  const o = Number(q.get("okta")), k = Number(q.get("wxstorm"));
+  if (q.get("okta") !== null && Number.isFinite(o)) wx.okta = Math.min(8, Math.max(0, Math.round(o)));
+  if (q.get("wxstorm") !== null && Number.isFinite(k)) wx.storm = Math.min(1, Math.max(0, k));
+}
+// the weather in force: the Storm sea preset (and ?sky=storm) is full storm under 8 okta
+export const weatherNow = () => (stormSky ? { okta: 8, storm: 1, forced: true } : { okta: wx.okta, storm: wx.storm, forced: false });
+export const weatherPreset = () => { const w = weatherNow(); for (const [k, p] of Object.entries(WX_PRESETS)) if (p.okta === w.okta && Math.abs(p.storm - w.storm) < 1e-3) return k; return null; };
+export function setWeather(o) {
+  if (stormSky) { const w = weatherNow(); wx.okta = w.okta; wx.storm = w.storm; stormSky = false; } // an edit leaves the Storm's sky
+  if (o.okta !== undefined) wx.okta = Math.min(8, Math.max(0, Math.round(o.okta)));
+  if (o.storm !== undefined) wx.storm = Math.min(1, Math.max(0, Number(o.storm)));
+}
 const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 // v30.22b sea tint, kept (approved): identity at or above the 11:00 elevation
@@ -146,7 +175,7 @@ export function publish(m, enabled = true, VI = null) {
     L = [Math.cos(el) * Math.cos(a) * l, Math.sin(el) * l, Math.cos(el) * Math.sin(a) * l];
   }
   globalThis.__oceanSun = L;
-  if (stormSky) {
+  if (stormSky && WX_OLD) {
     // Overcast: the storm grey, dimmed with the clock by the clear sky's own horizon brightness (1 by day, dark at
     // night). Reflection keys: the storm sky over the reflection's own clear colours (REFL_HORIZON #A9CBE0,
     // REFL_ZENITH #4F8FC4, the same units), over the sea tint the shader applies after, like refl() below.
@@ -160,7 +189,7 @@ export function publish(m, enabled = true, VI = null) {
     };
     return e;
   }
-  globalThis.__oceanSky = {
+  const S = {
     t: m, e, night, zen: key.zen, hor: key.hor, disc: key.disc,
     reflHor: ident ? [1, 1, 1] : refl(key.hor, noon.hor), reflZen: ident ? [1, 1, 1] : refl(key.zen, noon.zen),
     glit: ident ? [1, 1, 1] : glit, dirs: Ldir, stars: 1 - sm(-14, -6, e), moonDisc: K.night.disc,
@@ -170,5 +199,24 @@ export function publish(m, enabled = true, VI = null) {
     warm: [...key.hor.map((v, i) => Math.min(3, v / noon.hor[i])), warmW(e)],
     arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" },
   };
+  if (WX_OLD) { globalThis.__oceanSky = S; return e; }
+  // #105 blend toward the storm sky by the storm weight k (the storm ends as the 0.10 storm sky above); the clouds by okta
+  const w = weatherNow(), k = w.storm;
+  S.cloudCover = w.okta / 8; S.okta = w.okta; S.storm = k;
+  if (k > 0) {
+    const Y = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2], b = Math.min(1, Y(key.hor) / Y(noon.hor));
+    const RH = [0.6627, 0.7961, 0.8784], RZ = [0.3098, 0.5608, 0.7686];
+    const sRH = STORM_SKY.disp.hor.map((v, i) => (v / RH[i]) * b / t3[i]), sRZ = STORM_SKY.disp.zen.map((v, i) => (v / RZ[i]) * b / t3[i]);
+    S.zen = mix(S.zen, STORM_SKY.zen.map((v) => v * b), k); S.hor = mix(S.hor, STORM_SKY.hor.map((v) => v * b), k);
+    S.disc = mix(S.disc, STORM_SKY.hor, k); S.moonDisc = mix(S.moonDisc, STORM_SKY.hor, k);
+    S.reflHor = mix(S.reflHor, sRH, k); S.reflZen = mix(S.reflZen, sRZ, k);
+    S.sunC = mix(S.sunC, [1, 1, 1], k); S.warm = [...mix(S.warm.slice(0, 3), [1, 1, 1], k), S.warm[3] * (1 - k)];
+    S.stars *= 1 - sm(0.2, 0.6, k);
+    if (Ldir && k >= 0.6) { Ldir.sunOn = 0; Ldir.moonOn = 0; }
+  }
+  // the glitter: gone with the storm, and dimmed under a heavy cover (the sun is behind cloud more often than not)
+  const gk = (1 - k) * (1 - 0.6 * sm(5, 8, w.okta));
+  if (gk < 1) S.glit = S.glit.map((v) => v * gk);
+  globalThis.__oceanSky = S;
   return e;
 }

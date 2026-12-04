@@ -437,6 +437,9 @@
 /* cards' titles */
 #sea-stack .ss-sea { padding: 8px 10px 8px; }
 #sea-stack .ss-water { padding: 8px 10px 7px; }
+#sea-stack .ss-weather { padding: 8px 10px 7px; }
+#sea-stack .ss-wxrow { grid-template-columns: repeat(3, 1fr); margin: 0 0 6px; }
+#sea-stack .ss-wxnote { font: 500 8px/10px var(--sans); letter-spacing: 1px; color: rgba(201, 211, 221, 0.48); }
 #sea-stack .ss-title { display: flex; align-items: center; justify-content: space-between; font: 500 11px/13px var(--sans); letter-spacing: 1.8px; text-transform: uppercase; margin: 0 2px 6px; }
 #sea-stack .ss-info { width: 13px; height: 13px; box-sizing: border-box; display: grid; place-items: center; border-radius: 50%; border: 1px solid rgba(246, 248, 255, 0.75); background: #000; color: #F6F8FF;
   font: 600 9px/1 Barlow, sans-serif; letter-spacing: 0; text-transform: none; }

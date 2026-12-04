@@ -5444,7 +5444,7 @@ export function createView(canvas) {
     const now = performance.now(), dt = followT ? Math.min(0.1, Math.max(0, (now - followT) / 1000)) : 0;
     followT = now;
     const at = globalThis.__oceanTodScrubAt, sk = globalThis.__oceanSky, dirs = sk && sk.dirs;
-    const active = globalThis.__oceanSkyAuto === true && allowed && !(sk && sk.storm) && Number.isFinite(at) && now - at < FOLLOW_HOLD_MS && !!dirs && dirs.distant !== false; // not ?sunarc=screen (its disc rides the camera)
+    const active = globalThis.__oceanSkyAuto === true && allowed && !(sk && (+sk.storm || 0) >= 0.6) && Number.isFinite(at) && now - at < FOLLOW_HOLD_MS && !!dirs && dirs.distant !== false; // not ?sunarc=screen (its disc rides the camera)
     let want = null;
     if (!orbit) { skyTilt = 0; skyBack = null; followed = false; } // boat, deck, chase, beach, free and top views: never tilted
     else if (active) {

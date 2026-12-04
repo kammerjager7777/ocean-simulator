@@ -10,7 +10,7 @@ const SKY_FS = `#version 300 es
 precision highp float;
 in vec2 vNdc; out vec4 o;
 uniform vec3 uZ;
-uniform mat4 uInv; uniform vec3 uZen, uHor, uDisc, uMoon, uSunD, uMoonD; uniform float uStars, uSunOn, uMoonOn, uT, uAsp, uLens; uniform vec2 uDrift;
+uniform mat4 uInv; uniform vec3 uZen, uHor, uDisc, uMoon, uSunD, uMoonD; uniform float uStars, uSunOn, uMoonOn, uT, uAsp, uLens, uCov, uStk; uniform vec2 uDrift;
 vec3 toS(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
@@ -45,7 +45,30 @@ void main() {
   // lit by the sky colour, warm near the sun, dark grey-blue at night (they hide the stars behind them)
   // #48: the pattern is read at the drift subtracted, so a cloud moves +uDrift: the way the wind blows (uDrift is
   // the wind's travel heading, core.js). Adding it made the clouds sail upwind, against the arrows and the waves.
-  {
+  if (uCov >= 0.0) {
+    // #105 C1: clouds on a layer seen in perspective (smaller and thinner toward the horizon, which they fade into),
+    // as much of the sky as the okta cover asks, thicker bodies with grey bases, and the edges toward the sun lit
+    // (the density a step toward the sun is thinner there).
+    float ay = abs(y);
+    vec2 cp = d.xz / (ay + 0.12) * 0.9 - uDrift;
+    vec2 wq = vec2(fbm(cp * 0.7 + 5.0), fbm(cp * 0.7 + 9.0));
+    float n = fbm(cp + 0.3 * wq);
+    vec3 sd3 = normalize(uSunD); vec2 sxz = sd3.xz / max(length(sd3.xz), 1e-3);
+    float n2 = fbm(cp + 0.3 * wq + sxz * 0.14);
+    float th = mix(0.8, 0.16, uCov);
+    float cov = smoothstep(th, th + 0.14 + 0.12 * uCov, n);
+    float thick = smoothstep(th + 0.05, th + 0.45, n);
+    float litE = clamp(0.5 + (n - n2) * 5.0, 0.0, 1.0);
+    // (the storm weight uStk: the cloud is the storm sky's own grey, not lit toward white, and its bases darker)
+    vec3 base = mix(uHor * 1.08 + 0.05 * (1.0 - uStk), vec3(0.92, 0.94, 0.97), 0.35 * (1.0 - night) * (1.0 - uStk));
+    vec3 cc = mix(base * mix(0.8, 0.5, uCov * thick) * (1.0 - 0.3 * uStk), base * mix(1.12, 1.0, uStk), litE * (1.0 - 0.6 * thick));
+    cc += uDisc * uSunOn * (0.25 + 0.75 * litE) * (1.0 - thick) * 0.7 * pow(max(cs, 0.0), 8.0);
+    cc = mix(cc, uHor * 0.6 + uZen * 0.3, night * 0.7);
+    float hz = smoothstep(0.0, 0.12, ay);
+    float al = cov * mix(0.5, 0.95, uCov) * mix(0.55, 1.0, hz) * (0.55 + 0.45 * smoothstep(-0.9, -0.2, y));
+    c = mix(c, cc, al);
+    sunCov = cov * smoothstep(0.9990, 0.9997, cs);
+  } else {
     vec2 cp = d.xz / (0.35 + abs(y)) * 1.6 - uDrift;
     float n = fbm(cp + 0.25 * vec2(fbm(cp * 0.7 + 5.0), fbm(cp * 0.7 + 9.0)));
     float cov = smoothstep(0.52, 0.8, n) * (0.55 + 0.45 * smoothstep(-0.9, -0.2, y));
@@ -94,7 +117,7 @@ let sky = null;
 function mk(gl) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("sky: " + gl.getShaderInfoLog(o)); return o; };
   const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, SKY_VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, SKY_FS)); gl.linkProgram(p);
-  const U = {}; for (const n of ["uZ", "uInv", "uZen", "uHor", "uDisc", "uMoon", "uSunD", "uMoonD", "uStars", "uSunOn", "uMoonOn", "uT", "uAsp", "uDrift", "uLens"]) U[n] = gl.getUniformLocation(p, n);
+  const U = {}; for (const n of ["uZ", "uInv", "uZen", "uHor", "uDisc", "uMoon", "uSunD", "uMoonD", "uStars", "uSunOn", "uMoonOn", "uT", "uAsp", "uDrift", "uLens", "uCov", "uStk"]) U[n] = gl.getUniformLocation(p, n);
   return { p, U, vao: gl.createVertexArray() };
 }
 const SKY_OFF = typeof location !== "undefined" && new URLSearchParams(location.search).get("dome") === "0";
@@ -122,6 +145,8 @@ export function drawSkyDome(gl, vp) {
   const vw = gl.drawingBufferWidth, vh = gl.drawingBufferHeight; gl.uniform1f(sky.U.uAsp, vh ? vw / vh : 1.6);
   const w = s.wind || [0.004, 0.0015]; gl.uniform2f(sky.U.uDrift, w[0] * T, w[1] * T);
   gl.uniform1f(sky.U.uLens, LENS_ON ? (RAYS_OLD ? 1 : 2) : 0);
+  gl.uniform1f(sky.U.uCov, Number.isFinite(s.cloudCover) ? s.cloudCover : -1); // #105 (-1: the 0.10 clouds)
+  gl.uniform1f(sky.U.uStk, Math.min(1, Math.max(0, +s.storm || 0)));
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.depthMask(true); if (dt) gl.enable(gl.DEPTH_TEST); if (bl) gl.enable(gl.BLEND);
   return true;
@@ -136,7 +161,7 @@ export function setV23Uniforms(gl, program, state) {
   if (L.uSkyZenM) gl.uniform3fv(L.uSkyZenM, s ? s.reflZen : [1, 1, 1]);
   if (L.uGlitM) gl.uniform3fv(L.uGlitM, s ? s.glit : [1, 1, 1]);
   if (L.uBedS) gl.uniform1f(L.uBedS, state.size || 250);
-  if (L.uStorm) gl.uniform1f(L.uStorm, s && s.storm ? 1 : 0); // #11 the storm sky (sky.js), a runtime switch
+  if (L.uStorm) gl.uniform1f(L.uStorm, s ? Math.min(1, Math.max(0, +s.storm || 0)) : 0); // #11 the storm sky (sky.js); #105 continuous 0-1
   // #89 the glitter's light: the body the dome draws (the geometric sun by day, the moon by night), not the shading light
   if (L.uGlintD) { const d = s && s.dirs; if (d && d.distant !== false) gl.uniform3fv(L.uGlintD, s.night ? d.moon : d.sun); else gl.uniform3f(L.uGlintD, 0, 0, 0); } // 0: the shading light (?sunarc=screen pins the disc to the screen)
   if (L.uSunC) gl.uniform3fv(L.uSunC, s && s.sunC ? s.sunC : [1, 1, 1]);
@@ -147,7 +172,7 @@ export function setV23Uniforms(gl, program, state) {
   if (L.uRip) { setRippleScale(state.size || 250); const r = rippleUniforms(state.fx ? state.fx.t : 0); gl.uniform4fv(L.uRip, r.pack); gl.uniform4f(L.uRipP, r.p[0], r.p[1], r.p[2], r.p[3]); }
 }
 let clarK = 1;
-export function setBedOnly(gl, program, size) { let L = cache.get(program); if (!L) { L = { uBedS: gl.getUniformLocation(program, "uBedS"), uClarK: gl.getUniformLocation(program, "uClarK"), uStorm: gl.getUniformLocation(program, "uStorm") }; cache.set(program, L); } if (L.uBedS) gl.uniform1f(L.uBedS, size || 250); if (L.uClarK) gl.uniform1f(L.uClarK, clarK); if (L.uStorm) { const s = globalThis.__oceanSky; gl.uniform1f(L.uStorm, s && s.storm ? 1 : 0); } }
+export function setBedOnly(gl, program, size) { let L = cache.get(program); if (!L) { L = { uBedS: gl.getUniformLocation(program, "uBedS"), uClarK: gl.getUniformLocation(program, "uClarK"), uStorm: gl.getUniformLocation(program, "uStorm") }; cache.set(program, L); } if (L.uBedS) gl.uniform1f(L.uBedS, size || 250); if (L.uClarK) gl.uniform1f(L.uClarK, clarK); if (L.uStorm) { const s = globalThis.__oceanSky; gl.uniform1f(L.uStorm, s ? Math.min(1, Math.max(0, +s.storm || 0)) : 0); } }
 
 // #90 the lens sun: a screen-space pass after the scene (additive, no depth write, a quad round the sun and one per ghost): bloom, thin diffraction spikes, faint
 // coloured ghosts reflected through the screen centre and a halo ring, over the dome's white core. It shows only what of
@@ -244,7 +269,7 @@ const TAPS = [-0.6, 0, 0.6]; // a 3 x 3 patch of points on the disc, each a ~3 p
 const DISC_R = Math.acos(0.9996); // the dome disc's angular radius (SKY_FS: smoothstep(0.99955, 0.99965, cs))
 export function drawSunLens(gl) {
   const s = globalThis.__oceanSky, V = globalThis.__oceanView;
-  if (!LENS_ON || NODISC || !s || s.storm || !V || !V.vp || !(gl instanceof WebGL2RenderingContext) || (globalThis.__oceanUW && globalThis.__oceanUW.under)) { globalThis.__oceanLens = null; return; }
+  if (!LENS_ON || NODISC || !s || (+s.storm || 0) >= 0.6 || !V || !V.vp || !(gl instanceof WebGL2RenderingContext) || (globalThis.__oceanUW && globalThis.__oceanUW.under)) { globalThis.__oceanLens = null; return; }
   const d = s.dirs; if (!d || !d.sunOn) { if (lens) lens.vis = 0; globalThis.__oceanLens = { on: false }; return; }
   if (!lens) { try { lens = mkLens(gl); } catch (e) { globalThis.__oceanLensErr = String(e.message || e); globalThis.__oceanLens = null; return; } }
   const m = V.vp, sd = d.sun, cw = m[3] * sd[0] + m[7] * sd[1] + m[11] * sd[2];

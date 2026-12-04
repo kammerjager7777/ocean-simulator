@@ -14,7 +14,7 @@ import { sample, release, cancel, velocity } from "./coast.js";
 import { bfLevel, BF } from "./arrow.js";
 import { swellView, setSwellUser, setSwellUserMany, relockSwell } from "./swell.js";
 import { writeSwellParams, writeSeaParams, PRESET_NAMES, parseShare } from "./share.js";
-import { isStormSky, setStormSky } from "./sky.js";
+import { isStormSky, setStormSky, WX_OLD, WX_PRESETS, weatherNow, weatherPreset, setWeather } from "./sky.js";
 import { SWELL_LIMITS, swellUser } from "../../physics/shoreWaves.js";
 import { GRAVITY } from "../../physics/gravity.js";
 import { peakAngularFrequency, wavenumber } from "../../physics/spectrum.js";
@@ -90,6 +90,8 @@ const I = {
   tide: '<svg class="ss-ico" viewBox="0 0 12 12"><path d="M1.5 8.4 h9"/><path d="M2 8.4 C3 6.2 4.2 5 6 5 S9 6.2 10 8.4"/><path d="M1.5 3.6 h9" opacity="0.4"/></svg>',
   clar: '<svg class="ss-ico" viewBox="0 0 12 12"><circle cx="6" cy="6" r="2"/><path d="M6 1.6 v1.6M6 8.8 v1.6M1.6 6 h1.6M8.8 6 h1.6"/></svg>',
   cur: '<svg class="ss-ico" viewBox="0 0 12 12"><path d="M1.5 4.2 h7.2 l-1.6-1.6"/><path d="M10.5 7.8 h-7.2 l1.6 1.6"/></svg>',
+  cloud: '<svg class="ss-ico" viewBox="0 0 12 12"><path d="M3.4 9.2h5.4a2 2 0 0 0 .2-4 2.9 2.9 0 0 0-5.5-.6A2.3 2.3 0 0 0 3.4 9.2z"/></svg>',
+  storm: '<svg class="ss-ico" viewBox="0 0 12 12"><path d="M3.4 7.4h5.4a2 2 0 0 0 .2-4 2.9 2.9 0 0 0-5.5-.6A2.3 2.3 0 0 0 3.4 7.4z"/><path d="M6.3 8.2 5.2 10.2h1.6L5.8 11.6"/></svg>',
   lock: '<svg viewBox="0 0 12 12"><path d="M3.6 5.5V3.8a2.4 2.4 0 0 1 4.8 0V5.5"/><rect x="2.2" y="5.5" width="7.6" height="5.2" rx="1.2"/></svg>',
   open: '<svg viewBox="0 0 12 12"><path d="M3.6 5.5V4.2a2.4 2.4 0 0 1 4.6-.8"/><rect x="2.2" y="5.5" width="7.6" height="5.2" rx="1.2"/></svg>',
 };
@@ -144,6 +146,12 @@ stack.innerHTML = `
   <div class="ss-wrow" title="Clarity: how far you can see a white disk down (Secchi depth). Drag the reticle down for clearer water, up for murkier.">${I.clar}<span class="ss-lab">Clarity</span><span class="ss-ret" id="ss-clar" role="slider" tabindex="0" aria-label="Water clarity, Secchi depth in metres. Drag down for clearer, up for murkier, or use the arrow keys."><svg viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="2" fill="#1a1d22" stroke="rgba(246,248,255,0.25)" stroke-width="0.8"/><circle class="disk" cx="8" cy="8" r="3.2" fill="#F4F7FB"/><circle cx="8" cy="8" r="3.2" fill="none" stroke="rgba(246,248,255,0.7)" stroke-width="0.9"/><path d="M8 3.2 v2.2M8 10.6 v2.2M3.2 8 h2.2M10.6 8 h2.2" stroke="rgba(246,248,255,0.7)" stroke-width="0.9" fill="none"/></svg></span><span class="ss-val" id="ss-clar-v">22 m</span></div>
   <div class="ss-wrow ss-currow" title="Current along the wind: right runs with the wind, left against it (steeper waves).">${I.cur}<span class="ss-lab">Current</span>${track("ss-cur", "Current along the wind, metres per second; negative is against the wind", "cur")}<span class="ss-val" id="ss-cur-v">still</span></div>
 </section>
+${WX_OLD ? "" : `<section class="ss-card ss-weather" aria-label="Weather">
+  <div class="ss-title"><span>Weather</span><span class="ss-wxnote" title="Weather sets the sky and the light only, never the wind or the swell">sky only</span></div>
+  <div class="ss-prow ss-wxrow" role="group" aria-label="Weather presets">${Object.entries(WX_PRESETS).map(([k, p]) => `<button type="button" class="ss-preset" data-w="${k}">${p.name}</button>`).join("")}</div>
+  <div class="ss-wrow" title="Cloud cover in okta: eighths of the sky under cloud, 0 clear to 8 overcast">${I.cloud}<span class="ss-lab">Clouds</span>${track("ss-okta", "Cloud cover, 0 to 8 okta", "okta")}<span class="ss-val" id="ss-okta-v">3 okta</span></div>
+  <div class="ss-wrow" title="Storm light: from the clear sky's sun to the grey storm sky (no sun, no glitter, slate water)">${I.storm}<span class="ss-lab">Storm</span>${track("ss-wxs", "Storm light, none to full", "wxs")}<span class="ss-val" id="ss-wxs-v">none</span></div>
+</section>`}
 <div class="ss-later" aria-hidden="true" hidden>
   <div class="ss-laterrow"><span>+ Second swell</span><span class="tag">Later</span></div>
   <div class="ss-laterrow"><span>+ Gusts</span><span class="tag">Later</span></div>
@@ -433,6 +441,17 @@ chopEl.addEventListener("keydown", (e) => {
 autoBtn.addEventListener("click", (e) => { e.stopPropagation(); if (globalThis.__steep && globalThis.__steep.override) toAuto(); });
 
 // ---------- clarity: the Secchi reticle, dragged down for clearer water ----------
+// #105 Weather: the sky only (sky.js setWeather); the address carries it as ?wx= (a preset) or ?okta= / ?wxstorm=
+const wxUrl = () => {
+  const u = new URL(location.href), w = weatherNow(), p = weatherPreset();
+  for (const k of ["wx", "okta", "wxstorm"]) u.searchParams.delete(k);
+  if (!w.forced && p !== "fair") { if (p) u.searchParams.set("wx", p); else { u.searchParams.set("okta", String(w.okta)); u.searchParams.set("wxstorm", String(w.storm)); } }
+  history.replaceState(history.state, "", u.toString());
+};
+const wxSet = (o) => { setWeather(o); wxUrl(); };
+const oktaS = WX_OLD ? null : slider("ss-okta", { lo: 0, hi: 8, step: 1, big: 2, get: () => weatherNow().okta, set: (v) => wxSet({ okta: v }), text: (v) => `${v} okta` });
+const wxsS = WX_OLD ? null : slider("ss-wxs", { lo: 0, hi: 1, step: 0.05, big: 0.25, get: () => weatherNow().storm, set: (v) => wxSet({ storm: v }), text: (v) => (v <= 0 ? "none" : `${Math.round(v * 100)} percent`) });
+if (!WX_OLD) for (const b of stack.querySelectorAll(".ss-wxrow .ss-preset")) b.addEventListener("click", () => { const p = WX_PRESETS[b.dataset.w]; wxSet({ okta: p.okta, storm: p.storm }); });
 const clarEl = $s("#ss-clar");
 let clarDrag = null;
 const setClar = (v) => ui.set("clarity", Math.round(clamp(v, 3, 40) * 10) / 10);
@@ -684,6 +703,12 @@ ui.register({
     clarEl.setAttribute("aria-valuetext", `${Math.round(clar)} metres Secchi depth`);
     curS.draw();
     txt("#ss-cur-v", curText(num("cur")));
+    if (oktaS) {
+      const w = weatherNow(), p = weatherPreset();
+      oktaS.draw(); wxsS.draw();
+      txt("#ss-okta-v", `${w.okta} okta`); txt("#ss-wxs-v", w.storm <= 0 ? "none" : `${Math.round(w.storm * 100)}%`);
+      for (const b of stack.querySelectorAll(".ss-wxrow .ss-preset")) tog(b, "on", b.dataset.w === p);
+    }
     // cross-highlight from the arrows
     tog($s("#ss-wind"), "hl", ui.arrowHover === "wind" || ui.seaHover === "wind");
     tog($s("#ss-swell"), "hl", ui.arrowHover === "swell" || ui.seaHover === "swell");
