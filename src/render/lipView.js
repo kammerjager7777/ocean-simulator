@@ -25,24 +25,13 @@ const LIP_SUB = 4;
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 const LIP_DBG = Q.get("lipdbg") === "1";
 
-export function createLipView(gl) {
-  const n = BREAK_RAYS;
-  const starts = []; { let s = 0; for (const p of PARTS) { starts.push(s); s += p; } }
-  const vs = `#version 300 es
-precision highp float;
-uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT;
-out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC;
-${LIP_SHAPE_GLSL}
-const int NS = ${LIP_NS}; const int SUB = ${LIP_SUB};
-void partOf(int si, out int part, out float f) {
-  ${PARTS.map((p, i) => `if (si < ${starts[i] + p}) { part = ${i}; f = float(si - ${starts[i]}) / ${(p - 1).toFixed(1)}; return; }`).join("\n  ")}
-  part = 4; f = 1.0;
-}
-struct St { vec2 x; vec2 n; float d; float H; float tau; float str; float k; float c; float hb; float aL; float arc; float Tb; };
+// The stations' texture read in a vertex shader: one station, and a slice between two of them.
+const STATION_GLSL = `const int SUB = ${LIP_SUB};
+struct St { vec2 x; vec2 n; float d; float H; float tau; float str; float k; float c; float hb; float aL; float arc; float Tb; float sp; };
 St station(int q) {
-  q = (q % ${n} + ${n}) % ${n};
+  q = (q % ${BREAK_RAYS} + ${BREAK_RAYS}) % ${BREAK_RAYS};
   vec4 a = texelFetch(uLip, ivec2(q, 0), 0), b = texelFetch(uLip, ivec2(q, 1), 0), c = texelFetch(uLip, ivec2(q, 2), 0), d = texelFetch(uLip, ivec2(q, 3), 0);
-  return St(a.xy, a.zw, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.z);
+  return St(a.xy, a.zw, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.z, d.w);
 }
 float cr(float a, float b, float c, float d, float t) { return 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t); }
 // The slice col of the mesh: SUB to a station, between it and the next on a smooth curve through the four round it
@@ -54,7 +43,7 @@ St slice(int col) {
   St b = station(q);
   if (t == 0.0) return b;
   St c = station(q + 1);
-  if (abs(c.d - b.d) > 2.5) { b.str = 0.0; return b; }
+  if (abs(c.d - b.d) > 2.5) { b.str = 0.0; b.sp = 0.0; return b; }
   St a = station(q - 1), d = station(q + 2);
   if (abs(a.d - b.d) > 2.5) a = b;
   if (abs(d.d - c.d) > 2.5) d = c;
@@ -64,9 +53,34 @@ St slice(int col) {
   o.d = cr(a.d, b.d, c.d, d.d, t); o.tau = cr(a.tau, b.tau, c.tau, d.tau, t);
   o.H = max(cr(a.H, b.H, c.H, d.H, t), 0.0); o.str = clamp(cr(a.str, b.str, c.str, d.str, t), 0.0, 1.0);
   o.k = mix(b.k, c.k, t); o.c = mix(b.c, c.c, t); o.hb = mix(b.hb, c.hb, t);
+  o.sp = clamp(cr(a.sp, b.sp, c.sp, d.sp, t), 0.0, 1.0);
   o.aL = mix(b.aL, c.aL, t); o.Tb = mix(b.Tb, c.Tb, t); o.arc = mix(b.arc, c.arc, t);
   return o;
 }
+`;
+const NOISE_GLSL = `float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.3 * x + 1.3); }
+`;
+// #114 the whitewater: points of the roller's section, and the spray's points
+const ROLL_NS = 26, SPRAY_N = 120000;
+const WW_ON = Q.get("ww") !== "0";
+
+export function createLipView(gl) {
+  const n = BREAK_RAYS;
+  const starts = []; { let s = 0; for (const p of PARTS) { starts.push(s); s += p; } }
+  const vs = `#version 300 es
+precision highp float;
+uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC;
+${LIP_SHAPE_GLSL}
+const int NS = ${LIP_NS};
+void partOf(int si, out int part, out float f) {
+  ${PARTS.map((p, i) => `if (si < ${starts[i] + p}) { part = ${i}; f = float(si - ${starts[i]}) / ${(p - 1).toFixed(1)}; return; }`).join("\n  ")}
+  part = 4; f = 1.0;
+}
+${STATION_GLSL}
 vec3 place(St s, int si) {
   int part; float f; partOf(si, part, f);
   vec2 p = lipSection(part, f, max(s.H, 0.05), s.tau, s.k, s.c, s.aL, s.Tb, s.str);
@@ -91,7 +105,7 @@ void main() {
   vW = P;
   float b = lipB(max(s.H, 0.05), s.tau, s.Tb, s.aL) * s.str;
   // a: the skin is there (it comes in as the wave starts to steepen); edge: its back and front ends fade into the sea
-  float alpha = smoothstep(0.4, 0.6, b);
+  float alpha = smoothstep(0.4, 0.75, b);
   float edge = part == 0 ? smoothstep(0.0, 0.5, f) : part == 4 ? 0.0 : part == 3 ? 1.0 - smoothstep(0.8, 0.98, f) : 1.0;
   vA = vec4(float(part), f, alpha * edge, b);
   vB = vec4(s.arc, s.tau, s.aL, max(s.H, 0.05));
@@ -102,11 +116,7 @@ void main() {
 precision highp float;
 uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT;
 in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; out vec4 o;
-float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
-float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.3 * x + 1.3); }
-vec3 skyAt(vec3 d) {
+${NOISE_GLSL}vec3 skyAt(vec3 d) {
   float up = clamp(d.y, 0.0, 1.0);
   return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
 }
@@ -129,8 +139,8 @@ void main() {
   float px = fwidth(arc);
   // (no one frequency along the crest: each octave's lines are bent by a slow drift, and they come in patches)
   float w1 = fbm(vec2(arc * 0.61, sl * 0.21 + 2.0)), w2 = fbm(vec2(arc * 1.37 + 5.0, sl * 0.33));
-  float c1 = (fbm(vec2((arc + 0.9 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
-  float c2 = (fbm(vec2((arc + 0.45 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.005, 0.016, px));
+  float c1 = (fbm(vec2((arc + 0.9 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.006, 0.02, px));
+  float c2 = (fbm(vec2((arc + 0.45 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.003, 0.009, px));
   float c3 = (fbm(vec2((arc + 0.3 * w1) * 23.1 + 3.0 * w2, sl * 0.62 + 9.0)) - 0.5) * (1.0 - smoothstep(0.002, 0.007, px));
   float clump = 0.35 + 0.65 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)));
   float comb = (0.6 * c1 + 0.45 * c2 + 0.3 * c3) * clump * own * (roof ? 0.5 : 1.0);
@@ -165,7 +175,7 @@ void main() {
   float down = smoothstep(0.45, 0.85, -Tr.y) * (lipOut || roof ? 0.35 : 0.8);
   vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
   body *= roof ? 1.0 : 0.72 + 0.4 * max(dot(N, L), 0.0);
-  body *= 1.0 + 0.45 * comb * glass;
+  body *= 1.0 + 0.3 * comb * glass;
   // what the skin reflects: the sky; under the lip, the water of the face and the trough instead
   vec3 refl = R.y > 0.0 ? skyAt(R) : mix(scat, seen, 0.5);
   float inTube = smoothstep(0.0, 0.7 * aL, tau) * (1.0 - smoothstep(aL, aL + 0.5, tau));
@@ -180,7 +190,7 @@ void main() {
   float nz = fbm(vec2(arc * 2.3, flow * 3.1 * H + 1.7 * tau));
   float along = lipOut ? f : roof ? 1.0 - f : 0.0;
   float nzf = 0.6 * vn(vec2(arc * 9.0, flow * 7.0 * H + 2.5 * tau)) + 0.4 * vn(vec2(arc * 23.0, flow * 15.0 * H + 4.0 * tau));
-  float fray = (lipOut || roof) ? smoothstep(roof ? 0.93 : 0.84, roof ? 1.06 : 1.02, along + 0.22 * (nzf - 0.5)) * smoothstep(0.08 * aL, 0.4 * aL, tau) : 0.0;
+  float fray = (lipOut || roof) ? smoothstep(roof ? 0.93 : 0.84, roof ? 1.06 : 1.02, along + 0.22 * (nzf - 0.5)) * smoothstep(0.6 * aL, aL, tau) : 0.0;
   float landed = smoothstep(aL - 0.03, aL + 0.22, tau);
   float crash = (lipOut || roof) ? landed : face ? landed * smoothstep(0.75, 0.35, f + 0.5 * (nz - 0.5)) : 0.0;
   float ww = clamp(max(fray, crash * smoothstep(0.2, 0.6, nz + 0.6 * landed)), 0.0, 1.0);
@@ -189,10 +199,8 @@ void main() {
   float a = vA.z;
   // the lip's very edge is drops, not a sheet; and once it has landed the sheet breaks up
   if (lipOut || roof) {
-    a *= 1.0 - smoothstep(0.9, 1.0, along + 0.2 * (nzf - 0.5)) * 0.9;
-    // and thin enough toward it for what is behind to show
-    a *= mix(1.0, 0.8, smoothstep(0.4, 0.95, along));
-    a *= 1.0 - smoothstep(0.25, 0.8, landed + 0.6 * (fbm(vec2(arc * 13.0, flow * 11.0 * H)) - 0.5) * landed);
+    // once it has landed it goes to whitewater from its edge back to its root, as one piece (no scraps left hanging)
+    a *= 1.0 - smoothstep(0.0, 0.22, along - (1.0 - 1.35 * landed) + 0.12 * (nzf - 0.5));
   }
   o = vec4(col * dayTint, a);
   ${LIP_DBG ? "o = vec4(part < 0.5 ? vec3(0.2, 0.2, 1.0) : part < 1.5 ? vec3(1.0, 0.2, 0.2) : part < 2.5 ? vec3(1.0, 1.0, 0.2) : part < 3.5 ? vec3(0.2, 1.0, 0.2) : vec3(1.0, 0.2, 1.0), 1.0);" : ""}
@@ -201,6 +209,166 @@ void main() {
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.error("lip link fail", gl.getProgramInfoLog(prog)); return null; }
   const U = {}; for (const k of ["uLip", "viewProj", "uCell", "uT", "eye", "uSun", "dayTint"]) U[k] = gl.getUniformLocation(prog, k);
+  // ---- #114 the whitewater. Where the lip has landed the wave goes on as a bore: a roller of foam from the crest
+  // down what was the face to a toe in front, piled highest just after the landing and sinking as the bore spends
+  // itself, gone before the next crest is half a period behind. On a spilling stretch (a gentle bed: no lip) the
+  // same roller starts as a little foam at the crest when it breaks and grows down the face. ROLL_GLSL has where
+  // it is and how much; the spray uses it too.
+  const ROLL_GLSL = `
+struct Roll { float amt; float xb; float xt; float amp; float wP; };
+Roll rollOf(St s) {
+  float H = max(s.H, 0.05), tEnd = 0.4 * 6.28318 / (s.k * s.c), tl = s.tau - s.aL;
+  float pl = s.str * smoothstep(-0.02, 0.25, tl), sl = s.sp * smoothstep(0.0, 0.5, s.tau);
+  Roll R; R.wP = pl / (pl + sl + 1e-5);
+  R.amt = max(pl, sl) * (1.0 - smoothstep(tEnd - 1.0, tEnd, s.tau));
+  float sink = 1.0 - 0.5 * smoothstep(0.0, tEnd, s.tau);
+  R.xb = mix(-0.15 * H, mix(0.55 * H, -0.3 * H, smoothstep(0.0, 0.35, tl)), R.wP);
+  R.xt = mix(mix(0.15 * H, 1.8 * H, smoothstep(0.0, 2.5, s.tau)), mix(1.05 * H, 1.8 * H, smoothstep(0.0, 0.9, tl)), R.wP);
+  R.amp = sink * H * mix(0.04 + 0.09 * smoothstep(0.0, 1.2, s.tau), mix(0.36, 0.2, smoothstep(0.1, 0.9, tl)), R.wP);
+  return R;
+}
+// the water the roller lies on at xi: the back of the crest, the straight run from the crest to the foot of what
+// was the face (the hollow under it has filled), the trough
+float rollBase(St s, float xi) {
+  float H = max(s.H, 0.05), b = lipB(H, s.tau, s.Tb, s.aL) * s.str;
+  if (xi <= 0.0) return lipBack(xi, H, s.k, b);
+  float foot = lipFootXi(H, s.k, b);
+  return max(xi < foot ? mix(lipBack(0.0, H, s.k, b), lipFront(foot, H, s.k, b), xi / foot) : lipFront(xi, H, s.k, b), lipLin(xi, H, s.k));
+}
+`;
+  const rvs = `#version 300 es
+precision highp float;
+uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uT;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec2 vB;
+${LIP_SHAPE_GLSL}
+${STATION_GLSL}
+${NOISE_GLSL}
+${ROLL_GLSL}
+const int NR = ${ROLL_NS};
+vec3 rplace(St s, float f) {
+  Roll R = rollOf(s);
+  float xi = mix(R.xb, R.xt, f);
+  // lumps of foam, tumbling forward down the roller
+  float lump = fbm(vec2(s.arc * 2.1, f * 3.2 - uT * 0.9)) + 0.5 * vn(vec2(s.arc * 5.3 + 3.0, f * 7.0 - uT * 1.7));
+  float h = R.amp * pow(max(sin(3.14159 * f), 0.0), 0.55) * (0.55 + 0.6 * lump) * sqrt(R.amt);
+  vec2 xz = s.x + s.n * (s.d + xi);
+  return vec3(xz.x, rollBase(s, xi) + h + 0.04, xz.y);
+}
+void main() {
+  int col = gl_VertexID / NR, si = gl_VertexID - col * NR;
+  float f = float(si) / float(NR - 1), df = 1.0 / float(NR - 1);
+  St s = slice(col);
+  vec3 P = rplace(s, f);
+  vec3 dS = rplace(s, min(f + df, 1.0)) - rplace(s, max(f - df, 0.0));
+  St s0 = slice(col - 1), s1 = slice(col + 1);
+  vec3 Pa = abs(s0.d - s.d) < 2.5 ? rplace(s0, f) : P, Pb = abs(s1.d - s.d) < 2.5 ? rplace(s1, f) : P;
+  vec3 dU = Pb - Pa;
+  if (dot(dU, dU) < 1e-8) dU = vec3(-s.n.y, 0.0, s.n.x);
+  vec3 N = cross(dS, dU);
+  vN = dot(N, N) > 1e-12 ? normalize(N) : vec3(0.0, 1.0, 0.0);
+  if (vN.y < 0.0) vN = -vN;
+  Roll R = rollOf(s);
+  vW = P; vA = vec4(f, R.amt, s.arc, s.tau); vB = vec2(R.wP, max(s.H, 0.05));
+  gl_Position = viewProj * vec4(P, 1.0);
+}`;
+  const rfs = `#version 300 es
+precision highp float;
+uniform vec3 uSun; uniform vec3 dayTint; uniform float uT;
+in vec3 vW; in vec3 vN; in vec4 vA; in vec2 vB; out vec4 o;
+${NOISE_GLSL}
+void main() {
+  float f = vA.x, amt = vA.y, arc = vA.z;
+  if (amt <= 0.004) discard;
+  // the foam: churned, in lumps that tumble down the roller; thick and white in its body, torn to lace at its toe
+  // and behind the crest, where it is left on the water in streaks
+  vec2 uv = vec2(arc * 1.7, f * 4.5 - uT * 0.8);
+  float n1 = fbm(uv), n2 = fbm(uv * 3.1 + vec2(7.0, -uT * 0.7)), n3 = vn(uv * 9.0 + vec2(1.0, -uT * 1.5));
+  float toe = smoothstep(0.0, 0.2, 1.0 - f + 0.25 * (n1 - 0.5) + 0.1 * (n2 - 0.5));
+  float back = smoothstep(0.0, 0.3, f + 0.3 * (n2 - 0.5));
+  float lace = mix(smoothstep(0.38, 0.62, n2 + 0.35 * (n3 - 0.5)), 1.0, smoothstep(0.2, 0.5, f) * smoothstep(0.0, 0.25, 1.0 - f));
+  float a = toe * back * lace * smoothstep(0.0, 0.5, amt + 0.5 * (n1 - 0.5) * (1.0 - amt));
+  if (a < 0.01) discard;
+  vec3 L = normalize(uSun), N = normalize(vN + 0.7 * vec3(n2 - 0.5, 0.0, n3 - 0.5));
+  float lit = clamp(0.3 + 0.7 * max(dot(N, L), 0.0) + 0.7 * (n2 - 0.5) + 0.35 * (n3 - 0.5), 0.0, 1.0);
+  vec3 col = mix(vec3(0.60, 0.71, 0.77), vec3(0.97, 0.98, 0.98), lit);
+  o = vec4(col * dayTint, a * 0.96);
+}`;
+  // The spray: drops and mist thrown where the water is, stateless (each point lives one life after another, each
+  // from a place along the line picked by a hash; a station's clock runs a second a second, so where it was when
+  // the point was born is known). Three sources: the lip's edge while it falls (drops torn off it, falling with
+  // it); the landing (the splash-up, thrown up and on by as much as a wave height); the roller's top after.
+  const svs = `#version 300 es
+precision highp float;
+uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uT; uniform float uPx;
+out float vAl; out float vSeed;
+${LIP_SHAPE_GLSL}
+${STATION_GLSL}
+${ROLL_GLSL}
+float hsh(float n) { return fract(sin(n * 12.9898 + 78.233) * 43758.5453); }
+void main() {
+  float id = float(gl_VertexID);
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vAl = 0.0; vSeed = 0.0;
+  float life = 0.55 + 0.7 * hsh(id * 1.913 + 2.0);
+  float ph = uT / life + hsh(id * 0.731 + 1.0), cyc = floor(ph), age = fract(ph) * life;
+  float r1 = hsh(cyc * 13.17 + id * 0.71), r2 = hsh(cyc * 7.31 + id * 1.37 + 5.0), r3 = hsh(cyc * 3.7 + id * 2.1);
+  float r4 = hsh(cyc * 5.3 + id * 0.9), r5 = hsh(cyc * 9.1 + id * 0.3), r6 = hsh(cyc * 2.3 + id * 3.1);
+  St s = slice(int(r1 * float(${BREAK_RAYS} * SUB)));
+  if (s.str + s.sp <= 0.0) return;
+  float H = max(s.H, 0.05), tb = s.tau - age, tl = tb - s.aL;
+  float kind = hsh(id * 0.377 + 3.0);
+  float w, xi0, y0, vx, vy;
+  if (kind < 0.22) {
+    // off the lip's edge as it falls
+    float u = tb / s.aL;
+    if (u < 0.25 || u > 1.0) return;
+    float th = 0.22 * H, b = s.str, yc = lipBack(0.0, H, s.k, b);
+    vec2 nrm; vec2 e = lipTubeAt(lipTubeOf(H, s.k, b, u, th, yc), lipSweep(u), nrm);
+    w = s.str * 0.6; xi0 = e.x; y0 = e.y;
+    vx = s.c * (0.25 + 0.3 * r4); vy = 0.6 * r5 - 9.81 * tb * 0.7;
+  } else if (kind < 0.68) {
+    // the splash-up where the lip lands
+    if (tl < -0.03 || tl > 0.5) return;
+    w = s.str * (1.0 - smoothstep(0.2, 0.5, tl));
+    xi0 = (0.95 + 0.4 * (r3 - 0.5) + 0.6 * tl) * H; y0 = -0.1 * H;
+    vx = s.c * (0.1 + 0.55 * r4); vy = sqrt(2.0 * 9.81 * H * (0.15 + 0.95 * r5 * r5));
+  } else {
+    // off the roller's top
+    St sb = s; sb.tau = tb; Roll R = rollOf(sb);
+    if (R.amt <= 0.02) return;
+    w = R.amt * mix(0.35, 0.8, R.wP);
+    xi0 = mix(R.xb, R.xt, 0.2 + 0.6 * r3); y0 = rollBase(sb, xi0) + R.amp;
+    vx = s.c * (0.05 + 0.25 * r4); vy = (0.6 + 2.0 * r5 * r5) * mix(0.6, 1.0, R.wP);
+  }
+  if (r2 > w) return;
+  // born in the crest's frame of then (the crest was c * age further back), carried on with the wave and its own throw
+  float along = s.d - s.c * age + xi0 + (s.c + vx) * age * (1.0 - 0.25 * age);
+  vec2 side = vec2(-s.n.y, s.n.x);
+  vec2 xz = s.x + s.n * along + side * (r6 - 0.5) * (0.5 + 1.2 * age);
+  float y = y0 + vy * age - 4.905 * age * age;
+  if (y < -0.3 * H) return;
+  float sizeM = mix(0.05, 0.2, r6 * r6) * (1.0 + 1.5 * age);
+  vec4 q = viewProj * vec4(xz.x, y, xz.y, 1.0);
+  float px = sizeM * uPx / max(q.w, 0.05);
+  gl_PointSize = clamp(px, 1.5, 64.0);
+  vAl = 0.42 * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.55 * life, life, age));
+  vSeed = r5;
+  gl_Position = q;
+}`;
+  const sfs = `#version 300 es
+precision mediump float;
+uniform vec3 dayTint;
+in float vAl; in float vSeed; out vec4 o;
+void main() {
+  vec2 c = gl_PointCoord * 2.0 - 1.0; float r2 = dot(c, c);
+  if (r2 > 1.0 || vAl <= 0.003) discard;
+  vec3 col = mix(vec3(0.70, 0.78, 0.84), vec3(0.97, 0.98, 0.98), 0.5 + 0.5 * clamp(0.5 - 0.5 * c.y, 0.0, 1.0));
+  o = vec4(col * dayTint, vAl * exp(-2.5 * r2) * (1.0 - r2));
+}`;
+  const link = (v, f, name) => { const pg = gl.createProgram(); gl.attachShader(pg, sh(gl.VERTEX_SHADER, v)); gl.attachShader(pg, sh(gl.FRAGMENT_SHADER, f)); gl.linkProgram(pg); if (!gl.getProgramParameter(pg, gl.LINK_STATUS)) { console.error(name + " link fail", gl.getProgramInfoLog(pg)); return null; } return pg; };
+  const rprog = WW_ON ? link(rvs, rfs, "roller") : null, sprog = WW_ON ? link(svs, sfs, "lip spray") : null;
+  const RU = {}, SU = {};
+  if (rprog) for (const k of ["uLip", "viewProj", "uT", "uSun", "dayTint"]) RU[k] = gl.getUniformLocation(rprog, k);
+  if (sprog) for (const k of ["uLip", "viewProj", "uT", "uPx", "dayTint"]) SU[k] = gl.getUniformLocation(sprog, k);
   // the stations' texture
   const tex = gl.createTexture();
   gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -214,6 +382,10 @@ void main() {
   { let o = 0; for (let q = 0; q < cols; q += 1) { const q1 = (q + 1) % cols; for (let s = 0; s < LIP_NS - 1; s += 1) { const a = q * LIP_NS + s, b = q1 * LIP_NS + s; idx[o++] = a; idx[o++] = b; idx[o++] = a + 1; idx[o++] = b; idx[o++] = b + 1; idx[o++] = a + 1; } } }
   const vao = gl.createVertexArray(), ibo = gl.createBuffer();
   gl.bindVertexArray(vao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW); gl.bindVertexArray(null);
+  const ridx = new Uint32Array(cols * (ROLL_NS - 1) * 6);
+  { let o = 0; for (let q = 0; q < cols; q += 1) { const q1 = (q + 1) % cols; for (let s = 0; s < ROLL_NS - 1; s += 1) { const a = q * ROLL_NS + s, b = q1 * ROLL_NS + s; ridx[o++] = a; ridx[o++] = b; ridx[o++] = a + 1; ridx[o++] = b; ridx[o++] = b + 1; ridx[o++] = a + 1; } } }
+  const rvao = gl.createVertexArray(), ribo = gl.createBuffer(), svao = gl.createVertexArray();
+  gl.bindVertexArray(rvao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ribo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, ridx, gl.STATIC_DRAW); gl.bindVertexArray(null);
   let have = false, rowsData = null;
 
   return {
@@ -242,6 +414,22 @@ void main() {
       gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0);
+      // #114 the whitewater over it, then the spray (neither writes depth: foam over foam does not cut itself)
+      const day = globalThis.__oceanDay, d0 = day ? day[0] : 1, d1 = day ? day[1] : 1, d2 = day ? day[2] : 1;
+      gl.depthMask(false);
+      if (rprog) {
+        gl.useProgram(rprog); gl.bindVertexArray(rvao); gl.uniform1i(RU.uLip, LIP_TEX_UNIT);
+        gl.uniformMatrix4fv(RU.viewProj, false, vp); gl.uniform1f(RU.uT, time); gl.uniform3f(RU.uSun, sun[0], sun[1], sun[2]); gl.uniform3f(RU.dayTint, d0, d1, d2);
+        gl.drawElements(gl.TRIANGLES, ridx.length, gl.UNSIGNED_INT, 0);
+      }
+      if (sprog) {
+        gl.useProgram(sprog); gl.bindVertexArray(svao); gl.uniform1i(SU.uLip, LIP_TEX_UNIT);
+        gl.uniformMatrix4fv(SU.viewProj, false, vp); gl.uniform1f(SU.uT, time); gl.uniform3f(SU.dayTint, d0, d1, d2);
+        // metres to pixels at distance 1: the projection's vertical scale (the length of viewProj's second row) x half the viewport
+        gl.uniform1f(SU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3]);
+        gl.drawArrays(gl.POINTS, 0, SPRAY_N);
+      }
+      gl.depthMask(true);
       if (cullOn) gl.enable(gl.CULL_FACE); if (!blendOn) gl.disable(gl.BLEND); if (!depthOn) gl.disable(gl.DEPTH_TEST);
       gl.bindVertexArray(null);
     },

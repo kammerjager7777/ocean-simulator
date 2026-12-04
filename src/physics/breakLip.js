@@ -52,7 +52,7 @@ export function createLipTracker() {
   const n = BREAK_RAYS;
   const data = new Float32Array(n * LIP_ROWS * 4);
   let version = -1, st = null;
-  const stats = { stations: 0, live: 0, maxH: 0 };
+  const stats = { stations: 0, live: 0, maxH: 0, plunging: 0, spilling: 0 };
   const jump = new Uint8Array(n), ease = new Float32Array(n).fill(1);
   if (typeof globalThis !== "undefined") globalThis.__lip = stats;
 
@@ -61,7 +61,8 @@ export function createLipTracker() {
     const t = B.trains.find((x) => x.id === "swell");
     if (!t || !bake.swell) return null;
     const P = t.pts, S = BREAK_STRIDE, nn = bake.n * bake.n, N = bake.n;
-    const w = new Float32Array(n), r = new Float32Array(n);
+    // ty: 1 a plunging stretch (the lip and the barrel), 2 a spilling one (whitewater down the face, #114); w: either
+    const w = new Float32Array(n), r = new Float32Array(n), ty = new Uint8Array(n);
     for (let q = 0; q < n; q += 1) r[q] = P[q * S + 11];
     // a step of the line from one break zone to another (an outer bar; an arrival's cut line) ends a stretch
     const step = (a, b) => Math.abs(r[a] - r[b]) > 1.5 + 6 * ((2 * Math.PI) / n) * Math.max(r[a], r[b]);
@@ -79,7 +80,7 @@ export function createLipTracker() {
       }
       med.sort((x, y) => x - y);
       const xi = med[med.length >> 1];
-      w[q] = xi >= XI_SPILL && xi <= XI_PLUNGE ? 1 : 0;
+      ty[q] = xi < XI_SPILL ? 2 : xi <= XI_PLUNGE ? 1 : 0; w[q] = ty[q] ? 1 : 0;
     }
     for (let q = 0; q < n; q += 1) if (step(q, (q + 1) % n)) { w[q] = 0; w[(q + 1) % n] = 0; }
     // a stretch shorter than 8 stations (about 5 m of the 250 m island's reef edge) is no breaker of its own
@@ -96,6 +97,9 @@ export function createLipTracker() {
       for (let k = 1; k <= 6; k += 1) if (!w[(q + k) % n] || !w[(q - k + n) % n]) { d = k; break; }
       const u = Math.min(1, (d - 0.5) / 6); str[q] = u * u * (3 - 2 * u);
     }
+    // where a stretch goes from plunging to spilling the one eases out as the other eases in, over 4 stations either side
+    const share = (kind) => { const out = new Float32Array(n); for (let q = 0; q < n; q += 1) { if (!w[q]) continue; let a = 0, m = 0; for (let j = -4; j <= 4; j += 1) { const i = (q + j + n) % n; if (!w[i]) continue; a += ty[i] === kind ? 1 : 0; m += 1; } out[q] = a / m; } return out; };
+    const mP = share(1), mS = share(2);
     // The line, the heading and the bed under it, smoothed along the stretch (a Gaussian, sigma 5 stations: 3 m
     // there, a tenth of the swell's length). The ray-by-ray line follows every bump of the reef's edge, some metres
     // in and out every few metres along; a crest does not break bump by bump (each piece on its own clock, the lip
@@ -122,7 +126,7 @@ export function createLipTracker() {
         A[q * 8 + a] = bil(tile, 1); PH[q * 8 + a] = bil(tile, 0); // per arrival: the height's share, the bake's psi
       }
     }
-    return { t, P, w, str, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH, omega };
+    return { t, P, w, str, mP, mS, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH, omega };
   }
 
   // Once a frame. B: the break lines (breakers.js); bake, shoreU: the shore layer's bake and this frame's components
@@ -131,7 +135,7 @@ export function createLipTracker() {
     if (!LIP_ON || !B || !bake || !shoreU || !I) return null;
     if (B.version !== version) { st = build(B, bake, I); version = B.version; }
     if (!st) return null;
-    const { P, str, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH } = st, S = BREAK_STRIDE;
+    const { P, str, mP, mS, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH } = st, S = BREAK_STRIDE;
     const sw0 = shoreU.sw0, sw1 = shoreU.sw1, wW = shoreU.swell * shoreU.mix;
     let live = 0, maxH = 0, stations = 0;
     for (let q = 0; q < n; q += 1) {
@@ -167,22 +171,23 @@ export function createLipTracker() {
         if (strength > 0 && tau > -Tb && tau < aL + 1.5) { live += 1; if (H > maxH) maxH = H; }
       }
       data[o] = x; data[o + 1] = z; data[o + 2] = HX[q]; data[o + 3] = HZ[q];
-      data[o + 4] = d; data[o + 5] = H; data[o + 6] = tau; data[o + 7] = strength;
+      data[o + 4] = d; data[o + 5] = H; data[o + 6] = tau; data[o + 7] = strength * mP[q];
       data[o + 8] = K[q]; data[o + 9] = C[q]; data[o + 10] = HB[q]; data[o + 11] = aL;
-      data[o + 12] = arc[q]; data[o + 13] = P[q * S + 11]; data[o + 14] = Tb; data[o + 15] = 0;
+      data[o + 12] = arc[q]; data[o + 13] = P[q * S + 11]; data[o + 14] = Tb; data[o + 15] = strength * mS[q];
     }
     // where the next station's crest is another wave (half a length away) the breaker has an end: it tapers out
     // over 5 stations either side, as at the ends of a stretch
     for (let q = 0; q < n; q += 1) {
       const o = q * 16, o1 = ((q + 1) % n) * 16;
-      jump[q] = data[o + 7] > 0 && data[o1 + 7] > 0 && Math.abs(data[o + 4] - data[o1 + 4]) > 2.5 ? 1 : 0;
+      jump[q] = data[o + 7] + data[o + 15] > 0 && data[o1 + 7] + data[o1 + 15] > 0 && Math.abs(data[o + 4] - data[o1 + 4]) > 2.5 ? 1 : 0;
     }
     for (let q = 0; q < n; q += 1) {
       if (!jump[q]) continue;
       for (let j = -4; j <= 5; j += 1) { const a = (q + j + n) % n, dist = j <= 0 ? -j : j - 1, u = dist / 5; ease[a] = Math.min(ease[a], u * u * (3 - 2 * u)); }
     }
-    for (let q = 0; q < n; q += 1) { if (ease[q] < 1) { data[q * 16 + 7] *= ease[q]; ease[q] = 1; } }
+    for (let q = 0; q < n; q += 1) { if (ease[q] < 1) { data[q * 16 + 7] *= ease[q]; data[q * 16 + 15] *= ease[q]; ease[q] = 1; } }
     stats.stations = stations; stats.live = live; stats.maxH = maxH;
+    { let a = 0, b = 0; for (let q = 0; q < n; q += 1) { if (data[q * 16 + 7] > 0) a += 1; if (data[q * 16 + 15] > 0) b += 1; } stats.plunging = a; stats.spilling = b; }
     return { data, n, rows: LIP_ROWS, cx: I.cx, cz: I.cz };
   }
   return { update, stats };
@@ -202,7 +207,7 @@ const float LIP_G = ${GRAVITY.toFixed(4)};
 float lipB(float H, float tau, float Tb, float aL) {
   return smoothstep(-Tb, 0.0, tau) * (1.0 - smoothstep(aL + 0.25, aL + 1.3, tau));
 }
-float lipW(float b) { return smoothstep(0.6, 0.9, b); }
+float lipW(float b) { return smoothstep(0.75, 0.95, b); }
 // the trough's weight: the water in front of the wave is drawn down as it steepens
 float lipBd(float b) { return smoothstep(0.1, 0.6, b); }
 float lipLin(float xi, float H, float k) { return 0.5 * H * cos(clamp(k * xi, -3.14159, 3.14159)); }
@@ -241,7 +246,7 @@ vec2 lipSea(float xi, float H, float k, float b) {
 // tipped 25 degrees forward and down (the long, tilted tube of an overturning wave: Longuet-Higgins 1982), its
 // back 0.15 H behind the crest and its top just in front of it: the roof falls away forward from the crest, and the
 // lip's edge lands 0.95 H in front of it. u: tau / aL, 0..1; th: the sheet's thickness over the roof.
-float lipSweep(float u) { return 1.5708 + 3.6652 * pow(u, 0.85); }
+float lipSweep(float u) { return 1.5708 + 3.6652 * pow(u, 0.65); }
 struct LipTube { vec2 c; float a; float bv; float cs; float sn; float phi0; };
 LipTube lipTubeOf(float H, float k, float b, float u, float th, float yc) {
   float s = smoothstep(0.0, 0.6, u);
@@ -275,7 +280,7 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
   // has landed; the lip itself does not go back (it breaks up where it is: lipView.js)
   float wL = step(0.0, tau) * str, wT = wL * (1.0 - smoothstep(aL + 0.05, aL + 0.65, tau));
   float u = clamp(tau / aL, 0.0, 1.0);
-  float th = 0.14 * H * smoothstep(0.0, 0.25, u);
+  float th = 0.22 * H * smoothstep(0.0, 0.25, u);
   LipTube T = lipTubeOf(H, k, b, u, th, yc);
   float sweep = lipSweep(u), root = min(sweep, 2.18);
   vec2 nrm;
@@ -291,7 +296,9 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
   // the lip's outer side: from the crest over the roof to the edge, the sheet thinning to nothing there (it has
   // been stretching for as long as it has been out)
   vec2 P = lipTubeAt(T, mix(root, sweep, f), nrm);
-  P += nrm * th * (1.0 - 0.96 * pow(f, 1.4));
+  // (to half its root's thickness, and round at the edge: a lip, not a blade)
+  float nose = max(f - 0.8, 0.0) / 0.2;
+  P += nrm * th * (1.0 - 0.5 * f) * sqrt(max(1.0 - nose * nose, 0.0));
   return mix(crest, P, wL * smoothstep(0.0, 0.3, f));
 }
 `;
