@@ -51,6 +51,8 @@ export const SWASH_OLD = SHORE_ON && Q.get("swash") === "old";
 // 0.10 #98: ?swellwrap=old bakes the swell with its old short diffraction (shoreBake.js, SWELL_WRAP_K) and keeps the
 // swash's old measure of how much swell reaches a shore (islandGpu.js, boreIn).
 export const SWELLWRAP_OLD = SHORE_ON && Q.get("swellwrap") === "old";
+// 0.11 #101: ?recede=old keeps the 0.10 swash forcing and film drain (islandGpu.js, RECEDE11).
+export const RECEDE_OLD = SHORE_ON && Q.get("recede") === "old";
 // 0.10 #98 seam: ?wrapseam=old bakes each arrival's cut line straight under a wandering ease, as before (shoreBake.js, seam).
 export const WRAPSEAM_OLD = SHORE_ON && Q.get("wrapseam") === "old";
 // shoreWrap(p, centre, wind cos/sin, L, sheet): where to read; rc = cos, sin of the angle to turn
