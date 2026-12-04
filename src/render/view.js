@@ -9,6 +9,7 @@ import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
 import { createBoatView, createBuoyView } from "./boatView.js";
 import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
+import { buildCoralMeshes, packMesh, VARIANTS as CORAL_VARIANTS } from "./coralMesh.js";
 import { ASSETS_OLD, SAND_UNIT, SAND_TEX_GLSL, CLUSTER_DECL_GLSL, CLUSTER_READ, createSandArray } from "./sandTex.js";
 // #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
 // that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
@@ -4098,7 +4099,7 @@ ${UW_KNOBS.v011 ? `#ifdef HAS_DERIV
 // v29 coral / rock clusters: instanced heads seated on the drawn floor (see buildClusters).
 // #45: the island page (?island=1 at load, as ISLAND_ON in the sea shader) stores the scene hits' height differently.
 const ISLAND_PAGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
-export const CLUSTER_VS = `#version 300 es
+const CLUSTER_VS_011 = `#version 300 es
 layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
 uniform mat4 viewProj; uniform float depth;
 uniform float uSeatK;   // #78 addendum: 1, or 1 / cutOf(D) with the eye under the water (the slice drawn at its true depth)
@@ -4122,7 +4123,7 @@ void main() {
   vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
   gl_Position = viewProj * vec4(vW, 1.0);
 }`;
-export const CLUSTER_FS = `#version 300 es
+const CLUSTER_FS_011 = `#version 300 es
 precision highp float;
 in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;
 out vec4 fragColor;
@@ -4216,6 +4217,158 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
   if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { vec3 dW = normalize(vW - uUWEye); fragColor = vec4(uwOut(uwShaft(uwFog(uwBed(rho, vW, vec3(1.0), gain), vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dW)), 1.0); return; }
   fragColor = vec4(sfEncode(${UPWELL_GLSL} * (STORM_SLATE_L(texture(seabedLut, uA).rgb) + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
+
+// #117 the species' own surface, procedural (no sampler: the reef program keeps its 5). In the head's local metres
+// (lp: the unit point times its radius, so the patterns keep their size on every head), faded by the pixel's
+// footprint fp before they could alias. Out: x a height (m) for the bump, y an albedo factor, z how pale the
+// growing tips go, w < 0 to cut a hole (the sea fan's lattice).
+const CORAL_SURF_GLSL = `float cn3(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  float n = dot(i, vec3(1.0, 57.0, 113.0));
+  vec4 a = fract(sin(vec4(n, n + 1.0, n + 57.0, n + 58.0)) * 43758.5453);
+  vec4 b = fract(sin(vec4(n + 113.0, n + 114.0, n + 170.0, n + 171.0)) * 43758.5453);
+  vec4 m = mix(a, b, f.z);
+  vec2 q = mix(m.xy, m.zw, f.y);
+  return mix(q.x, q.y, f.x);
+}
+vec3 coralBump(vec3 n, float h) {
+  vec3 dpx = dFdx(vW), dpy = dFdy(vW);
+  float dhx = dFdx(h), dhy = dFdy(h);
+  vec3 r1 = cross(dpy, n), r2 = cross(n, dpx);
+  float det = dot(dpx, r1);
+  if (abs(det) < 1e-14) return n;
+  vec3 g = sign(det) * (dhx * r1 + dhy * r2);
+  vec3 o = abs(det) * n - g;
+  return dot(o, o) > 1e-30 ? normalize(o) : n;
+}
+// corallite cups: a lattice of dots about sp metres apart, warped so the rows wander
+float coralCups(vec3 lp, float sp) {
+  vec3 q = lp * (6.2831853 / sp) + 2.5 * vec3(cn3(lp * 7.0), cn3(lp * 7.0 + 11.0), cn3(lp * 7.0 + 23.0));
+  return sin(q.x) * sin(q.y) * sin(q.z);
+}
+vec4 coralSurf(int sp, vec3 w, vec3 p, float r, float seed, float fp) {
+  vec3 lp = p * r + seed * 17.0;
+  float h = 0.0, alb = 1.0, tip = 0.0, keep = 1.0;
+  float mott = cn3(lp * 4.0 + 3.0) - 0.5;                     // a broad mottle, every species
+  alb *= 1.0 + 0.22 * mott * (1.0 - smoothstep(0.05, 0.3, fp));
+  if (sp == 0) {
+    // brain: the meandering ridges and valleys, as the contour lines of a slow noise (a labyrinth of closed and
+    // winding valleys ~4-5 cm apart), the valleys darker
+    float m = cn3(lp * 6.5) + 0.45 * cn3(lp * 13.0 + 5.0);
+    float t = fract(m * 3.4), ridge = 1.0 - abs(2.0 * t - 1.0);
+    float k = 1.0 - smoothstep(0.006, 0.03, fp);
+    h = (ridge - 0.5) * 0.008 * k;
+    alb *= mix(0.93, mix(0.62, 1.1, smoothstep(0.15, 0.6, ridge)), k);
+  } else if (sp == 1 || sp == 6) {
+    // staghorn / elkhorn: corallite cups (1.6 cm) on the branches, the tips pale (axial polyps)
+    float k = 1.0 - smoothstep(0.003, 0.014, fp);
+    float c = coralCups(lp, 0.016);
+    h = smoothstep(0.2, 0.9, c) * 0.0025 * k;
+    alb *= 1.0 - 0.12 * smoothstep(0.4, 0.9, -c) * k;
+    tip = sp == 1 ? 1.0 : 0.6;
+  } else if (sp == 2) {
+    // table: radiating rows of cups over the plate, pale rim
+    float rr = length(p.xz) * r, th = atan(p.z, p.x);
+    float k = 1.0 - smoothstep(0.003, 0.016, fp), k2 = 1.0 - smoothstep(0.02, 0.1, fp);
+    float rows = sin(th * (rr * 6.2831853 / 0.022) + 3.0 * cn3(lp * 5.0)) * (0.6 + 0.4 * cn3(lp * 9.0));
+    h = (smoothstep(0.3, 0.95, rows) * 0.0012 + smoothstep(0.3, 0.9, coralCups(lp, 0.012)) * 0.0015) * k;
+    alb *= 1.0 + 0.04 * rows * k2;
+    tip = 0.7;
+  } else if (sp == 3) {
+    // sea fan: a net of branches and cross links in its plane (unit z, y), ~2-3 cm meshes; holes cut while a
+    // mesh is wider than ~3 pixels, then a solid, darker membrane (the holes averaged)
+    vec2 q = vec2(p.z, p.y - 0.1);
+    float ang = atan(q.x, q.y), rad = length(q);
+    float wv = cn3(vec3(q * 5.0, seed * 9.0));
+    float a1 = fract(ang * 30.0 / max(0.25, 0.4 + rad) + 1.5 * wv);
+    float a2 = fract(rad * r / 0.024 + 1.2 * cn3(vec3(q * 7.0, 3.0 + seed)));
+    float dl = min(0.5 - abs(a1 - 0.5), 0.5 - abs(a2 - 0.5)); // 0 on a branch, 0.5 mid-hole
+    float mesh = 0.024 / max(fp, 1e-4);
+    if (mesh > 3.0 && dl > 0.13) keep = -1.0;
+    float k = 1.0 - smoothstep(1.5, 4.0, mesh);
+    alb *= mix(1.0, 0.8, k);
+    h = mesh > 3.0 ? (0.13 - dl) * 0.01 : 0.0;
+    tip = 0.3;
+  } else if (sp == 4) {
+    // sponges: pores (dark pits ~1 cm) and a coarse ribbing up the tube
+    float k = 1.0 - smoothstep(0.003, 0.012, fp);
+    float pore = smoothstep(0.68, 0.8, cn3(lp * 70.0));
+    h = -pore * 0.003 * k + 0.002 * sin(lp.y * 140.0 + 4.0 * cn3(lp * 6.0)) * (1.0 - smoothstep(0.004, 0.015, fp));
+    alb *= 1.0 - 0.35 * pore * k;
+  } else if (sp == 5) {
+    // foliose plates: concentric growth ridges out from the core, rows of cups on them, the rim pale
+    float rr = length(p.xz) * r;
+    float g = sin(rr * 6.2831853 / 0.018 + 5.0 * cn3(lp * 4.0)) * smoothstep(0.25, 0.75, cn3(lp * 3.0 + 7.0));
+    float k = 1.0 - smoothstep(0.003, 0.014, fp);
+    h = g * 0.0008 * k;
+    alb *= 1.0 + 0.04 * g * (1.0 - smoothstep(0.01, 0.06, fp));
+    tip = 0.6;
+  } else if (sp == 7) {
+    // rock: grains and pits
+    float k = 1.0 - smoothstep(0.004, 0.03, fp);
+    float k0 = 1.0 - smoothstep(0.02, 0.1, fp);
+    h = (cn3(lp * 3.5) - 0.5) * 0.05 * k0 + ((cn3(lp * 11.0) - 0.5) * 0.014 + (cn3(lp * 37.0) - 0.5) * 0.004) * k;
+    alb *= 0.85 + 0.3 * cn3(lp * 5.0);
+  } else if (sp == 9) {
+    float th = atan(p.z, p.x);
+    h = 0.002 * sin(th * 16.0) * (1.0 - smoothstep(0.003, 0.012, fp));
+  }
+  return vec4(h, alb, tip, keep);
+}
+`;
+// #117 (0.12) the coral: smooth vertex normals (nrm), exposure / sheet (ex), the unit-space point for the species'
+// own surface (vP), and the LOD cross-fade: uLod 0 draws the near mesh, 1 the far one; each keeps its share of a
+// screen-door dither over [uLodD.x, uLodD.y] metres from the eye, so a head swaps without a pop.
+const CLUSTER_VS_012 = `#version 300 es
+layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
+layout(location=4) in vec3 nrm; layout(location=5) in vec2 ex;
+uniform mat4 viewProj; uniform float depth;
+uniform float uSeatK;
+uniform vec3 uLodEye; uniform vec2 uLodD;
+out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
+out vec3 vP; out vec2 vEx; out float vFade; out float vR; out float vSeed;
+void main() {
+  float r = inst0.z, h = 1.8 * inst0.w, a = r * inst1.z;
+  float c = cos(inst1.w), s = sin(inst1.w);
+  vec2 l = vec2(pos.x * a, pos.z * r); l = vec2(c * l.x - s * l.y, s * l.x + c * l.y);
+  vec3 nl = vec3(nrm.x / a, nrm.y / h, nrm.z / r); nl.xz = vec2(c * nl.x - s * nl.z, s * nl.x + c * nl.z);
+  float fy = inst2.x * max(uSeatK, 1.0);
+  float y = min(fy + pos.y * h + 0.02, -0.04);
+  vW = vec3(inst0.x + l.x, y, inst0.y + l.y);
+  vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
+  vP = pos; vEx = ex; vR = r; vSeed = fract(sin(dot(inst0.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  vFade = smoothstep(uLodD.x, uLodD.y, length(uLodEye - vec3(inst0.x, fy + 0.5 * h, inst0.y)));
+  gl_Position = viewProj * vec4(vW, 1.0);
+}`;
+const CLUSTER_FS_012 = CLUSTER_FS_011
+  .replace("in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;", `in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;
+in vec3 vP; in vec2 vEx; in float vFade; in float vR; in float vSeed;
+uniform float uSpecies; uniform float uLod;`)
+  .replace("void main() {\n  if (vW.y > -0.02) discard; // above still water: not a surface decal\n  vec3 rho = vCol;\n  // Face normal of this triangle, so a rock reads as a solid instead of a flat card.\n  vec3 nFace = normalize(cross(dFdx(vW), dFdy(vW)));",
+`${CORAL_SURF_GLSL}
+void main() {
+  if (vW.y > -0.02) discard; // above still water: not a surface decal
+  // LOD cross-fade (interleaved gradient noise): the near mesh keeps the pixels over vFade, the far one the rest
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  if (uLod < 0.5 ? ign < vFade : ign >= vFade) discard;
+  vec3 rho = vCol;
+  // #117: the smooth vertex normal (a thin sheet lit on the side that faces the eye), bumped by the species' surface
+  vec3 nFace = normalize(vN);
+  if (vEx.y > 0.5 && !gl_FrontFacing) nFace = -nFace;
+  float fpC = max(length(dFdx(vW)), length(dFdy(vW)));
+  vec4 surf = coralSurf(int(uSpecies + 0.5), vW, vP, vR, vSeed, fpC);
+  if (surf.w < 0.0) discard; // the sea fan's lattice
+  vec3 nB = coralBump(nFace, surf.x);
+  nFace = any(isnan(nB)) ? nFace : nB;
+  rho *= surf.y;
+  // occlusion inside the colony and down a tube; the growing tips paler
+  rho *= mix(0.42, 1.0, smoothstep(0.0, 1.0, vEx.x));
+  rho = mix(rho, rho * 0.55 + vec3(0.42, 0.40, 0.36), surf.z * smoothstep(0.8, 1.0, vEx.x));`);
+
+export const CLUSTER_VS = ASSETS_OLD ? CLUSTER_VS_011 : CLUSTER_VS_012;
+export const CLUSTER_FS = ASSETS_OLD ? CLUSTER_FS_011 : CLUSTER_FS_012;
+// #117 LOD band (m from the eye, times the detail distance): near mesh inside, far outside, dithered between. ?corallod=22,32
+const CORAL_LOD = (() => { const q = (typeof location !== "undefined" ? new URLSearchParams(location.search).get("corallod") : null) || ""; const v = q.split(",").map(Number); return v.length === 2 && v.every((x) => x >= 0) && v[1] > v[0] ? v : [22, 32]; })();
 
 export function createView(canvas) {
   // WebGL2 when available (GPU physics needs it); WebGL1 still draws the CPU physics.
@@ -4482,6 +4635,8 @@ export function createView(canvas) {
     clusters.causMss = gl.getUniformLocation(prog, "uCausMss");
     clusters.rip = gl.getUniformLocation(prog, "uRip"); clusters.ripP = gl.getUniformLocation(prog, "uRipP"); // #73
     clusters.causK = gl.getUniformLocation(prog, "uCausK");
+    clusters.lodLoc = gl.getUniformLocation(prog, "uLod"); clusters.spLoc = gl.getUniformLocation(prog, "uSpecies"); // #117 (null on ?assets=old)
+    clusters.lodEye = gl.getUniformLocation(prog, "uLodEye"); clusters.lodD = gl.getUniformLocation(prog, "uLodD");
     clusters.wave = Object.fromEntries(["fftR1", "fftR2", "fftL", "physN", "chopTex", "chopSize", "chopScale", "chopN", "chopOn", "fineTex", "fineSize", "fineScale", "fineN", "fineOn", "uCausPix", "uEye"].map((n) => [n, gl.getUniformLocation(prog, n)]));
     // unit dome: 10 segments x 3 rings + apex, base ring slightly flared, flattened top
     const SEG = 10, RINGS = 3, P = [], I = [];
@@ -4601,7 +4756,30 @@ export function createView(canvas) {
     }
     shellP.push(0, 0.22, 0);
     for (let i = 0; i < 8; i += 1) shellI.push(i, (i + 1) % 8, 8);
-    clusters.parts = {
+    // #117 the new coral: near and far meshes per species and variant, each its own instanced draw (the shadow pass
+    // draws every entry as it did the v011 parts)
+    if (!ASSETS_OLD) {
+      const meshes = buildCoralMeshes(), parts = {}, base = {}, tris = {}, tops = {};
+      for (const [key, e] of Object.entries(meshes)) {
+        base[key] = e.base; tops[key] = e.top; tris[key] = {};
+        for (const lod of [0, 1]) {
+          const pm = packMesh(lod ? e.far : e.near);
+          const vaoP = gl.createVertexArray(); gl.bindVertexArray(vaoP);
+          const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, pm.data, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+          gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 32, 12);
+          gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 2, gl.FLOAT, false, 32, 24);
+          const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, pm.index, gl.STATIC_DRAW);
+          const inst = gl.createBuffer();
+          bindInst(vaoP, inst);
+          parts[`${key}:${lod ? "f" : "n"}`] = { vao: vaoP, inst, indexCount: pm.index.length, count: 0, lod, sp: e.species, key };
+          tris[key][lod ? "far" : "near"] = pm.tris;
+        }
+      }
+      clusters.coral = { parts, base, tris, top: (k) => tops[k], all: {}, eye: null, dd: 0, D: CORAL_LOD.slice() };
+      globalThis.__coralTris = tris;
+    }
+    clusters.parts = clusters.coral ? clusters.coral.parts : {
       brain: { vao: clusters.vao, inst: clusters.inst, indexCount: clusters.indexCount, count: 0 },
       branch: partMesh(branchP, branchI),
       table: partMesh(tableP, tableI),
@@ -4629,6 +4807,39 @@ export function createView(canvas) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, n, 3, 0, gl.RGBA, gl.FLOAT, d);
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.activeTexture(gl.TEXTURE0);
+  }
+  // #117 the near / far instance lists, cut round the eye with an 8 m margin either side of the dither band (the shader
+  // fades by the exact distance each frame), recut when the eye has moved 4 m or the detail distance changed.
+  function coralLod(eye) {
+    const C = clusters.coral; if (!C) return;
+    const dd = detailDist(), M = 8;
+    if (C.eye && C.dd === dd && Math.hypot(eye[0] - C.eye[0], eye[1] - C.eye[1], eye[2] - C.eye[2]) < M / 2) return;
+    C.eye = eye.slice(); C.dd = dd; C.D = [CORAL_LOD[0] * dd, CORAL_LOD[1] * dd];
+    const [D0, D1] = C.D;
+    for (const [key, data] of Object.entries(C.all)) {
+      const near = [], far = [];
+      for (let i = 0; i < data.length; i += 12) {
+        const h = 1.8 * data[i + 3], d = Math.hypot(eye[0] - data[i], eye[1] - (data[i + 8] + 0.5 * h), eye[2] - data[i + 1]);
+        if (d < D1 + M) near.push(i); if (d > D0 - M) far.push(i);
+      }
+      for (const [lod, list] of [["n", near], ["f", far]]) {
+        const part = C.parts[`${key}:${lod}`], buf = new Float32Array(list.length * 12);
+        list.forEach((i, k) => buf.set(data.subarray(i, i + 12), k * 12));
+        gl.bindBuffer(gl.ARRAY_BUFFER, part.inst); gl.bufferData(gl.ARRAY_BUFFER, buf, gl.DYNAMIC_DRAW);
+        part.count = list.length;
+      }
+    }
+    let nN = 0, nF = 0, tN = 0, tF = 0;
+    for (const p of Object.values(C.parts)) { if (p.lod) { nF += p.count; tF += p.count * p.indexCount / 3; } else { nN += p.count; tN += p.count * p.indexCount / 3; } }
+    globalThis.__coralLod = { D: C.D, near: nN, far: nF, nearTris: tN, farTris: tF };
+  }
+  // the reef draw (scene pass and the view): every part, with its LOD and species (#117)
+  function drawClusterParts(eye) {
+    if (clusters.lodEye) { gl.uniform3f(clusters.lodEye, eye[0], eye[1], eye[2]); gl.uniform2f(clusters.lodD, clusters.coral.D[0], clusters.coral.D[1]); }
+    for (const part of Object.values(clusters.parts)) if (part.count) {
+      if (clusters.lodLoc) { gl.uniform1f(clusters.lodLoc, part.lod); gl.uniform1f(clusters.spLoc, part.sp); }
+      gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count);
+    }
   }
   function buildClusters(L, N, depthIn, islandIn) {
     const C = CLUSTER_CELL, n = Math.ceil(L / C), x0 = -n * C / 2, half = L / 2, GAP = 10;
@@ -4769,9 +4980,47 @@ export function createView(canvas) {
     const GRASSC = [[0.24, 0.40, 0.18], [0.30, 0.42, 0.16], [0.20, 0.34, 0.16]];
     const SHELLC = [[0.70, 0.62, 0.50], [0.62, 0.48, 0.40], [0.78, 0.72, 0.64], [0.58, 0.42, 0.38]];
     const bags = {};
-    for (const name of Object.keys(clusters.parts || {})) bags[name] = [];
+    for (const name of Object.keys(clusters.coral ? clusters.coral.base : clusters.parts || {})) bags[name] = [];
     const audit = [];
-    const put = (name, x, z, rad, h, kind, aspect, rot, rgb) => {
+    // #117: richer, per-species colours (linear albedo, as the v011 palette)
+    const CORAL2 = {
+      brain: [[0.62, 0.50, 0.30], [0.48, 0.50, 0.30], [0.70, 0.62, 0.42], [0.58, 0.38, 0.28], [0.50, 0.56, 0.40], [0.66, 0.46, 0.50]],
+      branch: [[0.62, 0.48, 0.32], [0.55, 0.42, 0.30], [0.68, 0.58, 0.40], [0.50, 0.34, 0.52], [0.46, 0.52, 0.60]],
+      table: [[0.52, 0.44, 0.30], [0.42, 0.48, 0.32], [0.60, 0.52, 0.36], [0.46, 0.50, 0.56], [0.62, 0.46, 0.48]],
+      fan: [[0.56, 0.24, 0.56], [0.82, 0.58, 0.22], [0.72, 0.26, 0.24], [0.62, 0.34, 0.64], [0.80, 0.72, 0.40]],
+      tube: [[0.46, 0.24, 0.56], [0.86, 0.46, 0.20], [0.80, 0.70, 0.30], [0.36, 0.50, 0.72], [0.62, 0.30, 0.30]],
+      plate: [[0.42, 0.46, 0.28], [0.66, 0.42, 0.48], [0.54, 0.44, 0.30], [0.48, 0.56, 0.40]],
+      elkhorn: [[0.68, 0.52, 0.30], [0.62, 0.46, 0.28], [0.72, 0.60, 0.40]],
+    };
+    // #117: the species by depth from one draw u (the v011 pick took one too, so the seeded stream and the layout are
+    // the v011 ones); old is the shape v011 drew from the same u, for the seat emulation in put.
+    const OLD5 = ["brain", "branch", "table", "fan", "tube"];
+    const SPEC7 = ["brain", "branch", "table", "fan", "tube", "plate", "elkhorn"];
+    const speciesFor = (u, still) => {
+      const d = Math.min(1, Math.max(0, (still - 3) / 15)); // 0 shallow (<3 m) .. 1 deep (>18 m)
+      const w = [2.5, 3 - 2 * d, 2.2 - 1 * d, 0.4 + 2.6 * d, 0.5 + 2.5 * d, 1 + 1.5 * d, 3 * (1 - d) * (1 - d)];
+      const tot = w.reduce((a, b) => a + b, 0);
+      let acc = 0, name = SPEC7[6];
+      for (let i = 0; i < 7; i += 1) { acc += w[i] / tot; if (u < acc) { name = SPEC7[i]; break; } }
+      return { name, old: OLD5[Math.min(4, Math.floor(u * 5))] };
+    };
+    const hashXZ = (x, z) => { let t = (Math.imul(Math.round(x * 1000), 374761393) + Math.imul(Math.round(z * 1000), 668265263)) >>> 0; t = Math.imul(t ^ (t >>> 13), 1274126177); return ((t ^ (t >>> 16)) >>> 0) / 4294967296; };
+    const put = (name, x, z, rad, h, kind, aspect, rot, rgb, oldName = name) => {
+      if (clusters.coral) {
+        const key = `${name}#${Math.floor(hashXZ(x, z) * (CORAL_VARIANTS[name] || 1))}`;
+        const bagN = bags[key]; if (!bagN) return;
+        // the v011 stream drew the colour scale only when its own mesh seated: emulate that draw, then seat the new mesh
+        const fitOld = fitHead(x, z, rad * sc, aspect, rot, h, MESH_BASE[oldName] ?? 0);
+        const cs = fitOld ? 0.85 + 0.3 * rng() : 0.85 + 0.3 * hashXZ(z, x);
+        const baseN = clusters.coral.base[key];
+        const fitN = fitHead(x, z, rad * sc, aspect, rot, h, baseN);
+        if (!fitN) return;
+        bagN.push(x, z, rad * sc, fitN.stored, kind, cs, aspect, rot, fitN.seat, rgb[0], rgb[1], rgb[2]);
+        const baseD = Math.min(fitN.seat + baseN * fitN.hShader + 0.02, -0.04);
+        const topD = Math.min(fitN.seat + clusters.coral.top(key) * fitN.hShader + 0.02, -0.04);
+        audit.push({ x, z, kind, name: key, bed: fitN.bed, base: baseD, gap: baseD - fitN.bed, top: topD });
+        return;
+      }
       const bag = bags[name]; if (!bag) return;
       const baseY = MESH_BASE[name] ?? 0;
       const fit = fitHead(x, z, rad * sc, aspect, rot, h, baseY);
@@ -4811,11 +5060,12 @@ export function createView(canvas) {
         const stillC = stillAt(cx, cz);
         const H = (0.35 + 0.75 * rng()) * (0.7 + 0.5 * rng());
         if (stillC >= 1) {
-          const shape = pick(["brain", "branch", "table", "fan", "tube"]);
+          const sp = clusters.coral ? speciesFor(rng(), stillC) : null;
+          const shape = sp ? sp.name : pick(["brain", "branch", "table", "fan", "tube"]);
           const nHeads = 1 + Math.floor(rng() * 3);
           for (let h = 0; h < nHeads; h += 1) {
             const th = rng() * 2 * Math.PI, dd = Math.sqrt(rng()) * rad * 0.55;
-            put(shape, cx + dd * Math.cos(th), cz + dd * Math.sin(th), rad * (0.45 + 0.4 * rng()), h === 0 ? H : H * (0.55 + 0.4 * rng()), 0, 0.7 + 0.6 * rng(), rng() * Math.PI * 2, pick(CORAL[shape]));
+            put(shape, cx + dd * Math.cos(th), cz + dd * Math.sin(th), rad * (0.45 + 0.4 * rng()), h === 0 ? H : H * (0.55 + 0.4 * rng()), 0, 0.7 + 0.6 * rng(), rng() * Math.PI * 2, pick(sp ? CORAL2[shape] : CORAL[shape]), sp ? sp.old : shape);
           }
           if (stillC < 10 && rng() < 0.4) put("grass", cx, cz, 0.7 + rng() * 0.6, 0.35 + 0.45 * rng(), 2, 1, rng() * Math.PI, pick(GRASSC));
         }
@@ -4836,7 +5086,11 @@ export function createView(canvas) {
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.activeTexture(gl.TEXTURE0);
     let headN = 0;
-    for (const [name, part] of Object.entries(clusters.parts)) {
+    if (clusters.coral) { // #117: every instance kept per mesh key; the near / far lists are cut round the eye (coralLod)
+      for (const [key, data] of Object.entries(bags)) { clusters.coral.all[key] = new Float32Array(data); headN += data.length / 12; }
+      clusters.coral.eye = null;
+    }
+    for (const [name, part] of Object.entries(clusters.coral ? {} : clusters.parts)) {
       const data = bags[name] || [];
       gl.bindBuffer(gl.ARRAY_BUFFER, part.inst);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
@@ -4854,7 +5108,7 @@ export function createView(canvas) {
       window.__reefAudit = audit;
       window.__reefSeat = { n: audit.length, maxGap: audit.length ? maxGap : 0, above, nan, sink: SINK };
     }
-    if (typeof window !== "undefined") window.__reefPatches = patches; window.__clusters = { patches: patches.length, clusters: nClusters, heads: clusters.count, perHundredM2: nClusters / (L * L) * 100, minGapM: GAP, parts: Object.fromEntries(Object.entries(clusters.parts).map(([k, p]) => [k, p.count])) };
+    if (typeof window !== "undefined") window.__reefPatches = patches; window.__clusters = { patches: patches.length, clusters: nClusters, heads: clusters.count, perHundredM2: nClusters / (L * L) * 100, minGapM: GAP, parts: clusters.coral ? Object.fromEntries(Object.entries(clusters.coral.all).map(([k, d]) => [k, d.length / 12])) : Object.fromEntries(Object.entries(clusters.parts).map(([k, p]) => [k, p.count])) };
   }
   // ?top=1: straight down from high up, for the tiling map (review only).
   const topView = fftParams.get("top") === "1";
@@ -6270,6 +6524,7 @@ export function createView(canvas) {
           gl.uniform1f(W.uCausPix, fovyNow / canvas.height / lodS); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
         };
         if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, rDepth, state.island && state.island.on);
+        if (clusters.coral) coralLod(eye);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
         gl.uniform1i(locs.clusterTex, 14);
         if (sandArr && locs.sandArr) { gl.activeTexture(gl.TEXTURE0 + SAND_UNIT); gl.bindTexture(gl.TEXTURE_2D_ARRAY, sandArr.tex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.sandArr, SAND_UNIT); gl.uniform1f(locs.uSandOn, sandArr.ready ? 1 : 0); }
@@ -6395,7 +6650,7 @@ export function createView(canvas) {
             gl.useProgram(clusters.program);
             gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniform1i(clusters.lutLoc, 15); gl.uniform1f(clusters.raw, 1);
-            for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
+            drawClusterParts(eye);
             gl.uniform1f(clusters.raw, 0);
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }
@@ -6429,7 +6684,7 @@ export function createView(canvas) {
             gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
             if (uwR) uwR.set(clusters.program, uw);
             if (godRays) godRays.bindSea(clusters.program); // #78 addendum: the shafts in front of a head seen from under the water
-            for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
+            drawClusterParts(eye);
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }
           });
