@@ -366,6 +366,30 @@ function ghostSquare(ctx, half) {
   ctx.stroke();
   ctx.restore();
 }
+// #111 (0.11.1) the depth drag's ghost, as the size drag's: while the seabed's depth is dragged, the block's outline at
+// the depth it will take (the drawn sand line at each corner for that depth, joined round the bottom), dashed, with a
+// dashed drop from the floor drawn now to it at each corner. ?depthghost=old: none (0.11).
+const DEPTH_GHOST = ui.P.get("depthghost") !== "old";
+function ghostDepth(ctx, D) {
+  const S = ui.S(), h = S / 2, islandOn = ui.P.get("island") === "1", type = currentIsland().type;
+  const at = bedFor(S, D, islandOn, type), now = bedFor(S, ui.D(), islandOn, type);
+  const cs = [[-h, -h], [h, -h], [h, h], [-h, h]];
+  const bot = cs.map(([x, z]) => ui.proj(x, at(x, z).drawn, z));
+  const from = cs.map(([x, z]) => ui.proj(x, now(x, z).drawn, z));
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = "rgba(236, 239, 242, 0.78)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const a = bot[i], b = bot[(i + 1) % 4];
+    if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+    const f = from[i];
+    if (a && f && Math.hypot(a[0] - f[0], a[1] - f[1]) > 2) { ctx.moveTo(f[0], f[1]); ctx.lineTo(a[0], a[1]); }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
 function make(o) {
   const st = { g: null };
   const kb = ui.slider(o.aria, () => [o.get(), o.vt(o.get())], (e) => {
@@ -590,6 +614,7 @@ function make(o) {
           }
         });
       }
+      if (o.key === "depth" && st.dragging && st.target != null && DEPTH_GHOST) ghostDepth(ctx, st.target); // #111
       if (o.key === "depth" && st.dragging && st.target != null && cursor) dragValue(ctx, cursor[0], cursor[1], depthText(st.target), 1);
       else if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
       ui.debug[o.key] = { v: o.get(), live, mode: o.key === "size" ? (st.mode || "edge") : "edge" };
