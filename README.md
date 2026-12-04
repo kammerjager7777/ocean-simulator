@@ -15,3 +15,5 @@ Versioning reset in Dec 2026: 0.9.0 alpha follows 34.38. Semantic versioning fro
 0.10.0: shallows that show their sand (#94), surf foam born from each breaking wave (#95, #96), waterline lace and beach swash run-up (#97), the swell wrapping into the lee (#98), a deeper beach shelf, top-down island performance.
 
 0.11.0: back-wash that drains to the still line and a wind sea run up by its period (#101), a clear Snell window with the real sky and a lit hull under water (#99), shore foam without lattice blocks or flecks on dry sand (#100), sun follow as View > Automatic, off by default (#102), boat cameras dragging the other way (#103), detail distance to 6x (#104), a Weather card with presets, cloud okta and a continuous storm (#105), the island-off depth drawn true and capped at 300 m (#106).
+
+0.11.1: the sea under water the colour it is from above (#107), a see-through Snell window with the sky, clouds and the ship above the water (#108), the right-hand cards and Stats in Layers, no Solo, a tidier menu (#109), shore foam as white as the whitecaps (#110), a dashed ghost while dragging the seabed depth (#111).
