@@ -155,6 +155,7 @@ import { BED_GLSL } from "./seabed.js";
 import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
+import { LIP_ON, LIP_SHAPE_GLSL } from "../physics/breakLip.js";
 import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0, shoreFadeGLSL, WRAP_DBG, WRAP_ON } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
@@ -177,6 +178,45 @@ export const hazeOff = (name) => HAZE_OFF.has("all") || HAZE_OFF.has(name);
 // aeration skirt) is off for now: it read as a smudge around the island. ?smudge=1 draws it again.
 // The sand, the water and the solver's moving swash sheet are not part of it.
 export const SHORE_SMUDGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("smudge") === "1";
+// 0.12 #113 the plunging breaker (breakLip.js, lipView.js). The breaking crest is drawn by its own mesh; here the
+// sea's sheet is only reshaped round it, the vertex's height and nothing else (no physics, no probe, no foam reads it):
+// up to the point where a heightfield can no longer follow, the sheet itself is the steepening wave (the crest peaks,
+// the face steepens, the trough in front flattens); from there its face is squeezed back to a wall under the breaker's
+// skin, which takes over (breakLip.js, lipSea). uLip: the stations of the
+// swell's break line, one a half degree round the island (breakLip.js, update()); uLipC: the island's centre (z unused),
+// and the radius inside which any of this is looked at (0: off).
+const LIP_VERT_DECL = FFT_ISLAND && LIP_ON ? `
+uniform highp sampler2D uLip;
+uniform vec4 uLipC;
+${LIP_SHAPE_GLSL}
+vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
+  q = (q % 720 + 720) % 720;
+  vec4 a = texelFetch(uLip, ivec2(q, 0), 0), b = texelFetch(uLip, ivec2(q, 1), 0), c = texelFetch(uLip, ivec2(q, 2), 0), e = texelFetch(uLip, ivec2(q, 3), 0);
+  rst = e.y;
+  vec2 rel = p - (a.xy + a.zw * b.x);
+  nrm = a.zw; lat = dot(rel, vec2(-a.w, a.z));
+  if (b.w <= 0.0) return vec3(0.0);
+  vec2 mv = lipSea(dot(rel, a.zw), b.y, c.x, lipB(b.y, b.z, e.z, c.w) * b.w);
+  return vec3(mv.x * a.z, mv.y, mv.x * a.w);
+}
+vec3 breakerMove(vec2 p) {
+  vec2 d = p - uLipC.xy;
+  float r = length(d);
+  if (uLipC.w <= 0.0 || r > uLipC.w) return vec3(0.0);
+  float th = atan(d.y, d.x);
+  float qf = th / 6.28318531 * 720.0;
+  float lat, rst; vec2 nrm;
+  lipMoveAt(int(floor(qf + 0.5)), p, lat, nrm, rst);
+  // the station whose own section plane (along its heading) holds this vertex: one step along the crest
+  float along = dot(vec2(-sin(th), cos(th)), vec2(-nrm.y, nrm.x));
+  if (abs(along) > 0.3) qf = floor(qf + 0.5) + clamp(lat / (max(rst, 1.0) * 6.28318531 / 720.0 * along), -60.0, 60.0);
+  float q0 = floor(qf);
+  vec3 m0 = lipMoveAt(int(q0), p, lat, nrm, rst), m1 = lipMoveAt(int(q0) + 1, p, lat, nrm, rst);
+  return mix(m0, m1, qf - q0);
+}
+` : "";
+const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON ? `  if (meta.w < 2.5 && uIsland > 0.5) vWorld += breakerMove(vWorld.xz);
+` : "";
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
 uniform vec2 uMapOrigin;
@@ -760,7 +800,7 @@ uniform float antiTile;  // 1: mixed copies away from the tile; 0: plain repeat 
 uniform float block;     // v29: 1 = the cut-away block (tile only, physics fields to the very edge, walls and floor)
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 uniform float uCutT;     // #47 island off: 0 = floor and wall bottoms at 38% of the column, 1 = at the true depth (seabed.js cutT)
-${ISLAND_VERT_DECL}
+${ISLAND_VERT_DECL}${LIP_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}${SHIP_WAKE_GLSL}
 ${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
@@ -1170,7 +1210,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
     vWorld.y -= 0.3 + 0.0005 * d;
   }
   ${ISLAND_VERT_MAIN}
-  gl_Position = viewProj * vec4(vWorld, 1.0);
+${LIP_VERT_MAIN}  gl_Position = viewProj * vec4(vWorld, 1.0);
 }
 `;
 // Beach page: the vertex's own bed at p, asked for by shoreFade (twice: shoreMod and the pixel weight),

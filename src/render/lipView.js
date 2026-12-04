@@ -1,0 +1,249 @@
+// 0.12 #113: the plunging breaker's own geometry and light (breakLip.js has the tracking and the cross-section).
+// One mesh, swept along the swell's break line: LIP_NS points of the cross-section at each of its 720 stations
+// and at three slices between each and the next,
+// placed in the vertex shader from the stations' texture (uploaded once a frame) and nothing else, so the same
+// texture drives the sea's sheet under it (fftView.js). Drawn after the sea, depth-tested and depth-written.
+//
+// The light. The skin is water: it reflects the sky by Fresnel and the rest of what is seen is light that has been
+// through it. Where the water is thick (the foot of the face, the back) that is the dark green-blue of deep water;
+// where it is thin (the top of the face, the lip, most of all the lip's edge) the light of the sky and the sun
+// comes through from behind and the water is a lit teal, strongest looking toward the sun through the lip. The
+// roof of the barrel is seen from inside: no sky to reflect, only that light through the sheet. The face is glassy
+// but not smooth: the water drawn up it is combed into fine lines up and over (a normal that leans from side to
+// side along the crest, stretched along the flow, sliding up the face).
+// The lip's edge frays to white, and once it lands the whole piece goes to whitewater as it folds away.
+import { LIP_SHAPE_GLSL, LIP_ROWS } from "../physics/breakLip.js";
+import { BREAK_RAYS } from "../physics/breakers.js";
+
+// points of the cross-section by part: the back, the lip's outer side, its inner side, the face, the trough
+const PARTS = [10, 34, 34, 28, 2];
+export const LIP_NS = PARTS.reduce((a, b) => a + b, 0);
+export const LIP_TEX_UNIT = 26;
+// slices of the mesh to a station of the break line (lipView's slice())
+const LIP_SUB = 4;
+
+const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+const LIP_DBG = Q.get("lipdbg") === "1";
+
+export function createLipView(gl) {
+  const n = BREAK_RAYS;
+  const starts = []; { let s = 0; for (const p of PARTS) { starts.push(s); s += p; } }
+  const vs = `#version 300 es
+precision highp float;
+uniform highp sampler2D uLip; uniform mat4 viewProj; uniform float uCell; uniform float uT;
+out vec3 vW; out vec3 vN; out vec4 vA; out vec4 vB; out vec3 vC;
+${LIP_SHAPE_GLSL}
+const int NS = ${LIP_NS}; const int SUB = ${LIP_SUB};
+void partOf(int si, out int part, out float f) {
+  ${PARTS.map((p, i) => `if (si < ${starts[i] + p}) { part = ${i}; f = float(si - ${starts[i]}) / ${(p - 1).toFixed(1)}; return; }`).join("\n  ")}
+  part = 4; f = 1.0;
+}
+struct St { vec2 x; vec2 n; float d; float H; float tau; float str; float k; float c; float hb; float aL; float arc; float Tb; };
+St station(int q) {
+  q = (q % ${n} + ${n}) % ${n};
+  vec4 a = texelFetch(uLip, ivec2(q, 0), 0), b = texelFetch(uLip, ivec2(q, 1), 0), c = texelFetch(uLip, ivec2(q, 2), 0), d = texelFetch(uLip, ivec2(q, 3), 0);
+  return St(a.xy, a.zw, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.z);
+}
+float cr(float a, float b, float c, float d, float t) { return 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t); }
+// The slice col of the mesh: SUB to a station, between it and the next on a smooth curve through the four round it
+// (the lip's whole life passes in half a dozen stations of a peeling wave: straight pieces between them show).
+// Where one of the four is another wave's crest, the straight piece; where the next one is, the station itself.
+St slice(int col) {
+  int q = int(floor(float(col) / float(SUB)));
+  float t = float(col - q * SUB) / float(SUB);
+  St b = station(q);
+  if (t == 0.0) return b;
+  St c = station(q + 1);
+  if (abs(c.d - b.d) > 2.5) { b.str = 0.0; return b; }
+  St a = station(q - 1), d = station(q + 2);
+  if (abs(a.d - b.d) > 2.5) a = b;
+  if (abs(d.d - c.d) > 2.5) d = c;
+  St o;
+  o.x = vec2(cr(a.x.x, b.x.x, c.x.x, d.x.x, t), cr(a.x.y, b.x.y, c.x.y, d.x.y, t));
+  o.n = normalize(mix(b.n, c.n, t));
+  o.d = cr(a.d, b.d, c.d, d.d, t); o.tau = cr(a.tau, b.tau, c.tau, d.tau, t);
+  o.H = max(cr(a.H, b.H, c.H, d.H, t), 0.0); o.str = clamp(cr(a.str, b.str, c.str, d.str, t), 0.0, 1.0);
+  o.k = mix(b.k, c.k, t); o.c = mix(b.c, c.c, t); o.hb = mix(b.hb, c.hb, t);
+  o.aL = mix(b.aL, c.aL, t); o.Tb = mix(b.Tb, c.Tb, t); o.arc = mix(b.arc, c.arc, t);
+  return o;
+}
+vec3 place(St s, int si) {
+  int part; float f; partOf(si, part, f);
+  vec2 p = lipSection(part, f, max(s.H, 0.05), s.tau, s.k, s.c, s.aL, s.Tb, s.str);
+  vec2 xz = s.x + s.n * (s.d + p.x);
+  return vec3(xz.x, p.y + 0.02, xz.y);
+}
+void main() {
+  int col = gl_VertexID / NS, si = gl_VertexID - col * NS;
+  St s = slice(col);
+  int part; float f; partOf(si, part, f);
+  vec3 P = place(s, si);
+  // the skin's normal from its neighbours: along the section inside its own part, and the slices either side
+  int lo = int[5](${starts.join(", ")})[part], hi = lo + int[5](${PARTS.join(", ")})[part] - 1;
+  vec3 dS = place(s, min(si + 1, hi)) - place(s, max(si - 1, lo));
+  St s0 = slice(col - 1), s1 = slice(col + 1);
+  // a neighbour on another wave (its crest half a wavelength away) is no neighbour
+  vec3 Pa = abs(s0.d - s.d) < 2.5 ? place(s0, si) : P, Pb = abs(s1.d - s.d) < 2.5 ? place(s1, si) : P;
+  vec3 dU = Pb - Pa;
+  if (dot(dU, dU) < 1e-8) dU = vec3(-s.n.y, 0.0, s.n.x);
+  vec3 N = cross(dU, dS);
+  vN = dot(N, N) > 1e-12 ? normalize(N) : vec3(0.0, 1.0, 0.0);
+  vW = P;
+  float b = lipB(max(s.H, 0.05), s.tau, s.Tb, s.aL) * s.str;
+  // a: the skin is there (it comes in as the wave starts to steepen); edge: its back and front ends fade into the sea
+  float alpha = smoothstep(0.4, 0.6, b);
+  float edge = part == 0 ? smoothstep(0.0, 0.5, f) : part == 4 ? 0.0 : part == 3 ? 1.0 - smoothstep(0.8, 0.98, f) : 1.0;
+  vA = vec4(float(part), f, alpha * edge, b);
+  vB = vec4(s.arc, s.tau, s.aL, max(s.H, 0.05));
+  vC = vec3(s.n, s.hb);
+  gl_Position = viewProj * vec4(P, 1.0);
+}`;
+  const fs = `#version 300 es
+precision highp float;
+uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT;
+in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; out vec4 o;
+float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.3 * x + 1.3); }
+vec3 skyAt(vec3 d) {
+  float up = clamp(d.y, 0.0, 1.0);
+  return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
+}
+void main() {
+  float part = vA.x, f = vA.y, b = vA.w;
+  float arc = vB.x, tau = vB.y, aL = vB.z, H = vB.w;
+  if (vA.z <= 0.003) discard;
+  vec3 V = normalize(eye - vW), L = normalize(uSun), N = normalize(vN);
+  if (dot(N, V) < 0.0) N = -N;
+  bool lipOut = part > 0.5 && part < 1.5, roof = part > 1.5 && part < 2.5, face = part > 2.5 && part < 3.5;
+  // how much of the breaker's own surface this is (the face above its foot, the lip), against the sea's (the cap
+  // behind the crest, the trough, the face's foot running out into it)
+  float own = face ? 1.0 - smoothstep(0.7, 1.0, f) : (lipOut || roof) ? 1.0 : 0.0;
+  // along the flow, metres: 0 at the foot of the face, up it, on over the lip to its edge
+  float flow = face ? 1.0 - f : lipOut ? 1.0 + 1.6 * f : roof ? 2.6 - 1.6 * f : part < 0.5 ? 1.0 : 0.0;
+  float sl = flow * 1.4 * H - 2.2 * max(tau, -1.5);
+  // the combing: water drawn up the face in fine lines, each a few wave heights long and no two alike. They lean
+  // the normal along the crest. Lines finer than a pixel are left out (they would only glitter).
+  vec3 Tc = normalize(vec3(-vC.y, 0.0, vC.x));
+  float px = fwidth(arc);
+  // (no one frequency along the crest: each octave's lines are bent by a slow drift, and they come in patches)
+  float w1 = fbm(vec2(arc * 0.61, sl * 0.21 + 2.0)), w2 = fbm(vec2(arc * 1.37 + 5.0, sl * 0.33));
+  float c1 = (fbm(vec2((arc + 0.9 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
+  float c2 = (fbm(vec2((arc + 0.45 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.005, 0.016, px));
+  float c3 = (fbm(vec2((arc + 0.3 * w1) * 23.1 + 3.0 * w2, sl * 0.62 + 9.0)) - 0.5) * (1.0 - smoothstep(0.002, 0.007, px));
+  float clump = 0.35 + 0.65 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)));
+  float comb = (0.6 * c1 + 0.45 * c2 + 0.3 * c3) * clump * own * (roof ? 0.5 : 1.0);
+  float glass = smoothstep(0.5, 0.9, b);
+  N = normalize(N + Tc * comb * 0.16 * glass);
+  // the sea's own surface: its ripples
+  { vec2 rp = vW.xz * 1.7 + vec2(0.31, -0.23) * uT;
+    N = normalize(N + (1.0 - own) * 0.22 * vec3(vn(rp) + 0.5 * vn(2.3 * rp + 5.0) - 0.75, 0.0, vn(rp + 17.0) + 0.5 * vn(2.3 * rp + 11.0) - 0.75)); }
+  float nv = max(dot(N, V), 0.0);
+  float F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+  vec3 R = reflect(-V, N);
+  // how thin the water is here: 0 the foot of the face and the back, 1 the lip's edge
+  float thin = face ? 0.7 * pow(1.0 - f, 1.3) : lipOut ? mix(0.5, 1.0, pow(f, 0.8)) : roof ? mix(1.0, 0.5, pow(f, 1.25)) : part < 0.5 ? 0.3 * smoothstep(0.5, 1.0, f) : 0.0;
+  thin *= glass;
+  // the water's own colour: what comes back from the bed through the water in the way, and what the water scatters
+  // instead. Looking down into shallow water over the reef that is the bed's pale turquoise; looking level into the
+  // body of the wave, or down into deep water, the scatter alone.
+  float dv = max(vW.y + vC.z, 0.05);
+  vec3 Tr = refract(-V, N, 0.75);
+  float path = Tr.y < -0.08 ? min(dv / -Tr.y, 14.0) : 14.0;
+  vec3 sig = vec3(0.38, 0.11, 0.10);
+  vec3 scat = vec3(0.012, 0.15, 0.185);
+  vec3 seen = vec3(0.80, 0.84, 0.74) * exp(-sig * (path + 0.7 * dv)) + scat * (1.0 - exp(-sig * path));
+  // the body of the wave, from its dark foot to its lit top: light through the water. The sky's comes from behind and
+  // above always; the sun's most where it is looked toward through the lip.
+  float toward = pow(max(dot(V, -normalize(vec3(L.x, 0.25 * L.y, L.z))), 0.0), 3.0);
+  float through = 0.6 + 0.5 * clamp(L.y * 1.6, 0.0, 1.0) + 1.2 * toward;
+  vec3 dark = mix(scat, seen, 0.3) * 0.8, glow = vec3(0.20, 0.64, 0.58);
+  vec3 wave = mix(dark, mix(seen, vec3(0.09, 0.42, 0.43), 0.55), smoothstep(0.0, 0.5, thin));
+  wave = mix(wave, glow * min(through, 1.25), smoothstep(0.4, 1.0, thin) * 0.7);
+  // looked down into from above, the wave is still shallow water over the bed: the bed shows through it
+  float down = smoothstep(0.45, 0.85, -Tr.y) * (lipOut || roof ? 0.35 : 0.8);
+  vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
+  body *= roof ? 1.0 : 0.72 + 0.4 * max(dot(N, L), 0.0);
+  body *= 1.0 + 0.45 * comb * glass;
+  // what the skin reflects: the sky; under the lip, the water of the face and the trough instead
+  vec3 refl = R.y > 0.0 ? skyAt(R) : mix(scat, seen, 0.5);
+  float inTube = smoothstep(0.0, 0.7 * aL, tau) * (1.0 - smoothstep(aL, aL + 0.5, tau));
+  // the roof of the barrel, from inside: no sky to reflect (the dark water under it instead); its own light is what
+  // comes through the sheet, most near its thin edge
+  if (roof) { refl = mix(scat, seen, 0.45); F *= 0.5; body = mix(body, glow * through, 0.3 * (1.0 - f)) * (1.0 + 0.2 * (1.0 - f)); }
+  float tubeShade = face ? mix(1.0, 0.5, inTube * smoothstep(0.3, 0.95, 1.0 - f)) : 1.0;
+  refl *= tubeShade;
+  vec3 col = mix(body, refl, F);
+  col += vec3(1.0, 0.96, 0.88) * 2.2 * pow(max(dot(R, L), 0.0), 380.0) * (roof ? 0.0 : 1.0) * tubeShade;
+  // whitewater. The lip's edge frays; after the landing the lip goes to spray.
+  float nz = fbm(vec2(arc * 2.3, flow * 3.1 * H + 1.7 * tau));
+  float along = lipOut ? f : roof ? 1.0 - f : 0.0;
+  float nzf = 0.6 * vn(vec2(arc * 9.0, flow * 7.0 * H + 2.5 * tau)) + 0.4 * vn(vec2(arc * 23.0, flow * 15.0 * H + 4.0 * tau));
+  float fray = (lipOut || roof) ? smoothstep(roof ? 0.93 : 0.84, roof ? 1.06 : 1.02, along + 0.22 * (nzf - 0.5)) * smoothstep(0.08 * aL, 0.4 * aL, tau) : 0.0;
+  float landed = smoothstep(aL - 0.03, aL + 0.22, tau);
+  float crash = (lipOut || roof) ? landed : face ? landed * smoothstep(0.75, 0.35, f + 0.5 * (nz - 0.5)) : 0.0;
+  float ww = clamp(max(fray, crash * smoothstep(0.2, 0.6, nz + 0.6 * landed)), 0.0, 1.0);
+  vec3 white = vec3(0.93, 0.96, 0.97) * (0.84 + 0.16 * max(dot(normalize(vN + vec3(0.0, 0.6, 0.0)), L), 0.0));
+  col = mix(col, white, ww);
+  float a = vA.z;
+  // the lip's very edge is drops, not a sheet; and once it has landed the sheet breaks up
+  if (lipOut || roof) {
+    a *= 1.0 - smoothstep(0.9, 1.0, along + 0.2 * (nzf - 0.5)) * 0.9;
+    // and thin enough toward it for what is behind to show
+    a *= mix(1.0, 0.8, smoothstep(0.4, 0.95, along));
+    a *= 1.0 - smoothstep(0.25, 0.8, landed + 0.6 * (fbm(vec2(arc * 13.0, flow * 11.0 * H)) - 0.5) * landed);
+  }
+  o = vec4(col * dayTint, a);
+  ${LIP_DBG ? "o = vec4(part < 0.5 ? vec3(0.2, 0.2, 1.0) : part < 1.5 ? vec3(1.0, 0.2, 0.2) : part < 2.5 ? vec3(1.0, 1.0, 0.2) : part < 3.5 ? vec3(0.2, 1.0, 0.2) : vec3(1.0, 0.2, 1.0), 1.0);" : ""}
+}`;
+  const sh = (t, src) => { const x = gl.createShader(t); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.error("lip compile fail", gl.getShaderInfoLog(x)); return x; };
+  const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.error("lip link fail", gl.getProgramInfoLog(prog)); return null; }
+  const U = {}; for (const k of ["uLip", "viewProj", "uCell", "uT", "eye", "uSun", "dayTint"]) U[k] = gl.getUniformLocation(prog, k);
+  // the stations' texture
+  const tex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, n, LIP_ROWS, 0, gl.RGBA, gl.FLOAT, new Float32Array(n * LIP_ROWS * 4));
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.activeTexture(gl.TEXTURE0);
+  // the mesh: no vertex data, the ids alone. Quads between each slice and the next, all the way round.
+  const cols = n * LIP_SUB;
+  const idx = new Uint32Array(cols * (LIP_NS - 1) * 6);
+  { let o = 0; for (let q = 0; q < cols; q += 1) { const q1 = (q + 1) % cols; for (let s = 0; s < LIP_NS - 1; s += 1) { const a = q * LIP_NS + s, b = q1 * LIP_NS + s; idx[o++] = a; idx[o++] = b; idx[o++] = a + 1; idx[o++] = b; idx[o++] = b + 1; idx[o++] = a + 1; } } }
+  const vao = gl.createVertexArray(), ibo = gl.createBuffer();
+  gl.bindVertexArray(vao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW); gl.bindVertexArray(null);
+  let have = false, rowsData = null;
+
+  return {
+    texture: tex,
+    get ready() { return have; },
+    // the stations of this frame (breakLip.js, update()) into the texture; null: nothing to draw
+    set(lip) {
+      have = !!lip;
+      if (!lip) { if (rowsData) { rowsData = null; gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, n, LIP_ROWS, gl.RGBA, gl.FLOAT, new Float32Array(n * LIP_ROWS * 4)); gl.activeTexture(gl.TEXTURE0); } return; }
+      // the tracker's array is station-major (4 texels a station); the texture is row-major
+      if (!rowsData) rowsData = new Float32Array(n * LIP_ROWS * 4);
+      const d = lip.data;
+      for (let q = 0; q < n; q += 1) for (let r = 0; r < LIP_ROWS; r += 1) { const s = (q * LIP_ROWS + r) * 4, t = (r * n + q) * 4; rowsData[t] = d[s]; rowsData[t + 1] = d[s + 1]; rowsData[t + 2] = d[s + 2]; rowsData[t + 3] = d[s + 3]; }
+      gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, n, LIP_ROWS, gl.RGBA, gl.FLOAT, rowsData);
+      gl.activeTexture(gl.TEXTURE0);
+    },
+    draw(vp, eye, sun, cell, time) {
+      if (!have) return;
+      const cullOn = gl.isEnabled(gl.CULL_FACE), blendOn = gl.isEnabled(gl.BLEND), depthOn = gl.isEnabled(gl.DEPTH_TEST);
+      gl.useProgram(prog); gl.bindVertexArray(vao);
+      gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(U.uLip, LIP_TEX_UNIT); gl.activeTexture(gl.TEXTURE0);
+      gl.uniformMatrix4fv(U.viewProj, false, vp); gl.uniform3f(U.eye, eye[0], eye[1], eye[2]); gl.uniform3f(U.uSun, sun[0], sun[1], sun[2]);
+      gl.uniform1f(U.uCell, cell); gl.uniform1f(U.uT, time);
+      { const d = globalThis.__oceanDay; gl.uniform3f(U.dayTint, d ? d[0] : 1, d ? d[1] : 1, d ? d[2] : 1); }
+      gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0);
+      if (cullOn) gl.enable(gl.CULL_FACE); if (!blendOn) gl.disable(gl.BLEND); if (!depthOn) gl.disable(gl.DEPTH_TEST);
+      gl.bindVertexArray(null);
+    },
+  };
+}
