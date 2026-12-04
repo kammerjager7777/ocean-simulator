@@ -38,7 +38,7 @@ const KEYS = [
     [["H"], "Open or minimise settings"],
     [["S"], "Show or hide the stats line (not while the free camera flies)"],
     [["9"], "Sky & time back 30 min"],
-    [["0"], "Sky & time forward 30 min"],
+    [["0"], "Sky & time forward 30 min (with View, Automatic on, the orbit view follows the sun)"],
     [["Esc"], "Leave photo mode, close this list, then the layers sheet, then a settings group"],
   ], "A layer key in clean view leaves clean view first. Space is left to a focused button or switch."],
   ["Camera", [
@@ -97,6 +97,7 @@ hud.innerHTML = `
       ${backRow("view", "View")}
       <div class="hrow hcam" id="hr-cam" role="radiogroup" aria-label="Camera"><span class="nm l1"><span class="plate">Camera</span></span><span class="cms">${RADIO_CAMS.map(([m, n]) => `<span class="ity n4 plate" role="radio" tabindex="0" data-cam="${m}">${n}</span>`).join("")}</span></div>
       <div class="hrow" id="hr-invert" role="radiogroup" aria-label="Invert drag" title="Inverted: the camera turns with the pointer. Normal: the scene follows the pointer"><span class="nm l1"><span class="plate">Invert drag</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-v="1">Inverted</span><span class="ity n4 plate" role="radio" tabindex="0" data-v="0">Normal</span></div>
+      <div class="hrow" id="hr-skyauto" role="radiogroup" aria-label="Automatic sun follow" title="On: while the time of day is scrubbed, the orbit view turns to follow the sun (its glitter when it is high). Off: the view stays put"><span class="nm l1"><span class="plate">Automatic</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-v="0">Off</span><span class="ity n4 plate" role="radio" tabindex="0" data-v="1">On</span></div>
       <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
       ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
@@ -416,6 +417,23 @@ for (const el of hud.querySelectorAll("#hr-invert .ity")) {
   el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
 }
+// #102 Automatic (sun follow on a time scrub): Off (default) / On, live (view.js reads globalThis.__oceanSkyAuto every
+// frame), kept in localStorage os.skyFollow; a ?skyfollow= in the address wins at load and is dropped on a pick.
+const skyAutoNow = () => {
+  if (typeof globalThis.__oceanSkyAuto === "boolean") return globalThis.__oceanSkyAuto;
+  const v = new URLSearchParams(location.search).get("skyfollow");
+  return v === "old" || v === "1" ? true : v === "0" ? false : store.get("os.skyFollow", "0") === "1";
+};
+for (const el of hud.querySelectorAll("#hr-skyauto .ity")) {
+  const pick = () => {
+    const on = el.dataset.v === "1";
+    globalThis.__oceanSkyAuto = on; store.set("os.skyFollow", on ? "1" : "0");
+    if (new URLSearchParams(location.search).has("skyfollow")) { const u = new URL(location.href); u.searchParams.delete("skyfollow"); history.replaceState(history.state, "", u.toString()); }
+    syncHud();
+  };
+  el.addEventListener("click", (e) => { e.stopPropagation(); pick(); });
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { pick(); e.preventDefault(); e.stopPropagation(); } });
+}
 // ---------- Detail distance (#34): one multiplier on every camera-distance quality threshold ----------
 // The renderer reads globalThis.__detailDist every frame (view.js detailDist), so a drag shows on the next
 // frame. The address carries it as ?lod= (left out at 1, so a default link stays clean).
@@ -622,6 +640,7 @@ function syncHud() {
   setOn(q("#hr-island"), new URLSearchParams(location.search).get("island") === "1");
   { const t = boatTypeNow(); for (const el of hud.querySelectorAll("#hr-btype .ity")) setOn(el, el.dataset.t === t); }
   { const v = invertNow() ? "1" : "0"; for (const el of hud.querySelectorAll("#hr-invert .ity")) setOn(el, el.dataset.v === v); }
+  { const v = skyAutoNow() ? "1" : "0"; for (const el of hud.querySelectorAll("#hr-skyauto .ity")) setOn(el, el.dataset.v === v); }
   { const t = islandTypeNow(); for (const el of hud.querySelectorAll("#hr-itype .ity")) { const on = el.dataset.t === t; el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); } }
   hud.classList.toggle("clean", ui.clean); // #31: #v23-hud is not under #onsea-ui, so it carries its own clean class
   const statsOn = !document.body.classList.contains("ui-hidden-strip"); setOn(q("#hr-stats"), statsOn); hud.classList.toggle("nostats", !statsOn);
