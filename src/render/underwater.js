@@ -51,7 +51,8 @@ export const UW_KNOBS = Object.freeze({
   // is the colour of the sea seen from 2 m above it (hue 208 vs 211, measured).
   // ?uwcol=old: the 0.11 teal (the cut wall's top colour)
   col: Q().get("uwcol") !== "old",
-  colK: num("uwcolk", 4.5, 0.2, 10),
+  // #107 pass 2: 3.6 with the bed's returned light in it (refitted to the same match: default dE 3.1, clarity 40 2.2)
+  colK: num("uwcolk", Q().get("uwp2") !== "old" && Q().get("uwsee") !== "old" && Q().get("uw011") !== "old" && Q().get("uwcolbed") !== "old" ? 3.6 : 4.5, 0.2, 10),
   colSky: num("uwcolsky", 0.012, 0, 0.5), // and the share of the sky's light the sea's colour from above carries (its Fresnel sheen)
   // #108 (0.11.1): Snell's window shows the scene above the water: the sky dome (its gradient, clouds and sun) and the
   // boat above the surface, drawn each frame into a cube round the point of the surface over the eye (UW_KNOBS.envN per
@@ -63,7 +64,9 @@ export const UW_KNOBS = Object.freeze({
   p2: Q().get("uwp2") !== "old" && Q().get("uwsee") !== "old" && Q().get("uw011") !== "old",
   isle: Q().get("uwisle") !== "old",      // the island above the water in the window's cube (?uwisle=old: sky and boat only)
   winTr: Q().get("uwwintr") !== "old",
-  hullP: Q().get("uwhullp") !== "old",    // the hull lit as rho x what reaches it (no 1.6 gain, no +0.25 sun spread) (?uwhullp=old: first pass)    // the window's sky as transmitted only: (1 - F) x exp(-c L) (?uwwintr=old: + the path light)
+  hullP: Q().get("uwhullp") !== "old",
+  colBed: Q().get("uwcolbed") !== "old",  // #107 pass 2: the bed's returned light in the water's own (?uwcolbed=old: Rinf alone)
+  colLow: Q().get("uwcollow") !== "old",  // #107 pass 2: the water's light in the colour of the light that went in (?uwcollow=old: noon's)    // the hull lit as rho x what reaches it (no 1.6 gain, no +0.25 sun spread) (?uwhullp=old: first pass)    // the window's sky as transmitted only: (1 - F) x exp(-c L) (?uwwintr=old: + the path light)
   cbb: num("uwcbb", 1.0, 0, 20),         // #99 pass 2 the share of backscatter in the image contrast's loss (c ~ a + cbb bb)      // #99 pass 2 the hull's lit wood: radiance = rho E (was 5x: the hull matched the water)
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
@@ -396,7 +399,7 @@ export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM
   // peaks in the blue
   const tk = UW_KNOBS.v011 ? [3.2, 2.8, 2.7] : [3.2, 3.0, 1.9], levK = UW_KNOBS.v011 ? 1.7 : 1;
   let top = Kd.map((k, i) => levK * UW_KNOBS.lev * 0.54 * 0.33 * bb[i] / k * (0.8 + 0.2 * sc[i]) * 2.2 * tk[i] * Math.max(0.03, day));
-  if (UW_KNOBS.col && UW_KNOBS.v011) top = uwBodyAbove(Kd, bb, sc, { ...(o || {}), horM: skyHorM, zenM: skyZenM }).map((v) => UW_KNOBS.colK * v);
+  if (UW_KNOBS.col && UW_KNOBS.v011) top = uwBodyAbove(Kd, bb, sc, { ...(o || {}), horM: skyHorM, zenM: skyZenM, sunY: sunAir ? sunAir[1] / (Math.hypot(sunAir[0], sunAir[1], sunAir[2]) || 1) : null }).map((v) => UW_KNOBS.colK * v);
   const hor = [0.6627, 0.7961, 0.8784].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyHorM ? skyHorM[i] : 1));
   const zen = [0.3098, 0.5608, 0.7686].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyZenM ? skyZenM[i] : 1));
   // #99 beam attenuation c = a + b per channel: absorption plus a little scattering, no more than the 0.10 2.2 Kd
@@ -414,6 +417,23 @@ export function uwBodyAbove(Kd, bb, sc, o) {
   const H = Number.isFinite(o.H) ? o.H : 1000, pl = Math.min(1, Math.max(0, (H - 6) / 16)), plunge = pl * pl * (3 - 2 * pl);
   const PT = [0.38, 0.55, 0.95];
   let b = Kd.map((k, i) => 0.54 * 0.33 * bb[i] / k * (1 + plunge * (PT[i] - 1)) * (0.8 + 0.2 * sc[i]));
+  if (UW_KNOBS.p2 && UW_KNOBS.colBed) {
+    // #107 pass 2: the light the bed sends back up is in the water's light too (the sea seen from above carries it: R =
+    // Rinf + (rho - Rinf) exp(-2 Kd H), view.js): in clear water over a 60 m floor blue keeps 16% of the sand's
+    // return (Kd 0.015), so clear water is the brighter blue it is from above (the first pass took Rinf alone, which
+    // falls with the clarity: clarity 40 was darker under the water than the default)
+    const rho = [0.312, 0.504, 0.408]; // SAND_ALBEDO x SAND_K
+    b = b.map((v, i) => { const Rc = 0.33 * bb[i] / Kd[i] * (1 + plunge * (PT[i] - 1)); return v + 0.54 * (rho[i] - Rc) * Math.exp(-2 * Kd[i] * H) * (0.8 + 0.2 * sc[i]); });
+  }
+  if (UW_KNOBS.p2 && UW_KNOBS.colLow && o.sunY != null) {
+    // #107 pass 2: the light in the water is the light that went in: the sun (its colour, on the surface by its height)
+    // and the sky (35% horizon, 65% zenith; a fifth of noon's light), relative to noon, its colour only (dayTint does
+    // the dimming). At 11:00 it is 1; with the sun low the water's own light takes the warm sun and the sky.
+    const hM0 = o.horM || [1, 1, 1], zM0 = o.zenM || [1, 1, 1], sinE = Math.max(0, o.sunY);
+    const E = sc.map((v, i) => (v * sinE / 0.425 + 0.25 * (0.35 * hM0[i] + 0.65 * zM0[i])) / 1.25);
+    const lumE = Math.max(1e-4, 0.2126 * E[0] + 0.7152 * E[1] + 0.0722 * E[2]);
+    b = b.map((v, i) => v * (E[i] / lumE) / (0.8 + 0.2 * sc[i]));
+  }
   const w = o.warm, low = w ? Math.min(1, Math.max(0, w[3] || 0)) : 0;
   if (low > 0) { const HS = [0.578, 0.723, 0.831], LW = [0.72, 0.5, 0.32]; b = b.map((v, i) => v + low * (v * LW[i] + w[i] * HS[i] * 0.06 - v)); }
   // the sky's light in it, as the sea's own sky reflection (skyLin, seen at ~40 degrees: sqrt(r.y) 0.77) at UW_KNOBS.colSky
