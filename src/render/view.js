@@ -5462,6 +5462,9 @@ export function createView(canvas) {
     globalThis.__oceanInvertDrag = v === "1";
   }
   const dragGrab = () => (globalThis.__oceanInvertDrag === false ? 1 : -1);
+  // #103 (0.11) the boat cameras (Boat deck, Boat chase) drag the other way on both axes from orbit, free and shore,
+  // under either Invert drag choice. ?boatdrag=old: as 0.10 (the same sign as every other camera).
+  const BOAT_DRAG_OLD = new URLSearchParams(location.search).get("boatdrag") === "old";
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
     // Left drag orbits (as before). Right drag, middle drag or Shift + left drag pans the target.
@@ -5488,7 +5491,7 @@ export function createView(canvas) {
     if (FP.mode) { // #21 (b) look round: grab the view
       // #75 the free camera: all the way up and down, slower at a narrow field of view
       const fk = FP.mode === "free" ? FP.fov / FREE_FOV0 : 1, lim = FP.mode === "free" ? Math.PI / 2 : FP_PITCH;
-      const g = dragGrab();
+      const g = dragGrab() * (!BOAT_DRAG_OLD && (FP.mode === "deck" || FP.mode === "chase") ? -1 : 1);
       FP.yaw += g * dx * 0.004 * fk;
       FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + g * dy * 0.004 * fk));
       return;
