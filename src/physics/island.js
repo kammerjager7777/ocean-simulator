@@ -23,7 +23,7 @@
 // 512x512 over 400 m (at 250 m) is 0.78 m cells, finer than the shoreline mesh.
 // Ocean size does not scale this grid; a smaller sea crops it and a larger
 // one shows more open floor.
-import { VISUAL_CUT } from "../render/seabed.js";
+import { VISUAL_CUT, SEADEPTH_OLD } from "../render/seabed.js";
 
 const N = 512;
 const MAP_SPAN = 400;
@@ -208,8 +208,8 @@ export const SHELF_MAX = 80;
 // #11 deep floor: with the island off the floor goes on past the shelf to the abyss, OPEN_MAX (4000 m).
 // Whole metres up to SHELF_MAX as before, then the coarse stops DEEP_STOPS (log-spaced; between two
 // stops a depth snaps to the nearer in log). Island on keeps SHELF_MAX / maxShelfDepth.
-export const OPEN_MAX = 4000;
-export const DEEP_STOPS = Object.freeze([80, 100, 150, 200, 250, 500, 1000, 2000, 4000]);
+export const OPEN_MAX = SEADEPTH_OLD ? 4000 : 300; // #106 (0.11): 300 m (?seadepth=old: 4000)
+export const DEEP_STOPS = Object.freeze(SEADEPTH_OLD ? [80, 100, 150, 200, 250, 500, 1000, 2000, 4000] : [80, 100, 150, 200, 250, 300]);
 export function snapOpenDepth(v) {
   const d = Number(v) || 0;
   if (d <= SHELF_MAX) return roundShelf(d);

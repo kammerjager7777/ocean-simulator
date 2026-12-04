@@ -44,6 +44,10 @@ export const bedY = (x, z, S, D) => -D + bedRelief(x, z, S, D);
 // The block's drawn floor and wall bottoms sit at this share of the real column (fftView: the 38% visual
 // cut), so the side is not a 40 m slab. Physics, the buoy and the depth gauge stay on the real bed.
 export const VISUAL_CUT = 0.38;
+// #106 (0.11) island off: the floor is drawn at the depth chosen (no 38% slice), which is the depth the dispersion and
+// the shoaling use, and the depth stops at 300 m (OPEN_MAX, island.js): deeper than half the open-sea wavelength of
+// a ~20 s swell nothing changes. ?seadepth=old: the 0.10 slice (38% to 40 m, true 100-250 m) and the 4000 m abyss.
+export const SEADEPTH_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("seadepth") === "old";
 export const visualBedY = (x, z, S, D) => VISUAL_CUT * bedY(x, z, S, D);
 // #11 deep floor (island off only; the island caps the depth at 80 m). #47: up to OPEN_TRUE_MAX (250 m)
 // the slice is drawn to its true depth. The drawn share of the column, cutOf(D), eases from VISUAL_CUT at
@@ -52,11 +56,12 @@ export const visualBedY = (x, z, S, D) => VISUAL_CUT * bedY(x, z, S, D);
 // tall (drawDepth caps the column the view is drawn for) and abyssOf goes from 0 at 250 m to 1 by 500 m:
 // the view hides the floor, its caustics and the wall's sand strip and darkens the column instead.
 // The shaders take cutT(D) (uCutT: 0 = the VISUAL_CUT slice, 1 = the true column); unset it reads 0.
-export const OPEN_TRUE_MAX = 250, ABYSS_FULL = 500;
+export const OPEN_TRUE_MAX = SEADEPTH_OLD ? 250 : 300, ABYSS_FULL = SEADEPTH_OLD ? 500 : 600;
 export const DRAW_DEPTH_MAX = OPEN_TRUE_MAX;
 export const CUT_RAMP = Object.freeze([40, 100]);
 export const drawDepth = (D) => Math.min(Number(D) || 0, DRAW_DEPTH_MAX);
 export function cutT(D) {
+  if (!SEADEPTH_OLD) return 1; // #106: the true column at every depth
   const t = Math.max(0, Math.min(1, ((Number(D) || 0) - CUT_RAMP[0]) / (CUT_RAMP[1] - CUT_RAMP[0])));
   return t * t * (3 - 2 * t);
 }
