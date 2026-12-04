@@ -268,6 +268,22 @@ float sfOct(vec2 p, float f, float fp, float o) { return (sfNoise(p * f + o) - 0
 float sfGrain(vec2 p, float fp) {
   return 0.5 + 0.62 * sfOct(p, 40.0, fp, 0.0) + 0.42 * sfOct(p, 13.0, fp, 5.3) + 0.3 * sfOct(p, 4.1, fp, 11.7) + 0.2 * sfOct(p, 1.3, fp, 23.1);
 }
+// 0.11 #100: gradient noise (quintic fade, hashed unit gradients), 0..1 about 0.5, for the shore lace
+float sfGrad(vec2 p) { vec2 i = floor(p), f = fract(p), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float a0 = 6.2832 * sfHash(i), a1 = 6.2832 * sfHash(i + vec2(1, 0)), a2 = 6.2832 * sfHash(i + vec2(0, 1)), a3 = 6.2832 * sfHash(i + vec2(1, 1));
+  float n = mix(mix(dot(vec2(cos(a0), sin(a0)), f), dot(vec2(cos(a1), sin(a1)), f - vec2(1, 0)), u.x),
+                mix(dot(vec2(cos(a2), sin(a2)), f - vec2(0, 1)), dot(vec2(cos(a3), sin(a3)), f - vec2(1, 1)), u.x), u.y);
+  return 0.5 + 0.9 * n; }
+// the lace band's field: a 0.4 m and a 0.2 m octave on rotated lattices, warped by a slow 1 m field; the fine octave
+// goes to its mean as its cells shrink toward a pixel (fp, the pixel's footprint in metres)
+float sfLace(vec2 p, vec2 drift, float fp) {
+  const mat2 R1 = mat2(0.866, 0.5, -0.5, 0.866), R2 = mat2(0.276, -0.961, 0.961, 0.276);
+  vec2 w = vec2(sfGrad(p * 1.1 + drift * 0.5 + 3.1), sfGrad(p * 1.1 - drift * 0.5 + 7.7)) - 0.5;
+  vec2 q = p + 0.35 * w;
+  float a = sfGrad(R1 * q * 2.6 + drift), b = sfGrad(R2 * q * 5.1 - drift + 1.7);
+  float fb = 1.0 - smoothstep(0.3, 0.8, fp * 5.1), fa = 1.0 - smoothstep(0.3, 0.8, fp * 2.6);
+  return 0.5 + 1.0 * (a - 0.5) * fa + 0.65 * (b - 0.5) * fb; // (gradient noise has ~0.6 of value noise's spread: matched)
+}
 #endif
 vec3 sfAlbedo(vec2 q) {
 #ifdef ISLAND_ON
@@ -1190,6 +1206,11 @@ const LACE10 = SHORE091 && SHORE_ON && PHYS_Q.get("lace") !== "old";
 const SWASH10 = SHORE091 && SHORE_ON && ISLAND_PAGE_TYPE === "beach" && !SWASH_OLD;
 // 0.10 #97 lace round 2 (review: at wind 0 with a swell the lace is too thin): a lacy band, not only the 3.5 cm line. ?lace2=old.
 const LACE2 = LACE10 && PHYS_Q.get("lace2") !== "old";
+// 0.11 #100 (Michael: "pixelated shore foam", flecks on dry sand): the lace band's breakup is rotated, domain-warped
+// gradient noise (no axis-aligned value-noise blocks), cut with a softer edge, its 0.2 m octave faded by the pixel's
+// footprint; the band and the up-rush flecks are drawn only over visible water (1 - cover), so they drain with the
+// backwash and none sit on sand drawn dry. ?foam011=old: as 0.10.
+const FOAM011 = LACE2 && PHYS_Q.get("foam011") !== "old";
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -3738,8 +3759,13 @@ ${LACE2 ? `      // 0.10 #97 round 2: the line alone (0-3.5 cm of water, broken 
       {
         float dW = -rel;
         float envL = smoothstep(-aw, aw, dW) * (1.0 - smoothstep(0.12, 0.42, dW));
-        float nL = 0.55 * sfNoise(rest * 5.1 + vec2(-foamT * 0.09, foamT * 0.13)) + 0.45 * foamDetailG;
+${FOAM011 ? `        float fpL = max(length(dFdx(rest)), length(dFdy(rest)));
+        float nL = 0.55 * sfLace(rest, vec2(-foamT * 0.09, foamT * 0.13), fpL) + 0.45 * foamDetailG;
+        float thL = mix(0.38, 0.7, smoothstep(0.0, 0.42, dW)), fnL = max(fwidth(nL) * 1.5, 0.05);
+        envL *= 1.0 - cover; // only over visible water
+` : `        float nL = 0.55 * sfNoise(rest * 5.1 + vec2(-foamT * 0.09, foamT * 0.13)) + 0.45 * foamDetailG;
         float thL = mix(0.38, 0.7, smoothstep(0.0, 0.42, dW)), fnL = max(fwidth(nL), 0.002);
+`}
         float laceL = smoothstep(thL - fnL, thL + fnL, nL) * mix(0.55, 1.0, smoothstep(0.25, 0.7, nL));
         wl = max(wl * mix(0.3, 1.0, brk), 0.85 * envL * laceL);
       }
@@ -3755,7 +3781,7 @@ ${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collap
         float uOn = dot(sweFlux(rest), inl / max(length(inl), 1e-3)) / max(filmF, 0.03);
         float rush = max(smoothstep(0.3, 1.5, uOn), 0.22 * smoothstep(0.3, 0.8, wetF));
         float nearE = 1.0 - smoothstep(0.02, 0.14, filmF);
-        float sheetF = onFace * smoothstep(0.003, 0.015, filmF) * (1.0 - smoothstep(0.08, 0.28, filmF)) * rush * (1.0 - inland);
+        float sheetF = onFace * smoothstep(0.003, 0.015, filmF) * (1.0 - smoothstep(0.08, 0.28, filmF)) * rush * (1.0 - inland)${FOAM011 ? " * (1.0 - cover)" : ""};
         // (the sea foam's own bubble lace, foamLace: 0.6 m pits and 0.17 m pits, laid on the sand and broken into
         // patches by a slow drifting noise)
         const mat2 Rl2 = mat2(0.809, 0.588, -0.588, 0.809), Rl3 = mat2(0.276, -0.961, 0.961, 0.276);
