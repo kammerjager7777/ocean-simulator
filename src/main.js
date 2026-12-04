@@ -415,7 +415,7 @@ function frame(now) {
       const sub = seaDt / nSub;
       globalThis.__swashCfl = { seaDt, dtCfl, nSub, sub, dx: islandGpu.dx, cMax };
       const dir = state.fx ? state.fx.dir : Math.PI / 2;
-      for (let s = 0; s < nSub && sub > 0; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp);
+      for (let s = 0; s < nSub && sub > 0; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp, Tpw);
     }
     const shore = islandGpu.profile || useIsland(scenario.size, depth);
     const r2 = islandR2(shore, H0, Tp);
