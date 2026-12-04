@@ -46,6 +46,13 @@ export const UW_KNOBS = Object.freeze({
   v011: Q().get("uw011") !== "old",
   win: num("uwwin", 2.0, 0.3, 4),        // #99 the window's sky against the 0.10 level (pass 2: 2.0, whiter at the tone map)
   hull: num("uwhull", 1.6, 0.3, 8),
+  // #107 (0.11.1): the water's own light under the surface is the sea's colour seen from above (the same Rinf, deep-water
+  // plunge tint, low-sun warmth and storm slate as the sea's body), scaled (4.5) so the water seen level at 1.5 m
+  // is the colour of the sea seen from 2 m above it (hue 208 vs 211, measured).
+  // ?uwcol=old: the 0.11 teal (the cut wall's top colour)
+  col: Q().get("uwcol") !== "old",
+  colK: num("uwcolk", 4.5, 0.2, 10),
+  colSky: num("uwcolsky", 0.012, 0, 0.5), // and the share of the sky's light the sea's colour from above carries (its Fresnel sheen)
   cbb: num("uwcbb", 1.0, 0, 20),         // #99 pass 2 the share of backscatter in the image contrast's loss (c ~ a + cbb bb)      // #99 pass 2 the hull's lit wood: radiance = rho E (was 5x: the hull matched the water)
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
@@ -301,7 +308,8 @@ vec3 uwOut(vec3 lin) {
 `;
 
 // Per frame, from the clarity and the clock: the uniforms above. waterFromZsd is view.js's.
-export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM, skyZenM) {
+// o (#107): { H: the water's depth under the eye (m), warm: __oceanSky.warm, storm: 0..1, slate: [linear slate, dim] }
+export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM, skyZenM, o) {
   const w = waterFromZsd(clarity);
   const aW = [0.35 + w.t * 0.03, 0.06 + w.t * 0.05, 0.02 + w.t * 0.12].map((v) => v * w.sa);
   const bbK = 0.0035 + 0.012 * w.t;
@@ -312,7 +320,8 @@ export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM
   // #99 pass 2: the water's own light bluer and brighter (it read teal-grey and dark from 2 m): clear-water radiance
   // peaks in the blue
   const tk = UW_KNOBS.v011 ? [3.2, 2.8, 2.7] : [3.2, 3.0, 1.9], levK = UW_KNOBS.v011 ? 1.7 : 1;
-  const top = Kd.map((k, i) => levK * UW_KNOBS.lev * 0.54 * 0.33 * bb[i] / k * (0.8 + 0.2 * sc[i]) * 2.2 * tk[i] * Math.max(0.03, day));
+  let top = Kd.map((k, i) => levK * UW_KNOBS.lev * 0.54 * 0.33 * bb[i] / k * (0.8 + 0.2 * sc[i]) * 2.2 * tk[i] * Math.max(0.03, day));
+  if (UW_KNOBS.col && UW_KNOBS.v011) top = uwBodyAbove(Kd, bb, sc, { ...(o || {}), horM: skyHorM, zenM: skyZenM }).map((v) => UW_KNOBS.colK * v);
   const hor = [0.6627, 0.7961, 0.8784].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyHorM ? skyHorM[i] : 1));
   const zen = [0.3098, 0.5608, 0.7686].map((v, i) => UW_KNOBS.sky * 1.15 * v * (skyZenM ? skyZenM[i] : 1));
   // #99 beam attenuation c = a + b per channel: absorption plus a little scattering, no more than the 0.10 2.2 Kd
@@ -321,6 +330,28 @@ export function uwParams(clarity, waterFromZsd, sunAir, sunC, day, tint, skyHorM
   // keeps ~16% (green) to 37% (blue) of its contrast at 20 m in the default water (green 0.093 /m, blue 0.049)
   const C = aW.map((a, i) => Math.min(UW_KNOBS.c * Kd[i], a + 0.01 + UW_KNOBS.cbb * bb[i]));
   return { Kd, C, top, hor, zen, sun: [sunAir[0], sunAir[1], sunAir[2], day], tint: tint || [1, 1, 1] };
+}
+
+// #107 the sea's body as the sea shader draws it from above over deep water (view.js PHYS_SEA: Rinf, the plunge tint
+// past 6-22 m of depth, the sun's colour, the low sun's warm dim body, the storm's slate and overcast upwelling), linear
+// and before the exposure (the same PHYS_EXPO the underwater exposure starts from) and dayTint (uwOut applies it too).
+export function uwBodyAbove(Kd, bb, sc, o) {
+  const H = Number.isFinite(o.H) ? o.H : 1000, pl = Math.min(1, Math.max(0, (H - 6) / 16)), plunge = pl * pl * (3 - 2 * pl);
+  const PT = [0.38, 0.55, 0.95];
+  let b = Kd.map((k, i) => 0.54 * 0.33 * bb[i] / k * (1 + plunge * (PT[i] - 1)) * (0.8 + 0.2 * sc[i]));
+  const w = o.warm, low = w ? Math.min(1, Math.max(0, w[3] || 0)) : 0;
+  if (low > 0) { const HS = [0.578, 0.723, 0.831], LW = [0.72, 0.5, 0.32]; b = b.map((v, i) => v + low * (v * LW[i] + w[i] * HS[i] * 0.06 - v)); }
+  // the sky's light in it, as the sea's own sky reflection (skyLin, seen at ~40 degrees: sqrt(r.y) 0.77) at UW_KNOBS.colSky
+  const hM = o.horM || [1, 1, 1], zM = o.zenM || [1, 1, 1], SH = [0.36, 0.70, 0.68], SZ = [0.05, 0.35, 0.37];
+  let sky = SH.map((v, i) => v * hM[i] + 0.77 * (SZ[i] * zM[i] - v * hM[i]));
+  if (low > 0) { const HS = [0.578, 0.723, 0.831], ZW = [0.06, 0.16, 0.32]; sky = sky.map((v, i) => { const h = w[i] * HS[i]; return v + low * (h + 0.77 * (zM[i] * ZW[i] - h) - v); }); }
+  b = b.map((v, i) => v + UW_KNOBS.colSky * sky[i]);
+  const st = Math.min(1, Math.max(0, +o.storm || 0));
+  if (st > 0 && o.slate) {
+    const [sl, dim] = o.slate, lum = (a) => 0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2], k = dim * lum(b) / lum(sl);
+    b = b.map((v, i) => (v + st * (sl[i] * k - v)) * (1 - 0.5 * st)); // (the sea from above keeps 0.25 of its upwelling, but its grey sheen lifts it)
+  }
+  return b;
 }
 
 export function setUwUniforms(gl, program, cache, u) {
