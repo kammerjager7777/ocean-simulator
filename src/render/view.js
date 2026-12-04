@@ -41,7 +41,10 @@ const TILE_THIN_DEFAULT = 1; // GAD 01:08: tile mesh at half density past ~100 m
 const TILE_THIN_D1 = 75; // = fftView.js TILE_THIN_D1
 // #34 Detail distance: the options-menu slider's live value (hud.js), read every frame. Every camera-distance
 // detail threshold is multiplied by it (footprint lods divide by it); 1 leaves every number as it was.
-const detailDist = () => { const v = Number(globalThis.__detailDist); return Number.isFinite(v) && v > 0 ? Math.min(3, Math.max(0.5, v)) : 1; };
+// #104 (0.11) Detail distance up to 6x (was 3x), and the fine detail fades by the pixel's footprint as well as by distance
+// (a top-down or zoomed view keeps it as far as a pixel can hold it). ?detail011=old: the 0.10 fades and 3x cap.
+const DETAIL011 = typeof location === "undefined" || new URLSearchParams(location.search).get("detail011") !== "old";
+const detailDist = () => { const v = Number(globalThis.__detailDist); return Number.isFinite(v) && v > 0 ? Math.min(DETAIL011 ? 6 : 3, Math.max(0.5, v)) : 1; };
 
 function lookAt(eye, center, up) {
   let z0 = eye[0] - center[0];
@@ -2860,7 +2863,9 @@ vec3 ndNoise(vec2 p) {
   return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * (vec2(b - a, c - a) + k * u.yx));
 }
 vec2 nearDetail(vec2 p, float d, float fw) {
-  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * (1.0 - smoothstep(12.0, 40.0, d));
+${DETAIL011 ? `  // #104: by distance (x Detail distance) or, nearer the camera's footprint, while its longest octave still has ~6 px
+  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * max(1.0 - smoothstep(12.0 * lodScale, 40.0 * lodScale, d), 1.0 - smoothstep(0.04, 0.07, fw / lodScale));`
+ : `  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * (1.0 - smoothstep(12.0, 40.0, d));`}
   if (amp <= 0.0) return vec2(0.0);
   vec2 w = travel / max(length(travel), 1e-4);
   vec2 s = vec2(0.0);
@@ -2904,6 +2909,15 @@ float keptAt(float kept[8], float level) {
 // horizon is exactly the sky we draw, deepening toward the zenith); rays reflected just
 // above the horizon mostly meet the next wave instead of the sky (skySeen). Returns the
 // reflected colour already weighted; w gets the weight.
+// #104 the touch ripples fade as their wavelength nears two pixels (they aliased into moire far off)
+float ripKeep(vec2 xz) {
+#ifdef HAS_DERIV
+  float lamR = 6.2832 / max(uRipP.x, 1e-3);
+  return 1.0 - smoothstep(0.25 * lamR, 0.5 * lamR, length(fwidth(xz)));
+#else
+  return 1.0;
+#endif
+}
 vec3 skyFacet(vec3 nn, vec3 V, out float w) {
   // v30a: the reflection sees a brighter, bluer sky than the drawn backdrop (GAD v30a).
   vec3 skyHorizon = vec3(REFL_HORIZON) * uSkyHorM;
@@ -2933,7 +2947,7 @@ ${GLINT_OLD ? "" : "uniform vec3 uGlintD; // #89 the glitter's light: the sun or
 }
 void main() {
   vec3 nBig = normalize(vNormal);
-  { vec3 rp = ripple(vWorld.xz) + shipWake(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
+  { vec3 rp = ripple(vWorld.xz)${DETAIL011 ? " * ripKeep(vWorld.xz)" : ""} + shipWake(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
   vec3 L = normalize(lightDir);
   vec3 Lg = ${GLINT_OLD ? "L" : "dot(uGlintD, uGlintD) > 0.25 ? normalize(uGlintD) : L"}; // #89 the glint's light (the diffuse keeps L)
   // Fine chop shades the water per pixel on top of the big grid's normal (heights add,
@@ -2947,6 +2961,11 @@ void main() {
   // (40 m), before its longest waves (1.05 m) shrink to a few pixels from the 6.8 m camera.
   // Foam shaping below keeps using the first patch alone (fs), so foam cover is unchanged.
   float fineFade = min(fineOn, 1.0) * (1.0 - smoothstep(FINE_FADE_NEAR * max(fineOn, 1.0), FINE_FADE_FAR * max(fineOn, 1.0), distEye)); // #74 fineOn > 1: light-air reach
+${DETAIL011 ? `#ifdef HAS_DERIV
+  // #104: or while the pixel is small against the finer patch's 1 m waves (top-down and zoomed views), whatever the distance
+  fineFade = max(fineFade, min(fineOn, 1.0) * (1.0 - smoothstep(0.05, 0.12, length(fwidth(vWorld.xz)) / lodScale)));
+#endif
+` : ""}
   // Always sampled (no branch), so its mip level comes from well-defined derivatives.
   vec2 ff = finerSlope(vWorld.xz) * fineFade;
 #if NEAR_DETAIL

@@ -101,7 +101,7 @@ hud.innerHTML = `
       <div class="hrow" id="hr-fit" role="button" tabindex="0"><span class="nm l1">Fit ocean</span></div>
       <div class="hrow" id="hr-reset" role="button" tabindex="0"><span class="nm l1">Reset view</span></div>
       ${row("hr-clean", "Clean view", '<span class="tg"></span>')}
-      ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 3 times")}
+      ${slideRowHtml("hr-lod", "Detail distance", "Detail distance: how far out full quality stays, 0.5 to 6 times")}
       ${row("hr-lod-auto", "Auto detail", '<span class="tg"></span>', 'title="Move Detail distance to keep the frame rate at about 50 or above" aria-label="Auto detail distance"')}
       <div class="hrow" id="hr-photo" role="button" tabindex="0" aria-label="Photo mode: hide all the controls"><span class="nm l1"><span class="plate">Photo mode</span></span>${CHEV}</div>
     </div>
@@ -437,7 +437,7 @@ for (const el of hud.querySelectorAll("#hr-skyauto .ity")) {
 // ---------- Detail distance (#34): one multiplier on every camera-distance quality threshold ----------
 // The renderer reads globalThis.__detailDist every frame (view.js detailDist), so a drag shows on the next
 // frame. The address carries it as ?lod= (left out at 1, so a default link stays clean).
-const LOD_MIN = 0.5, LOD_MAX = 3;
+const LOD_MIN = 0.5, LOD_MAX = new URLSearchParams(location.search).get("detail011") === "old" ? 3 : 6; // #104 (0.11) 6x
 const lodFit = (v) => Math.min(LOD_MAX, Math.max(LOD_MIN, Math.round(v * 10) / 10));
 {
   const raw = new URLSearchParams(location.search).get("lod"), v = raw === null || raw === "" ? NaN : Number(raw);
