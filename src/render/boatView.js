@@ -7,7 +7,7 @@ import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
 import { UW_GLSL, UW_KNOBS, setUwUniforms } from "./underwater.js";
-import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl } from "./godRays.js";
+import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, RAYS_ON } from "./godRays.js";
 // #68 the cloth and anchor motion, shared by the boat's draw (VS) and its shadow pass (SHADOW_VS), so the
 // shadow follows the flapping sails, the streaming flag and the swinging anchor the eye sees.
 const DEFORM_GLSL = `in vec3 sail;
@@ -205,9 +205,34 @@ void main() {
       float cauH = 0.0;
       if (uCausDay > 0.01) { vec2 uvH = (vW.xz - uCaustO) / max(uCaustTile, 1.0); cauH = lightCau(uvH) * cauEdge(uvH); }
       vec3 rhoH = max(vC, vec3(0.07, 0.08, 0.075));
+#if UW_HULLP
+      // #108 pass 2: the hull's radiance is its reflectance times what reaches the face, rho (Ed + L), no more: Ed the
+      // refracted sun left at its depth on a face turned to it (cos incidence, the caustic and the boat's shadow), L the
+      // water's light averaged over the face's half of the sky (cosine-weighted: the bright up-light for a face that
+      // looks up, the dark down-light for one that looks down, half and half plus the horizontal for a side). It was
+      // x1.6 with an Ed spread of +0.25 and twice the up-light, which lit the near-black hull as bright as the water
+      // behind it (side on at 15 m: green 60 vs 63), so the hull vanished; now it is darker than the water, by its paint.
+      vec3 Ed = dayH * exp(-uUWKd * zH / muH) * max(dot(n, sdn), 0.0) * (0.5 + 2.0 * cauH) * mix(0.35, 1.0, sh);
+      vec3 hz = length(n.xz) > 1e-3 ? normalize(vec3(n.x, 0.0, n.z)) : vec3(1.0, 0.0, 0.0);
+      vec3 Lh = uwInf(hz, vW.y);
+      vec3 Lu = 0.5 * (uwInf(vec3(0.0, 1.0, 0.0), vW.y) + Lh), Ld = 0.5 * (uwInf(vec3(0.0, -1.0, 0.0), vW.y) + Lh);
+      vec3 Es = mix(Ld, Lu, clamp(0.5 + 0.5 * n.y, 0.0, 1.0));
+      hc = rhoH * (Ed + Es) + rimU * 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+      // and the sun's shafts on the way to it only where that water is in the sun: the water under and beside the hull
+      // is in its shadow (three points on the path, the boat's shadow map), so the hull is not lifted pale by beams
+      // that are not there (from below at 7 m its bottom read 46 / 129 / 148, paler than the window round it)
+      float shP = (shadowFactorFast(mix(uUWEye, vW, 0.25)) + shadowFactorFast(mix(uUWEye, vW, 0.5)) + shadowFactorFast(mix(uUWEye, vW, 0.85))) / 3.0;
+${RAYS_ON ? `      // and held to the share of an endless path's in-scatter the water between holds at the fog's own extinction (uwFog's
+      // green c, 0.077 / m by default: 69% at 15 m), not the march's steeper one (that put the same shaft light on the
+      // hull 15 m off as on the open water behind it: +0.019 green on both, so the hull's contrast was lost)
+      { float Lh = length(vW - uUWEye); shP *= min((1.0 - exp(-uwCK().g * Lh)) / max(1.0 - exp(-uRays.z * Lh), 1e-3), 1.0); }
+` : ""}
+      o = vec4(uwOut(uwShaft(uwFogOcc(hc, vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW) * shP, dV)), 1.0); return;
+#else
       vec3 Ed = 0.9 * dayH * exp(-uUWKd * zH / muH) * max(dot(n, sdn) + 0.25, 0.0) * (0.5 + 2.0 * cauH) * mix(0.35, 1.0, sh); // +0.25: the light's spread (a side face still takes some)
       vec3 Es = 0.9 * uwInf(vec3(0.0, 1.0, 0.0), vW.y) * clamp(0.5 + 0.5 * n.y, 0.0, 1.0) + 0.5 * uwInf(n, vW.y);
       hc = rhoH * (Ed + Es) * ${UW_KNOBS.hull.toFixed(3)} + rimU * 0.25 * uwInf(vec3(0.0, 1.0, 0.0), vW.y);
+#endif
       o = vec4(uwOut(uwShaft(uwFog(hc, vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dV)), 1.0); return;
     }
 #endif

@@ -22,6 +22,7 @@ import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS,
 import { shaftVolGlsl } from "./shaftVol.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
 import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater, UW_ENV_DEF, uwEnvSampler, createUwEnv } from "./underwater.js";
+import { createUwIsland } from "./uwIsland.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
 const R3Q = (name, def, lo, hi) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? NaN : Number(q); return (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def).toFixed(4); };
@@ -4069,7 +4070,15 @@ void main() {
 ${UW_KNOBS.v011 ? `#ifdef HAS_DERIV
     uwCiW = fwidth(dot(dirU, nU));
 #endif
-` : ""}    vec3 lin = uwShaft(uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld), dirU);
+` : ""}    vec3 sU0 = mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU);
+#if UW_WINTR
+    // #108 pass 2: through the window the sky is what the water passes (uwFog); the sun's shafts are scattered light on
+    // that short path too, a few percent of the window's, so they are not added over it (they lifted it +60 green: cyan)
+    uwWin *= 1.0 - fmU;
+    vec3 lin = uwShaft(uwFog(sU0, vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld) * (1.0 - uwWin), dirU);
+#else
+    vec3 lin = uwShaft(uwFog(sU0, vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld), dirU);
+#endif
     gl_FragColor = vec4(uwOut(lin), 1.0);
     if (UW_DBG > 0) gl_FragColor = vec4(fmU, uwDbgT, sqrt(raysTap(dU, 0.0) * 4.0), 1.0);
     return;
@@ -5697,6 +5706,7 @@ export function createView(canvas) {
   let lightMaps = null;
   let godRays = null; // v32-realism3 (#37): the in-volume ray pass (godRays.js)
   let uwR = null; // #76 the underwater backdrop, marine snow and waterline (underwater.js)
+  let uwIsle = null; // #108 pass 2 the island above the water, into that cube (uwIsland.js)
   let uwEnv = null; // #108 the scene above the water for Snell's window (underwater.js createUwEnv)
   // Menu ink probe: up to 16 exact screen pixels, every 10th frame. A downscale blit of the
   // default framebuffer came back black on this GL, so these are direct reads (a few hundred bytes).
@@ -6055,6 +6065,12 @@ export function createView(canvas) {
       const uwWas = globalThis.__oceanUWFull; globalThis.__oceanUWFull = null; // the boat as seen in the air
       uw.envOn = uwEnv.render(oE, (e, c, up) => multiply(projE, lookAt(e, c, up)), (vpE) => {
         drawSkyDome(gl, vpE);
+        if (UW_KNOBS.p2 && UW_KNOBS.isle && state.island && state.island.on && webgl2) {
+          if (!uwIsle) uwIsle = createUwIsland(gl);
+          const skI = globalThis.__oceanSky, wI = skI && skI.warm;
+          uwIsle.draw(vpE, { I: currentIsland(), depth: state.depth, sun: sunE, sun11: sun, sunC: skI && skI.sunC, day: uw.p.sun[3],
+            amb: wI ? [0, 1, 2].map((i) => Math.min(1.5, wI[i])) : null, tint: globalThis.__oceanDay, storm: skI ? +skI.storm || 0 : 0 });
+        }
         if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.setClip(uw.h - 0.02); boatView.draw(state.boat, vpE, sunE, state.fx || null, oE); boatView.setClip(null); }
       });
       globalThis.__oceanUWFull = uwWas;

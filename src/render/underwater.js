@@ -59,6 +59,11 @@ export const UW_KNOBS = Object.freeze({
   see: Q().get("uwsee") !== "old" && Q().get("uw011") !== "old",
   envN: Math.round(num("uwenv", 1024, 64, 2048)),
   seeK: num("uwseek", 1.0, 0.2, 4),       // the window's sky against the sky seen from the air (1: the same on screen)
+  // #108 pass 2 (0.11.1): ?uwp2=old is the first pass window (no island in it; the water's path light added over it)
+  p2: Q().get("uwp2") !== "old" && Q().get("uwsee") !== "old" && Q().get("uw011") !== "old",
+  isle: Q().get("uwisle") !== "old",      // the island above the water in the window's cube (?uwisle=old: sky and boat only)
+  winTr: Q().get("uwwintr") !== "old",
+  hullP: Q().get("uwhullp") !== "old",    // the hull lit as rho x what reaches it (no 1.6 gain, no +0.25 sun spread) (?uwhullp=old: first pass)    // the window's sky as transmitted only: (1 - F) x exp(-c L) (?uwwintr=old: + the path light)
   cbb: num("uwcbb", 1.0, 0, 20),         // #99 pass 2 the share of backscatter in the image contrast's loss (c ~ a + cbb bb)      // #99 pass 2 the hull's lit wood: radiance = rho E (was 5x: the hull matched the water)
 });
 // Shared GLSL: uniforms and functions only (no sampler, no in / out), so it goes into the sea shader (ES 1
@@ -75,6 +80,8 @@ uniform vec3 uUWBed;   // x: the drawn floor's height under the eye, y: the floo
 #define UW_DBG ${UW_KNOBS.dbg}
 #define UW011 ${UW_KNOBS.v011 ? 1 : 0}
 #define UW_SEE ${UW_KNOBS.see ? 1 : 0}
+#define UW_WINTR ${UW_KNOBS.p2 && UW_KNOBS.winTr ? 1 : 0}
+#define UW_HULLP ${UW_KNOBS.p2 && UW_KNOBS.hullP ? 1 : 0}
 #if UW_SEE && defined(UW_ENV)
 uniform samplerCube uUWEnv; // #108 the scene above the water (display-encoded), on texture unit UW_ENV_UNIT
 uniform float uUWEnvOn;
@@ -90,6 +97,7 @@ uniform vec4 uUWHull2; // x: half length, y: half beam, z: draft, w: 1 when ther
 #define UW_BED_AO ${UW_KNOBS.bedAo.toFixed(4)}
 #define UW_DEEP_G ${UW_KNOBS.deepG.toFixed(4)}
 float uwCiW = 0.0;     // #99 the incidence's change across the pixel (the sea fragment sets it before uwSurface)
+float uwWin = 0.0;     // #108 pass 2: how much of the pixel is Snell's window (uwSurface sets it; uwFog then adds no path light there)
 float uwDbgT;          // uwdbg=1: how much of the pixel is a TIR facet inside the window
 // 34.33: the god-ray shafts fade out along each view ray as it nears the drawn block's edge (from 30% of the way to
 // it), so the floor and the surface meet the backdrop past them (which has no shafts) without a dark band where the
@@ -165,6 +173,21 @@ vec3 uwInf(vec3 dir, float y) {
   return lev * (g + clamp(uUWSun.w, 0.0, 1.0) * 0.5 * min(ph, 6.0) * mix(1.0, 0.3, dn));
 #endif
 }
+#if UW_HULLP
+// #108 pass 2: the water in front of something that hides the window (the hull seen from below or the side). uwInf's
+// up-looking brightness is the window itself (sky and sun seen through the water), not light scattered into the path;
+// with the window behind the hull the path holds only the scattered light: the horizontal level (0.45) and the sun's
+// forward glow, as any other direction does. So the veil over a hull seen looking up is not the window's brightness.
+vec3 uwFogOcc(vec3 lin, vec3 p) {
+  vec3 d = p - uUWEye; float L = length(d);
+  vec3 dir = d / max(L, 1e-4);
+  vec3 cB = uwCK();
+  vec3 T = exp(-mix(cB, max(cB, vec3(cB.g)), clamp(-dir.y * 3.0, 0.0, 1.0)) * L);
+  float yS = uUWEye.y + dir.y * min(L, 4.0);
+  vec3 P = dir.y > 0.0 ? uwInf(dir, yS) - uUWTop * exp(-uUWKd * max(uUW.y - yS, 0.0)) * 1.85 * dir.y * smoothstep(0.0, 1.0, dir.y) : uwInf(dir, yS);
+  return lin * T + P * (1.0 - T);
+}
+#endif
 // What lies at p, of linear colour lin, seen from the eye through the water.
 vec3 uwFog(vec3 lin, vec3 p) {
   vec3 d = p - uUWEye; float L = length(d);
@@ -174,7 +197,15 @@ vec3 uwFog(vec3 lin, vec3 p) {
   vec3 cB = uwCK();
   vec3 T = exp(-mix(cB, max(cB, vec3(cB.g)), clamp(-dir.y * 3.0, 0.0, 1.0)) * L);
   float yS = uUWEye.y + dir.y * min(L, 4.0);       // the path radiance is mostly the first few metres'
+#if UW_WINTR
+  // #108 pass 2: through the window the sky is seen by what the water passes of it, exp(-c L) per channel; the light
+  // the water scatters into that short upward path is a few percent of the window's (the side-scattered share of
+  // b L ~ 0.05 at 3 m), not the horizontal equilibrium radiance uwInf is (that made the window brighter than the sky
+  // and green-cyan: measured sRGB (73, 173, 214) under a (62, 114, 171) sky at 3 m)
+  return lin * T + uwInf(dir, yS) * (1.0 - T) * (1.0 - uwWin);
+#else
   return lin * T + uwInf(dir, yS) * (1.0 - T);
+#endif
 }
 // The sky outside, seen through Snell's window along t (in the air, upward).
 #if UW011
@@ -284,15 +315,31 @@ vec3 uwSurface(vec3 n, vec3 p) {
   // pass 2: the window's weight from the normal pulled 40% toward flat: big swell facets ripple its edge rather than
   // flipping whole facets between window and mirror (the refraction itself keeps the full normal)
   float ciW = dot(I, normalize(mix(n, vec3(0.0, 1.0, 0.0), 0.4)));
+#if UW_WINTR
+  // #108 pass 2: the soft edge moved out past the critical angle: inside it the window is whole, so what sits just over
+  // the horizon (the island, a few degrees up at most, squeezed into the window's last few degrees) is seen, not half
+  // mixed into the mirror; past it the clamped ray shows the horizon itself (the compressed ring, from the cube)
+  float win = smoothstep(COSC - 1.6 * ew, COSC + 0.012, ciW);
+#else
   float win = smoothstep(COSC - ew, COSC + ew, ciW);
+#endif
 #else
   float win = smoothstep(COSC - 0.012, COSC + 0.02, ci);
 #endif
   float F = 0.02 + 0.98 * pow(1.0 - clamp(cT, 0.0, 1.0), 5.0);
   float wT = win * (1.0 - F);
   float rq = (ci - COSC - 0.03) / 0.035; float ring = exp(-rq * rq);
+#if UW_WINTR
+  // #108 pass 2: the window facet passes (1 - F) of the sky (F ~ 2% looking straight up) and mirrors F of the water
+  uwWin = win;
+  vec3 c = mix(refl, (1.0 - F) * uwSkyWin(t) + F * refl, win);
+#else
   vec3 c = mix(refl, uwSkyWin(t), clamp(wT * 1.15, 0.0, 1.0));
+#endif
   uwDbgT = inW * (1.0 - clamp(wT * 1.15, 0.0, 1.0));
+#if UW_WINTR
+  return c; // the edge's light is the horizon the clamped ray reads (no ring added)
+#endif
   return c + ring * 0.45 * mix(uUWHor, vec3(dot(uUWHor, vec3(0.333))), 0.4) * (0.3 + 0.7 * clamp(uUWSun.w, 0.0, 1.0));
 }
 // A cheap waved normal for the surface where no mesh is drawn (the backdrop): a few moving procedural waves along
