@@ -205,7 +205,7 @@ export function createLipTracker() {
 export const LIP_SHAPE_GLSL = `
 const float LIP_G = ${GRAVITY.toFixed(4)};
 float lipB(float H, float tau, float Tb, float aL) {
-  return smoothstep(-Tb, 0.0, tau) * (1.0 - smoothstep(aL + 0.25, aL + 1.3, tau));
+  return smoothstep(-Tb, 0.0, tau) * (1.0 - smoothstep(2.0 * aL + 0.25, 2.0 * aL + 1.3, tau));
 }
 // (it starts once the skin is all there, lipView.js: the sheet's cells are half a metre and more, and their straight
 // chords would stand through the skin's hollow face)
@@ -255,10 +255,10 @@ vec2 lipSea(float xi, float H, float k, float b) {
 // left the tube: it is a jet falling forward and down along the tube's tangent there, bending down a little more as
 // it goes; it reaches the trough at 339 degrees' worth of arc.)
 const float LIP_JET = 3.7525;
-float lipSweep(float u) { return 1.5708 + 4.095 * pow(smoothstep(0.0, 1.0, u), 0.6); }
+float lipSweep(float u) { return 1.5708 + 3.770 * pow(smoothstep(0.0, 1.0, u), 0.6); }
 struct LipTube { vec2 c; float a; float bv; float cs; float sn; float phi0; };
 LipTube lipTubeOf(float H, float k, float b, float u, float th, float yc) {
-  float s = smoothstep(0.0, 0.7, u);
+  float s = smoothstep(0.0, 0.35, u);
   float tilt = 0.2967 * s;
   LipTube T; T.cs = cos(tilt); T.sn = sin(tilt);
   T.a = mix(0.9, 0.34, s) * H;
@@ -288,19 +288,39 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
   float yc = lipBack(0.0, H, k, b);
   // how much of the barrel there is: none before the crest breaks. The face folds back to the sheet's once the lip
   // has landed; the lip itself does not go back (it breaks up where it is: lipView.js)
-  float wL = step(0.0, tau) * str, wT = wL * (1.0 - smoothstep(aL + 0.05, aL + 0.65, tau));
-  float u = clamp(tau / aL, 0.0, 1.0);
+  // (toward the end of a plunging stretch the plunge weakens: there the lip gets less far round in its fall, a
+  // shorter and shorter stub, instead of a full lip pulled back to the crest, which hung as a tongue)
+  float wL = step(0.0, tau) * smoothstep(0.0, 0.2, str), wT = wL * (1.0 - smoothstep(2.0 * aL + 0.05, 2.0 * aL + 0.55, tau));
+  float u = clamp(tau / aL, 0.0, 1.0) * str;
   float th = 0.06 * H * smoothstep(0.0, 0.25, u);
   LipTube T = lipTubeOf(H, k, b, u, th, yc);
-  float sweep = lipSweep(u), root = min(sweep, 2.18);
+  // (the root goes back under the crest slowly, over the first 60% of the fall: at once, it made a step in the crest
+  // line where the lip starts)
+  float sweep = lipSweep(u), root = min(sweep, 1.5708 + 0.6092 * smoothstep(0.0, 0.6, u));
   vec2 nrm;
   // where the lip's outer side leaves the back of the wave: over the tube's back, its root's thickness out from it
-  float thR = 0.1 * H * smoothstep(0.0, 0.6, u);
-  vec2 crest = mix(vec2(0.0, yc), lipTubeAt(T, root, nrm) + nrm * thR, wL);
+  // (as thick at its root as it takes to keep the lip's top at the crest's own height: the tube's root sinks under
+  // the crest as the tube forms, and a lip of fixed thickness left a step down in the crest line where it started)
+  // How far in front of the crest the lip lands is not chosen: it is where a jet leaving the crest LIP_JET times as
+  // fast as the wave has got to, in the crest's frame, by the time it has fallen to the trough: (LIP_JET - 1) c aL.
+  // The part of the lip in front of the tube's top is drawn out (or in) to end there.
+  vec2 nTip; vec2 tipN = lipTubeAt(T, 1.5708 + 3.770, nTip);
+  float kx = mix(1.0, clamp((0.450 * c * aL - T.c.x) / max(tipN.x - T.c.x, 0.05 * H), 0.4, 2.5), smoothstep(0.0, 0.35, u));
+  vec2 rootP = lipTubeAt(T, root, nrm);
+  // Which way the lip's top is laid on from its underside. Early on the underside is still the top of the face and
+  // its normal points BACK: laid on along it, the young lip was a spike hooked back over the crest. So early it is
+  // laid on from straight above (the lip's top is the crest's own top, carried forward), turning to the tube's
+  // normal as the lip comes over (u 0.15 to 0.6).
+  float eN = smoothstep(0.15, 0.6, u);
+  vec2 oR = normalize(vec2(nrm.x * eN, nrm.y * eN + (1.0 - eN)));
+  float thR = max(yc - rootP.y, 0.0) / max(oR.y, 0.6);
+  vec2 crest = mix(vec2(0.0, yc), rootP + oR * thR, wL);
   if (part == 0) {
     // the cap behind the crest, bent up to the lip's root over its last third
-    float xi = mix(-(0.6 * lipW(b) + 0.55) * H, 0.0, f);
-    return mix(vec2(xi, lipBack(xi, H, k, b)), crest, smoothstep(0.65, 1.0, f));
+    // (it runs straight to where the lip's root is: run to the crest line and then pulled back to the root, it made
+    // a loop there)
+    float xi = mix(-(0.6 * lipW(b) + 0.55) * H, crest.x, f);
+    return vec2(xi, mix(lipBack(xi, H, k, b), crest.y, smoothstep(0.65, 1.0, f)));
   }
   float xFoot = lipFootXi(H, k, b);
   if (part == 4) { float xi = mix(xFoot, xFoot + 0.7 * H, f); return vec2(xi + 0.03, lipFront(xi, H, k, b)); }
@@ -311,14 +331,15 @@ vec2 lipSection(int part, float f, float H, float tau, float k, float c, float a
     vec2 tube = lipTubeAt(T, mix(root, T.phi0, f), nrm);
     return mix(plain, tube, wT) + vec2(0.03, 0.0);
   }
-  if (part == 2) return mix(vec2(0.0, yc), lipTubeAt(T, mix(sweep, root, f), nrm), wL);
+  if (part == 2) { vec2 Q = lipTubeAt(T, mix(sweep, root - 0.03, f), nrm); Q.x = T.c.x + (Q.x - T.c.x) * (Q.x > T.c.x ? kx : 1.0); return mix(vec2(0.0, yc), Q, wL); }
   // the lip's outer side: from the crest over the roof to the edge, the sheet thinning to nothing there (it has
   // been stretching for as long as it has been out)
-  vec2 P = lipTubeAt(T, mix(root, sweep, f), nrm);
+  vec2 P = lipTubeAt(T, mix(root, sweep, f), nrm); P.x = T.c.x + (P.x - T.c.x) * (P.x > T.c.x ? kx : 1.0);
   // a fifth of the wave's height thick at its root, drawn out to a thin jet at its edge (rounded off over its last
   // twentieth); it follows the tube's curve all the way from the root: a round shoulder, not a shelf
   float nose = max(f - 0.94, 0.0) / 0.06;
-  P += nrm * mix(thR, 0.008 * H * smoothstep(0.0, 0.6, u), pow(f, 0.5)) * sqrt(max(1.0 - nose * nose, 0.0));
+  vec2 oP = normalize(vec2(nrm.x * eN, nrm.y * eN + (1.0 - eN)));
+  P += oP * mix(thR, 0.008 * H * smoothstep(0.0, 0.6, u), pow(f, mix(1.0, 0.5, eN))) * sqrt(max(1.0 - nose * nose, 0.0));
   return mix(vec2(0.0, yc), P, wL);
 }
 `;

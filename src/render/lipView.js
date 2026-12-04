@@ -64,7 +64,7 @@ float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
 float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.3 * x + 1.3); }
 `;
 // #114 the whitewater: points of the roller's section, and the spray's points
-const ROLL_NS = 26, SPRAY_N = 400000;
+const ROLL_NS = 26, SPRAY_N = 600000;
 const WW_ON = Q.get("ww") !== "0";
 
 export function createLipView(gl) {
@@ -142,13 +142,21 @@ void main() {
   float px = fwidth(arc);
   // (no one frequency along the crest: each octave's lines are bent by a slow drift, and they come in patches)
   float w1 = fbm(vec2(arc * 0.61, sl * 0.21 + 2.0)), w2 = fbm(vec2(arc * 1.37 + 5.0, sl * 0.33));
-  float c1 = (fbm(vec2((arc + 0.9 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.05, 0.15, px));
-  float c2 = (fbm(vec2((arc + 0.45 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
+  float c1 = (fbm(vec2((arc + 1.6 * w1) * 3.7, sl * 0.27)) - 0.5) * (1.0 - smoothstep(0.05, 0.15, px));
+  float c2 = (fbm(vec2((arc + 0.8 * w2) * 9.3 + 2.0 * w1, sl * 0.41 + 4.0)) - 0.5) * (1.0 - smoothstep(0.012, 0.04, px));
   float c3 = (fbm(vec2((arc + 0.3 * w1) * 23.1 + 3.0 * w2, sl * 0.62 + 9.0)) - 0.5) * (1.0 - smoothstep(0.004, 0.012, px));
-  float clump = 0.35 + 0.65 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)));
+  // (flow lines, not stripes: each line starts and ends along the flow, and whole patches of the sheet have none)
+  c1 *= smoothstep(0.3, 0.6, fbm(vec2(arc * 1.9 + 3.0, sl * 0.55)));
+  c2 *= smoothstep(0.35, 0.6, fbm(vec2(arc * 4.3 + 11.0, sl * 0.8 + 2.0)));
+  c3 *= smoothstep(0.4, 0.6, fbm(vec2(arc * 9.7 + 5.0, sl * 1.1)));
+  float clump = 0.1 + 0.9 * smoothstep(0.35, 0.65, fbm(vec2(arc * 0.83 + 7.0, sl * 0.17)));
   float comb = (0.6 * c1 + 0.45 * c2 + 0.3 * c3) * clump * own;
   float glass = smoothstep(0.5, 0.9, b);
-  N = normalize(N + Tc * comb * 0.22 * glass);
+  // (strongest on the face: the water drawn up it shows as fine upright lines in what it reflects, ref A)
+  // (the lip's underside takes the face's strength where it leaves the face, and all of it while the lip is young: a
+  // jump in strength along the line where they meet drew that line as a crease down the shoulder)
+  float asFace = face ? 1.0 : roof ? max(1.0 - smoothstep(0.15, 0.55, tau / aL), smoothstep(0.55, 1.0, f)) : 0.0;
+  N = normalize(N + Tc * comb * mix(0.22, 0.9, asFace) * glass);
   // the sea's own surface: its ripples
   { vec2 rp = vW.xz * 1.7 + vec2(0.31, -0.23) * uT;
     N = normalize(N + (1.0 - own) * 0.22 * vec3(vn(rp) + 0.5 * vn(2.3 * rp + 5.0) - 0.75, 0.0, vn(rp + 17.0) + 0.5 * vn(2.3 * rp + 11.0) - 0.75)); }
@@ -156,8 +164,10 @@ void main() {
   float F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
   vec3 R = reflect(-V, N);
   // how thin the water is here: 0 the foot of the face and the back, 1 the lip's edge
-  float thin = face ? 0.65 * pow(1.0 - f, 2.2) : lipOut ? mix(0.7, 1.0, pow(f, 0.5)) : roof ? mix(1.0, 0.5, pow(f, 1.25)) : part < 0.5 ? 0.3 * smoothstep(0.5, 1.0, f) : 0.0;
+  float thin = face ? 0.65 * pow(1.0 - f, 2.2) : lipOut ? mix(0.3, mix(0.3, 1.0, pow(f, 0.6)), smoothstep(0.0, 0.45, tau / aL)) : roof ? mix(0.65, mix(1.0, 0.5, pow(f, 1.25)), smoothstep(0.15, 0.55, tau / aL)) : part < 0.5 ? 0.3 * smoothstep(0.5, 1.0, f) : 0.0;
   thin *= glass;
+  // (a thin sheet lets the light through more than it mirrors the sky)
+  if (lipOut) F *= mix(1.0, 0.4, thin);
   // the water's own colour: what comes back from the bed through the water in the way, and what the water scatters
   // instead. Looking down into shallow water over the reef that is the bed's pale turquoise; looking level into the
   // body of the wave, or down into deep water, the scatter alone.
@@ -171,20 +181,23 @@ void main() {
   // above always; the sun's most where it is looked toward through the lip.
   float toward = pow(max(dot(V, -normalize(vec3(L.x, 0.25 * L.y, L.z))), 0.0), 3.0);
   float through = 0.6 + 0.5 * clamp(L.y * 1.6, 0.0, 1.0) + 1.2 * toward;
-  vec3 dark = mix(scat, seen, 0.15) * 0.62, glow = vec3(0.20, 0.64, 0.58);
+  vec3 dark = mix(scat, seen, 0.15) * 0.62, glow = vec3(0.25, 0.60, 0.56);
   vec3 wave = mix(dark, mix(seen, vec3(0.09, 0.42, 0.43), 0.55), smoothstep(0.0, 0.5, thin));
-  wave = mix(wave, glow * min(through, 1.25), smoothstep(0.4, 1.0, thin) * 0.9);
+  // the lit sheet: brighter where it is thinner (the streaks are its thickness varying), most looked at against the light
+  wave = mix(wave, glow * min(through, 1.4) * (1.0 + 0.3 * comb), smoothstep(0.4, 1.0, thin) * 0.92);
   // looked down into from above, the wave is still shallow water over the bed: the bed shows through it
   float down = smoothstep(0.45, 0.85, -Tr.y) * (lipOut || roof ? 0.35 : 0.8);
   vec3 body = mix(seen, wave, max(own, glass * 0.3 * (part < 0.5 ? 1.0 : 0.0)) * (1.0 - down));
-  body *= roof ? 1.0 : 0.72 + 0.4 * max(dot(N, L), 0.0);
-  body *= 1.0 + 0.5 * comb * glass;
+  body *= roof ? mix(1.0, 0.72 + 0.4 * max(dot(N, L), 0.0), 1.0 - smoothstep(0.15, 0.55, tau / aL)) : 0.72 + 0.4 * max(dot(N, L), 0.0);
+  body *= 1.0 + mix(0.5, 3.2, asFace) * comb * glass;
   // what the skin reflects: the sky; under the lip, the water of the face and the trough instead
   vec3 refl = mix(mix(scat, seen, 0.5), skyAt(vec3(R.x, max(R.y, 0.0), R.z)), smoothstep(-0.06, 0.12, R.y));
-  float inTube = smoothstep(0.0, 0.7 * aL, tau) * (1.0 - smoothstep(aL, aL + 0.5, tau));
+  float inTube = smoothstep(0.0, 0.7 * aL, tau) * (1.0 - smoothstep(2.0 * aL, 2.0 * aL + 0.5, tau));
   // the roof of the barrel, from inside: no sky to reflect (the dark water under it instead); its own light is what
   // comes through the sheet, most near its thin edge
-  if (roof) { refl = mix(scat, seen, 0.45); F *= 0.5; body = mix(body, glow * through, 0.3 * (1.0 - f)) * (1.0 + 0.2 * (1.0 - f)); }
+  // (the young lip's underside is still the top of the face: it is shaded as the face is until the lip is well over)
+  float young = 1.0 - smoothstep(0.15, 0.55, tau / aL);
+  if (roof) { refl = mix(mix(scat, seen, 0.45), refl, young); F *= mix(0.5, 1.0, young); body = mix(body, glow * through, 0.3 * (1.0 - f) * smoothstep(0.15, 0.55, tau / aL)) * (1.0 + 0.2 * (1.0 - f)); }
   float tubeShade = face ? mix(1.0, 0.5, inTube * smoothstep(0.3, 0.95, 1.0 - f)) : 1.0;
   // (under the lip the face has the roof over it, not the sky: it reflects the roof's lit water)
   if (face) refl = mix(refl, glow * 0.45 * min(through, 1.25), inTube * smoothstep(0.25, 0.8, 1.0 - f));
@@ -200,20 +213,35 @@ void main() {
   float fray = (lipOut || roof) ? smoothstep(roof ? 0.97 : 0.93, roof ? 1.05 : 1.03, along + 0.09 * (fbm(vec2(arc * 6.3 + 2.0 * nzw, flow * 13.0 * H + 2.0 * tau)) - 0.5)) * smoothstep(0.6 * aL, aL, tau) : 0.0;
   float landed = smoothstep(aL - 0.03, aL + 0.13, tau);
   // (the face is not painted white: the roller's foam is what covers it once the lip is down)
-  float crash = (lipOut || roof) ? 0.5 * landed : 0.0;
-  float ww = clamp(max(fray, crash * smoothstep(0.2, 0.6, nz + 0.6 * landed)), 0.0, 1.0);
+  // The barrel outlives the landing: the lip goes on pouring over the open tube for about one more fall time while
+  // the splash-up rises in front of it (ASSUMPTION, not from a source checked here: one fall time, on the picture that the
+  // cavity closes as the splash-up develops); only then
+  // does it break up, edge to root. Until then just its lowest part is churned white where it enters the water.
+  float gone = smoothstep(2.0 * aL, 2.0 * aL + 0.3, tau);
+  float crash = (lipOut || roof) ? max(0.5 * gone, landed * smoothstep(0.55, 0.97, along)) : 0.0;
+  // (the lip's back is marbled with foam drawn out along the fall, more toward its edge)
+  // foam on the lip's back: drifting patches with veins through them, only a little drawn out along the flow
+  // foam on the lip's back: a web of veins (the ridges of a slowly warped noise), drawn out along the fall, with a
+  // finer web between; thicker toward the lip's edge
+  float mw = fbm(vec2(arc * 1.1 + 3.0, sl * 0.5));
+  float m1 = 1.0 - abs(2.0 * fbm(vec2(arc * 2.3 + 2.2 * mw, sl * 0.9 + 1.5 * mw)) - 1.0);
+  float m2 = 1.0 - abs(2.0 * fbm(vec2(arc * 5.9 + 7.0 + 1.6 * mw, sl * 2.1)) - 1.0);
+  float web = max(smoothstep(0.80, 0.96, m1), 0.6 * smoothstep(0.84, 0.97, m2));
+  float marble = lipOut ? 0.5 * smoothstep(0.1, 0.8, f) * web * (0.3 + 0.7 * smoothstep(0.4, 0.65, mw)) * smoothstep(0.2 * aL, 0.6 * aL, tau) : 0.0;
+  float ww = clamp(max(max(fray, marble), crash * smoothstep(0.2, 0.6, nz + 0.6 * landed)), 0.0, 1.0);
   vec3 white = vec3(0.93, 0.96, 0.97) * (0.84 + 0.16 * max(dot(normalize(vN + vec3(0.0, 0.6, 0.0)), L), 0.0));
   col = mix(col, white, ww);
   float a = vA.z;
   // the lip's very edge is drops, not a sheet; and once it has landed the sheet breaks up
   if (lipOut || roof) {
     // once it has landed it goes to whitewater from its edge back to its root, as one piece (no scraps left hanging)
-    a *= 1.0 - smoothstep(0.0, 0.22, along - (1.0 - 1.75 * landed) + 0.3 * (nzf - 0.5) * landed);
+    a *= 1.0 - smoothstep(0.0, 0.22, along - (1.0 - 1.75 * gone) + 0.3 * (nzf - 0.5) * gone);
+    a *= 1.0 - landed * smoothstep(0.86, 1.0, along + 0.2 * (nzf - 0.5));
   }
   // (what has dissolved must not write depth either: the roller and the spray are drawn after, behind where it was)
   if (a < 0.03) discard;
   o = vec4(col * dayTint, a);
-  ${LIP_DBG ? "o = vec4(part < 0.5 ? vec3(0.2, 0.2, 1.0) : part < 1.5 ? vec3(1.0, 0.2, 0.2) : part < 2.5 ? vec3(1.0, 1.0, 0.2) : part < 3.5 ? vec3(0.2, 1.0, 0.2) : vec3(1.0, 0.2, 1.0), a);" : ""}
+  ${LIP_DBG ? "o = vec4(part < 0.5 ? vec3(0.2, 0.2, 1.0) : part < 1.5 ? vec3(1.0, 0.2, 0.2) : part < 2.5 ? vec3(1.0, 1.0, 0.2) : part < 3.5 ? (tau > 0.3 * aL && tau < 2.0 * aL ? vec3(0.0, 1.0, 1.0) : vec3(0.2, 1.0, 0.2)) : vec3(1.0, 0.2, 1.0), a); // (cyan: the face where the lip is over all of it, the inside of the tube)" : ""}
 }`;
   const sh = (t, src) => { const x = gl.createShader(t); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.error("lip compile fail", gl.getShaderInfoLog(x)); return x; };
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
@@ -228,11 +256,13 @@ void main() {
 struct Roll { float amt; float xb; float xt; float amp; float wP; };
 Roll rollOf(St s) {
   float H = max(s.H, 0.05), tEnd = 0.4 * 6.28318 / (s.k * s.c), tl = s.tau - s.aL;
-  float pl = s.str * smoothstep(-0.02, 0.12, tl), sl = s.sp * smoothstep(0.0, 0.5, s.tau);
+  float pl = s.str * smoothstep(-0.02, 0.3, tl), sl = s.sp * smoothstep(0.0, 0.5, s.tau);
   Roll R; R.wP = pl / (pl + sl + 1e-5);
   R.amt = max(pl, sl) * (1.0 - smoothstep(tEnd - 1.0, tEnd, s.tau));
   float sink = 1.0 - 0.5 * smoothstep(0.0, tEnd, s.tau);
-  R.xb = mix(-0.15 * H, mix(0.55 * H, -0.3 * H, smoothstep(0.0, 0.35, tl)), R.wP);
+  // (while the tube stands the foam is the splash-up in front of where the lip lands; it comes back over the
+  // hollow as the tube closes, a fall time later)
+  R.xb = mix(-0.15 * H, mix(0.6 * H, -0.3 * H, smoothstep(s.aL, s.aL + 0.4, tl)), R.wP);
   R.xt = mix(mix(0.15 * H, 1.8 * H, smoothstep(0.0, 2.5, s.tau)), mix(1.55 * H, 2.2 * H, smoothstep(0.0, 0.9, tl)), R.wP);
   R.amp = sink * H * mix(0.04 + 0.09 * smoothstep(0.0, 1.2, s.tau), mix(0.42, 0.22, smoothstep(0.05, 0.9, tl)), R.wP);
   return R;
@@ -263,9 +293,11 @@ vec3 rplace(St s, float f) {
   // lumps of foam, tumbling forward down the roller
   // (broad ones only: the mesh is too coarse to carry small ones, the foam's texture has those)
   float lump = fbm(vec2(s.arc * 1.1, f * 2.2 - uT * 0.6));
-  float h = R.amp * pow(max(sin(3.14159 * f), 0.0), 0.55) * (0.65 + 0.7 * lump) * sqrt(R.amt);
+  float h = R.amp * pow(max(sin(3.14159 * f), 0.0), 0.55) * (0.65 + 0.7 * lump) * R.amt;
   vec2 xz = s.x + s.n * (s.d + xi);
-  return vec3(xz.x, rollBase(s, xi) + h + 0.04, xz.y);
+  float H = max(s.H, 0.05), fill = mix(1.0, smoothstep(s.aL, s.aL + 0.4, s.tau - s.aL), R.wP);
+  float base = mix(lipFront(xi, H, s.k, lipB(H, s.tau, s.Tb, s.aL) * s.str), rollBase(s, xi), fill);
+  return vec3(xz.x, base + h + 0.04, xz.y);
 }
 void main() {
   int col = gl_VertexID / NR, si = gl_VertexID - col * NR;
@@ -323,32 +355,46 @@ float hsh(float n) { return fract(sin(n * 12.9898 + 78.233) * 43758.5453); }
 void main() {
   float id = float(gl_VertexID);
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vAl = 0.0; vSeed = 0.0;
-  float life = 0.55 + 0.7 * hsh(id * 1.913 + 2.0);
+  float kind = hsh(id * 0.377 + 3.0);
+  // (the plume torn off the crest hangs in the air behind the wave longer than drops do)
+  bool plume = kind >= 0.12 && kind < 0.5;
+  float life = (plume ? 1.1 : 0.55) + (plume ? 1.5 : 0.7) * hsh(id * 1.913 + 2.0);
   float ph = uT / life + hsh(id * 0.731 + 1.0), cyc = floor(ph), age = fract(ph) * life;
   float r1 = hsh(cyc * 13.17 + id * 0.71), r2 = hsh(cyc * 7.31 + id * 1.37 + 5.0), r3 = hsh(cyc * 3.7 + id * 2.1);
   float r4 = hsh(cyc * 5.3 + id * 0.9), r5 = hsh(cyc * 9.1 + id * 0.3), r6 = hsh(cyc * 2.3 + id * 3.1);
-  St s = slice(int(r1 * float(${BREAK_RAYS} * SUB)));
-  if (s.str + s.sp <= 0.0) return;
+  // A drop belongs to a station drawn at random; most of the ring is not breaking at any moment, so it draws up to
+  // six times until it has one that is (or is about to stop): the spray is where the breakers are.
+  St s; bool got = false;
+  for (int i = 0; i < 6; i += 1) {
+    s = slice(int(fract(r1 + float(i) * 0.61803) * float(${BREAK_RAYS} * SUB)));
+    if (s.str + s.sp > 0.0 && s.tau - age > -0.1 && s.tau - age < 2.3 * s.aL + 1.5) { got = true; break; }
+  }
+  if (!got) return;
   float H = max(s.H, 0.05), tb = s.tau - age, tl = tb - s.aL;
-  float kind = hsh(id * 0.377 + 3.0);
-  float w, xi0, y0, vx, vy, mistK = 0.86;
+  float w, xi0, y0, vx, vy, mistK = 0.86, big = 1.0;
   if (kind < 0.12) {
     // off the lip's edge as it falls
     float u = tb / s.aL;
     if (u < 0.25 || u > 1.0) return;
     float th = 0.06 * H, b = s.str, yc = lipBack(0.0, H, s.k, b);
-    vec2 nrm; vec2 e = lipTubeAt(lipTubeOf(H, s.k, b, u, th, yc), lipSweep(u), nrm);
+    float us = u * s.str; vec2 nrm; vec2 e = lipTubeAt(lipTubeOf(H, s.k, b, us, th, yc), lipSweep(us), nrm);
     w = s.str * 0.6; xi0 = e.x; y0 = e.y;
     vx = s.c * (0.25 + 0.3 * r4); vy = 0.6 * r5 - 9.81 * tb * 0.7;
-  } else if (kind < 0.42) {
+  } else if (kind < 0.5) {
     // blown back off the crest while the lip is thrown: the air the wave pushes through tears the top of the lip off
     // and leaves it behind the crest as a plume
     float u = tb / s.aL;
-    if (u < 0.05 || u > 1.4) return;
-    w = s.str * smoothstep(0.05, 0.3, u) * (1.0 - smoothstep(1.0, 1.4, u)); mistK = 0.45;
+    if (u < 0.05 || u > 2.3) return;
+    // (as long as the lip is thrown and the tube stands)
+    // it comes off in gusts along the crest (a slow noise along the line, drifting): a ragged top, not a level band;
+    // a bigger wave throws bigger puffs, higher
+    float gx = r1 * ${(BREAK_RAYS / 5).toFixed(1)} + 0.35 * uT, gi = floor(gx), gf = fract(gx);
+    float gust = mix(hsh(gi * 1.31 + 7.0), hsh(gi * 1.31 + 8.31), gf * gf * (3.0 - 2.0 * gf));
+    w = s.str * smoothstep(0.05, 0.3, u) * (1.0 - smoothstep(1.7, 2.3, u)) * mix(0.15, 1.0, gust * gust); mistK = 0.1;
+    big = 2.3 * mix(0.7, 1.5, smoothstep(0.8, 2.0, H)) * mix(0.7, 1.2, gust);
     xi0 = (-0.1 + 0.3 * r3) * H; y0 = lipBack(0.0, H, s.k, s.str) + 0.02 * H;
-    vx = -s.c * (0.2 + 0.6 * r4); vy = 0.6 + 2.6 * r5 * r5 + 0.6 * sqrt(H);
-  } else if (kind < 0.8) {
+    vx = -s.c * (0.25 + 0.6 * r4); vy = (0.6 + 2.6 * r5 * r5 + 1.3 * sqrt(H)) * mix(0.55, 1.15, gust);
+  } else if (kind < 0.84) {
     // the splash-up where the lip lands
     if (tl < -0.03 || tl > 0.6) return;
     w = s.str * (1.0 - smoothstep(0.25, 0.6, tl));
@@ -371,11 +417,11 @@ void main() {
   if (y < -0.3 * H) return;
   // drops a few centimetres across; one in seven a puff of mist instead, three times the size and faint
   float mist = step(mistK, r3);
-  float sizeM = mix(0.025, 0.11, r6 * r6) * (1.0 + 1.5 * age) * (1.0 + 2.0 * mist);
+  float sizeM = mix(0.025, 0.11, r6 * r6) * (1.0 + 1.5 * age) * (1.0 + 3.5 * mist) * mix(1.0, big, mist); // (the puffs are big, not the drops)
   vec4 q = viewProj * vec4(xz.x, y, xz.y, 1.0);
   float px = sizeM * uPx / max(q.w, 0.05);
-  gl_PointSize = clamp(px, 1.5, 64.0);
-  vAl = mix(0.8, 0.28, mist) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.55 * life, life, age));
+  gl_PointSize = clamp(px, 1.5, 128.0);
+  vAl = mix(0.8, 0.12 + 0.04 * big, mist) * clamp(px * px / 2.25, 0.0, 1.0) * mix(0.15, 1.0, smoothstep(1.5, 5.0, q.w)) /* spray right in front of the lens is faint, not big white discs */ * smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.55 * life, life, age));
   vSeed = r5;
   gl_Position = q;
 }`;
