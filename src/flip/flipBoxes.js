@@ -192,6 +192,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?flipfollow= how much of the box's crest offset the grid's travel takes (1; 0: step 4, the tracker's speed)
   const PROBE_PAD = Math.round(clamp(num("flippad", 32), 0, 64));
   const FOLLOW = clamp(num("flipfollow", 1), 0, 1.5), FOLLOW_MAX = 12;
+  // ?flipfall= when an impact needs a fall before it to make foam: 1 until that part of the lip has landed, ?flipland= s after it overturned (default 0.5); 2 always (first final proof); 0 never (first proof)
+  const FALL = Math.round(clamp(num("flipfall", 1), 0, 2)), LAND_T = clamp(num("flipland", 0.5), 0, 3);
   const ALIGN_FADE = q.get("flipalignfade") !== "0";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5)
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
@@ -881,7 +883,15 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     if (foamCols) g.foamAny = 1;
     {
       let best = 0, lines = 0;
-      for (let k = ZW; k < nz - ZW; k += 1) { let n = 0; for (let i = 0; i < nx; i += 1) n += r.hf[(i + nx * k) * 4 + 2] >= 3 ? 1 : 0; if (n > best) best = n; if (n >= 12) lines += 1; }
+      if (!b.rowOver || b.rowOver.length !== nz) b.rowOver = new Float32Array(nz).fill(-1);
+      let lLo = 1022, lHi = 0;
+      for (let k = ZW; k < nz - ZW; k += 1) {
+        let n = 0; for (let i = 0; i < nx; i += 1) n += r.hf[(i + nx * k) * 4 + 2] >= 3 ? 1 : 0; if (n > best) best = n; if (n >= 12) lines += 1;
+        // (second review) the rows whose lip has landed: overturned (3 columns) for LAND_T and more
+        if (n >= 3 && b.rowOver[k] < 0) b.rowOver[k] = t;
+        if (b.rowOver[k] >= 0 && t - b.rowOver[k] >= LAND_T) { if (k < lLo) lLo = k; if (k > lHi) lHi = k; }
+      }
+      b.landLo = FALL === 0 ? 0 : FALL === 2 ? 1022 : lLo; b.landHi = FALL === 0 ? 510 : FALL === 2 ? 0 : lHi;
       b.overNow = best; b.overLines = lines; b.overPeak = Math.max(b.overPeak || 0, best); b.overLinesPeak = Math.max(b.overLinesPeak || 0, lines);
       if (st0(b)) { b.gpuSum = (b.gpuSum || 0) + st0(b).gpuMs; b.gpuN = (b.gpuN || 0) + 1; b.resMax = Math.max(b.resMax || 0, st0(b).residual || 0); b.resSum = (b.resSum || 0) + (st0(b).residual || 0); b.resN = (b.resN || 0) + 1; b.resMeanSum = (b.resMeanSum || 0) + (st0(b).resMean || 0);
         if (st0(b).prof) { b.profSum = b.profSum || st0(b).prof.map(() => 0); st0(b).prof.forEach((v, i) => { b.profSum[i] += v; }); b.profN = (b.profN || 0) + 1; }
@@ -1023,7 +1033,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     let dt = 1 / 30, cost = 0;
     for (const b of tiles) {
       const solver = b.slot.solver, fd = clamp((g.t - b.tFade) / FADE_T, 0, 1);
-      solver.live.volRef = refAt(b, f.simTime);
+      solver.live.volRef = refAt(b, f.simTime); solver.live.landLo = b.landLo ?? (FALL === 0 ? 0 : 1022); solver.live.landHi = b.landHi ?? (FALL === 0 ? 510 : 0);
       solver.live.fade = fd > 0 ? Math.min(1, 0.05 * fd / (1.02 - fd)) : 0;
       dt = Math.min(dt, solver.cflDt()); cost += subMs(b.cells, b.its);
     }
@@ -1632,6 +1642,6 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     },
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
-  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
+  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
   return api;
 }

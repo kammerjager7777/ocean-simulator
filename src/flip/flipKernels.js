@@ -624,8 +624,12 @@ override LAST: u32 = 0u;
         // (proof review) ... and only of water that has fallen first: bit 3 marks a particle that was near the surface with next
         // to no pressure under it and going down faster than 1 m/s (the thrown lip, the bore's tumbling front). The water
         // behind the crest that the back zone's ocean target squeezes never fell: it whitened the whole crest (p5-proof 8.25).
+        // (second review) ... until the lip of its part of the crest has landed: from then on (rows lo..hi, from the box's
+        // read-back, packed with the threshold) the breaking crest whitens from the pressure alone, as in the first proof.
+        let ez = u32(P.ex.z); let G = f32(ez & 63u);
+        let landed = cg.z >= i32((ez >> 6u) & 511u) * 2 && cg.z <= i32(ez >> 15u) * 2;
         if (inner && ph > -1.5 * HH() && imp < 0.3 && un.y < -1.0) { p.flags = p.flags | 8u; }
-        if (inner && ph > -1.5 * HH() && imp > P.ex.z && (p.flags & 10u) == 8u) { p.flags = p.flags | 2u; p.age = 0.0; }
+        if (inner && ph > -1.5 * HH() && imp > G && (landed || (p.flags & 8u) != 0u) && (p.flags & 2u) == 0u) { p.flags = p.flags | 2u; p.age = 0.0; }
       } else if (abs(ph) < HH() && rel > 0.3 * P.ph.x && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
 ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the water near the surface. Potentials: trapped air
       // (the particle's speed against the grid's: what FLIP keeps of the turbulence), wave crest (fast water moving
