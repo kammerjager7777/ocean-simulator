@@ -2325,6 +2325,9 @@ const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(
 const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
 const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
+// (step 6, debug round) ?flipmeshdbg=1: the box's mesh in flat colour, opaque, no rim fade or discard: magenta where the eye
+// sees its outside (lit by its normal's height), yellow where it sees its inside (a back face); 2: the same without the depth test
+const FLIP_MESHDBG = Number(FLIP_Q.get("flipmeshdbg") || 0);
 const FLIP_FS = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("flip") === "1" && new URLSearchParams(globalThis.location.search).get("island") === "1";
 const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);${LEE_K > 0 ? `
   // #7 the lee: the FFT's slopes and the grid's normal lie flatter there, the short ripple patches keep more
@@ -2726,7 +2729,7 @@ function flipSeaFs(src) {
 void main() {
   vNormal = vNormalF;
   if (vFlip.y > 0.5) {
-    if (vFlip.x < 0.004) discard;
+    if (vFlip.x < 0.004${FLIP_MESHDBG ? " && false" : ""}) discard;
     if (dot(vNormalF, eye - vWorld) < 0.0) vNormal = -vNormalF;
   }
   seaMainF();
@@ -2734,7 +2737,8 @@ void main() {
   // (step 6, brief item 2) the box's own barrel: the face under its lip and the jet's underside are shaded by the water
   // hanging over them (vFlip.w, from the box's columns: fftView.js flipZ), darker and bluer, as the drawn lip's
   // barrel is (its skin and vLipSh)
-  fragColor.rgb *= mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlip.w, 0.0, 1.0));` : ""}${FLIP_SHDBG ? `
+  fragColor.rgb *= mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlip.w, 0.0, 1.0));` : ""}${FLIP_MESHDBG ? `
+  if (vFlip.y > 0.5) { bool fr = dot(vNormalF, eye - vWorld) > 0.0; float l = 0.45 + 0.55 * clamp(0.5 + 0.5 * (fr ? vNormalF.y : -vNormalF.y), 0.0, 1.0); fragColor = vec4((fr ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 0.9, 0.0)) * l, 1.0); }` : ""}${FLIP_SHDBG ? `
   // ?flipshdbg=1: red = the barrel shade, green = a box mesh pixel (blue where its own normal faces away from the eye)
   fragColor.rgb = mix(fragColor.rgb, vec3(1.0, 0.0, 0.0), clamp(vFlip.w, 0.0, 1.0));
   if (vFlip.y > 0.5) fragColor.rgb = mix(fragColor.rgb, dot(vNormalF, eye - vWorld) < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0), 0.35);` : ""}

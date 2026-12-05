@@ -199,6 +199,10 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // (step 6) the barrel's shade a column (flipShade): full where the box's own water hangs ?flipshgap= Hb (0.2) over the
   // face, spread ?flipshx= cells (5) across and along the crest. ?flipsh=0 turns the shade off (view.js reads the same flag).
   const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
+  // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
+  // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
+  // (1 and 2: flat colour, view.js)
+  const DBG_KEEP = q.get("flipkeep") === "1", DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
@@ -968,7 +972,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         const gx = (f32[v * 4] - x0) / h - 0.5, gz = f32[v * 4 + 2] / h - 0.5;
         const i0 = clamp(Math.floor(gx), 0, nx - 2), k0 = clamp(Math.floor(gz), 0, nz - 2), fx = clamp(gx - i0, 0, 1), fz = clamp(gz - k0, 0, 1), m = i0 + nx * k0;
         const Hc = (H[m] * (1 - fx) + H[m + 1] * fx) * (1 - fz) + (H[m + nx] * (1 - fx) + H[m + nx + 1] * fx) * fz;
-        aw[v] = over[clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1)] ? sstep(e0, e1, f32[v * 4 + 1] - Hc) : 0;
+        aw[v] = DBG_KEEP ? 1 : over[clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1)] ? sstep(e0, e1, f32[v * 4 + 1] - Hc) : 0;
         remap[v] = -1;
       }
       const put = (v) => {
@@ -984,7 +988,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         const nl = Math.hypot(n0, n1, n2) || 1; n0 /= nl; n1 /= nl; n2 /= nl;
         const nwx = clamp(n0 * b.ex[0] + n2 * b.ez[0], -1, 1), nwz = clamp(n0 * b.ex[1] + n2 * b.ez[1], -1, 1);
         vout[o] = wx; vout[o + 1] = wz; vout[o + 2] = y;
-        vout[o + 3] = nwx + 4 * Math.round(aw[v] * 15); vout[o + 4] = nwz + (n1 < 0 ? 4 : 0) + 8 * Math.round((wd >>> 24) / 17); vout[o + 5] = Math.abs(wx) < half && Math.abs(wz) < half ? 1 : 0;
+        vout[o + 3] = nwx + 4 * Math.round(aw[v] * 15); vout[o + 4] = nwz + (n1 < 0 ? 4 : 0) + 8 * (DBG_NOAER ? 0 : Math.round((wd >>> 24) / 17)); vout[o + 5] = Math.abs(wx) < half && Math.abs(wz) < half ? 1 : 0;
         remap[v] = nvK;
         return nvK++;
       };
@@ -1157,10 +1161,10 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         const ef = Math.min(ez0, clamp(Math.min(i + 0.5, nx - i - 0.5) * stp, 0, 1)), fm = ef * ef * (3 - 2 * ef);
         if (b0) {
           const m0 = clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff);
-          Hh = b0.snap.H[m0]; ov = b0.snap.A[m0]; sh = b0.snap.Sh[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
+          Hh = b0.snap.H[m0]; ov = DBG_NOAER ? 0 : b0.snap.A[m0]; sh = b0.snap.Sh[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
           if (b1) {
             const m1 = clamp(S + i - b1.snap.shift, 0, nx - 1) + nx * (kz - b1.zOff);
-            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = Math.max(ov, b1.snap.A[m1]); sh = Math.max(sh, b1.snap.Sh[m1]);
+            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = DBG_NOAER ? 0 : Math.max(ov, b1.snap.A[m1]); sh = Math.max(sh, b1.snap.Sh[m1]);
           }
           const t = clamp(Math.min(wzr, Math.min(i + 0.5, nx - i - 0.5) * stp), 0, 1);
           w = t * t * (3 - 2 * t);
@@ -1530,16 +1534,16 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         gl.enableVertexAttribArray(locMeta); gl.vertexAttribPointer(locMeta, 4, gl.FLOAT, false, 24, 8);
         G.sKey = key;
       }
-      if (!any) { gl.uniform4f(U.uFlipM, 1, 0, 0, 0); any = true; }
+      if (!any) { gl.uniform4f(U.uFlipM, 1, 0, 0, 0); any = true; if (DBG_NODEPTH) gl.disable(gl.DEPTH_TEST); }
       gl.drawElements(gl.TRIANGLES, G.sni, gl.UNSIGNED_INT, 0);
     }
-    if (any) gl.uniform4f(U.uFlipM, 0, 0, 0, 0);
+    if (any) { gl.uniform4f(U.uFlipM, 0, 0, 0, 0); if (DBG_NODEPTH) gl.enable(gl.DEPTH_TEST); }
     gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, ab0);
   }
   // After the lip (view.js): the boxes' spray, and that of freed boxes while it flies; the debug particles.
   function draw(gl2, vp, eye, sun, radPx) {
     if (dead) return;
-    const anySpray = orphans.length > 0 || boxes.some((b) => b.live && b.slot && (b.slot.gl.ny > 0 || b.slot.gl.nd > 0));
+    const anySpray = !DBG_NOSPRAY && (orphans.length > 0 || boxes.some((b) => b.live && b.slot && (b.slot.gl.ny > 0 || b.slot.gl.nd > 0)));
     const anyPart = VIEW !== "surface" && boxes.some((b) => b.live && b.slot && b.slot.gl.np > 0);
     if (!anySpray && !anyPart) return;
     const cullOn = gl.isEnabled(gl.CULL_FACE), blendOn = gl.isEnabled(gl.BLEND), depthOn = gl.isEnabled(gl.DEPTH_TEST);
