@@ -605,8 +605,8 @@ ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the 
                            phi_phi(g + vec3<f32>(0.0, 0.0, 1.0)) - phi_phi(g - vec3<f32>(0.0, 0.0, 1.0)));
         let gl = length(gn);
         var iwc = 0.0;
-        if (gl > 1.0e-6 && sp > 1.0e-3) { iwc = smoothstep(0.5, 0.9, dot(p.vel, gn) / (sp * gl)) * smoothstep(0.85 * P.df.w, 1.15 * P.df.w, sp / c0); }
-        if (iwc > 0.5 && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
+        if (gl > 1.0e-6 && sp > 1.0e-3) { iwc = smoothstep(0.5, 0.9, dot(p.vel, gn) / (sp * gl)) * smoothstep(0.85 * abs(P.df.w), 1.15 * abs(P.df.w), sp / c0); }
+        if (P.df.w > 0.0 && iwc > 0.5 && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }   // (df.w < 0, ?fliplipfoam=0: the lip stays clear water until it lands)
         let rate = P.df.x * ek * (1.5 * ita + 1.0 * iwc);
         var s = pcg(i ^ pcg(P.it.x * 9781u + 77u));
         if (f32(s >> 8u) / 16777216.0 < rate * P.tm.x) {
