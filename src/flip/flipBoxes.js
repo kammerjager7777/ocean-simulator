@@ -13,7 +13,14 @@
 // origin O (world x, z) at the back left corner at spawn. world = O + X ex + Z ez, ez = (-ex.z, ex.x).
 // The solver works in track coordinates; the grid's origin is (shift h, y0, 0) and shift grows as the box travels.
 //
-// URL: ?flipmax= live boxes (1)  ?fliph= cell size over the plan's Hb/14 (1.25)  ?flipcells= cells a box (1.2e6)  ?flipcap= particles a box (400000)
+// A stretch is tiled (2b fix): its boxes share one frame, cell size, length, floor and clock, lie side by side along the
+// crest and overlap by twice a relaxation zone (OV cells), so each one's side zone lies in its neighbour's free
+// water and is driven by that water, not by the ocean (flipKernels.js relax, sideW). The stretch is laid out (its
+// frame and its boxes' places) when the first of its stations' tau crosses −lead; each box is then made when its own
+// stations cross −lead (a crest breaks along the line, not all at once), joins its neighbours, and fades and is freed
+// on its own clock.
+//
+// URL: ?flipmax= live boxes (8)  ?fliph= cell size over the plan's Hb/14 (1)  ?flipcells= cells a box (1.2e6)  ?flipcap= particles a box (800000)
 //      ?flipview=surface|particles|both  ?flipkv= volume control gain 1/s (0)  ?flipsor= SOR iterations (120)
 //      ?fliplead= seconds before the break a box is made (2)  ?fliplod=0
 //      ?flipfloor= the box's floor in break depths (1.5)  ?flipeta=drawn the box follows the drawn sea, the solver's water included
@@ -30,13 +37,17 @@ import { createFlipSurface, flipSurfaceSources } from "./flipSurface.js";
 
 const GHOST = 2, ZONE = 4, ZW = GHOST + ZONE;      // cells: the ocean's own values, then the blend (w = (1 - s)^2)
 const LEAD_DEF = 2.0;                              // s before the break a box is made (fixed: the cleanest overturn, NOTES-2b 21-25)
+const GRACE = 0.1;                                 // s after its tau has crossed -lead a crest may still get its boxes
+const TAU_RUN = 3.2;                               // s: the stations of one stretch break within this of the first (the same crest: under half a period)
+const PLAN_T = 7;                                  // s a stretch waits for its boxes that have not been made yet
+const OV = 2 * ZW;                                 // cells two neighbouring boxes of a stretch share
+const SPREAD = 5;                                  // breaker heights: the most a stretch's bent crest may lengthen its boxes
 const BORE_T = 2.5, FADE_T = 1.5;                  // s after the lip has landed; then the fade back to the ocean
 const BEHIND = 4, AHEAD = 10;                      // box length, in breaker heights behind and in front of the crest
 const TOP = 1.6;                                   // and its lid, breaker heights above still water
 const PER_COL = 42;                                // particles a column at the peak (live: 21 seeded, 27 once the band has filled, over 31 in the bore)
 const FLOOR_DEF = 1.5;                                 // the box's floor, break depths under still water, where the bed is deeper
 const LAG = 0.036;                                 // s a box may trail the sea before the sea's clock waits for it
-const WARM_NODES = 600000;                         // the slot made at load (pipelines compiled, buffers there) holds this
 const VCAP = 1 << 19, ICAP = 3 << 19;              // mesh vertices and indices a box
 const MAX_SUB = 4;                                 // substeps a frame (PLAN.md "Budgets")
 const CATCH = 0.002;                               // s: a box this close behind the sea's clock is level with it
@@ -50,7 +61,7 @@ function mulberry32(a) {
 const MESH_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec2 aOct;
 uniform mat4 viewProj; uniform vec4 uFrame; uniform vec3 uBed;
-out vec3 vW; out vec3 vN; out float vBed;
+out vec3 vW; out vec3 vN; out float vBed; out float vZ;
 void main() {
   vec3 n = vec3(aOct, 1.0 - abs(aOct.x) - abs(aOct.y));
   float t = max(-n.z, 0.0);
@@ -59,18 +70,19 @@ void main() {
   vec2 ex = uFrame.zw, ez = vec2(-ex.y, ex.x);
   vW = vec3(uFrame.x + aPos.x * ex.x + aPos.z * ez.x, aPos.y, uFrame.y + aPos.x * ex.y + aPos.z * ez.y);
   vN = vec3(n.x * ex.x + n.z * ez.x, n.y, n.x * ex.y + n.z * ez.y);
-  vBed = uBed.x + uBed.y * aPos.x + uBed.z * aPos.z;
+  vBed = uBed.x + uBed.y * aPos.x + uBed.z * aPos.z; vZ = aPos.z;
   gl_Position = viewProj * vec4(vW, 1.0);
 }`;
 // The tank's water (flipTank.js fsWater): the sea's constants (view.js), no texture.
 const MESH_FS = `#version 300 es
 precision highp float;
-in vec3 vW; in vec3 vN; in float vBed;
-uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint;
+in vec3 vW; in vec3 vN; in float vBed; in float vZ;
+uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform vec2 uClip;
 out vec4 o;
 const vec3 SKY_H = vec3(0.6627, 0.7961, 0.8784), SKY_Z = vec3(0.3098, 0.5608, 0.7686), SAND = vec3(0.48145, 0.38216, 0.29125);
 const vec3 A_W = vec3(0.35, 0.06, 0.02), B_B = vec3(0.0005, 0.0011, 0.0024) + 0.0035 * vec3(0.75, 1.75, 0.9);
 void main() {
+  if (vZ < uClip.x || vZ > uClip.y) discard;   // a tile draws its own part of the stretch: up to the seam with its neighbour
   vec3 Kd = 1.15 * A_W + B_B, Rinf = 0.33 * B_B / Kd;
   vec3 V = normalize(eye - vW), n = normalize(vN);
   if (dot(n, V) < 0.0) n = -n;
@@ -88,7 +100,7 @@ void main() {
 }`;
 const PART_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in uint aFlags;
-uniform mat4 viewProj; uniform vec4 uFrame; uniform vec2 uPx; uniform float uC;
+uniform mat4 viewProj; uniform vec4 uFrame; uniform vec2 uPx; uniform float uC; uniform vec2 uClip;
 out vec3 vCol;
 void main() {
   vec2 ex = uFrame.zw, ez = vec2(-ex.y, ex.x);
@@ -98,6 +110,7 @@ void main() {
   vCol = mix(vec3(0.02, 0.07, 0.38), vec3(1.0), clamp(length(aVel) / (1.45 * uC), 0.0, 1.0));
   if ((aFlags & 2u) != 0u) vCol = vec3(1.0, 0.86, 0.1);
   if ((aFlags & 1u) != 0u) vCol = vec3(1.0);
+  if (aPos.z < uClip.x || aPos.z > uClip.y) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const PART_FS = `#version 300 es
 precision highp float;
@@ -116,23 +129,24 @@ function glProgram(gl, vs, fs, what) {
 export async function createFlipBoxes({ gl, islandGpu }) {
   const q = new URLSearchParams(location.search);
   const num = (k, d) => { const v = Number(q.get(k)); return q.has(k) && q.get(k) !== "" && Number.isFinite(v) ? v : d; };
-  const MAX_LIVE = clamp(Math.round(num("flipmax", 1)), 1, 4);
-  const HF = clamp(num("fliph", 1.25), 0.5, 2), FLOOR = clamp(num("flipfloor", FLOOR_DEF), 0.6, 4);
+  const MAX_LIVE = clamp(Math.round(num("flipmax", 8)), 1, 12);
+  const HF = clamp(num("fliph", 1), 0.5, 2), FLOOR = clamp(num("flipfloor", FLOOR_DEF), 0.6, 4);
   const MAX_CELLS = clamp(num("flipcells", 1.2e6), 5e4, 1.6e6);
-  const CAPACITY = Math.round(clamp(num("flipcap", 400000), 50000, 800000));
+  const CAPACITY = Math.round(clamp(num("flipcap", 800000), 50000, 1600000));
+  const SLOT_NODES = Math.ceil(MAX_CELLS * 1.06);    // every slot holds any box (the one made at load too)
   const VIEW = ["surface", "particles", "both"].includes(q.get("flipview")) ? q.get("flipview") : "surface";
   const KV = Math.max(0, num("flipkv", 0)), SOR = Math.round(clamp(num("flipsor", 120), 10, 400));
   const LEAD = clamp(num("fliplead", LEAD_DEF), 0.3, 4), LOD = q.get("fliplod") !== "0", RECENTRE = q.get("fliprecentre") !== "0", FREE_SIDES = q.get("flipsides") === "free", AMP = q.get("flipamp") === "1";
 
   let dead = false, reason = "";
-  const boxes = [], slots = [], past = [];
-  const tot = { spawned: 0, freed: 0, steps: 0, skipped: 0 };
-  let nextId = 1, spawning = false, lastSpawnTry = -1;
+  const boxes = [], groups = [], slots = [], past = [];
+  const tot = { spawned: 0, freed: 0, steps: 0, skipped: 0, stretches: 0, late: 0, capped: 0 };
+  let nextId = 1, nextGroup = 1, lastSpawnTry = -1, cutAt = null;
   const fail = (why) => {
     if (dead) return null;
     dead = true; reason = String(why && why.message ? why.message : why);
     for (const s of slots) { try { s.solver.destroy(); } catch { /* the device may be gone */ } }
-    slots.length = 0; boxes.length = 0;
+    slots.length = 0; boxes.length = 0; groups.length = 0;
     delete globalThis.__flipDraw; delete globalThis.__flipSea;
     flipFallback(reason);
     return null;
@@ -148,9 +162,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     // every WGSL module compiles before anything is made, so one load reports every compile error
     await flipCompileAll(device, [...flipSolverSources(BOX_BED_WGSL, { box: true }), ...flipSurfaceSources(flipPrelude(BOX_BED_WGSL), VCAP, ICAP, { box: true })]);
     meshProg = glProgram(gl, MESH_VS, MESH_FS, "flip mesh");
-    for (const k of ["viewProj", "uFrame", "uBed", "eye", "uSun", "dayTint"]) MU[k] = gl.getUniformLocation(meshProg, k);
+    for (const k of ["viewProj", "uFrame", "uBed", "eye", "uSun", "dayTint", "uClip"]) MU[k] = gl.getUniformLocation(meshProg, k);
     partProg = glProgram(gl, PART_VS, PART_FS, "flip particles");
-    for (const k of ["viewProj", "uFrame", "uPx", "uC"]) PU[k] = gl.getUniformLocation(partProg, k);
+    for (const k of ["viewProj", "uFrame", "uPx", "uC", "uClip"]) PU[k] = gl.getUniformLocation(partProg, k);
   } catch (e) { return fail(e); }
 
   // ---- GL state kept out of the page's way ----
@@ -176,14 +190,14 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   }
 
   // ---- the pool: a slot is one solver with its buffers, pipelines and mesh; a spawn loads a scene into a free one ----
-  async function acquire(scene, cap = 0) {
+  async function acquire(scene, cap = SLOT_NODES) {
     const nodes = Math.max(cap, (scene.nx + 1) * (scene.ny + 1) * (scene.nz + 1));
     let s = slots.find((x) => !x.busy && x.solver.nodesCap >= nodes);
     if (s) { s.solver.load(scene); s.surface.rebind(); s.surface.resetRead(); }
     else {
       const small = slots.find((x) => !x.busy);
       if (small) { small.solver.destroy(); slots.splice(slots.indexOf(small), 1); }   // free but too small: replaced
-      const solver = await createFlipSolver(gpu, { ...scene, capacity: CAPACITY, nodesCap: cap || Math.ceil(nodes * 1.12), bedWgsl: BOX_BED_WGSL, box: true,
+      const solver = await createFlipSolver(gpu, { ...scene, capacity: CAPACITY, nodesCap: nodes, bedWgsl: BOX_BED_WGSL, box: true,
         alpha: num("flipalpha", FLIP_ALPHA), kv: KV, sorIters: SOR, freeSides: FREE_SIDES });
       const surface = await createFlipSurface(gpu, solver, flipPrelude(BOX_BED_WGSL), { vcap: VCAP, icap: ICAP, box: true });
       s = { solver, surface, gl: makeGl(), partStage: null };
@@ -197,7 +211,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   try {
     const n = 9 * 9 * 9;
     const warm = await acquire({ nx: 8, ny: 8, nz: 8, h: 0.2, origin: [0, -1, 0], waveSpeed: 1, phi0: new Float32Array(n).fill(1), vel0: new Float32Array(n * 4),
-      particles: new Float32Array(8), count: 0, seed: 1, track: { nxT: 16, nz: 8, ox: 0, oz: 0, bed: new Float32Array(128).fill(-0.5), tgt: new Float32Array(512) } }, WARM_NODES);
+      particles: new Float32Array(8), count: 0, seed: 1, track: { nxT: 16, nz: 8, ox: 0, oz: 0, bed: new Float32Array(128).fill(-0.5), tgt: new Float32Array(512) } });
     warm.busy = false;
   } catch (e) { return fail(e); }
   if (dead) return null;
@@ -207,20 +221,60 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const stOf = (d, qi) => { const o = qi * R; return { x: d[o], z: d[o + 1], hx: d[o + 2], hz: d[o + 3], d: d[o + 4], H: d[o + 5], tau: d[o + 6], str: d[o + 7], k: d[o + 8], c: d[o + 9], hb: d[o + 10], aL: d[o + 11], Tb: d[o + 14] }; };
   const toLocal = (b, x, z) => { const rx = x - b.O[0], rz = z - b.O[1]; return [rx * b.ex[0] + rz * b.ex[1], rx * b.ez[0] + rz * b.ez[1]]; };
   const toWorld = (b, X, Z) => [b.O[0] + X * b.ex[0] + Z * b.ez[0], b.O[1] + X * b.ex[1] + Z * b.ez[1]];
-  // how far inside a box's footprint a point is (m; under 0: outside)
-  const inside = (b, x, z) => { const [X, Z] = toLocal(b, x, z); const x0 = b.shift * b.h; return Math.min(X - x0, x0 + b.nx * b.h - X, Z, b.W - Z); };
+  // how far inside a stretch's footprint (all its boxes) a point is (m; under 0: outside)
+  const insideG = (g, x, z) => { const rx = x - g.O[0], rz = z - g.O[1], X = rx * g.ex[0] + rz * g.ex[1], Z = rx * g.ez[0] + rz * g.ez[1], x0 = g.shift * g.h; return Math.min(X - x0, x0 + g.nx * g.h - X, Z, g.W - Z); };
 
-  // ---- spawn: the best plunging stretch whose crest has come within its lead of the break ----
+  // ---- spawn timing (2b fix): a crest gets its boxes only as a station's tau crosses -lead ----
+  // armed: the station's tau went from under -lead to -lead or over it between two frames, and is still within the
+  // grace. A crest that is already nearer its break when the page loads (or flip turns on) never arms: it is left to
+  // the mesh lip and the next crest is waited for.
+  const prevTau = new Float32Array(BREAK_RAYS).fill(NaN), armed = new Uint8Array(BREAK_RAYS), wasArmed = new Uint8Array(BREAK_RAYS), said = new Uint8Array(BREAK_RAYS);
+  function crossings(lip) {
+    const d = lip.data;
+    for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
+      const tau = d[qi * R + 6], p = prevTau[qi];
+      if (p === p && p < -LEAD && tau >= -LEAD && tau - p < 0.5) { armed[qi] = 1; wasArmed[qi] = 1; }
+      if (tau < -LEAD) { armed[qi] = 0; wasArmed[qi] = 0; said[qi] = 0; }
+      else if (tau > -LEAD + GRACE) armed[qi] = 0;
+      prevTau[qi] = tau;
+    }
+  }
+  // the plunging stations past the window with no box over them, said once a crest
+  let skipAcc = null;
+  function saySkips(lip, t) {
+    const d = lip.data; let nLoad = 0, nLate = 0, lo = Infinity, hi = -Infinity;
+    for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
+      const s = stOf(d, qi);
+      if (said[qi] || s.str < 0.5 || s.H < 0.5 || s.tau <= -LEAD + GRACE || s.tau > 0.5) continue;
+      said[qi] = 1;
+      if (groups.some((g) => insideG(g, s.x + s.hx * s.d, s.z + s.hz * s.d) > -1)) continue;
+      if (wasArmed[qi]) nLate += 1; else nLoad += 1;
+      lo = Math.min(lo, s.tau); hi = Math.max(hi, s.tau);
+    }
+    if (nLoad + nLate > 0) {
+      tot.late += nLoad + nLate;
+      const a = skipAcc || (skipAcc = { t0: t, load: 0, late: 0, lo: Infinity, hi: -Infinity });
+      a.load += nLoad; a.late += nLate; a.lo = Math.min(a.lo, lo); a.hi = Math.max(a.hi, hi);
+    }
+    // (one line for half a second of the sea's time: the stations of a crest pass the window one after the other)
+    if (skipAcc && t - skipAcc.t0 >= 0.5) {
+      const a = skipAcc; skipAcc = null;
+      console.info(`[flip] skip ${JSON.stringify({ t: [+a.t0.toFixed(2), +t.toFixed(2)], stations: a.load + a.late, tau: [+a.lo.toFixed(2), +a.hi.toFixed(2)], lead: LEAD, alreadyInside: a.load, crossedWithoutBox: a.late,
+        why: "alreadyInside: the crest was nearer its break than the lead when the page loaded, flip turned on or it began to plunge (the next crest is waited for); crossedWithoutBox: out of view, over the budget, or off the stretch laid" })}`);
+    }
+  }
+
+  // ---- spawn: the best plunging station whose crest has just crossed -lead, and the stretch round it ----
   function pickSpawn(lip, f) {
     const d = lip.data, V = globalThis.__oceanView;
     if (!V || !V.vp || !V.eye) return null;
     let best = null;
     for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
+      if (!armed[qi]) continue;
       const s = stOf(d, qi);
       if (s.str < 0.5 || s.H < 0.5) continue;
-      if (s.tau > -LEAD + 0.5 || s.tau < -LEAD - 0.05) continue;   // from the lead on (half a second of grace: a crest that came into view late)
       const cx = s.x + s.hx * s.d, cz = s.z + s.hz * s.d;
-      if (boxes.some((b) => inside(b, cx, cz) > -1)) continue;
+      if (groups.some((g) => insideG(g, cx, cz) > -1)) continue;
       const dist = Math.hypot(cx - V.eye[0], V.eye[1], cz - V.eye[2]);
       if (dist > 250) continue;
       const m = V.vp, y = 0.5 * s.H;
@@ -232,13 +286,15 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       if (!best || prio > best.prio) best = { qi, s, prio, dist, cx, cz };
     }
     if (!best) return null;
-    // the stretch round it: the same crest (no jump of the crest's place), plunging, breaking within 1.2 s of it
+    // the stretch round it: the same crest (no jump of the crest's place), plunging, and none of it past the window
+    // (those stations were never armed, or lost their grace)
     const s0 = best.s, run = [best.qi];
     for (const dir of [-1, 1]) {
       let prev = s0;
       for (let j = 1; j < 200; j += 1) {
         const qi = (best.qi + dir * j + BREAK_RAYS) % BREAK_RAYS, s = stOf(d, qi);
-        if (s.str < 0.2 || Math.abs(s.d - prev.d) > 2.5 || Math.abs(s.tau - s0.tau) > 1.2) break;
+        if (s.str < 0.2 || Math.abs(s.d - prev.d) > 2.5 || s.tau > -LEAD + GRACE || s.tau < s0.tau - TAU_RUN) break;   // (TAU_RUN: the later part of the crest is planned now and made when it crosses)
+        if (groups.some((g) => insideG(g, s.x + s.hx * s.d, s.z + s.hz * s.d) > -1)) break;
         if (dir < 0) run.unshift(qi); else run.push(qi);
         prev = s;
       }
@@ -246,66 +302,138 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     return { ...best, run, t: f.simTime };
   }
 
-  // The box of a stretch: its frame, size, grid and bed (PLAN.md "Box size").
-  function layout(pick, lip, f, adv = 0) {
-    const d = lip.data, I = f.I, sts = pick.run.map((qi) => stOf(d, qi));
+  // The boxes of a stretch: one frame, size, grid and floor for all of them, a bed strip each (PLAN.md "Box size").
+  // room: the boxes the budget still has. With too few for the whole stretch, the part nearest the camera is laid.
+  function layout(pick, lip, f, adv = 0, room = MAX_LIVE) {
+    const d = lip.data, I = f.I, all = pick.run.map((qi) => stOf(d, qi)), V = globalThis.__oceanView;
     let hx = 0, hz = 0;
-    for (const s of sts) { hx += s.hx * s.str; hz += s.hz * s.str; }
+    for (const s of all) { hx += s.hx * s.str; hz += s.hz * s.str; }
     const hl = Math.hypot(hx, hz) || 1; hx /= hl; hz /= hl;
     const ex = [hx, hz], ez = [-hz, hx];
-    // the stretch's crest along ez, and the stations that fit the widest box round the picked one
+    // a station's crest along the crest line (ez) and along the heading (ex), from the picked one's
     const zc = (s) => (s.x + s.hx * s.d - pick.cx) * ez[0] + (s.z + s.hz * s.d - pick.cz) * ez[1];
+    const xc = (s) => (s.x + s.hx * s.d - pick.cx) * ex[0] + (s.z + s.hz * s.d - pick.cz) * ex[1];
     const mean = (g, list) => { let a = 0, w = 0; for (const s of list) { a += g(s) * s.str; w += s.str; } return a / Math.max(w, 1e-6); };
-    let Hb = mean((s) => s.H, sts);
     const hOf = (H) => clamp(H / 14, 0.08, 0.20) * Math.max(HF, LOD ? clamp(pick.dist / 80, 1, 1.6) : 1);
-    let h = hOf(Hb);
-    let nx = Math.round((BEHIND + AHEAD) * Hb / h);
-    const nzMax = Math.floor(CAPACITY / (PER_COL * nx));
-    const half = 0.5 * nzMax * h;
-    const fit = sts.filter((s) => Math.abs(zc(s)) <= half);
-    if (fit.length < 6) return null;
-    Hb = mean((s) => s.H, fit);
-    const c = mean((s) => s.c, fit), k = mean((s) => s.k, fit), hb = mean((s) => s.hb, fit), tau = mean((s) => s.tau, fit);
-    h = hOf(Hb);
-    nx = Math.round((BEHIND + AHEAD) * Hb / h);
-    let zmin = Infinity, zmax = -Infinity;
-    for (const s of fit) { const z = zc(s); zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); }
-    const aL = lipLandTime(Hb, c);
-    const life = -tau + aL + BORE_T + FADE_T;
-    // the crest's place along the heading: the strength-weighted mean of the stations' crests
-    const xc = mean((s) => (s.x + s.hx * s.d - pick.cx) * ex[0] + (s.z + s.hz * s.d - pick.cz) * ex[1], fit);
     const bedAt = (x, z) => sandbarBed(x, z, f.depth, I);
-    // the floor: the deepest bed under the box at spawn, but no deeper than 3 break depths (a false floor there)
-    let nz = clamp(Math.round((zmax - zmin) / h), Math.min(24, nzMax), nzMax);
-    const zMid = 0.5 * (zmin + zmax);
-    const xb = xc + adv - BEHIND * Hb;   // the box's back along the heading (adv: the seeded crest's lead on the tracker's)
-    const org = (W) => [pick.cx + ex[0] * xb + ez[0] * (zMid - 0.5 * W), pick.cz + ex[1] * xb + ez[1] * (zMid - 0.5 * W)];
-    let O = org(nz * h), minBed = Infinity;
-    for (let i = 0; i <= 8; i += 1) for (let j = 0; j <= 4; j += 1) {
-      const X = (i / 8) * nx * h, Z = (j / 4) * nz * h;
-      minBed = Math.min(minBed, bedAt(O[0] + X * ex[0] + Z * ez[0], O[1] + X * ex[1] + Z * ez[1]));
+    const camZ = V && V.eye ? (V.eye[0] - pick.cx) * ez[0] + (V.eye[2] - pick.cz) * ez[1] : 0;
+    // two passes: the whole stretch gives the sizes, which may cut it to the part the budget covers; that part gives them again
+    let fit = all, G = null;
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (fit.length < 6) return null;
+      const Hb = mean((s) => s.H, fit), hb = mean((s) => s.hb, fit), c = mean((s) => s.c, fit), k = mean((s) => s.k, fit), h = hOf(Hb);
+      let zmin = Infinity, zmax = -Infinity, xmin = Infinity, xmax = -Infinity;
+      for (const s of fit) { const z = zc(s), x = xc(s); zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); xmin = Math.min(xmin, x); xmax = Math.max(xmax, x); }
+      // the crest's own spread along the heading (a bent break line, stations breaking up to TAU_RUN apart) lengthens the box
+      const spreadRaw = xmax - xmin, spread = Math.min(spreadRaw, SPREAD * Hb);
+      const xBack = (spreadRaw <= spread ? xmin : mean(xc, fit) - 0.5 * spread) + adv - BEHIND * Hb;
+      const nx = Math.round(((BEHIND + AHEAD) * Hb + spread) / h);
+      // the floor: the deepest bed under the stretch at spawn, but no deeper than FLOOR break depths (a false floor there)
+      let minBed = Infinity;
+      for (let i = 0; i <= 8; i += 1) for (let j = 0; j <= 16; j += 1) {
+        const X = xBack + (i / 8) * nx * h, Z = zmin + (j / 16) * (zmax - zmin);
+        minBed = Math.min(minBed, bedAt(pick.cx + X * ex[0] + Z * ez[0], pick.cz + X * ex[1] + Z * ez[1]));
+      }
+      const y0 = Math.max(minBed - h, -FLOOR * hb), ny = Math.ceil((TOP * Hb - y0) / h);
+      const nzMax = Math.min(Math.floor(CAPACITY / (PER_COL * nx)), Math.floor(MAX_CELLS / (nx * ny)));
+      if (nzMax < OV + 12) return null;
+      const want = Math.max(Math.round((zmax - zmin) / h), Math.min(24, nzMax));
+      const need = Math.max(1, Math.ceil((want - OV) / (nzMax - OV)));
+      if (pass === 0 && need > room) {
+        // not the whole stretch: the window of `room` boxes nearest the camera
+        const Ww = (room * (nzMax - OV) + OV) * h, z0 = clamp(camZ, zmin + 0.5 * Ww, Math.max(zmin + 0.5 * Ww, zmax - 0.5 * Ww));
+        fit = all.filter((s) => Math.abs(zc(s) - z0) <= 0.5 * Ww);
+        continue;
+      }
+      const N = Math.min(need, room), nz = Math.min(nzMax, Math.ceil((want + (N - 1) * OV) / N)), total = N * nz - (N - 1) * OV;
+      G = { Hb, hb, c, k, h, nx, ny, nz, N, y0, total, xBack, zMid: 0.5 * (zmin + zmax), zmin, zmax, spreadRaw, capped: fit.length < all.length || need > room, stations: fit.length, of: all.length };
+      break;
     }
-    const y0 = Math.max(minBed - h, -FLOOR * hb), ny = Math.ceil((TOP * Hb - y0) / h);
-    nz = Math.min(nz, Math.floor(MAX_CELLS / (nx * ny)));
-    if (nz < 8) return null;
-    const W = nz * h;
-    O = org(W);
-    // the box travels with the crest until the crest is at the waterline (bed at -0.3 m on the middle line), then stays
+    if (!G) return null;
+    const { Hb, hb, c, k, h, nx, ny, nz, N, y0 } = G, W = G.total * h;
+    const O = [pick.cx + ex[0] * G.xBack + ez[0] * (G.zMid - 0.5 * W), pick.cz + ex[1] * G.xBack + ez[1] * (G.zMid - 0.5 * W)];
+    const aL = lipLandTime(Hb, c);
+    let tauMax = -Infinity, tauMin = Infinity;
+    for (const s of fit) { tauMax = Math.max(tauMax, s.tau); tauMin = Math.min(tauMin, s.tau); }
+    const life = -tauMin + aL + BORE_T + FADE_T;
+    // the boxes travel with the crest until it is at the waterline (bed at -0.3 m, the mean over the boxes' middle lines), then stay
     let travel = 0;
-    for (const lim = c * life; travel < lim; travel += h) {
-      const X = BEHIND * Hb + travel, Z = 0.5 * W;
-      if (bedAt(O[0] + X * ex[0] + Z * ez[0], O[1] + X * ex[1] + Z * ez[1]) > -0.3) break;
+    for (let t = 0; t < N; t += 1) {
+      const Z = (t * (nz - OV) + 0.5 * nz) * h; let tr = 0;
+      for (const lim = c * life; tr < lim; tr += h) {
+        const X = BEHIND * Hb + tr;
+        if (bedAt(O[0] + X * ex[0] + Z * ez[0], O[1] + X * ex[1] + Z * ez[1]) > -0.3) break;
+      }
+      travel += tr / N;
     }
     const maxShift = Math.min(4000 - nx, Math.floor(travel / h));
     const nxT = nx + maxShift + 4;
-    const bed = new Float32Array(nxT * nz);
+    let hd = 0;   // the stations' headings against the frame's, degrees (the most)
+    for (const s of fit) hd = Math.max(hd, Math.abs(Math.atan2(s.hx * ez[0] + s.hz * ez[1], s.hx * ex[0] + s.hz * ex[1])) * 180 / Math.PI);
+    const g = { id: 0, tiles: [], ex, ez, O, W, h, nx, ny, nz, y0, nxT, Hb, hb, c, k, aL, tauMax, tauMin, maxShift, shift: 0, pick, adv, running: false,
+      tSpawn: f.simTime, spreadRaw: G.spreadRaw, headings: hd, capped: G.capped, stations: G.stations, of: G.of, dist: pick.dist, bedAt };
+    for (let t = 0; t < N; t += 1) {
+      const zOff = t * (nz - OV), Ot = [O[0] + ez[0] * zOff * h, O[1] + ez[1] * zOff * h];
+      g.tiles.push({ id: 0, grp: g, idx: t, zOff, lo: null, hi: null, q0: pick.qi, run: [pick.run[0], pick.run[pick.run.length - 1]], stations: 0, Hb, hb, c, k, h, nx, ny, nz, nxT, y0, W: nz * h, O: Ot, ex, ez, bed: null, tgt: null,
+        // the part of the stretch that is this box's own (the stations there are its stations), along the crest from the stretch's origin
+        // (and no further than the stretch's own stations: the ones next to it that are already past the window are not its)
+        own: [Math.max(zOff * h + (t > 0 ? ZW * h : -1), G.zmin - (G.zMid - 0.5 * W) - 0.05), Math.min(zOff * h + (t < N - 1 ? (nz - ZW) * h : nz * h + 1), G.zmax - (G.zMid - 0.5 * W) + 0.05)],
+        aL, tau0: 0, pick, adv, maxShift, dist: pick.dist, prio: pick.prio, shift: 0, phase: "plan", live: false, building: false, history: [], mesh: null,
+        tAsk: f.simTime, tSpawn: 0, tBreak: 0, tLand: 0, tFade: 0, tFree: 0, oceanVolume: 0, lastFull: -1, probe: null, steps: 0, substeps: 0, lastLog: -1 });
+    }
+    return g;
+  }
+  // a box's bed strip and target (made when the box is: a planned box that never spawns costs nothing)
+  function ensureBed(b) {
+    if (b.bed) return;
+    const { nxT, nz, h, O, ex, ez } = b, bed = new Float32Array(nxT * nz);
     for (let kz = 0; kz < nz; kz += 1) for (let i = 0; i < nxT; i += 1) {
       const X = (i + 0.5) * h, Z = (kz + 0.5) * h;
-      bed[kz * nxT + i] = bedAt(O[0] + X * ex[0] + Z * ez[0], O[1] + X * ex[1] + Z * ez[1]);
+      bed[kz * nxT + i] = b.grp.bedAt(O[0] + X * ex[0] + Z * ez[0], O[1] + X * ex[1] + Z * ez[1]);
     }
-    return { id: nextId++, q0: pick.qi, run: [pick.run[0], pick.run[pick.run.length - 1]], stations: fit.length, Hb, hb, c, k, h, nx, ny, nz, nxT, y0, W, O, ex, ez, bed,
-      aL, tau0: tau, pick, adv, maxShift, dist: pick.dist, prio: pick.prio, shift: 0, phase: "seed", tgt: new Float32Array(nxT * nz * 4), history: [], mesh: null,
-      tAsk: f.simTime, tSpawn: 0, tBreak: 0, tLand: 0, tFade: 0, tFree: 0, oceanVolume: 0, lastFull: -1, probe: null, running: false, steps: 0, substeps: 0, lastLog: -1 };
+    b.bed = bed; b.tgt = new Float32Array(nxT * nz * 4);
+  }
+  // the tau of a box's own stations now: { n, max, mean } over the plunging stations whose crest is in its part of the stretch
+  function tileTau(b, lip) {
+    const g = b.grp, d = lip.data, x0 = g.shift * g.h, x1 = x0 + g.nx * g.h;
+    let n = 0, max = -Infinity, sum = 0, w = 0;
+    for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
+      const o = qi * R, str = d[o + 7];
+      if (!(str >= 0.2)) continue;
+      const rx = d[o] + d[o + 2] * d[o + 4] - g.O[0], rz = d[o + 1] + d[o + 3] * d[o + 4] - g.O[1];
+      const X = rx * g.ex[0] + rz * g.ex[1], Z = rx * g.ez[0] + rz * g.ez[1];
+      if (Z < b.own[0] || Z > b.own[1] || X < x0 - 3 || X > x1 + 3) continue;
+      n += 1; max = Math.max(max, d[o + 6]); sum += d[o + 6] * str; w += str;
+    }
+    return { n, max, mean: w > 0 ? sum / w : 0 };
+  }
+  // the live boxes of a stretch, their neighbours (only live ones count) and what each draws of itself along the crest:
+  // the neighbour on the high-z side has the seam, a cell inside this box's wall (where both hold the same φ)
+  const liveOf = (g) => g.tiles.filter((b) => b.live);
+  function relink(g) {
+    for (const b of g.tiles) {
+      if (!b.live) { b.lo = b.hi = null; continue; }
+      const lo = g.tiles[b.idx - 1], hi = g.tiles[b.idx + 1];
+      b.lo = lo && lo.live ? lo : null; b.hi = hi && hi.live ? hi : null;
+      b.slot.solver.setNeighbours(b.lo ? b.lo.slot.solver : null, b.hi ? b.hi.slot.solver : null, OV);
+    }
+  }
+  const clipOf = (b) => [b.lo ? (OV - 1) * b.h : -1, b.hi ? (b.nz - 1) * b.h : b.W + 1];
+  // the runs of neighbouring live boxes that have a mesh: [{ z0, z1 }] along the crest from the stretch's origin
+  function runsOf(g) {
+    const out = []; let cur = null;
+    for (const b of g.tiles) {
+      if (b.live && b.mesh) { if (cur) cur.z1 = b.zOff * b.h + b.W; else { cur = { z0: b.zOff * b.h, z1: b.zOff * b.h + b.W }; out.push(cur); } }
+      else cur = null;
+    }
+    return out;
+  }
+  // how far inside the live boxes of a stretch a point is (m; under 0: outside)
+  function insideLive(g, x, z) {
+    const rx = x - g.O[0], rz = z - g.O[1], X = rx * g.ex[0] + rz * g.ex[1], Z = rx * g.ez[0] + rz * g.ez[1], x0 = g.shift * g.h;
+    let best = -Infinity;
+    for (const r of runsOf(g)) best = Math.max(best, Math.min(X - x0, x0 + g.nx * g.h - X, Z - r.z0, r.z1 - Z));
+    return best;
   }
   const bedCol = (b, X, Z) => { // the track's bed, bilinear (the WGSL bedY)
     const gx = X / b.h - 0.5, gz = Z / b.h - 0.5, i0 = Math.floor(gx), k0 = Math.floor(gz), fx = gx - i0, fz = gz - k0;
@@ -359,7 +487,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
 
   // ---- seeding: φ0 = y − η, the tank's velocity form, 8 particles a band cell ----
   function buildScene(b, e0, e1, t0, t1) {
-    const { nx, ny, nz, nxT, h, y0, c, tgt } = b;
+    const { nx, ny, nz, nxT, h, y0, c, tgt } = b, S = b.shift;   // S: the stretch's shift when this box is seeded (a box that joins later)
     const sx = nx + 1, sy = ny + 1, nodes = sx * sy * (nz + 1);
     const eta = new Float32Array(nx * nz), etaT = new Float32Array(nx * nz), dtp = Math.max(t1 - t0, 1e-4);
     // ?flipamp=1: the swell near its break is cut down by the page's breaking limit; the seeded wave and the walls'
@@ -367,13 +495,13 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     b.amp = 1;
     if (AMP) {
       let lo = Infinity, hi = -Infinity;
-      for (let i = 0; i < nx; i += 1) { const e = seaEta(e1, (nz >> 1) * nx + i, b.bed[(nz >> 1) * nxT + i]); if (Number.isFinite(e)) { lo = Math.min(lo, e); hi = Math.max(hi, e); } }
+      for (let i = 0; i < nx; i += 1) { const e = seaEta(e1, (nz >> 1) * nx + i, b.bed[(nz >> 1) * nxT + i + S]); if (Number.isFinite(e)) { lo = Math.min(lo, e); hi = Math.max(hi, e); } }
       b.amp = clamp(b.Hb / Math.max(hi - lo, 0.2), 1, 1.6);
     }
     for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
-      const m = k * nx + i, a = seaEta(e1, m, b.bed[k * nxT + i], b.amp), a0 = seaEta(e0, m, b.bed[k * nxT + i], b.amp);
+      const m = k * nx + i, a = seaEta(e1, m, b.bed[k * nxT + i + S], b.amp), a0 = seaEta(e0, m, b.bed[k * nxT + i + S], b.amp);
       eta[m] = Number.isFinite(a) ? a : 0; etaT[m] = Number.isFinite(a0) ? clamp((eta[m] - a0) / dtp, -8, 8) : 0;
-      const o = (k * nxT + i) * 4;
+      const o = (k * nxT + i + S) * 4;
       tgt[o] = eta[m]; tgt[o + 1] = etaT[m]; tgt[o + 2] = t1; tgt[o + 3] = 1;
     }
     const col = (i, k) => clamp(k, 0, nz - 1) * nx + clamp(i, 0, nx - 1);
@@ -383,7 +511,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const phi0 = new Float32Array(nodes), vel0 = new Float32Array(nodes * 4);
     for (let k = 0; k <= nz; k += 1) for (let i = 0; i <= nx; i += 1) {
       const m = col(i, k), mu = col(Math.min(i, nx - 1), k);
-      const bedC = b.bed[clamp(k, 0, nz - 1) * nxT + clamp(i, 0, nx - 1)];
+      const bedC = b.bed[clamp(k, 0, nz - 1) * nxT + clamp(i, 0, nx - 1) + S];
       const u = uOf(mu, bedC), e = eta[m];
       for (let j = 0; j <= ny; j += 1) {
         const n = i + sx * (j + sy * k), yc = y0 + (j + 0.5) * h;
@@ -400,17 +528,17 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     };
     let count = 0, lost = 0;
     for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
-      const m = k * nx + i, e = eta[m], bedC = b.bed[k * nxT + i];
+      const m = k * nx + i, e = eta[m], bedC = b.bed[k * nxT + i + S];
       if (e < bedC - h) continue;
       const jLo = Math.max(0, Math.floor((Math.max(e - 3.6 * h, bedC - h) - y0) / h)), jHi = Math.min(ny - 1, Math.ceil((e + h - y0) / h));
       const u = uOf(m, bedC);
       for (let j = jLo; j <= jHi; j += 1) for (let s = 0; s < 8; s += 1) {
         const X = (i + 0.5 * ((s & 1) + rnd())) * h, y = y0 + (j + 0.5 * (((s >> 1) & 1) + rnd())) * h, Z = (k + 0.5 * (((s >> 2) & 1) + rnd())) * h;
         const ph = y - etaAt(X, Z);
-        if (ph > top * h || ph < -3 * h || y < bedCol(b, X, Z) + 0.02 * h) continue;
+        if (ph > top * h || ph < -3 * h || y < bedCol(b, X + S * h, Z) + 0.02 * h) continue;
         if (count >= CAPACITY) { lost += 1; continue; }
         const o = count * 8;
-        parts[o] = X; parts[o + 1] = y; parts[o + 2] = Z; flags[o + 3] = 0;
+        parts[o] = X + S * h; parts[o + 1] = y; parts[o + 2] = Z; flags[o + 3] = 0;
         parts[o + 4] = u; parts[o + 5] = vOf(m, bedC, y); parts[o + 6] = 0; parts[o + 7] = 0;
         count += 1;
       }
@@ -422,9 +550,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     }
     if (lost) console.info(`[flip] box ${b.id}: ${lost} seed particles over the capacity were left out`);
     let vol = 0;
-    for (let k = ZW; k < nz - ZW; k += 1) for (let i = ZW; i < nx - ZW; i += 1) vol += Math.max(0, eta[k * nx + i] - Math.max(b.bed[k * nxT + i], y0));
+    for (let k = ZW; k < nz - ZW; k += 1) for (let i = ZW; i < nx - ZW; i += 1) vol += Math.max(0, eta[k * nx + i] - Math.max(b.bed[k * nxT + i + S], y0));
     b.oceanVolume = vol * h * h;
-    return { nx, ny, nz, h, origin: [0, y0, 0], waveSpeed: c, maxSpeed0: Math.max(c, 2), t0: t1, phi0, vel0, particles: parts, count,
+    return { nx, ny, nz, h, origin: [S * h, y0, 0], shift: S, waveSpeed: c, maxSpeed0: Math.max(c, 2), t0: t1, phi0, vel0, particles: parts, count,
       seed: 131 + b.id, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
   }
 
@@ -455,17 +583,21 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       // more than the brief asks: what a camera or a table needs
       ...r, hb: +b.hb.toFixed(3), c: +b.c.toFixed(3), aL: +b.aL.toFixed(3), tSpawn: b.tSpawn, tBreak: b.tBreak, tLand: b.tLand, tFade: b.tFade, tFree: b.tFree,
       length: Lx, width: b.W, travelMax: b.maxShift * b.h, y0: b.y0, top: TOP * b.Hb, O: b.O, ex: b.ex, ez: b.ez, x0, xCrest, crest: toWorld(b, xCrest, 0.5 * b.W),
-      stations: b.stations, run: b.run, dist: +b.dist.toFixed(1), capacity: CAPACITY, mesh: b.mesh ? { verts: b.mesh.nv, indices: b.mesh.ni } : null };
+      stations: b.stations, run: b.run, dist: +b.dist.toFixed(1), capacity: CAPACITY,
+      // its stretch: which of its boxes this is (0 at the low-z end), its neighbours, the part of its width it draws
+      stretch: b.grp.id, tile: b.idx, tiles: b.grp.tiles.length, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null, clip: clipOf(b), tau0: +b.tau0.toFixed(3), mesh: b.mesh ? { verts: b.mesh.nv, indices: b.mesh.ni } : null };
   };
   function free(b, why) {
     const i = boxes.indexOf(b);
     if (i >= 0) boxes.splice(i, 1);
-    if (b.slot) { b.slot.busy = false; b.slot.gl.ni = 0; b.slot.gl.np = 0; }
     tot.freed += 1;
     past.push({ id: b.id, info: b.slot ? info(b) : null, history: b.history });
-    if (past.length > 8) past.shift();
-    console.info(`[flip] box free ${JSON.stringify({ id: b.id, why, t: +(b.slot ? b.slot.solver.stats.t : 0).toFixed(2), steps: b.steps })}`);
-    b.slot = null; b.dead = true;
+    if (past.length > 16) past.shift();
+    console.info(`[flip] box free ${JSON.stringify({ id: b.id, stretch: b.grp.id, tile: b.idx, why, t: +(b.slot ? b.slot.solver.stats.t : 0).toFixed(2), steps: b.steps })}`);
+    if (b.slot) { b.slot.solver.setNeighbours(null, null, 0); b.slot.busy = false; b.slot.gl.ni = 0; b.slot.gl.np = 0; }
+    b.slot = null; b.dead = true; b.live = false; b.phase = "done"; b.mesh = null; b.bed = null; b.tgt = null;
+    if (cutAt && cutAt.b === b) cutAt = null;
+    relink(b.grp);
   }
 
   // the mesh (and the debug particles) of a box into its WebGL buffers; resolves when they are in
@@ -513,27 +645,37 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     b.bedPlane = [0.25 * (b00 + b10 + b01 + b11) - bx * (x0 + 0.5 * b.nx * b.h) - bz * 0.5 * b.W, bx, bz];
   }
 
-  // bring a box up to the sea's clock: the grid's shift, at most MAX_SUB substeps, then its mesh
-  async function advance(b, target) {
-    const s = b.slot, solver = s.solver, st = solver.stats;
-    const want = Math.min(b.maxShift, Math.floor(b.c * (target - b.tSpawn) / b.h));
-    for (let n = 0; n < 2 && b.shift < want; n += 1) { solver.shiftOne(); b.shift += 1; }
-    solver.live.volRef = refAt(b, target);
-    const f = clamp((st.t - b.tFade) / FADE_T, 0, 1);
-    solver.live.fade = f > 0 ? Math.min(1, 0.05 * f / (1.02 - f)) : 0;
-    // the frame's substeps (the CFL step from the last numbers read), then one wait for their numbers and the mesh
-    const span = target - st.t;
-    const n = span > CATCH ? clamp(Math.ceil(span / solver.cflDt() - 1e-6), 1, MAX_SUB) : 0;
-    const dt = n ? Math.min(span / n, solver.cflDt()) : 0;
-    for (let i = 0; i < n; i += 1) solver.submit(dt);
-    b.substeps = n; b.steps += n; tot.steps += n;
-    const mesh = readBack(b);
-    if (n) await solver.collect();
-    await mesh;
-    if (dead || b.dead) return;
-    if (st.nan > 0 && !b.nanSaid) { b.nanSaid = true; console.info(`[flip] box ${b.id}: ${st.nan} NaN at t ${st.t.toFixed(2)}`); }
-    b.phase = phaseOf(b, st.t);
-    if (st.t - b.lastLog >= 0.25 - 1e-6) { b.lastLog = st.t; b.history.push(row(b)); }
+  // bring a stretch's live boxes up to the sea's clock, together: the grids' shift, at most MAX_SUB substeps (each
+  // substep's side zones read the neighbours as they then are), the neighbours' water into the shared cells once more,
+  // then the meshes
+  const timeOf = (b) => b.slot.solver.stats.t;
+  async function advance(g, simTime) {
+    const tiles = liveOf(g);
+    const want = Math.min(g.maxShift, Math.floor(g.c * (simTime - g.tSpawn) / g.h));
+    for (let n = 0; n < 2 && g.shift < want; n += 1) { for (const b of tiles) { b.slot.solver.shiftOne(); b.shift += 1; } g.shift += 1; }
+    let n = 0;
+    const plan = tiles.map((b) => {
+      const solver = b.slot.solver, t0 = solver.stats.t, f = clamp((t0 - b.tFade) / FADE_T, 0, 1);
+      solver.live.volRef = refAt(b, simTime);
+      solver.live.fade = f > 0 ? Math.min(1, 0.05 * f / (1.02 - f)) : 0;
+      const span = Math.min(simTime, b.tFree) - t0, cfl = solver.cflDt();
+      if (span > CATCH) n = Math.max(n, clamp(Math.ceil(span / cfl - 1e-6), 1, MAX_SUB));
+      return { b, span, cfl };
+    });
+    for (const q of plan) { q.n = q.span > CATCH ? n : 0; q.b.substeps = q.n; q.b.steps += q.n; tot.steps += q.n; }
+    for (let i = 0; i < n; i += 1) for (const q of plan) if (q.n) q.b.slot.solver.submit(Math.min(q.span / n, q.cfl));
+    if (n) for (const b of tiles) b.slot.solver.sync();
+    const waits = [];
+    for (const q of plan) { waits.push(readBack(q.b)); if (q.n) waits.push(q.b.slot.solver.collect()); }
+    await Promise.all(waits);
+    if (dead) return;
+    for (const b of tiles) {
+      if (b.dead || !b.slot) continue;
+      const st = b.slot.solver.stats;
+      if (st.nan > 0 && !b.nanSaid) { b.nanSaid = true; console.info(`[flip] box ${b.id}: ${st.nan} NaN at t ${st.t.toFixed(2)}`); }
+      b.phase = phaseOf(b, st.t);
+      if (st.t - b.lastLog >= 0.25 - 1e-6) { b.lastLog = st.t; b.history.push(row(b)); }
+    }
   }
 
   // ---- ?flipdiag=1: the box in its own frame (brief review, round 6) ----
@@ -553,12 +695,13 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   async function diag(id) {
     const b = boxes.find((x) => x.id === id);
     if (dead || !b || !b.slot) return null;
-    while (b.running) await new Promise((r) => setTimeout(r, 4));
+    const grp = b.grp;
+    while (grp.running) await new Promise((r) => setTimeout(r, 4));
     if (b.dead || !b.slot) return null;
-    b.running = true;
+    grp.running = true;
     try {
       const s = b.slot, solver = s.solver, st = solver.stats, { nx, ny, nz, h, y0 } = b, sx = nx + 1, sy = ny + 1, plane = sx * sy, k = nz >> 1, np = st.particles;
-      if (!s.diagStage) s.diagStage = solver.pool.buffer("flip.diag.stage", WARM_NODES * 2 + CAPACITY * PARTICLE_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      if (!s.diagStage) s.diagStage = solver.pool.buffer("flip.diag.stage", Math.max(SLOT_NODES, solver.nodesCap) + CAPACITY * PARTICLE_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
       const enc = device.createCommandEncoder();
       enc.copyBufferToBuffer(solver.B.phi, k * plane * 4, s.diagStage, 0, plane * 4);
       enc.copyBufferToBuffer(solver.B.velA, k * plane * 16, s.diagStage, plane * 4, plane * 16);
@@ -596,7 +739,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         if (b.meshTop && b.meshTop[i] > -1e8 && top[i] > bedI(i) + 0.1) { meshDiff = Math.max(meshDiff, Math.abs(b.meshTop[i] - top[i])); meshN += 1; }
       }
       { const j = clamp(Math.floor((cb.y - y0) / h - 1), 0, ny - 1), n = cb.i + sx * j; uc = vel[n * 4]; }
-      const out = { t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, shift: b.shift, backX: +x0.toFixed(2),
+      const out = { id: b.id, tile: b.idx, tiles: grp.tiles.length, t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, shift: b.shift, backX: +x0.toFixed(2),
         boxCrest: +cb.x.toFixed(2), boxCrestY: +cb.y.toFixed(2), oceanCrest: +co.x.toFixed(2), oceanCrestY: +co.y.toFixed(2),
         trackerCrest: tn ? +(tx / tn).toFixed(2) : null, tau: tn ? +(tau / tn).toFixed(2) : null, want: +(BEHIND * b.Hb).toFixed(2),
         boxCrestTrack: +(x0 + cb.x).toFixed(2), uCrest: +uc.toFixed(2), c: +b.c.toFixed(2), overturned: over, meshDiff: +meshDiff.toFixed(3), meshCols: meshN, maxSpeed: +st.maxSpeed.toFixed(2) };
@@ -627,7 +770,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       g.fillText(`box ${b.id}  t ${st.t.toFixed(2)} s  age ${(st.t - b.tSpawn).toFixed(2)}  ${b.phase}  crest: box ${out.boxCrest} m  tracker ${out.trackerCrest} (magenta)  target ${out.oceanCrest} (red)  4Hb ${out.want} (grey)  overturned cols ${over}  mesh top green, max diff ${out.meshDiff} m`, 6, ny * S + 15);
       out.png = cv.toDataURL("image/png");
       return out;
-    } finally { b.running = false; }
+    } finally { grp.running = false; }
   }
 
   // ---- once a frame, from main.js: after the lip tracker, before the view draws ----
@@ -640,67 +783,50 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     lastT = f.simTime; lastLip = f.lip || lastLip;
     const lip = f.lip;
     try {
-      for (const b of boxes.slice()) {
-        if (b.phase === "seed") {
-          // two reads of the sea a frame apart: η and ∂η/∂t. Then the scene, into a pooled solver.
-          if (!b.e0) {
-            b.e0 = probeFull(b, f, true); b.t0 = f.simTime;
-            // (?fliprecentre=0 turns this off) the box is laid again with the sea's own crest (the highest water on its middle line) 4 Hb from its back
-            if (RECENTRE && !b.adv) {
-              const cx = crestOf(b, (i) => seaEta(b.e0, (b.nz >> 1) * b.nx + i, b.bed[(b.nz >> 1) * b.nxT + i])).x, delta = cx - BEHIND * b.Hb;
-              const b2 = Math.abs(delta) > b.h ? layout(b.pick, lip, f, delta) : null;
-              if (b2) { b2.id = b.id; boxes[boxes.indexOf(b)] = b2; b2.e0 = probeFull(b2, f, true); b2.t0 = f.simTime; }
-            }
-          }
-          else if (!b.building && f.simTime > b.t0 + 1e-4) {
-            const e1 = probeFull(b, f, true), t1 = f.simTime;
-            b.building = true;
-            const scene = buildScene(b, b.e0, e1, b.t0, t1);
-            b.e0 = null;
-            b.tSpawn = t1; b.tBreak = t1 - b.tau0; b.tLand = b.tBreak + b.aL; b.tFade = b.tLand + BORE_T; b.tFree = b.tFade + FADE_T;
-            acquire(scene).then((slot) => {
-              if (dead) return;
-              b.slot = slot; b.phase = "build"; b.building = false; b.lastFull = t1; slot.solver.live.volRef = b.oceanVolume;
-              console.info(`[flip] box spawn ${JSON.stringify({ id: b.id, t: +t1.toFixed(2), Hb: +b.Hb.toFixed(2), hb: +b.hb.toFixed(2), h: +b.h.toFixed(3), dims: [b.nx, b.ny, b.nz], cells: b.nx * b.ny * b.nz,
-                particles: scene.count, c: +b.c.toFixed(2), tau: +b.tau0.toFixed(2), aL: +b.aL.toFixed(2), width: +b.W.toFixed(1), stations: b.stations, dist: +b.dist.toFixed(0), y0: +b.y0.toFixed(2), track: b.nxT, seed: b.seed })}`);
-            }, fail);
-          }
-          continue;
-        }
-        if (!b.slot) continue;
-        const st = b.slot.solver.stats;
-        // the ocean at the walls: a read in flight lands here, the next one is asked for when the clock has moved
-        if (b.probe) { const data = b.probe.handle.poll(); if (data) { applyProbe(b, b.probe, data); b.probe = null; } }
-        if (!b.running && st.t >= b.tFree - CATCH) { free(b, "done"); continue; }
-        if (!b.probe && !f.paused && f.simTime > (b.probeT ?? -1) + 1e-4) {
-          b.probe = { kind: "full", shift: b.shift, t: f.simTime, handle: probeFull(b, f, false) };
-          b.probeT = f.simTime;
-        }
-        if (!b.running && st.t < f.simTime - CATCH) {
-          b.running = true;
-          advance(b, Math.min(f.simTime, b.tFree)).then(() => { b.running = false; }, (e) => { b.running = false; fail(e); });
-        }
-      }
-      // a new box: one at a time, when a slot's worth of budget is free
-      if (lip && !f.paused && boxes.length < MAX_LIVE && !boxes.some((b) => b.phase === "seed") && f.simTime !== lastSpawnTry) {
+      if (lip && !f.paused) crossings(lip);
+      for (const g of groups.slice()) stepStretch(g, f, lip);
+      // a new stretch: laid out when an armed station is found, with the boxes the budget still has (the boxes other
+      // stretches have planned are theirs)
+      if (lip && !f.paused && f.simTime !== lastSpawnTry) {
         lastSpawnTry = f.simTime;
-        const pick = pickSpawn(lip, f);
-        if (pick) {
-          const b = layout(pick, lip, f);
-          if (b) { boxes.push(b); tot.spawned += 1; }
+        const room = MAX_LIVE - boxes.length - groups.reduce((a, g) => a + g.tiles.filter((b) => b.phase === "plan").length, 0);
+        const pick = room > 0 ? pickSpawn(lip, f) : null;
+        let g = pick ? layout(pick, lip, f, 0, room) : null;
+        if (g && RECENTRE) {
+          // (?fliprecentre=0 turns this off) the stretch is laid again with the sea's own crest (the highest water on the
+          // middle line of the box the armed station is in) 4 Hb from the back
+          const rx = pick.cx - g.O[0], rz = pick.cz - g.O[1], Z = rx * g.ez[0] + rz * g.ez[1];
+          const b = g.tiles.find((x) => Z >= x.own[0] && Z <= x.own[1]) || g.tiles[0];
+          ensureBed(b);
+          const e0 = probeFull(b, f, true);
+          const sea = crestOf(b, (i) => seaEta(e0, (b.nz >> 1) * b.nx + i, b.bed[(b.nz >> 1) * b.nxT + i])).x, trk = rx * g.ex[0] + rz * g.ex[1];
+          g.seaLead = sea - trk;   // the sea's own crest ahead of the tracker's there (m)
+          const g2 = Math.abs(g.seaLead) > g.h ? layout(pick, lip, f, g.seaLead, room) : null;
+          if (g2) { g2.seaLead = g.seaLead; g = g2; }
         }
+        if (g) {
+          g.id = nextGroup++;
+          for (const b of g.tiles) b.id = nextId++;
+          for (const qi of pick.run) armed[qi] = 0;   // (a station starts one plan a crest)
+          groups.push(g); tot.stretches += 1; if (g.capped) tot.capped += 1;
+          console.info(`[flip] stretch plan ${JSON.stringify({ id: g.id, t: +f.simTime.toFixed(2), boxes: g.tiles.map((b) => b.id), stations: g.stations, of: g.of, capped: g.capped, tau: [+g.tauMin.toFixed(2), +g.tauMax.toFixed(2)], lead: LEAD,
+            Hb: +g.Hb.toFixed(2), hb: +g.hb.toFixed(2), h: +g.h.toFixed(3), dims: [g.nx, g.ny, g.nz], overlap: OV, width: +g.W.toFixed(1), length: +(g.nx * g.h).toFixed(1), spread: +g.spreadRaw.toFixed(1), headings: +g.headings.toFixed(1),
+            seaLead: +(g.seaLead || 0).toFixed(2), c: +g.c.toFixed(2), aL: +g.aL.toFixed(2), y0: +g.y0.toFixed(2), track: g.nxT, travel: +(g.maxShift * g.h).toFixed(1), dist: +g.dist.toFixed(0) })}`);
+          stepStretch(g, f, lip, true);
+        }
+        saySkips(lip, f.simTime);
       }
-      // no double draw: the stations a live box covers carry no lip (plunging and spilling strengths to 0,
-      // eased over the box's edge cells), before the view uploads them
+      // no double draw: the stations the live boxes cover carry no lip (plunging and spilling strengths to 0,
+      // eased over the edge cells), before the view uploads them
       if (lip) {
         const d = lip.data;
-        for (const b of boxes) {
-          if (!b.mesh) continue;
-          const edge = Math.max(4 * b.h, 1.2);
+        for (const g of groups) {
+          if (!runsOf(g).length) continue;
+          const edge = Math.max(4 * g.h, 1.2);
           for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
             const o = qi * R;
             if (d[o + 7] <= 0 && d[o + 15] <= 0) continue;
-            const w = inside(b, d[o] + d[o + 2] * d[o + 4], d[o + 1] + d[o + 3] * d[o + 4]);
+            const w = insideLive(g, d[o] + d[o + 2] * d[o + 4], d[o + 1] + d[o + 3] * d[o + 4]);
             if (w <= 0) continue;
             const keep = 1 - sstep(0, edge, w);
             d[o + 7] *= keep; d[o + 15] *= keep;
@@ -709,8 +835,72 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       }
     } catch (e) { fail(e); }
   }
+  // One stretch, once a frame: its planned boxes are made as their own stations cross -lead, seeded boxes get their
+  // solver and join, live ones are probed, advanced and freed.
+  let acquiring = Promise.resolve();
+  function stepStretch(g, f, lip, first = false) {
+    if (!liveOf(g).length && !g.running) g.shift = Math.min(g.maxShift, Math.max(g.shift, Math.floor(g.c * (f.simTime - g.tSpawn) / g.h)));
+    for (const b of g.tiles) {
+      if (b.phase === "plan") {
+        if (!lip || f.paused) continue;
+        const tm = tileTau(b, lip);
+        if (tm.n < 2 || tm.max < -LEAD) continue;
+        const late = tm.max > -LEAD + GRACE + (first ? 0.05 : 0.02), full = boxes.length >= MAX_LIVE;
+        if (late || full) {
+          b.phase = "missed"; tot.late += tm.n;
+          console.info(`[flip] skip ${JSON.stringify({ t: +f.simTime.toFixed(2), box: b.id, stretch: g.id, tile: b.idx, stations: tm.n, tau: +tm.max.toFixed(2), lead: LEAD, why: late ? "its stations were past the spawn window" : "no box free (flipmax)" })}`);
+          continue;
+        }
+        // the first of two reads of the sea a frame apart (η and ∂η/∂t), at the stretch's shift now
+        b.phase = "seed"; b.shift = g.shift; b.stations = tm.n;
+        ensureBed(b);
+        b.e0 = probeFull(b, f, true); b.t0 = f.simTime;
+        boxes.push(b); tot.spawned += 1;
+      } else if (b.phase === "seed") {
+        if (b.building) {
+          // its solver is there: it joins between two advances, at the stretch's shift
+          if (b.ready && !g.running) {
+            while (b.shift < g.shift) { b.slot.solver.shiftOne(); b.shift += 1; }
+            b.live = true; b.building = false; b.phase = "build"; b.lastFull = b.tSpawn; b.slot.solver.live.volRef = b.oceanVolume;
+            relink(g);
+            console.info(`[flip] box spawn ${JSON.stringify({ id: b.id, stretch: g.id, tile: b.idx, of: g.tiles.length, t: +b.tSpawn.toFixed(2), tau: +b.tau0.toFixed(2), tauFirst: +b.tauMax.toFixed(2), stations: b.stations, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null,
+              cells: b.nx * b.ny * b.nz, particles: b.seedCount, shift: b.shift, tBreak: +b.tBreak.toFixed(2), tFree: +b.tFree.toFixed(2), seed: b.seed, gpuMB: Math.round(slots.reduce((a, x) => a + x.solver.pool.bytes, 0) / 1048576) })}`);
+          }
+        } else if (f.simTime > b.t0 + 1e-4) {
+          const t1 = f.simTime, scene = buildScene(b, b.e0, probeFull(b, f, true), b.t0, t1);
+          b.e0 = null; b.seedCount = scene.count;
+          const tm = lip ? tileTau(b, lip) : { n: 0 };
+          b.tauMax = tm.n ? tm.max : -LEAD; b.tau0 = tm.n ? Math.min(tm.mean, b.tauMax) : -LEAD;
+          b.tSpawn = t1; b.tBreak = t1 - b.tau0; b.tLand = b.tBreak + b.aL; b.tFade = b.tLand + BORE_T; b.tFree = b.tFade + FADE_T;
+          b.building = true; b.ready = false;
+          acquiring = acquiring.then(() => (dead || b.dead ? null : acquire(scene))).then((slot) => { if (slot) { b.slot = slot; b.ready = true; } });
+          acquiring.catch(fail);
+        }
+      } else if (b.live) {
+        // the ocean at the walls: a read in flight lands here, the next one is asked for when the clock has moved
+        if (b.probe) { const data = b.probe.handle.poll(); if (data) { applyProbe(b, b.probe, data); b.probe = null; } }
+        if (!g.running && timeOf(b) >= b.tFree - CATCH) { free(b, "done"); continue; }
+        if (!b.probe && !f.paused && f.simTime > (b.probeT ?? -1) + 1e-4) {
+          b.probe = { kind: "full", shift: b.shift, t: f.simTime, handle: probeFull(b, f, false) };
+          b.probeT = f.simTime;
+        }
+      }
+    }
+    const live = liveOf(g);
+    if (!g.running && live.some((b) => timeOf(b) < Math.min(f.simTime, b.tFree) - CATCH)) {
+      g.running = true;
+      advance(g, f.simTime).then(() => { g.running = false; }, (e) => { g.running = false; fail(e); });
+    }
+    // the stretch is over when none of its boxes is live or still to come (a planned box whose stations never cross is given up after PLAN_T)
+    const open = g.tiles.filter((b) => b.phase === "seed" || b.live).length, planned = g.tiles.filter((b) => b.phase === "plan");
+    if (!open && !g.running && (!planned.length || f.simTime > g.tSpawn + PLAN_T)) {
+      if (planned.length) console.info(`[flip] skip ${JSON.stringify({ t: +f.simTime.toFixed(2), stretch: g.id, boxes: planned.map((b) => b.id), why: "their stations never crossed -lead as plunging: the stretch is over" })}`);
+      groups.splice(groups.indexOf(g), 1); g.dead = true;
+      console.info(`[flip] stretch end ${JSON.stringify({ id: g.id, t: +f.simTime.toFixed(2), made: g.tiles.filter((b) => b.phase === "done").length, of: g.tiles.length })}`);
+    }
+  }
   // the sea's clock waits while a box is behind it (main.js holds the step, as it does for a slow card)
-  const behind = (simTime) => !dead && boxes.some((b) => b.building || (b.slot && b.slot.solver.stats.t < Math.min(simTime, b.tFree) - lagNow));
+  const behind = (simTime) => !dead && boxes.some((b) => b.building || (b.live && timeOf(b) < Math.min(simTime, b.tFree) - lagNow));
 
   // ---- drawing, from view.js after the lip (depth-tested against the scene, depth written) ----
   function draw(gl2, vp, eye, sun) {
@@ -719,12 +909,15 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(true);
     const day = globalThis.__oceanDay;
     for (const b of boxes) {
-      if (!b.slot || !b.mesh) continue;
-      const g = b.slot.gl;
+      if (!b.slot || !b.mesh || !b.live) continue;
+      const g = b.slot.gl, clip = clipOf(b);
+      // (__flip.cut: a debug cut across the stretch, nothing drawn on its low-z side)
+      const cz = cutAt && cutAt.g === b.grp ? cutAt.Z - b.zOff * b.h : -1e9, c0 = Math.max(clip[0], cz), c1 = clip[1];
+      if (c0 >= c1) continue;
       if (g.ni > 0 && VIEW !== "particles") {
         gl.useProgram(meshProg); gl.bindVertexArray(g.vao);
         gl.uniformMatrix4fv(MU.viewProj, false, vp); gl.uniform4f(MU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
-        gl.uniform3f(MU.uBed, b.bedPlane[0], b.bedPlane[1], b.bedPlane[2]);
+        gl.uniform3f(MU.uBed, b.bedPlane[0], b.bedPlane[1], b.bedPlane[2]); gl.uniform2f(MU.uClip, c0, c1);
         gl.uniform3f(MU.eye, eye[0], eye[1], eye[2]); gl.uniform3f(MU.uSun, sun[0], sun[1], sun[2]);
         gl.uniform3f(MU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
         gl.drawElements(gl.TRIANGLES, g.ni, gl.UNSIGNED_INT, 0);
@@ -732,7 +925,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       if (g.np > 0 && VIEW !== "surface") {
         gl.useProgram(partProg); gl.bindVertexArray(g.pvao);
         gl.uniformMatrix4fv(PU.viewProj, false, vp); gl.uniform4f(PU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
-        gl.uniform2f(PU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3], 0.5 * b.h); gl.uniform1f(PU.uC, b.c);
+        gl.uniform2f(PU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3], 0.5 * b.h); gl.uniform1f(PU.uC, b.c); gl.uniform2f(PU.uClip, c0, c1);
         gl.drawArrays(gl.POINTS, 0, g.np);
       }
     }
@@ -740,17 +933,20 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     if (cullOn) gl.enable(gl.CULL_FACE); if (blendOn) gl.enable(gl.BLEND); if (!depthOn) gl.disable(gl.DEPTH_TEST);
   }
   // the sea's sheet under a box (fftView.js flipSink): its frame, its footprint, how far the sheet is lowered
-  const seaA = new Float32Array(8), seaB = new Float32Array(8);
+  const seaA = new Float32Array(16), seaB = new Float32Array(16);
   function seaUniforms(gl2, program) {
     const la = gl.getUniformLocation(program, "uFlipA"), lb = gl.getUniformLocation(program, "uFlipB");
     if (!la || !lb) return;
     seaA.fill(0); seaB.fill(0);
     let n = 0;
-    for (const b of boxes) {
-      if (dead || n >= 2 || !b.mesh || !b.slot || VIEW === "particles") continue;
-      seaA.set([b.O[0], b.O[1], b.ex[0], b.ex[1]], n * 4);
-      seaB.set([b.mesh.x0, b.mesh.x1, b.W, 1.6 * b.Hb + 0.5], n * 4);
-      n += 1;
+    for (const g of groups) {
+      if (dead || VIEW === "particles") continue;
+      for (const r of runsOf(g)) {
+        if (n >= 4) break;
+        seaA.set([g.O[0] + g.ez[0] * r.z0, g.O[1] + g.ez[1] * r.z0, g.ex[0], g.ex[1]], n * 4);
+        seaB.set([g.shift * g.h, (g.shift + g.nx) * g.h, r.z1 - r.z0, 1.6 * g.Hb + 0.5], n * 4);
+        n += 1;
+      }
     }
     gl.uniform4fv(la, seaA); gl.uniform4fv(lb, seaB);
   }
@@ -764,12 +960,18 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   globalThis.__flip = {
     get on() { return !dead; }, get reason() { return reason; },
     boxes: () => boxes.map(info),
-    stats: () => ({ on: !dead, reason, live: boxes.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped,
+    stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped,
+      stretchesSpawned: tot.stretches, stretchesCapped: tot.capped, stationsSkipped: tot.late, lead: LEAD,
       slots: slots.map((s) => ({ busy: !!s.busy, nodesCap: s.solver.nodesCap, bytes: s.solver.pool.bytes })), capacity: CAPACITY, maxCells: MAX_CELLS, view: VIEW,
       timestamps: !!gpu.timestamps, sor: SOR, kv: KV }),
     // a box's rows, one each 0.25 s of its life (live or one of the last 8 freed)
     history: (id) => { const b = boxes.find((x) => x.id === id); if (b) return b.history.slice(); const p = past.find((x) => x.id === id); return p ? p.history.slice() : null; },
     diag,
+    // debug: draw nothing of box id's stretch on the low-z side of the box's middle (a side camera then looks into the cut); 0 ends it
+    cut: (id) => { const b = boxes.find((x) => x.id === id); cutAt = b ? { g: b.grp, b, Z: b.zOff * b.h + 0.5 * b.W } : null; return !!cutAt; },
+    // the stretches and all their boxes, the planned ones too: [{ id, t0, Hb, ex, xCrest (along the track), boxes: [{ id, tile, phase, O, width }] }]
+    stretches: () => groups.map((g) => ({ id: g.id, t0: g.tSpawn, Hb: g.Hb, h: g.h, c: g.c, ex: g.ex, ez: g.ez, O: g.O, width: g.W, length: g.nx * g.h, shift: g.shift, xCrest: BEHIND * g.Hb + g.shift * g.h,
+      boxes: g.tiles.map((b) => ({ id: b.id, tile: b.idx, phase: b.phase, live: b.live, O: b.O, width: b.W, tBreak: b.tBreak, tFree: b.tFree })) })),
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
   console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps })}`);

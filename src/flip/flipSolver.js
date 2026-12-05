@@ -58,6 +58,45 @@ export function bedFractions(nx, ny, nz, org, h, bedY) {
 // [label, code] of every solver kernel, for flipCompileAll
 export const flipSolverSources = (bedWgsl, opt) => Object.values(flipKernels(bedWgsl, opt)).map((k) => ["flip." + k.name, k.code]);
 
+// The kernels of a device: bind group layouts and pipelines, compiled once and shared by its solvers (a stretch of
+// tiled boxes makes several at a spawn).
+const kernelCache = new WeakMap();
+function kernelsFor(device, bedWgsl, BOX) {
+  let m = kernelCache.get(device);
+  if (!m) { m = new Map(); kernelCache.set(device, m); }
+  const key = (BOX ? "box:" : "tank:") + bedWgsl;
+  if (!m.has(key)) m.set(key, buildKernels(device, bedWgsl, BOX).catch((e) => { m.delete(key); throw e; }));
+  return m.get(key);
+}
+async function buildKernels(device, bedWgsl, BOX) {
+  // pipelines with explicit layouts (binding 0 uniform, then the kernel's storage buffers, then its textures)
+  const K = flipKernels(bedWgsl, { box: BOX });
+  const pipes = {};
+  device.pushErrorScope("validation");
+  for (const k of Object.values(K)) {
+    if (k.binds.filter((b) => b[2] !== "tex").length > 8) throw new Error(`kernel ${k.name} has more than 8 storage buffers`);
+    const layout = device.createBindGroupLayout({
+      label: "flip." + k.name,
+      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        ...k.binds.map(([, , acc], i) => (acc === "tex" ? { binding: i + 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }
+          : { binding: i + 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: acc === "rw" ? "storage" : "read-only-storage" } }))],
+    });
+    k.layout = layout;
+    k.module = await flipModule(device, k.code, "flip." + k.name);
+    const mk = (constants) => device.createComputePipelineAsync({
+      label: "flip." + k.name, layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: { module: k.module, entryPoint: "main", constants },
+    });
+    if (k.name === "sor") { pipes.sor0 = await mk({ PARITY: 0 }); pipes.sor1 = await mk({ PARITY: 1 }); }
+    else if (k.name === "extrap") { pipes.extrap = await mk({ LAST: 0 }); pipes.extrapLast = await mk({ LAST: 1 }); }
+    else if (k.name === "relax") { pipes.relax0 = await mk({ PASS: 0 }); pipes.relax1 = await mk({ PASS: 1 }); pipes.relax2 = await mk({ PASS: 2 }); }
+    else pipes[k.name] = await mk(undefined);
+  }
+  const perr = await device.popErrorScope();
+  if (perr) throw new Error("pipeline: " + perr.message);
+  return { K, pipes };
+}
+
 // One solver = one set of GPU buffers and pipelines. The tank makes one and keeps it; the live boxes (2b) keep
 // theirs in a pool and load a new scene into one that is free (load()), so a spawn compiles and allocates nothing.
 // cfg: { capacity, nodesCap (box: the most nodes a scene may have), bedWgsl, box (true: a live box), seed, alpha, kd,
@@ -73,7 +112,7 @@ export async function createFlipSolver(gpu, cfg) {
   let nx = 0, ny = 0, nz = 0, h = 1, origin = [0, 0, 0], nodes = 0, gx = 1, gy = 1, gz = 1, c = 1, frac = null, shiftN = 0;
   const pool = createFlipPool(device);
   const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-  const UNI = 128, STATS = 64;
+  const UNI = 144, STATS = 64;
 
   const B = {
     uni: pool.buffer("flip.uni", UNI, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
@@ -111,31 +150,11 @@ export async function createFlipSolver(gpu, cfg) {
     queryBuf = pool.buffer("flip.query", 16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
   }
 
-  // pipelines with explicit layouts (binding 0 uniform, then the kernel's storage buffers, then its textures)
-  const K = flipKernels(cfg.bedWgsl, { box: BOX });
-  const pipes = {};
-  device.pushErrorScope("validation");
-  for (const k of Object.values(K)) {
-    if (k.binds.filter((b) => b[2] !== "tex").length > 8) throw new Error(`kernel ${k.name} has more than 8 storage buffers`);
-    const layout = device.createBindGroupLayout({
-      label: "flip." + k.name,
-      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        ...k.binds.map(([, , acc], i) => (acc === "tex" ? { binding: i + 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }
-          : { binding: i + 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: acc === "rw" ? "storage" : "read-only-storage" } }))],
-    });
-    k.layout = layout;
-    k.module = await flipModule(device, k.code, "flip." + k.name);
-    const mk = (constants) => device.createComputePipelineAsync({
-      label: "flip." + k.name, layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      compute: { module: k.module, entryPoint: "main", constants },
-    });
-    if (k.name === "sor") { pipes.sor0 = await mk({ PARITY: 0 }); pipes.sor1 = await mk({ PARITY: 1 }); }
-    else if (k.name === "extrap") { pipes.extrap = await mk({ LAST: 0 }); pipes.extrapLast = await mk({ LAST: 1 }); }
-    else if (k.name === "relax") { pipes.relax0 = await mk({ PASS: 0 }); pipes.relax1 = await mk({ PASS: 1 }); }
-    else pipes[k.name] = await mk(undefined);
-  }
-  const perr = await device.popErrorScope();
-  if (perr) throw new Error("pipeline: " + perr.message);
+  // the kernels' layouts and pipelines: made once a device and kind, shared by every solver of it
+  const { K, pipes } = await kernelsFor(device, cfg.bedWgsl, BOX);
+  // (a live box) no neighbour: its bindings still need a buffer; never read
+  const none = BOX ? pool.buffer("flip.none", 16, ST) : null;
+  let nbLo = null, nbHi = null, nbOv = 0;
 
   let G = null, bedTex = null, tgtTex = null, track = null;
   function bind() {
@@ -177,11 +196,28 @@ export async function createFlipSolver(gpu, cfg) {
       stats: bg("stats", { phi: B.phi, frac: B.frac, p: B.p, coefA: B.coefA, coefB: B.coefB, stats: B.stats }),
     };
     if (BOX) {
-      G.relax = bg("relax", { vel: B.velA, phi: B.phi, frac: B.frac });
-      G.relaxP = bg("relaxP", { parts: B.partA, cnt: B.cnt });
+      bindNb();
       G.shift = bg("shift", { vel: B.velA, phi: B.phi, p: B.p, velOut: B.velB, phiOut: B.phiT1, pOut: B.phiT2 });
       G.fracK = bg("fracK", { frac: B.frac });
     }
+  }
+
+  function bindNb() {
+    const lo = nbLo ? nbLo.B : null, hi = nbHi ? nbHi.B : null;
+    const nb = { nbVelLo: lo ? lo.velA : none, nbPhiLo: lo ? lo.phi : none, nbVelHi: hi ? hi.velA : none, nbPhiHi: hi ? hi.phi : none };
+    const bg = (name, map) => device.createBindGroup({
+      label: "flip." + name, layout: K[name].layout,
+      entries: [{ binding: 0, resource: { buffer: B.uni } },
+        ...K[name].binds.map(([v, , acc], i) => ({ binding: i + 1, resource: acc === "tex" ? (v === "bedTex" ? bedTex : tgtTex).createView() : { buffer: map[v] } }))],
+    });
+    G.relax = bg("relax", { vel: B.velA, phi: B.phi, frac: B.frac, ...nb });
+    G.relaxP = bg("relaxP", { parts: B.partA, cnt: B.cnt, ...nb });
+  }
+  // live box: the solvers of the boxes next to this one along the crest (tiles of one stretch, the same frame, cell
+  // size, nx, ny and shift), overlapping it by ov cells. Their water is this box's target in that side's zone.
+  function setNeighbours(lo, hi, ov) {
+    nbLo = lo || null; nbHi = hi || null; nbOv = ov || 0;
+    if (G) bindNb();
   }
 
   const alpha = cfg.alpha ?? FLIP_ALPHA, kd = cfg.kd ?? DRIFT_KD, kdBand = cfg.kdBand ?? DRIFT_BAND;
@@ -208,6 +244,7 @@ export async function createFlipSolver(gpu, cfg) {
     uf[20] = BOX ? 1 : 0; uf[21] = BOX ? live.fade : 0; uf[22] = live.ghost; uf[23] = live.zone;
     uf[24] = track ? track.ox : 0; uf[25] = track ? track.oz : 0; uf[26] = track ? 1 / h : 1; uf[27] = shiftN;
     uf[28] = st.divTarget; uf[29] = BOX ? live.margin : 0; uf[30] = BOX && live.freeSides ? 1 : 0; uf[31] = 0;
+    uf[32] = nbLo ? nbLo.dims[2] - nbOv : 0; uf[33] = nbHi ? nbOv - nz : 0; uf[34] = nbLo ? 1 : 0; uf[35] = nbHi ? 1 : 0;
     device.queue.writeBuffer(B.uni, 0, uni);
   }
 
@@ -216,7 +253,7 @@ export async function createFlipSolver(gpu, cfg) {
     if (nodesOf(s) > nodesCap) throw new Error(`scene has ${nodesOf(s)} nodes, the solver holds ${nodesCap}`);
     nx = s.nx; ny = s.ny; nz = s.nz; h = s.h; origin = s.origin.slice(); nodes = nodesOf(s); c = s.waveSpeed;
     gx = Math.ceil((nx + 1) / 8); gy = Math.ceil((ny + 1) / 8); gz = Math.ceil((nz + 1) / 4);
-    shiftN = 0; lost = false;
+    shiftN = s.shift || 0; lost = false; nbLo = nbHi = null; nbOv = 0;   // (shift: a box seeded part-way along its track; origin[0] is then shift h)
     if (s.seed != null) seedNow = s.seed;
     device.queue.writeBuffer(B.velA, 0, s.vel0, 0, nodes * 4);
     device.queue.writeBuffer(B.phi, 0, s.phi0, 0, nodes);
@@ -374,6 +411,16 @@ export async function createFlipSolver(gpu, cfg) {
     pass.end();
     device.queue.submit([enc.finish()]);
   }
+  // live box, after a frame's substeps of every box of the stretch: the neighbours' water into the shared cells
+  function sync() {
+    if (!BOX || lost || (!nbLo && !nbHi)) return;
+    writeUniforms(st.dt || 1 / 120);
+    const enc = device.createCommandEncoder({ label: "flip.sync" });
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipes.relax2); pass.setBindGroup(0, G.relax); pass.dispatchWorkgroups(gx, gy, gz);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  }
   // live box: rows y0..y0+rows of columns x0..x0+w of the target texture, from the track-sized array
   function writeTarget(data, x0, y0, w, rows) {
     if (!tgtTex || w <= 0 || rows <= 0) return;
@@ -446,7 +493,7 @@ export async function createFlipSolver(gpu, cfg) {
   }
 
   return {
-    cfg, B, pool, nodesCap, capacity, stats: st, step, submit, collect, cflDt, load, shiftOne, writeTarget, live,
+    cfg, B, pool, nodesCap, capacity, stats: st, step, submit, collect, cflDt, load, shiftOne, writeTarget, live, setNeighbours, sync,
     get nodes() { return nodes; }, get dims() { return [nx, ny, nz]; }, get h() { return h; }, get origin() { return origin; }, get shift() { return shiftN; },
     get bedView() { return bedTex ? bedTex.createView() : null; },
     markLost() { lost = true; },

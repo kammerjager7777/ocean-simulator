@@ -236,11 +236,11 @@ const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" 
 // the walls (where the box's surface is the sea's: its outer cells are held to the sea), all of it 1.2 m in.
 const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "1";
 const FLIP_VERT_DECL = FLIP_SEA ? `
-uniform vec4 uFlipA[2];
-uniform vec4 uFlipB[2];
+uniform vec4 uFlipA[4];
+uniform vec4 uFlipB[4];
 float flipSink(vec2 p) {
   float s = 0.0;
-  for (int i = 0; i < 2; i += 1) {
+  for (int i = 0; i < 4; i += 1) {
     vec4 A = uFlipA[i], B = uFlipB[i];
     if (B.w <= 0.0) continue;
     vec2 r = p - A.xy;

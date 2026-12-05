@@ -7,6 +7,9 @@
 //   fps: flip on and off turn about (--reps 2), each --secs 10 of wall time from the first box's spawn, one camera.
 //   diag: the box's own middle slice every --step 0.25 s of its life, with its numbers. [--page three,side,top] adds page
 //     frames from cameras that follow the box's crest (on-<view>-tNN.NN.png); [--off 1] the same times and cameras with flip off.
+//     A tiled stretch: [--boxes mid,edge] (default) the middle box and the low-z end box of the first stretch, a slice each
+//     (slice-<which>-t..png); the side view is taken for each with the stretch cut open at that box's middle (__flip.cut).
+//     [--until 3] stop this many seconds after the stretch's last break (default: its whole life).
 //   watch: run to sim time --until 20 and report console errors, [samplercheck] lines and __flip (works without flip).
 // The page runs at ?fixdt=1/60 and is held at a sim time by pausing on the first frame whose clock reaches it.
 // Serve the worktree first: python3 -m http.server 4620 --bind 127.0.0.1
@@ -97,6 +100,7 @@ const DEFCAM = (Hb, Wd) => ({
   three: { eye: [6 * Hb, 1.5 * Hb, -(0.5 * Wd + 3.5)], tgt: [0, 0.3 * Hb, 0], fov: 45 },
   top: { eye: [1.5 * Hb, 12 * Hb, 0.01], tgt: [1.5 * Hb, 0, 0], fov: 40 },
   wide: { eye: [14 * Hb, 5 * Hb, -(0.5 * Wd + 14)], tgt: [0, 0, 0], fov: 50 },
+  topw: { eye: [1.5 * Hb, 40 * Hb, 0.01], tgt: [1.5 * Hb, 0, 0], fov: 40 },
 });
 const CAMQ = {};
 for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: Number(f || 45) }; }
@@ -194,30 +198,63 @@ if (mode === "shots") {
   // "diag" line (the box's crest against the tracker's, columns overturned, mesh against φ); --page three,top adds page frames
   const step = Number(opt("step", "0.25")), pageViews = opt("page", "") ? opt("page", "").split(",") : [];
   const on = await open(true, "&flipdiag=1");
-  const plan = []; let camX = null;
+  const plan = [];
   const s0 = await start(on);
   let box = s0 ? await firstBox(on, s0.t) : null;
   if (box) {
-    console.log("box " + JSON.stringify(box));
-    const id = box.id;
-    for (let T = (await on.p.evaluate(() => window.__heldAt)); T < box.tFree - 0.05; T += step) {
+    // the stretch's boxes, the planned ones too: the middle one and the two end ones are watched once they are live
+    const sid = box.stretch;
+    const S0 = (await on.p.evaluate(() => __flip.stretches())).find((x) => x.id === sid);
+    const N = S0.boxes.length, tileOf = { mid: N >> 1, edge: 0, last: N - 1 };
+    const which = opt("boxes", "mid,edge").split(",").filter((w) => w in tileOf).filter((w, i, a) => a.findIndex((v) => tileOf[v] === tileOf[w]) === i);
+    console.log("stretch " + JSON.stringify(S0));
+    console.log("watching " + JSON.stringify(which.map((w) => ({ which: w, id: S0.boxes[tileOf[w]].id, tile: tileOf[w], of: N }))));
+    const until = Number(opt("until", "99")), camX = {}, cur = {}, seen = new Set();
+    let tLast = box.tBreak;
+    for (let T = (await on.p.evaluate(() => window.__heldAt)); T < Math.min(tLast + until, S0.t0 + 30); T += step) {
       const held = await holdAt(on, T);
-      const d = await on.p.evaluate((id) => (globalThis.__flip.on && globalThis.__flip.diag ? globalThis.__flip.diag(id) : null), id);
-      if (!d) { console.log("no diag at " + held + ": " + await on.p.evaluate(() => (globalThis.__flip.on ? "box gone" : globalThis.__flip.reason))); break; }
-      const tag = "t" + held.toFixed(2).padStart(5, "0");
-      writeFileSync(`${out}/slice-${tag}.png`, Buffer.from(d.png.split(",")[1], "base64"));
-      delete d.png;
-      console.log("diag " + JSON.stringify({ held, ...d }));
-      const all = await on.p.evaluate(() => __flip.boxes());
-      const cur = all.find((x) => x.id === id);
-      if (cur) { box = cur; console.log("row " + JSON.stringify({ held, live: all.length, phase: cur.phase, age: cur.age, particles: cur.particles, fluidCells: cur.fluidCells, volume: cur.volume, oceanVolume: cur.oceanVolume, drift: cur.drift,
-        volSmooth: cur.volSmooth, maxSpeed: cur.maxSpeed, residual: cur.residual, dt: cur.dt, substeps: cur.substeps, gpuMs: cur.gpuMs, shift: cur.shift, nan: cur.nan, mesh: cur.mesh })); }
-      // the cameras follow the box's own crest (never backwards, at most 2.5 m a step)
-      const xNow = d.backX + d.boxCrest;
-      camX = camX === null ? xNow : Math.max(camX, Math.min(xNow, camX + 2.5));
-      const C = [box.O[0] + camX * box.ex[0] + 0.5 * box.width * box.ez[0], box.O[1] + camX * box.ex[1] + 0.5 * box.width * box.ez[1]];
-      const cams = { ...DEFCAM(box.Hb, box.width), ...CAMQ }, shots = [];
-      for (const v of pageViews) { const ps = pose(C, box.ex, cams[v]); await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-${v}-${tag}.png` }); shots.push({ v, ps }); }
+      const tag = "t" + held.toFixed(2).padStart(5, "0"), shots = [];
+      const st = await on.p.evaluate(() => (globalThis.__flip.on ? { boxes: __flip.boxes(), stretches: __flip.stretches() } : null));
+      if (!st) { console.log("fallback at " + held + ": " + await on.p.evaluate(() => globalThis.__flip.reason)); break; }
+      const S = st.stretches.find((x) => x.id === sid);
+      if (!S) { console.log("stretch over at " + held); break; }
+      for (const x of st.boxes) if (x.stretch === sid && x.phase !== "seed") { if (!seen.has(x.id)) { seen.add(x.id); console.log("box " + JSON.stringify(x)); } tLast = Math.max(tLast, x.tBreak); }
+      if (S.boxes.some((x) => x.phase === "plan" || x.phase === "seed")) tLast = Math.max(tLast, held);
+      const liveW = [];
+      for (const w of which) {
+        const id = S.boxes[tileOf[w]].id, c = st.boxes.find((x) => x.id === id);
+        if (!c || !c.t) continue;
+        const d = await on.p.evaluate((id) => (globalThis.__flip.on && globalThis.__flip.diag ? globalThis.__flip.diag(id) : null), id);
+        if (!d) continue;
+        writeFileSync(`${out}/slice-${w}-${tag}.png`, Buffer.from(d.png.split(",")[1], "base64"));
+        delete d.png;
+        console.log(`diag ${w} ` + JSON.stringify({ held, ...d }));
+        cur[w] = c; liveW.push(w);
+        console.log(`row ${w} ` + JSON.stringify({ held, id, live: st.boxes.length, phase: c.phase, age: c.age, particles: c.particles, fluidCells: c.fluidCells, volume: c.volume, oceanVolume: c.oceanVolume, drift: c.drift,
+          volSmooth: c.volSmooth, maxSpeed: c.maxSpeed, residual: c.residual, dt: c.dt, substeps: c.substeps, gpuMs: c.gpuMs, shift: c.shift, nan: c.nan, mesh: c.mesh, lo: c.lo, hi: c.hi }));
+        // the cameras follow the box's own crest (never backwards, at most 2.5 m a step)
+        const xNow = d.backX + d.boxCrest;
+        camX[w] = camX[w] == null ? xNow : Math.max(camX[w], Math.min(xNow, camX[w] + 2.5));
+      }
+      console.log("live " + JSON.stringify({ held, boxes: S.boxes.map((x) => x.phase), all: st.boxes.length }));
+      const at = (bx, X) => [bx.O[0] + X * S.ex[0] + 0.5 * bx.width * S.ez[0], bx.O[1] + X * S.ex[1] + 0.5 * bx.width * S.ez[1]];
+      for (const v of pageViews) {
+        if (v === "side") {
+          // into the stretch cut open at this box's middle, from 3 m off the cut
+          for (const w of liveW) {
+            const bx = cur[w], cams = { ...DEFCAM(bx.Hb, 0), ...CAMQ }, ps = pose(at(bx, camX[w]), S.ex, cams.side);
+            await on.p.evaluate((id) => __flip.cut(id), bx.id);
+            await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-side-${w}-${tag}.png` });
+            await on.p.evaluate(() => __flip.cut(0));
+            shots.push({ name: `side-${w}`, ps });
+          }
+        } else {
+          // on the middle box's place (live or not yet), at the stretch's crest
+          const bx = S.boxes[N >> 1], cams = { ...DEFCAM(S.Hb, bx.width), ...CAMQ }, ps = pose(at(bx, camX.mid ?? S.xCrest), S.ex, cams[v]);
+          await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-${v}-${tag}.png` });
+          shots.push({ name: v, ps });
+        }
+      }
       plan.push({ T: held, tag, shots });
     }
     const hist = await on.p.evaluate(() => (__flip.on ? __flip.stats() : null));
@@ -231,7 +268,7 @@ if (mode === "shots") {
     for (const m of plan) {
       const held = await holdAt(off, m.T);
       if (Math.abs(held - m.T) > 1e-3) console.log(`off: held at ${held}, on was ${m.T}`);
-      for (const sh of m.shots) { await setCam(off.p, sh.ps); await off.p.screenshot({ path: `${out}/off-${sh.v}-${m.tag}.png` }); }
+      for (const sh of m.shots) { await setCam(off.p, sh.ps); await off.p.screenshot({ path: `${out}/off-${sh.name}-${m.tag}.png` }); }
     }
     console.log("off: __flip is " + await off.p.evaluate(() => typeof globalThis.__flip));
     report(off, "flip off");

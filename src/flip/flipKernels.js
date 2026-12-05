@@ -23,7 +23,9 @@ struct Params {
   it: vec4<u32>,     // step number, seed, particles per cell, φ smoothing λ (f32 bits)
   bx: vec4<f32>,     // live box (2b): 1 = open x/z walls, fade weight (0..1), ghost cells, relaxation zone cells
   tk: vec4<f32>,     // live box: track textures' origin x, z, texels per metre, grid shift along the track (cells)
-  vc: vec4<f32>,     // volume control: divergence target (1/s); stats margin (cells off the x/z walls); 0; 0
+  vc: vec4<f32>,     // volume control: divergence target (1/s); stats margin (cells off the x/z walls); 1 = free-slip side walls; 0
+  nb: vec4<f32>,     // live box, its neighbours along the crest (tiles of one stretch): this cell row k is row k + nb.x of the
+                     // low-z neighbour, k + nb.y of the high-z one; nb.z, nb.w: 1 when there is one
 };
 @group(0) @binding(0) var<uniform> P: Params;
 struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bits 8-15 age
@@ -66,16 +68,34 @@ fn bedN(x: f32, z: f32) -> vec3<f32> { let e = 0.5 / P.tk.z; return normalize(ve
 // least the fade weight everywhere. tgtVel: the tank's seeding form, u = c η / (h_d + η) along the heading,
 // v = ∂η/∂t (y − bed) / (h_d + η); nothing where the still water is under 0.1 m (the swash).
 const ZONE = /* wgsl */`
+fn zoneD(d: f32) -> f32 {
+  if (d < P.bx.z) { return 1.0; }
+  let s = clamp((d - P.bx.z + 0.5) / P.bx.w, 0.0, 1.0);
+  return (1.0 - s) * (1.0 - s);
+}
+// the ocean's weight. A side (z) wall with a neighbouring box behind it is not the ocean's: sideW.
 fn zoneW(i: i32, k: i32) -> f32 {
   let n = NN();
   // vc.z = 1: the side (z) walls are not driven: closed and free-slip, the wave runs along the crest up to them
   let side = P.vc.z < 0.5;
-  if (i < 0 || i >= n.x || (side && (k < 0 || k >= n.z))) { return 1.0; }
+  if (i < 0 || i >= n.x) { return 1.0; }
   var d = f32(min(i, n.x - 1 - i));
-  if (side) { d = min(d, f32(min(k, n.z - 1 - k))); }
-  var w = 1.0;
-  if (d >= P.bx.z) { let s = clamp((d - P.bx.z + 0.5) / P.bx.w, 0.0, 1.0); w = (1.0 - s) * (1.0 - s); }
-  return max(w, P.bx.y);
+  if (side && P.nb.z < 0.5) { if (k < 0) { return 1.0; } d = min(d, f32(k)); }
+  if (side && P.nb.w < 0.5) { if (k >= n.z) { return 1.0; } d = min(d, f32(n.z - 1 - k)); }
+  return max(zoneD(d), P.bx.y);
+}
+// the neighbouring boxes' weights in cell row k: (the low-z one's, the high-z one's)
+fn sideW(k: i32) -> vec2<f32> {
+  var o = vec2<f32>(0.0);
+  if (P.nb.z > 0.5) { o.x = zoneD(f32(k)); }
+  if (P.nb.w > 0.5) { o.y = zoneD(f32(NN().z - 1 - k)); }
+  return o;
+}
+// the neighbour's node for this box's node c (the same columns and levels: the tiles of a stretch share one frame)
+fn nbNode(c: vec3<i32>, off: f32, len: u32) -> u32 {
+  let n = NN();
+  let k = max(c.z + i32(off), 0);
+  return min(u32(c.x + (n.x + 1) * (c.y + (n.y + 1) * k)), len - 1u);
 }
 struct Tgt { eta: f32, etat: f32, ok: bool };
 fn tgtAt(i: i32, k: i32) -> Tgt {
@@ -682,47 +702,76 @@ fn seedPos(c: vec3<i32>, slot: u32, s: ptr<function, u32>) -> vec3<f32> {
   // The relaxation zone on the grid: q ← (1 − w) q + w q_ocean for the face velocities (twice a step: before the
   // divergence, PASS 0, and after the projection, PASS 1) and for φ (PASS 0: after the redistance, so the pressure
   // solve sees it). The wall faces themselves have w = 1: the ocean's velocity is the box's boundary condition.
-  def("relax", "grid", [["vel", VEC4, "rw"], ["phi", F32, "rw"], ["frac", VEC4, "r"], ["tgt", "texture_2d<f32>", "tex"]], ZONE + /* wgsl */`
+  // Where a neighbouring box of the same stretch lies behind a side wall, that zone takes the neighbour's own water
+  // (its velocity and φ at the same place) in place of the ocean's; PASS 2 does only that, after a frame's substeps
+  // of all the stretch's boxes, so the boxes agree in their shared cells when their surfaces are made.
+  const NB = [["nbVelLo", VEC4, "r"], ["nbPhiLo", F32, "r"], ["nbVelHi", VEC4, "r"], ["nbPhiHi", F32, "r"]];
+  def("relax", "grid", [["vel", VEC4, "rw"], ["phi", F32, "rw"], ["frac", VEC4, "r"], ...NB, ["tgt", "texture_2d<f32>", "tex"]], ZONE + /* wgsl */`
 override PASS: u32 = 0u;
 ` + GRID_MAIN + /* wgsl */`
   let nn = NN(); let h = HH();
   let fr = frac[n];
   var u = vel[n];
+  var ph = phi[n];
   let x = P.org.xyz + vec3<f32>(c) * h;
+  let sA = sideW(c.z); let sB = max(sA, sideW(c.z - 1));
+  if (max(sB.x, sB.y) > 0.0) {
+    var nv = vec4<f32>(0.0); var np = 0.0; var wc = sA.y; var wf = sB.y;
+    if (sB.x > sB.y) { let m = nbNode(c, P.nb.x, arrayLength(&nbPhiLo)); nv = nbVelLo[m]; np = nbPhiLo[m]; wc = sA.x; wf = sB.x; }
+    else { let m = nbNode(c, P.nb.y, arrayLength(&nbPhiHi)); nv = nbVelHi[m]; np = nbPhiHi[m]; }
+    if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) { u.x = mix(u.x, nv.x, wc); }
+    if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) { u.y = mix(u.y, nv.y, wc); }
+    if (c.x < nn.x && c.y < nn.y && fr.z > 0.0) { u.z = mix(u.z, nv.z, wf); }
+    if (PASS != 1u && inCell(c)) { ph = mix(ph, np, wc); }
+  }
   let T = tgtAt(min(c.x, nn.x - 1), min(c.z, nn.z - 1));
-  if (!T.ok) { return; }
-  if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) {
-    let w = max(zoneW(c.x - 1, c.z), zoneW(c.x, c.z));
-    if (w > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, w); }
-  }
-  if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) {
-    let w = zoneW(c.x, c.z);
-    if (w > 0.0) { u.y = mix(u.y, tgtVel(T, x.x + 0.5 * h, x.z + 0.5 * h, x.y).y, w); }
-  }
-  if (P.vc.z > 0.5 && (c.z == 0 || c.z == nn.z)) { u.z = 0.0; }
-  else if (c.x < nn.x && c.y < nn.y && fr.z > 0.0) {
-    let w = max(zoneW(c.x, c.z - 1), zoneW(c.x, c.z));
-    if (w > 0.0) { u.z = mix(u.z, 0.0, w); }
+  if (T.ok && PASS != 2u) {
+    if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) {
+      let w = max(zoneW(c.x - 1, c.z), zoneW(c.x, c.z));
+      if (w > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, w); }
+    }
+    if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) {
+      let w = zoneW(c.x, c.z);
+      if (w > 0.0) { u.y = mix(u.y, tgtVel(T, x.x + 0.5 * h, x.z + 0.5 * h, x.y).y, w); }
+    }
+    if (P.vc.z > 0.5 && (c.z == 0 || c.z == nn.z)) { u.z = 0.0; }
+    else if (c.x < nn.x && c.y < nn.y && fr.z > 0.0) {
+      let w = max(zoneW(c.x, c.z - 1), zoneW(c.x, c.z));
+      if (w > 0.0) { u.z = mix(u.z, 0.0, w); }
+    }
+    if (PASS == 0u && inCell(c)) {
+      let w = zoneW(c.x, c.z);
+      if (w > 0.0) { ph = mix(ph, clamp(x.y + 0.5 * h - T.eta, -PHI_MAX * h, PHI_MAX * h), w); }
+    }
   }
   vel[n] = u;
-  if (PASS == 0u && inCell(c)) {
-    let w = zoneW(c.x, c.z);
-    if (w > 0.0) { phi[n] = mix(phi[n], clamp(x.y + 0.5 * h - T.eta, -PHI_MAX * h, PHI_MAX * h), w); }
-  }
+  if (PASS != 1u && inCell(c)) { phi[n] = ph; }
 }`);
 
-  // The same for the particles: in the zone their velocity goes to the ocean's; where the ocean rules (w ≥ 0.75)
-  // one whose sphere stands above the ocean's surface is taken out (the resampling refills under it).
-  def("relaxP", "part", [["parts", PART, "rw"], ["cnt", U32, "r"], ["tgt", "texture_2d<f32>", "tex"]], ZONE + PART_MAIN + /* wgsl */`
+  // The same for the particles: in the zone their velocity goes to the ocean's (or the neighbouring box's); where
+  // the ocean rules (w ≥ 0.75) one whose sphere stands above the ocean's surface is taken out (the resampling
+  // refills under it), and so is one in a cell the neighbour has as air.
+  def("relaxP", "part", [["parts", PART, "rw"], ["cnt", U32, "r"], ...NB, ["tgt", "texture_2d<f32>", "tex"]], ZONE + PART_MAIN + /* wgsl */`
   var p = parts[i];
   if ((p.flags & 5u) != 0u) { return; }
   let ci = vec3<i32>(floor(toGrid(p.pos)));
+  let s = sideW(ci.z);
+  if (max(s.x, s.y) > 0.0) {
+    let cc = clamp(ci, vec3<i32>(0), NN() - 1);
+    var nv = vec4<f32>(0.0); var np = 0.0; var wn = s.y;
+    if (s.x > s.y) { let m = nbNode(cc, P.nb.x, arrayLength(&nbPhiLo)); nv = nbVelLo[m]; np = nbPhiLo[m]; wn = s.x; }
+    else { let m = nbNode(cc, P.nb.y, arrayLength(&nbPhiHi)); nv = nbVelHi[m]; np = nbPhiHi[m]; }
+    if (wn >= 0.75 && np > 0.75 * HH()) { p.flags = p.flags | 4u; parts[i] = p; return; }
+    p.vel = mix(p.vel, nv.xyz, wn);
+  }
   let w = zoneW(ci.x, ci.z);
-  if (w <= 0.0) { return; }
-  let T = tgtAt(ci.x, ci.z);
-  if (!T.ok) { return; }
-  if (w >= 0.75 && p.pos.y - T.eta > -(RP - 0.37) * HH()) { p.flags = p.flags | 4u; parts[i] = p; return; }
-  p.vel = mix(p.vel, tgtVel(T, p.pos.x, p.pos.z, p.pos.y), w);
+  if (w > 0.0) {
+    let T = tgtAt(ci.x, ci.z);
+    if (T.ok) {
+      if (w >= 0.75 && p.pos.y - T.eta > -(RP - 0.37) * HH()) { p.flags = p.flags | 4u; parts[i] = p; return; }
+      p.vel = mix(p.vel, tgtVel(T, p.pos.x, p.pos.z, p.pos.y), w);
+    }
+  }
   parts[i] = p;
 }`);
 
