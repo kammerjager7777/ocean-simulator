@@ -200,7 +200,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const PROBE_PAD = Math.round(clamp(num("flippad", 32), 0, 64));
   const FOLLOW = clamp(num("flipfollow", 1), 0, 1.5), FOLLOW_MAX = 12;
   // ?flipfall= when an impact needs a fall before it to make foam: 1 until that part of the lip has landed, ?flipland= s after it overturned (default 0.5); 2 always (first final proof); 0 never (first proof)
-  const FALL = Math.round(clamp(num("flipfall", 1), 0, 2)), LAND_T = clamp(num("flipland", 0.5), 0, 3);
+  const FALL = Math.round(clamp(num("flipfall", 1), 0, 2)), LAND_T = clamp(num("flipland", 0.9), 0, 3);   // (step 6: 0.9 s, was 0.5: the middle line overturns at 8.83 and its lip lands 9.5 to 9.75; at 0.5 the crest end that overturned at 7.7 counted as landed at 8.2 and the pressure gate whitened its curl)
   const ALIGN_FADE = q.get("flipalignfade") !== "0", ALIGN_FADE_IN = q.get("flipalignfade") !== "2";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5); 2 (UNRUN): it shrinks beyond the box's ends only, the drawn lip of the box's own stations stays and rides on the box's wave (the first proof's look without the slab: a double draw)
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
   // (step 6) the barrel's shade a column (flipShade): full where the box's own water hangs ?flipshgap= Hb (0.2) over the
