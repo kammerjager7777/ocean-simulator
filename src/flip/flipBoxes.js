@@ -163,7 +163,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const MAX_LIVE = clamp(Math.round(num("flipmax", 8)), 1, 12);
   const HF = clamp(num("fliph", 1), 0.5, 2), FLOOR = clamp(num("flipfloor", FLOOR_DEF), 0.6, 4);
   const MAX_CELLS = clamp(num("flipcells", 2.8e6), 5e4, 3.4e6);   // (step 4: the 32 m box at Hb / 14 is 2.4 M cells)
-  const CAPACITY = Math.round(clamp(num("flipcap", 2200000), 50000, 2600000));
+  const CAPACITY = Math.round(clamp(num("flipcap", 2400000), 50000, 2600000));
   const SLOT_NODES = Math.ceil(MAX_CELLS * 1.06);    // every slot holds any box (the one made at load too)
   const VIEW = ["surface", "particles", "both"].includes(q.get("flipview")) ? q.get("flipview") : "surface";
   const KV = Math.max(0, num("flipkv", 0)), SOR = Math.round(clamp(num("flipsor", 120), 10, 400));
@@ -179,10 +179,10 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
   // threshold in wave speeds (?flipcrest=); blobs under ?flipblob= cells are not meshed; ?flipqueue= frames of box work the sea may run ahead
   const ITS = Math.round(clamp(num("flipits", 60), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
-  const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 1), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
+  const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
   const BLOB = Math.round(clamp(num("flipblob", 8), 0, 40)), QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
   const ITS_FIX = Math.round(clamp(num("flipits", 0), 0, 400)), ITS_MIN = Math.round(clamp(num("flipitsmin", 24), 8, 400)), BIG = clamp(num("flipbig", 0.8), 0, 1);
-  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.08), 0.05, 0.12);   // (main.js: the sea's longest step, for a look at slow frames)
+  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.08), 0.05, 0.3);   // (main.js: the sea's longest step, for a look at slow frames)
   let hSeen = 0;   // the largest breaker a plan was asked for lately (fades over 30 s)
   // the sea time of a frame once the boxes run too (the frames get longer by about what the boxes cost): what a plan pays for
   const planFrame = () => FRAME_DT || Math.min(0.05, 1.1 * frameDt + 1.5e-3 * BUDGET_MS);
@@ -411,7 +411,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       fit = all.filter((s) => Math.abs(zc(s) - z0) <= 0.5 * WIDE);
       if (fit.length < 6) return null;
       const Hb = mean((s) => s.H, fit), hb = mean((s) => s.hb, fit), c = mean((s) => s.c, fit), k = mean((s) => s.k, fit);
-      const hMul = Math.max(HF, LOD ? clamp(pick.dist / 80, 1, 1.6) : 1), h = Math.max(0.05, Math.round(hOf(Hb) * 100) / 100), HbS = 14 * h / hMul, hbS = Math.max(0.25, Math.round(hb * 4) / 4);
+      const hMul = Math.max(HF, LOD ? clamp(pick.dist / 80, 1, 1.6) : 1), h = Math.max(0.05, Math.floor(hOf(Hb) * 100 + 1e-6) / 100),   // (down to the centimetre: Hb / 14 or finer; round 1's rounding put this scene's 0.1257 to 0.127 m a hair from a step)
+        HbS = 14 * h / hMul, hbS = Math.max(0.25, Math.round(hb * 4) / 4);
       const nx = Math.round((BEHIND + AHEAD) * HbS / h), y0 = -FLOOR * hbS, ny = Math.max(13, Math.ceil((TOP * HbS - y0) / h - 1e-6)), nz = Math.min(SLOT_H, Math.round(WIDE / h));
       if (nx * ny * nz > MAX_CELLS || PER_COL * nx * nz > CAPACITY) { layoutWhy = `the box (${nx} x ${ny} x ${nz}) is over ?flipcells= ${MAX_CELLS} or ?flipcap= ${CAPACITY}`; return null; }
       let zmin = Infinity, zmax = -Infinity;
@@ -1495,6 +1496,18 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     // the stretches and all their boxes, the planned ones too: [{ id, t0, Hb, ex, xCrest (along the track), boxes: [{ id, tile, phase, O, width }] }]
     stretches: () => groups.map((g) => ({ id: g.id, t0: g.tSpawn, Hb: g.Hb, h: g.h, c: g.c, ex: g.ex, ez: g.ez, O: g.O, width: g.W, length: g.nx * g.h, shift: g.shift, xCrest: BEHIND * g.Hb + g.shift * g.h, t: g.t, lag: g.lag,
       boxes: g.tiles.map((b) => ({ id: b.id, tile: b.idx, phase: b.phase, live: b.live, O: b.O, width: b.W, tBreak: b.tBreak, tFree: b.tFree, weight: b.kNow })) })),
+    // (step 4, the levels measure) the field the sea's vertex stage blends in at a world point: { H: the box column's water, w: the weight }
+    fieldAt: (x, z) => {
+      let best = { H: 0, w: 0 };
+      for (const g of groups) {
+        const rx = x - g.O[0], rz = z - g.O[1], X = rx * g.ex[0] + rz * g.ex[1], Z = rx * g.ez[0] + rz * g.ez[1];
+        const i = Math.floor(X / g.h) - g.dispShift, kz = Math.floor(Z / g.h);
+        if (i < 0 || i >= g.nx || kz < 0 || kz >= g.totNz) continue;
+        const a = g.cx === g.nx ? i : Math.round(i * (g.cx - 1) / (g.nx - 1)), cc = g.cz === g.totNz ? kz : Math.round(kz * (g.cz - 1) / (g.totNz - 1)), o = (cc * g.cx + a) * 4;
+        if (g.field[o + 1] > best.w) best = { H: g.field[o], w: g.field[o + 1] };
+      }
+      return best;
+    },
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
   console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, msIter: +msIter.toExponential(2), costFrom })}`);

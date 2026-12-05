@@ -466,7 +466,7 @@ function frame(now) {
       hs: H0,
       Rbeach: shore.Rbeach, Rbank: shore.Rbank, peak: shore.peak,
     };
-    globalThis.__islandGpu = islandGpu;
+    globalThis.__islandGpu = islandGpu; islandGpu.probeArgs = { r2, hs: H0 };   // (probeArgs: for the flip tool's levels measure)
     if (state.gpu && state.gpu.A && state.gpu.fft) {
       islandProbePts.fill(0);
       if (pts0) islandProbePts.set(pts0.subarray(0, 32));

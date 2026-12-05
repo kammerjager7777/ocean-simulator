@@ -334,6 +334,72 @@ if (mode === "shots") {
     report(pg, `fps ${flip ? "on" : "off"} rep ${r}`);
     await pg.p.close();
   }
+} else if (mode === "levels") {
+  // (step 4 addendum, point 8) The sea's level along three cross-shore lines through the first box (its middle and the middle of
+  // both end zones) and one reference line 100 m along the coast, every 0.5 m from 40 m behind the crest to 45 m in front,
+  // at four moments (build, break, landing, bore), flip on and off. level = the drawn height the sea's vertex stage starts
+  // from (islandGpu.gridProbe: faded FFT, shore swell, the island solver's water), and with flip on that blended with the
+  // box's column field by its weight, as the vertex stage does (__flip.fieldAt). NOT in it: breakerMove's push of the sheet
+  // round the drawn lip (fftView.js; with flip on it is scaled by the stations' strength, which the box takes to 0).
+  const probeLine = (p, o, ax, n) => p.evaluate(([o, ax, n]) => {
+    const G = globalThis.__islandGpu, S = globalThis.__oceanState, a = G.probeArgs;
+    const d = G.gridProbe(n, 1, [{ x: 0, y: 0, w: n, h: 1, o, ax, az: [0, 0] }], S.gpu.A, S.gpu.fft.L, S.gpu.fft.N, a.r2, a.hs, true);
+    const F = globalThis.__flip && globalThis.__flip.on && globalThis.__flip.fieldAt ? globalThis.__flip.fieldAt : null, out = [];
+    for (let i = 0; i < n; i += 1) { const x = o[0] + ax[0] * i, z = o[1] + ax[1] * i, e = d[i * 4], f = F ? F(x, z) : { H: 0, w: 0 }; out.push([+e.toFixed(3), +f.H.toFixed(3), +f.w.toFixed(3), +(Number.isFinite(e) ? e + (f.H - e) * f.w : NaN).toFixed(3)]); }
+    return out;
+  }, [o, ax, n]);
+  const N = 171, DS = 0.5;
+  const summarise = (tag, which, T, rows, Hb, ref) => {
+    const lv = rows.map((r) => r[3]); let iC = 0;
+    for (let i = 20; i < N - 20; i += 1) if (lv[i] > lv[iC] || iC === 0) iC = lv[i] > lv[iC] || iC === 0 ? i : iC;
+    const mean = (a, b) => { let s = 0, n = 0; for (let i = Math.max(0, a); i <= Math.min(N - 1, b); i += 1) if (Number.isFinite(lv[i])) { s += lv[i]; n += 1; } return n ? +(s / n).toFixed(3) : null; };
+    const k1 = Math.round(Hb / DS), k2 = Math.round(2 * Hb / DS);
+    let stepMax = 0, stepAt = 0;
+    for (let i = 1; i < N; i += 1) { const d = Math.abs(lv[i] - lv[i - 1]); if (d > stepMax) { stepMax = d; stepAt = i; } }
+    console.log(`levels ${tag} ${which} ` + JSON.stringify({ T, crestAt: +(iC * DS - 40).toFixed(1), crestY: lv[iC], behind: mean(iC - k2, iC - k1), front: mean(iC + k1, iC + k2), far40to20behind: mean(0, 40), lineMean: mean(0, N - 1), ref, stepMax: +stepMax.toFixed(3), stepAt: +(stepAt * DS - 40).toFixed(1), weightMax: Math.max(...rows.map((r) => r[2])) }));
+    console.log(`levelrow ${tag} ${which} ${T} ` + lv.filter((_, i) => i % 2 === 0).map((v) => (Number.isFinite(v) ? v.toFixed(2) : "x")).join(" "));
+  };
+  const on = await open(true);
+  const s0 = await start(on);
+  const box = s0 ? await firstBox(on, s0.t) : null;
+  const plan = [];
+  if (box) {
+    console.log("box " + JSON.stringify({ id: box.id, dims: box.dims, Hb: box.Hb, width: box.width, length: box.length, tSpawn: box.tSpawn, tBreak: box.tBreak, tLand: box.tLand, tFade: box.tFade }));
+    const moments = [["build", box.tBreak - 1.0], ["break", box.tBreak + 0.1], ["landing", box.tLand + 0.15], ["bore", box.tLand + 1.2]];
+    for (const [nm, T] of moments) {
+      const held = await holdAt(on, T);
+      const cur = (await on.p.evaluate(() => (__flip.on ? __flip.boxes() : []))).find((x) => x.id === box.id) || box;
+      const lines = [];
+      for (const [which, Z] of [["mid", 0.5 * box.width], ["endLo", 3], ["endHi", box.width - 3], ["ref100", 0.5 * box.width + 100]]) {
+        const X0 = cur.xCrest - 40, o = [box.O[0] + X0 * box.ex[0] + Z * box.ez[0], box.O[1] + X0 * box.ex[1] + Z * box.ez[1]], ax = [box.ex[0] * DS, box.ex[1] * DS];
+        lines.push({ which, o, ax });
+      }
+      plan.push({ nm, T: held, lines });
+      let ref = null;
+      for (const L of lines.slice().reverse()) {
+        const rows = await probeLine(on.p, L.o, L.ax, N);
+        if (L.which === "ref100") { let s = 0, n = 0; for (const r of rows) if (Number.isFinite(r[0])) { s += r[0]; n += 1; } ref = n ? +(s / n).toFixed(3) : null; }
+        summarise("on " + nm, L.which, held, rows, box.Hb, ref);
+      }
+    }
+  }
+  report(on, "levels on");
+  await on.p.close();
+  if (plan.length) {
+    const off = await open(false);
+    await start(off);
+    for (const m of plan) {
+      await holdAt(off, m.T);
+      let ref = null;
+      for (const L of m.lines.slice().reverse()) {
+        const rows = await probeLine(off.p, L.o, L.ax, N);
+        if (L.which === "ref100") { let s = 0, n = 0; for (const r of rows) if (Number.isFinite(r[0])) { s += r[0]; n += 1; } ref = n ? +(s / n).toFixed(3) : null; }
+        summarise("off " + m.nm, L.which, m.T, rows, box.Hb, ref);
+      }
+    }
+    report(off, "levels off");
+    await off.p.close();
+  }
 } else if (mode === "watch") {
   const flip = /(^|&)flip=1(&|$)/.test(Q);
   const until = Number(opt("until", "20"));

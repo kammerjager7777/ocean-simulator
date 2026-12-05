@@ -615,8 +615,12 @@ ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the 
           s = pcg(s); let r3 = f32(s >> 8u) / 16777216.0;
           let jit = vec3<f32>(r1, r2, r3) - 0.5;
           let j = atomicAdd(&dcnt[0], 1u) % ${DCAP}u;
-          dparts[j * 2u] = vec4<f32>(p.pos + jit * HH(), 1.2 + 1.6 * r1);
-          dparts[j * 2u + 1u] = vec4<f32>(p.vel + 0.3 * sp * jit + vec3<f32>(0.0, 0.1 * sp * r2, 0.0), 0.0);
+          // thrown out along the surface normal (round 1: started in the water with the water's velocity, nearly all of
+          // them stayed foam and bubbles: 30 to 300 spray of 4 000 to 12 000)
+          var nrm = vec3<f32>(0.0, 1.0, 0.0);
+          if (gl > 1.0e-6) { nrm = gn / gl; }
+          dparts[j * 2u] = vec4<f32>(p.pos + jit * HH() + (0.4 + 1.2 * r3) * HH() * nrm, 1.2 + 1.6 * r1);
+          dparts[j * 2u + 1u] = vec4<f32>(p.vel + 0.3 * sp * jit + (0.15 + 0.45 * r2) * sp * nrm + vec3<f32>(0.0, 0.15 * sp * r3, 0.0), 0.0);
         }
       }
 ` : ""}      parts[i] = p;
