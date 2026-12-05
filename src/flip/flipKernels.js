@@ -31,6 +31,8 @@ struct Params {
                      // low-z neighbour, k + nb.y of the high-z one; nb.z, nb.w: 1 when there is one
   df: vec4<f32>,     // live box (step 4): diffuse emission gain (0: none); end taper zone, cells; its rate at the wall, 1/s;
                      // the wave-crest potential's speed threshold, in wave speeds
+  ex: vec4<f32>,     // live box (step 5): 1 = the ocean target is carried on at the wave speed between its reads; the time of the last
+                     // read; foam only from impacts of this many g (0: step 4's flags); 1 = the bottom row of cells reaches down to the bed
 };
 @group(0) @binding(0) var<uniform> P: Params;
 struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bits 8-15 age
@@ -119,10 +121,24 @@ fn tgtAt(i: i32, k: i32) -> Tgt {
   let t = trackTexel(tgt, vec2<i32>(clamp(i, 0, n.x - 1) + i32(P.tk.w), clamp(k, 0, n.z - 1)));
   var o: Tgt;
   o.ok = t.w > 0.5; o.etat = t.y; o.eta = t.x + t.y * clamp(P.tm.y - t.z, -0.1, 0.3);
+  if (P.ex.x > 0.5) {
+    // (step 5) between two reads of the sea the target is the last read's wave carried on at the wave speed, not each
+    // column's own straight line in time: a steep face moves 3 to 4 columns in a 0.08 s sea step. Only the columns of
+    // the last read count (the same time stamp); the box has moved on by about as many columns as the wave.
+    let kk = clamp(k, 0, n.z - 1);
+    let x = f32(clamp(i, 0, n.x - 1)) + P.tk.w - P.ph.x * clamp(P.tm.y - P.ex.y, 0.0, 0.3) / HH();
+    let a = i32(floor(x)); let f = x - f32(a);
+    let A = trackTexel(tgt, vec2<i32>(a, kk)); let B = trackTexel(tgt, vec2<i32>(a + 1, kk));
+    let okA = a >= 0 && A.w > 0.5 && abs(A.z - P.ex.y) < 1.0e-3; let okB = B.w > 0.5 && abs(B.z - P.ex.y) < 1.0e-3;
+    if (okA && okB) { o.ok = true; o.eta = mix(A.x, B.x, f); o.etat = mix(A.y, B.y, f); }
+    else if (okA) { o.ok = true; o.eta = A.x; o.etat = A.y; }
+    else if (okB) { o.ok = true; o.eta = B.x; o.etat = B.y; }
+  }
   return o;
 }
 fn tgtVel(T: Tgt, x: f32, z: f32, y: f32) -> vec3<f32> {
-  let yb = max(bedY(x, z), P.org.y);          // (the box's floor where the bed is deeper: the column the box has)
+  var yb = bedY(x, z);
+  if (P.ex.w < 0.5) { yb = max(yb, P.org.y); }   // (the box's floor where the bed is deeper: the column the box has; step 5, tall bottom cells: the bed)
   let hd = max(-yb, 0.0);
   let col = max(hd + T.eta, 0.3);
   let wet = smoothstep(0.1, 0.5, hd);
@@ -540,7 +556,11 @@ override PARITY: u32 = 0u;
     u[a] -= grad;
     mask |= (1u << u32(a));
   }
-  u.w = f32(mask);
+  // (step 5) above the three mask bits: the cell's pressure in cells of still-water head (p / (g dt), sixteenths), for g2p's
+  // impact test; extrap carries it along
+  var head = 0u;
+  if (isFluid(c)) { head = u32(clamp(p[n] / (P.tm.w * max(P.tm.x, 1.0e-5)) * 16.0, 0.0, 65535.0)); }
+  u.w = f32(mask | (head << 3u));
   vel[n] = u;
 }`);
 
@@ -550,7 +570,8 @@ override PARITY: u32 = 0u;
 override LAST: u32 = 0u;
 ` + GRID_MAIN + /* wgsl */`
   var u = velIn[n];
-  let mask = u32(u.w);
+  let wb = u32(u.w);
+  let mask = wb & 7u;
   var om = mask;
   let fr = frac[n];
   for (var a = 0; a < 3; a++) {
@@ -570,7 +591,7 @@ override LAST: u32 = 0u;
     }
     if (LAST == 1u && fr[a] <= 0.0) { u[a] = 0.0; }
   }
-  u.w = f32(om);
+  u.w = f32(om | (wb & 0xfffffff8u));
   velOut[n] = u;
 }`);
 
@@ -590,7 +611,18 @@ override LAST: u32 = 0u;
       let rel = length(p.vel - uo);
       let al = P.tm.z;
       p.vel = al * (p.vel + un - uo) + (1.0 - al) * un;
-      if (abs(ph) < HH() && rel > 0.3 * P.ph.x && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
+      if (P.ex.z > 0.0) {
+        // (step 5) Foam only from impact: the pressure in the particle's cell over the still-water pressure at its depth
+        // (project leaves the cell's pressure, in cells of still-water head, in the velocity's fourth number). That is the
+        // water's acceleration against free fall, in g: 0 in a falling lip (no pressure in it), 1 at rest, 4 to 6 round a
+        // barrel's wall (c^2 / R), tens where a jet lands or the bore's front folds. Off the relaxation zones.
+        let nn = NN(); let mg = i32(P.vc.y);
+        let cg = clamp(vec3<i32>(floor(g)), vec3<i32>(0), nn - 1);
+        let inner = cg.x >= mg && cg.x < nn.x - mg && cg.z >= mg && cg.z < nn.z - mg;
+        let head = f32(u32(vel[nidx(cg)].w) >> 3u) / 16.0;
+        let imp = head / max(-ph / HH(), 0.5);
+        if (inner && ph > -1.5 * HH() && imp > P.ex.z && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
+      } else if (abs(ph) < HH() && rel > 0.3 * P.ph.x && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
 ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the water near the surface. Potentials: trapped air
       // (the particle's speed against the grid's: what FLIP keeps of the turbulence), wave crest (fast water moving
       // out along the surface normal: the lip's edge), both scaled by the kinetic energy. A crest particle is also
@@ -599,7 +631,9 @@ ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the 
         let c0 = max(P.ph.x, 0.5);
         let sp = length(p.vel);
         let ek = clamp((sp * sp - 0.36 * c0 * c0) / (1.2 * c0 * c0), 0.0, 1.0);
-        let ita = clamp((rel - 0.12 * c0) / (0.5 * c0), 0.0, 1.0);
+        var ita = clamp((rel - 0.12 * c0) / (0.5 * c0), 0.0, 1.0);
+        var cw = 1.0;
+        if (P.ex.z > 0.0) { ita *= select(0.0, 1.0, (p.flags & 2u) != 0u); cw = 0.25; }   // (step 5: trapped air only in water that has been through an impact; a quarter of the crest's spray)
         let gn = vec3<f32>(phi_phi(g + vec3<f32>(1.0, 0.0, 0.0)) - phi_phi(g - vec3<f32>(1.0, 0.0, 0.0)),
                            phi_phi(g + vec3<f32>(0.0, 1.0, 0.0)) - phi_phi(g - vec3<f32>(0.0, 1.0, 0.0)),
                            phi_phi(g + vec3<f32>(0.0, 0.0, 1.0)) - phi_phi(g - vec3<f32>(0.0, 0.0, 1.0)));
@@ -607,7 +641,7 @@ ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the 
         var iwc = 0.0;
         if (gl > 1.0e-6 && sp > 1.0e-3) { iwc = smoothstep(0.5, 0.9, dot(p.vel, gn) / (sp * gl)) * smoothstep(0.85 * abs(P.df.w), 1.15 * abs(P.df.w), sp / c0); }
         if (P.df.w > 0.0 && iwc > 0.5 && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }   // (df.w < 0, ?fliplipfoam=0: the lip stays clear water until it lands)
-        let rate = P.df.x * ek * (1.5 * ita + 1.0 * iwc);
+        let rate = P.df.x * ek * (1.5 * ita + cw * iwc);
         var s = pcg(i ^ pcg(P.it.x * 9781u + 77u));
         if (f32(s >> 8u) / 16777216.0 < rate * P.tm.x) {
           s = pcg(s); let r1 = f32(s >> 8u) / 16777216.0;
@@ -682,7 +716,7 @@ fn seedPos(c: vec3<i32>, slot: u32, s: ptr<function, u32>) -> vec3<f32> {
   let ph = phi[n];
   if (ph > -h || ph < -BAND_R * h) { return; }
   let have = u32(acc[n * 8u + 7u]);
-  let want = u32(round(f32(P.it.z) * fr.w));
+  let want = u32(round(f32(P.it.z) * min(fr.w, 1.0)));   // (a tall bottom cell holds more than one cell's water: step 5)
   if (have >= want) { return; }
   let need = want - have;
   let s0 = pcg(n ^ pcg(P.it.x + P.it.y * 7919u));
@@ -944,12 +978,20 @@ override PASS: u32 = 0u;
   // redone at every shift). 2 x 2 samples a face. The x/z wall faces are open (their velocity is the ocean's);
   // floor and lid are closed. Cells under 10 % open are solid, with all their faces.
   def("fracK", "grid", [["frac", VEC4, "rw"]], /* wgsl */`
+// the open share of a cell's side that runs from y0 up a cell. (step 5, ex.w) The bottom row is a tall cell: it reaches
+// down to the bed, so its sides and its volume are more than one cell's (Chentanez and Mueller 2011, restricted tall
+// cells): one pressure and one horizontal velocity for the water under the box's floor, the long wave's own motion.
+fn openH(y0: f32, bed: f32, j: i32) -> f32 {
+  let v = (y0 + HH() - bed) / HH();
+  if (j == 0 && P.ex.w > 0.5) { return clamp(v, 0.0, 64.0); }
+  return clamp(v, 0.0, 1.0);
+}
 fn cellV(c: vec3<i32>) -> f32 {
   if (!inCell(c)) { return 1.0; }
   let x = P.org.xyz + vec3<f32>(c) * HH();
   var s = 0.0;
   for (var m = 0; m < 2; m++) { for (var q = 0; q < 2; q++) {
-    s += clamp((x.y + HH() - bedY(x.x + (0.25 + 0.5 * f32(m)) * HH(), x.z + (0.25 + 0.5 * f32(q)) * HH())) / HH(), 0.0, 1.0);
+    s += openH(x.y, bedY(x.x + (0.25 + 0.5 * f32(m)) * HH(), x.z + (0.25 + 0.5 * f32(q)) * HH()), c.y);
   } }
   return 0.25 * s;
 }
@@ -959,7 +1001,7 @@ fn cellV(c: vec3<i32>) -> f32 {
   var o = vec4<f32>(0.0);
   let vC = cellV(c);
   if (c.y < nn.y && c.z < nn.z) {
-    o.x = 0.5 * (clamp((x.y + h - bedY(x.x, x.z + 0.25 * h)) / h, 0.0, 1.0) + clamp((x.y + h - bedY(x.x, x.z + 0.75 * h)) / h, 0.0, 1.0));
+    o.x = 0.5 * (openH(x.y, bedY(x.x, x.z + 0.25 * h), c.y) + openH(x.y, bedY(x.x, x.z + 0.75 * h), c.y));
     if (min(cellV(c - vec3<i32>(1, 0, 0)), vC) < 0.1) { o.x = 0.0; }
   }
   if (c.x < nn.x && c.z < nn.z && c.y > 0 && c.y < nn.y) {
@@ -971,11 +1013,114 @@ fn cellV(c: vec3<i32>) -> f32 {
     if (min(cellV(c - vec3<i32>(0, 1, 0)), vC) < 0.1) { o.y = 0.0; }
   }
   if (c.x < nn.x && c.y < nn.y) {
-    o.z = 0.5 * (clamp((x.y + h - bedY(x.x + 0.25 * h, x.z)) / h, 0.0, 1.0) + clamp((x.y + h - bedY(x.x + 0.75 * h, x.z)) / h, 0.0, 1.0));
+    o.z = 0.5 * (openH(x.y, bedY(x.x + 0.25 * h, x.z), c.y) + openH(x.y, bedY(x.x + 0.75 * h, x.z), c.y));
     if (min(cellV(c - vec3<i32>(0, 0, 1)), vC) < 0.1) { o.z = 0.0; }
   }
   if (inCell(c) && vC >= 0.1) { o.w = vC; }
   frac[n] = o;
+}`);
+
+  // ---- step 5: geometric multigrid for the pressure (flipSolver.js mg) ----
+  // The levels are 2 x 2 x 2 aggregates of the level above; a coarse row is the sum of its cells' rows (Galerkin with
+  // piecewise-constant transfer: the cut cells, the ghost-fluid surface and the tall bottom row come through as they
+  // are, a coarse cell with no liquid cell is no unknown). That operator is about twice too stiff for a smooth error, so
+  // the correction is scaled on the way up (s.y, 1.6; Braess 1995). Red-black Gauss-Seidel smoother (s.x: its omega).
+  // These kernels have their own small uniform block (a level's sizes): binding 0, one buffer a level.
+  const MGH = /* wgsl */`
+struct MGP {
+  f: vec4<u32>,   // this level: cells x, y, z, and its row stride (level 0 is the solver's node array: nx + 1)
+  c: vec4<u32>,   // the next coarser level: the same
+  s: vec4<f32>,   // omega of the smoother, the correction's scale
+  q: vec4<u32>,   // this level's plane stride, the coarser level's
+};
+@group(0) @binding(0) var<uniform> M: MGP;
+fn fidx(c: vec3<u32>) -> u32 { return c.x + M.f.w * c.y + M.q.x * c.z; }
+fn cidx(c: vec3<u32>) -> u32 { return c.x + M.c.w * c.y + M.q.y * c.z; }
+fn child(n: u32) -> vec3<u32> { return vec3<u32>(n & 1u, (n >> 1u) & 1u, (n >> 2u) & 1u); }
+`;
+  const raw = (name, binds, body) => {
+    const decl = binds.map(([v, type, acc], i) => `@group(0) @binding(${i + 1}) var<storage, ${acc === "rw" ? "read_write" : "read"}> ${v}: ${type};`).join("\n");
+    K[name] = { name, kind: "mg", binds, code: MGH + decl + "\n" + body };
+  };
+  raw("mgSmooth", [["p", F32, "rw"], ["ca", VEC4, "r"], ["cb", VEC4, "r"]], /* wgsl */`
+override PARITY: u32 = 0u;
+@compute @workgroup_size(8, 8, 4) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (any(gid >= M.f.xyz)) { return; }
+  if (((gid.x + gid.y + gid.z) & 1u) != PARITY) { return; }
+  let n = fidx(gid);
+  let b = cb[n];
+  if (b.z == 0.0) { return; }
+  let a = ca[n];
+  let sy = M.f.w; let sz = M.q.x;
+  var s = b.w;
+  if (a.x != 0.0) { s += a.x * p[n - 1u]; }
+  if (a.y != 0.0) { s += a.y * p[n + 1u]; }
+  if (a.z != 0.0) { s += a.z * p[n - sy]; }
+  if (a.w != 0.0) { s += a.w * p[n + sy]; }
+  if (b.x != 0.0) { s += b.x * p[n - sz]; }
+  if (b.y != 0.0) { s += b.y * p[n + sz]; }
+  let old = p[n];
+  p[n] = old + M.s.x * (s * b.z - old);
+}`);
+  // a coarse level's rows from the level above (once a substep, after divCoef)
+  raw("mgCoef", [["caF", VEC4, "r"], ["cbF", VEC4, "r"], ["caC", VEC4, "rw"], ["cbC", VEC4, "rw"]], /* wgsl */`
+@compute @workgroup_size(8, 8, 4) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (any(gid >= M.c.xyz)) { return; }
+  var co = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  var dg = 0.0;
+  for (var ch = 0u; ch < 8u; ch++) {
+    let o = child(ch);
+    let fc = 2u * gid + o;
+    if (any(fc >= M.f.xyz)) { continue; }
+    let n = fidx(fc);
+    let b = cbF[n];
+    if (b.z == 0.0) { continue; }
+    let a = caF[n];
+    var d = 1.0 / b.z;
+    // a link to a cell of the same aggregate goes into the diagonal, one to the next aggregate into that link
+    if (o.x == 1u) { d -= a.x; co[1] += a.y; } else { d -= a.y; co[0] += a.x; }
+    if (o.y == 1u) { d -= a.z; co[3] += a.w; } else { d -= a.w; co[2] += a.z; }
+    if (o.z == 1u) { d -= b.x; co[5] += b.y; } else { d -= b.y; co[4] += b.x; }
+    dg += d;
+  }
+  let m = cidx(gid);
+  if (dg <= 1.0e-6) { caC[m] = vec4<f32>(0.0); cbC[m] = vec4<f32>(0.0); return; }
+  caC[m] = vec4<f32>(co[0], co[1], co[2], co[3]);
+  cbC[m] = vec4<f32>(co[4], co[5], 1.0 / dg, 0.0);
+}`);
+  // the residual of a level, summed over each aggregate: the coarser level's right-hand side; its unknown starts at 0
+  raw("mgRestrict", [["pF", F32, "r"], ["caF", VEC4, "r"], ["cbF", VEC4, "r"], ["cbC", VEC4, "rw"], ["pC", F32, "rw"]], /* wgsl */`
+@compute @workgroup_size(8, 8, 4) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (any(gid >= M.c.xyz)) { return; }
+  let sy = M.f.w; let sz = M.q.x;
+  var sum = 0.0;
+  for (var ch = 0u; ch < 8u; ch++) {
+    let fc = 2u * gid + child(ch);
+    if (any(fc >= M.f.xyz)) { continue; }
+    let n = fidx(fc);
+    let b = cbF[n];
+    if (b.z == 0.0) { continue; }
+    let a = caF[n];
+    var s = b.w - pF[n] / b.z;
+    if (a.x != 0.0) { s += a.x * pF[n - 1u]; }
+    if (a.y != 0.0) { s += a.y * pF[n + 1u]; }
+    if (a.z != 0.0) { s += a.z * pF[n - sy]; }
+    if (a.w != 0.0) { s += a.w * pF[n + sy]; }
+    if (b.x != 0.0) { s += b.x * pF[n - sz]; }
+    if (b.y != 0.0) { s += b.y * pF[n + sz]; }
+    sum += s;
+  }
+  let m = cidx(gid);
+  let old = cbC[m];
+  cbC[m] = vec4<f32>(old.xyz, sum);
+  pC[m] = 0.0;
+}`);
+  raw("mgProlong", [["pF", F32, "rw"], ["pC", F32, "r"], ["cbF", VEC4, "r"]], /* wgsl */`
+@compute @workgroup_size(8, 8, 4) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (any(gid >= M.f.xyz)) { return; }
+  let n = fidx(gid);
+  if (cbF[n].z == 0.0) { return; }
+  pF[n] = pF[n] + M.s.y * pC[cidx(gid / vec3<u32>(2u))];
 }`);
 
   return K;

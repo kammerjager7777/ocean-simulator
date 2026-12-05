@@ -82,7 +82,7 @@ fn phiMC(c: vec3<i32>) -> f32 {
   var v = phi[nidx(cc)];
   let x = cellPos(cc);
   v = max(v, bedY(x.x, x.z) - x.y - 0.3 * HH());       // under the bed is not liquid (the sand hides the join)
-  if (${open ? "c.y != cc.y" : "any(c != cc)"}) { v = max(abs(v), 1e-4 * HH()); }   // ghost layer outside the box: air, crossing on the wall
+  if (${open ? "c.y > cc.y" : "any(c != cc)"}) { v = max(abs(v), 1e-4 * HH()); }   // ghost layer outside the box: air, crossing on the wall (a live box: only at its lid; step 5: its floor may be water, the tall bottom cells)
   return v;
 }
 fn gradMC(c: vec3<i32>) -> vec3<f32> {
@@ -110,7 +110,9 @@ const TW: u32 = ${width}u;
 
 export const MC_VCAP = 1 << 20, MC_ICAP = 6 << 20;
 // the three MC kernels' WGSL
-export function flipSurfaceCode(prelude, vcap = MC_VCAP, icap = MC_ICAP, { box = false } = {}) {
+// thin (a live box): a sheet under 1.6 cells thick is drawn as whitewater (step 4); false (step 5): only water that has been
+// through an impact is, so a forming lip stays clear
+export function flipSurfaceCode(prelude, vcap = MC_VCAP, icap = MC_ICAP, { box = false, thin = true } = {}) {
   const { width } = mcTable();
   const head = mcWgsl(prelude, width, box);
   const bedV = box ? "@group(0) @binding(5) var<storage, read> aer: array<u32>;\n@group(0) @binding(6) var bedTex: texture_2d<f32>;\n" : "", bedT = box ? "@group(0) @binding(6) var bedTex: texture_2d<f32>;\n" : "";
@@ -150,7 +152,7 @@ fn aerAt(c: vec3<i32>) -> f32 {
     verts[vi * 4u] = bitcast<u32>(pos.x); verts[vi * 4u + 1u] = bitcast<u32>(pos.y); verts[vi * 4u + 2u] = bitcast<u32>(pos.z);
 ${box ? `    let nrm = normalize(g);
     var av = mix(aerAt(c0), aerAt(c1), t) / (64.0 * 10.0);
-    if (phiMC(vec3<i32>(floor(toGrid(pos - 1.6 * HH() * nrm)))) > 0.0) { av = max(av, 0.8); }
+${thin ? "    if (phiMC(vec3<i32>(floor(toGrid(pos - 1.6 * HH() * nrm)))) > 0.0) { av = max(av, 0.8); }" : ""}
     verts[vi * 4u + 3u] = octEncodeA(nrm, av);` : "    verts[vi * 4u + 3u] = octEncode(normalize(g));"}
   }
 }`;
@@ -281,7 +283,7 @@ export const flipSurfaceSources = (prelude, vcap, icap, opt) => {
   return out;
 };
 
-export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, icap = MC_ICAP, box = false, blob = 8 } = {}) {
+export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, icap = MC_ICAP, box = false, blob = 8, thin = true } = {}) {
   const { device } = gpu;
   const { B, pool } = solver;
   const { table } = mcTable();
@@ -294,7 +296,7 @@ export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, 
     count: pool.buffer("flip.mc.count", 16, ST),
     draw: pool.buffer("flip.mc.draw", 32, ST | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC),
   };
-  const { codeV, codeT, codeF } = flipSurfaceCode(prelude, vcap, icap, { box });
+  const { codeV, codeT, codeF } = flipSurfaceCode(prelude, vcap, icap, { box, thin });
   const mk = async (label, code, types, tex) => {
     const entries = [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       ...types.map((t, i) => ({ binding: i + 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: t === "rw" ? "storage" : "read-only-storage" } }))];

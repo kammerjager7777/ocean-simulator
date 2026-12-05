@@ -74,6 +74,7 @@ async function buildKernels(device, bedWgsl, BOX) {
   const pipes = {};
   device.pushErrorScope("validation");
   for (const k of Object.values(K)) {
+    if (k.kind === "mg" && !BOX) continue;
     if (k.binds.filter((b) => b[2] !== "tex").length > 8) throw new Error(`kernel ${k.name} has more than 8 storage buffers`);
     const layout = device.createBindGroupLayout({
       label: "flip." + k.name,
@@ -88,6 +89,7 @@ async function buildKernels(device, bedWgsl, BOX) {
       compute: { module: k.module, entryPoint: "main", constants },
     });
     if (k.name === "sor") { pipes.sor0 = await mk({ PARITY: 0 }); pipes.sor1 = await mk({ PARITY: 1 }); }
+    else if (k.name === "mgSmooth") { pipes.mgS0 = await mk({ PARITY: 0 }); pipes.mgS1 = await mk({ PARITY: 1 }); }
     else if (k.name === "extrap") { pipes.extrap = await mk({ LAST: 0 }); pipes.extrapLast = await mk({ LAST: 1 }); }
     else if (k.name === "relax") { pipes.relax0 = await mk({ PASS: 0 }); pipes.relax1 = await mk({ PASS: 1 }); pipes.relax2 = await mk({ PASS: 2 }); }
     else pipes[k.name] = await mk(undefined);
@@ -112,7 +114,7 @@ export async function createFlipSolver(gpu, cfg) {
   let nx = 0, ny = 0, nz = 0, h = 1, origin = [0, 0, 0], nodes = 0, gx = 1, gy = 1, gz = 1, c = 1, frac = null, shiftN = 0;
   const pool = createFlipPool(device);
   const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-  const UNI = 160, STATS = 64, READ = STATS + 32;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
+  const UNI = 176, STATS = 64, READ = STATS + 32;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
 
   const B = {
     uni: pool.buffer("flip.uni", UNI, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
@@ -145,6 +147,15 @@ export async function createFlipSolver(gpu, cfg) {
     B.dcnt = pool.buffer("flip.dcnt", 16, ST);
   }
   const reads = BOX ? [{ buf: B.read, busy: false }, { buf: B.read2, busy: false }] : [{ buf: B.read, busy: false }];
+  // (step 5) multigrid for the pressure (flipKernels.js mg*): the coarse levels' unknown and rows, a small uniform block a level
+  const MGL = 4, MG = [];
+  if (BOX) for (let l = 0; l < MGL; l += 1) {
+    const cap = l ? Math.ceil(1.5 * nodesCap / 8 ** l) + 4096 : 0;
+    MG.push({ uni: pool.buffer("flip.mg.uni" + l, 64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST), cap, dims: [1, 1, 1],
+      p: l ? pool.buffer("flip.mg.p" + l, cap * 4, ST) : B.p, ca: l ? pool.buffer("flip.mg.ca" + l, cap * 16, ST) : B.coefA, cb: l ? pool.buffer("flip.mg.cb" + l, cap * 16, ST) : B.coefB });
+  }
+  // cycles a substep (0: red-black SOR), smoothing sweeps before and after and on the coarsest level, their omegas, the correction's scale, visits of a coarser level (2: W)
+  const mg = { cycles: 0, n1: 2, n2: 3, nc: 16, omega: 1.3, omegaC: 1.5, alpha: 1.6, gamma: 2, levels: 1 };
   let gen = 0;
   // ?flipdiag: whole-field readbacks for the per-step diagnostics (the tank only)
   const diagEvery = BOX ? 0 : Math.max(0, Math.round(cfg.diag || 0));
@@ -212,6 +223,18 @@ export async function createFlipSolver(gpu, cfg) {
       G.flux = bg("flux", { vel: B.velA, phi: B.phi, frac: B.frac, bud: B.bud });
       G.fracK = bg("fracK", { frac: B.frac });
       G.diffuse = bg("diffuse", { dparts: B.dparts, vel: B.velA, phi: B.phi, stats: B.stats });
+      // (step 5) multigrid: binding 0 is the level's own block
+      const mgb = (name, l, map) => device.createBindGroup({ label: "flip." + name + l, layout: K[name].layout,
+        entries: [{ binding: 0, resource: { buffer: MG[l].uni } }, ...K[name].binds.map(([v], i) => ({ binding: i + 1, resource: { buffer: map[v] } }))] });
+      G.mgS = []; G.mgC = []; G.mgR = []; G.mgP = [];
+      for (let l = 0; l < MGL; l += 1) {
+        const F = MG[l], C = MG[l + 1];
+        G.mgS.push(mgb("mgSmooth", l, { p: F.p, ca: F.ca, cb: F.cb }));
+        if (!C) continue;
+        G.mgC.push(mgb("mgCoef", l, { caF: F.ca, cbF: F.cb, caC: C.ca, cbC: C.cb }));
+        G.mgR.push(mgb("mgRestrict", l, { pF: F.p, caF: F.ca, cbF: F.cb, cbC: C.cb, pC: C.p }));
+        G.mgP.push(mgb("mgProlong", l, { pF: F.p, pC: C.p, cbF: F.cb }));
+      }
     }
   }
 
@@ -250,7 +273,9 @@ export async function createFlipSolver(gpu, cfg) {
   // live box: the relaxation's fade weight (0..1), ghost and zone cells, the stats margin; the volume the control aims at
   // (step 4) spray: the diffuse emission's gain; taper, taperK: the end zones along the crest (cells; 1/s at the wall); crest: the
   // wave-crest potential's speed threshold in wave speeds
-  const live = { fade: 0, ghost: 2, zone: 4, margin: 6, volRef: 0, freeSides: !!cfg.freeSides, spray: 0, taper: 0, taperK: 0, crest: 1 };
+  // (step 5) tgtAdv: the target carried on at the wave speed between reads, tgtT: the last read's time; foamG: foam from impacts
+  // over this many g (0: step 4's flags); tall: the bottom row of cells reaches down to the bed
+  const live = { fade: 0, ghost: 2, zone: 4, margin: 6, volRef: 0, freeSides: !!cfg.freeSides, spray: 0, taper: 0, taperK: 0, crest: 1, tgtAdv: 0, tgtT: 0, foamG: 0, tall: 0 };
   let lost = false, seedNow = cfg.seed || 0;
 
   function writeUniforms(dt) {
@@ -264,6 +289,7 @@ export async function createFlipSolver(gpu, cfg) {
     uf[28] = st.divTarget; uf[29] = BOX ? live.margin : 0; uf[30] = BOX && live.freeSides ? 1 : 0; uf[31] = 0;
     uf[32] = nbLo ? nbLo.dims[2] - nbOv : 0; uf[33] = nbHi ? nbOv - nz : 0; uf[34] = nbLo ? 1 : 0; uf[35] = nbHi ? 1 : 0;
     uf[36] = BOX ? live.spray : 0; uf[37] = BOX ? live.taper : 0; uf[38] = BOX ? live.taperK : 0; uf[39] = live.crest;
+    uf[40] = BOX ? live.tgtAdv : 0; uf[41] = live.tgtT; uf[42] = BOX ? live.foamG : 0; uf[43] = BOX ? live.tall : 0;
     device.queue.writeBuffer(B.uni, 0, uni);
   }
 
@@ -286,6 +312,28 @@ export async function createFlipSolver(gpu, cfg) {
     Object.assign(st, { t: s.t0 || 0, step: 0, dt: 0, particles: s.count, cells: 0, fluidVolume: 0, volume0: 0, volSmooth: 0, volSmooth0: 0, volCount: 0, volCount0: 0,
       maxSpeed: s.maxSpeed0 ?? c, substeps: 0, residual: 0, spray: 0, foam: 0, gpuMs: null, nan: 0, divTarget: 0, inflow: 0, volBudget: 0, bud0: 0, statStep: 0, sorIters, dSpray: 0, dFoam: 0, dBubble: 0 });
     live.fade = 0; live.volRef = 0; live.spray = s.spray ?? 0; live.taper = s.taper ?? 0; live.taperK = s.taperK ?? 0; live.crest = s.crest ?? 1;
+    live.tgtAdv = s.tgtAdv ? 1 : 0; live.tgtT = s.t0 || 0; live.foamG = s.foamG ?? 0; live.tall = s.tall ? 1 : 0;
+    if (BOX) {
+      // the multigrid levels of this grid: halved (rounded up) while every side stays 4 cells or more
+      Object.assign(mg, { cycles: 0, n1: 2, n2: 3, nc: 16, omega: 1.3, omegaC: 1.5, alpha: 1.6, gamma: 2 }, s.mg || {});
+      const lv = [{ d: [nx, ny, nz], sy: nx + 1, sz: (nx + 1) * (ny + 1) }];
+      while (lv.length < MGL) {
+        const d = lv[lv.length - 1].d.map((v) => (v + 1) >> 1);
+        if (Math.min(...d) < 4 || d[0] * d[1] * d[2] > MG[lv.length].cap) break;
+        lv.push({ d, sy: d[0], sz: d[0] * d[1] });
+      }
+      mg.levels = lv.length;
+      if (mg.levels < 2) mg.cycles = 0;
+      for (let l = 0; l < lv.length; l += 1) {
+        const F = lv[l], C = lv[l + 1], u = new ArrayBuffer(64), ui = new Uint32Array(u), fl = new Float32Array(u);
+        ui.set([F.d[0], F.d[1], F.d[2], F.sy], 0);
+        if (C) ui.set([C.d[0], C.d[1], C.d[2], C.sy], 4);
+        fl[8] = C ? mg.omega : mg.omegaC; fl[9] = mg.alpha;
+        ui[12] = F.sz; ui[13] = C ? C.sz : 0;
+        device.queue.writeBuffer(MG[l].uni, 0, u);
+        MG[l].dims = F.d;
+      }
+    }
     const enc = device.createCommandEncoder({ label: "flip.load" });
     enc.clearBuffer(B.p);
     if (BOX) {
@@ -369,10 +417,28 @@ export async function createFlipSolver(gpu, cfg) {
     if (BOX) grid(pipes.relax0, G.relax);                 // the ocean at the walls: velocity and φ
     grid(pipes.divCoef, G.divCoef);                       // 7
     if (diagNow) { pass.end(); enc.copyBufferToBuffer(B.velA, 0, D.velPre, 0, nodes * 16); pass = enc.beginComputePass(); }
-    pass.setBindGroup(0, G.sor);                          // 8
-    for (let i = 0; i < sorIters; i++) {
-      pass.setPipeline(pipes.sor0); pass.dispatchWorkgroups(gx, gy, gz);
-      pass.setPipeline(pipes.sor1); pass.dispatchWorkgroups(gx, gy, gz);
+    if (BOX && mg.cycles > 0) {                           // 8 (step 5): multigrid cycles, warm-started as the SOR is
+      const at = (l) => { const d = MG[l].dims; return [Math.ceil(d[0] / 8), Math.ceil(d[1] / 8), Math.ceil(d[2] / 4)]; };
+      const smoothL = (l, n) => {
+        pass.setBindGroup(0, G.mgS[l]);
+        for (let i = 0; i < n; i++) { pass.setPipeline(pipes.mgS0); pass.dispatchWorkgroups(...at(l)); pass.setPipeline(pipes.mgS1); pass.dispatchWorkgroups(...at(l)); }
+      };
+      const cycle = (l) => {
+        if (l === mg.levels - 1) { smoothL(l, mg.nc); return; }
+        smoothL(l, mg.n1);
+        pass.setPipeline(pipes.mgRestrict); pass.setBindGroup(0, G.mgR[l]); pass.dispatchWorkgroups(...at(l + 1));
+        for (let v = 0; v < (l + 1 === mg.levels - 1 ? 1 : mg.gamma); v++) cycle(l + 1);
+        pass.setPipeline(pipes.mgProlong); pass.setBindGroup(0, G.mgP[l]); pass.dispatchWorkgroups(...at(l));
+        smoothL(l, mg.n2);
+      };
+      for (let l = 0; l + 1 < mg.levels; l++) { pass.setPipeline(pipes.mgCoef); pass.setBindGroup(0, G.mgC[l]); pass.dispatchWorkgroups(...at(l + 1)); }
+      for (let v = 0; v < mg.cycles; v++) cycle(0);
+    } else {
+      pass.setBindGroup(0, G.sor);                        // 8
+      for (let i = 0; i < sorIters; i++) {
+        pass.setPipeline(pipes.sor0); pass.dispatchWorkgroups(gx, gy, gz);
+        pass.setPipeline(pipes.sor1); pass.dispatchWorkgroups(gx, gy, gz);
+      }
     }
     grid(pipes.stats, G.stats);
     grid(pipes.project, G.project);                       // 9
@@ -469,8 +535,9 @@ export async function createFlipSolver(gpu, cfg) {
     device.queue.submit([enc.finish()]);
   }
   // live box: rows y0..y0+rows of columns x0..x0+w of the target texture, from the track-sized array
-  function writeTarget(data, x0, y0, w, rows) {
+  function writeTarget(data, x0, y0, w, rows, t) {
     if (!tgtTex || w <= 0 || rows <= 0) return;
+    if (t != null) live.tgtT = t;   // (step 5: the read's time, for the target carried on between reads)
     device.queue.writeTexture({ texture: tgtTex, origin: [x0, y0] }, data, { offset: (y0 * track.nxT + x0) * 16, bytesPerRow: track.nxT * 16, rowsPerImage: rows }, [w, rows]);
   }
 
@@ -541,7 +608,7 @@ export async function createFlipSolver(gpu, cfg) {
 
   return {
     cfg, B, pool, nodesCap, capacity, stats: st, step, submit, collect, cflDt, load, shiftOne, writeTarget, live, setNeighbours, sync,
-    get nodes() { return nodes; }, get dims() { return [nx, ny, nz]; }, get h() { return h; }, get origin() { return origin; }, get shift() { return shiftN; }, get sorIters() { return sorIters; }, get omega() { return omega; },
+    get nodes() { return nodes; }, get dims() { return [nx, ny, nz]; }, get h() { return h; }, get origin() { return origin; }, get shift() { return shiftN; }, get sorIters() { return sorIters; }, get omega() { return omega; }, get mg() { return { ...mg }; },
     get bedView() { return bedTex ? bedTex.createView() : null; },
     markLost() { lost = true; },
     destroy() { lost = true; pool.destroy(); if (bedTex) bedTex.destroy(); if (tgtTex) tgtTex.destroy(); bedTex = tgtTex = null; },
