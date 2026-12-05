@@ -1,4 +1,4 @@
-import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL } from "./fftView.js";
+import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL, LAND_NEW, LAND_BOTTOM, LAND_SQ, buildLandMesh } from "./fftView.js";
 import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG, SWASH_OLD, WRAPSEAM_OLD } from "../physics/shoreWaves.js";
 import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, BEACH_SHELF10 } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
@@ -3611,7 +3611,7 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
             + 0.5 * (vec2(sfNoise(rest * 1.05 + 5.7), sfNoise(rest * 1.05 + 29.1)) - 0.5);
     // (0.9.1 #87: up to ~1 m of warp cut the swash edge into lobes of its own, a second contour beside the
     // water's. Now ~0.15 m at most: a slight cusp.)
-    if (onFace > 0.0 && bedS < cap + 0.55) sweF = sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq);
+    if (onFace > 0.0 && bedS < cap + 0.55) sweF = ${LAND_NEW ? "shoreRead(rest)" : `sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq)`};
     float filmF = bedS > cap ? 0.0 : min(sweF.x, max(cap - bedS, 0.0));
     float etaW = mix(vEta, filmF${SWASH10 ? " + max(bedS, 0.0) * smoothstep(0.004, 0.03, filmF)" : ""}, onFace);
     float wetF = sweF.y;
@@ -3658,7 +3658,9 @@ ${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: above the live waterline there is
     // wet below, so its landward edge is the moving waterline.
     float filmNow = onFace * smoothstep(0.004, 0.03, filmF);
     // The rocky cliff face (vBedG.x, fftView): rock wherever a triangle reaches up to the cliff top.
-${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
+${LAND_NEW ? `    // 0.13.1 #139: the land mesh is all land (its own sand, rock and wet sand below); the sea pixel paints no rock face
+    if (vBedG.y > 0.5) cover = 1.0;
+` : ""}${ROCKY_PAGE && !LAND_NEW ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // ... and anything drawn inside the cliff foot (uIsA.y) more than ~0.2 m up is the face itself: thin
     // face triangles whose corners all sit near the foot ring left a few pale specks.
     {
@@ -4034,7 +4036,21 @@ vec2 sweFlux(vec2 world) {
                          : texelFetch(coastState, ivec2(int(g.x), int(uHm) + int(g.y)), 0).gb;
   return vec2(abs(f.x) < 1.0e3 ? f.x : 0.0, abs(f.y) < 1.0e3 ? f.y : 0.0);
 }
-` : ""}
+${LAND_NEW ? `// 0.13.1 #139: the one swash read at a pixel (rest: its undisplaced x, z), shared by the sea's shape (water drawn only where
+// it is 1 cm deep or more) and the sand's colour (the film and the wetness memory on the face): sweSmooth, moved by the
+// same slight world-space warp the face's read always had. Computed once a pixel (gShoreOk).
+uniform float uLandOn;
+vec2 gShoreRd = vec2(0.0);
+float gShoreOk = 0.0;
+vec2 shoreRead(vec2 rest) {
+  if (gShoreOk > 0.5) return gShoreRd;
+  vec2 wq = vec2(sfNoise(rest * 0.33 + 3.1), sfNoise(rest * 0.33 + 17.3)) - 0.5
+          + 0.5 * (vec2(sfNoise(rest * 1.05 + 5.7), sfNoise(rest * 1.05 + 29.1)) - 0.5);
+  gShoreRd = sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq);
+  gShoreOk = 1.0;
+  return gShoreRd;
+}
+` : ""}` : ""}
 void main() {
   // #76 seen from under the water (uUW.x: the eye is in or at the water): the floor directly, through the water.
   if (vKind > 1.5 && uUW.x > 0.5 && sfRaw < 0.5 && uwWaterPx(normalize(vWorld - uUWEye)) > 0.5) {
@@ -4069,7 +4085,18 @@ void main() {
     gl_FragColor.rgb *= dayTint;
     return;
   }
-  // #76 the surface seen from below: Snell's window through the live normal (the grid's and the chop patch's),
+${LAND_NEW ? `  // 0.13.1 #139: the sea is water only. Over the land mesh's footprint, where the swash read says the water here is under
+  // 1 cm deep, there is no sea pixel: the land mesh under it shows. (Not the land mesh itself, vBedG.y 1.)
+  // Only inside the solver's square, well within its drawn edge (sweEdgeW's rounded square starts at 0.76; under 2 m of
+  // water the solver is the whole drawn surface there): outside it the read is 0 and the sea is the FFT's, over the bed.
+  if (uIsland > 0.5 && uLandOn > 0.5 && vBedG.y < 0.5) {
+    vec2 lq = abs(vSea.xy - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0);
+    if (lq.x * lq.x * lq.x + lq.y * lq.y * lq.y < ${(LAND_SQ ** 3).toFixed(6)}) {
+      float lbC = islandBed(vSea.xy);
+      if (lbC > ${LAND_BOTTOM.toFixed(2)} + 0.5 && shoreRead(vSea.xy).x < 0.01) discard;
+    }
+  }
+` : ""}  // #76 the surface seen from below: Snell's window through the live normal (the grid's and the chop patch's),
   // total internal reflection outside it, then the water on the way to the eye and its shafts.
   // Which side is the pixel's: below the waterline split (its ray starts in the water) every surface fragment is the
   // underside, whichever way its facet leans; above it an underside facet is left out (nothing added, no discard).
@@ -4588,7 +4615,7 @@ export function createView(canvas) {
   const gpuLocs = gpuProgram ? locate(gpuProgram) : null;
   const fftLocs = fftProgram ? locate(fftProgram) : null;
   if (fftLocs) {
-    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "uFloorMain", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
+    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "uFloorMain", "uLandOn", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
       fftLocs[name] = gl.getUniformLocation(fftProgram, name);
     }
     fftLocs.subMss = gl.getUniformLocation(fftProgram, "subMssU");
@@ -4619,6 +4646,8 @@ export function createView(canvas) {
     gl.useProgram(was);
   }
   const fftMesh = { xz: gl.createBuffer(), meta: gl.createBuffer(), index: gl.createBuffer(), count: 0, key: "" };
+  // 0.13.1 #139: the island's static land mesh (fftView.js buildLandMesh), drawn with the sea's program
+  const landMesh = LAND_NEW ? { xz: gl.createBuffer(), meta: gl.createBuffer(), index: gl.createBuffer(), count: 0, key: "" } : null;
   const fftParams = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
   const lodBias = Number(fftParams.get("lodBias") || 1);
   const minLod = Number(fftParams.get("minLod") || 0);
@@ -6244,6 +6273,18 @@ export function createView(canvas) {
       fftMesh.chunks = m.chunks;
       fftMesh.key = `${fft.N}/${fft.L}`;
     }
+    if (fft && landMesh && state.island && state.island.on) {
+      const C = state.island, key = `${state.size || 250}/${state.depth}/${C.cx}/${C.cz}`;
+      if (landMesh.key !== key) {
+        const I = useIsland(state.size || 250, state.depth);
+        const m = buildLandMesh({ ...I, cx: C.cx || 0, cz: C.cz || 0, size: state.size || 250, sweSpan: C.sweSpan, sweOx: C.sweOx, sweOz: C.sweOz }, state.depth, (x, z) => sandbarBed(x, z, state.depth, I));
+        gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.xz); gl.bufferData(gl.ARRAY_BUFFER, m.xz, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.meta); gl.bufferData(gl.ARRAY_BUFFER, m.meta, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, landMesh.index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.index, gl.STATIC_DRAW);
+        landMesh.count = m.index.length; landMesh.key = key;
+        globalThis.__oceanLand = { verts: m.verts, tris: m.index.length / 3, rings: m.rings, rhoMax: m.rhoMax };
+      }
+    }
     if (!fft && (builtFor !== state.n || builtSize !== state.size)) {
       buildGrid(state.n, state.size);
       if (builtSize !== state.size) sizeChanged(state.size);
@@ -6818,6 +6859,22 @@ export function createView(canvas) {
           gl.disable(gl.BLEND); gl.cullFace(gl.BACK); gl.disable(gl.CULL_FACE);
         });
         gl.uniform2f(locs.uFloorMain, 0, 0);
+        // 0.13.1 #139: the land, a static mesh on the bed, before the sea (which is water only over it); pushed back a
+        // little so a thin sheet of water over it wins the depth test. From under the water: not drawn (#135).
+        const landOn = !!(landMesh && landMesh.count > 0 && !uw && state.island && state.island.on);
+        if (locs.uLandOn) gl.uniform1f(locs.uLandOn, landOn ? 1 : 0);
+        if (landOn) timed("render:land", SKIPPASS.includes("land") ? () => {} : () => {
+          if (vao) gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.xz);
+          gl.vertexAttribPointer(locs.xz, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.meta);
+          gl.vertexAttribPointer(locs.meta, 4, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, landMesh.index);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          polyOffset(gl, 1.0, 1.0);
+          gl.drawElements(gl.TRIANGLES, landMesh.count, gl.UNSIGNED_INT, 0);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        });
         gl.bindBuffer(gl.ARRAY_BUFFER, fftMesh.xz);
         gl.vertexAttribPointer(locs.xz, 2, gl.FLOAT, false, 0, 0);
         gl.bindBuffer(gl.ARRAY_BUFFER, fftMesh.meta);
