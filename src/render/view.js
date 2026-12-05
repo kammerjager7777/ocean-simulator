@@ -5757,7 +5757,7 @@ export function createView(canvas) {
     // nothing has the focus (a focused HUD control keeps its own arrows), and never with a modifier.
     const free = (t) => !t || t === document.body || t === document.documentElement || t === canvas;
     addEventListener("keydown", (e) => {
-      if (!FP.mode) return;
+      if (!FP.mode || globalThis.__oceanBenchLock) return; // #149 ?bench=1 holds the camera for its run
       FP.run = e.shiftKey;
       if (e.key === "Escape" && free(e.target)) { if (!(globalThis.__oceanHudBusy && globalThis.__oceanHudBusy())) camMode("orbit"); return; } // #52 an open HUD level takes Esc first
       // #75 the free camera owns W A S D, Q, E, the arrows and R (field of view back to 45 degrees) while it flies,
@@ -5882,6 +5882,7 @@ export function createView(canvas) {
   const BOAT_DRAG_OLD = new URLSearchParams(location.search).get("boatdrag") === "old";
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
+    if (globalThis.__oceanBenchLock) return; // #149 ?bench=1 holds the camera for its run
     // Left drag orbits (as before). Right drag, middle drag or Shift + left drag pans the target.
     // The on-sea UI (core.js) has already taken any press on a handle, the buoy or a slider.
     const pan = !FP.mode && (event.button === 1 || event.button === 2 || (event.button === 0 && event.shiftKey));
@@ -5898,7 +5899,7 @@ export function createView(canvas) {
   });
   canvas.addEventListener("pointercancel", () => { drag = null; });
   canvas.addEventListener("pointermove", (event) => {
-    if (!drag) return;
+    if (!drag || globalThis.__oceanBenchLock) return;
     const dx = event.clientX - drag.lastX, dy = event.clientY - drag.lastY;
     if (Math.hypot(event.clientX - drag.x0, event.clientY - drag.y0) >= 4) drag.moved = true;
     drag.lastX = event.clientX; drag.lastY = event.clientY;
@@ -5924,6 +5925,7 @@ export function createView(canvas) {
   let padT = -1e9;
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
+    if (globalThis.__oceanBenchLock) return; // #149
     const dx = event.deltaX, dy = event.deltaY, now = performance.now();
     if (FP.mode) { // #21 (b): the wheel sets the chase distance; the deck and the beach eye stay put
       // #75 the free camera: the wheel (or a pinch) sets the field of view, 20-90 degrees

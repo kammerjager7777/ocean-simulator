@@ -32,6 +32,8 @@ if (chopSpectrum === "pm" || chopSpectrum === "elfouhaily") {
   for (const band of scenario.bands) if (band.id === "chop") band.spectrum = chopSpectrum;
 }
 const params = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+// #149 ?bench=1: the address as loaded (the size/depth clean-up below rewrites it), for the bench overlay's flags line.
+const LOAD_QUERY = typeof location !== "undefined" ? location.search : "";
 const wind = createWind({ direction: Math.PI / 2, speed: 12, gust: "continuous" });
 globalThis.__waves = shareBoot && shareBoot.waves === "hybrid" ? "hybrid" : "spectral";
 if (shareBoot) {
@@ -84,6 +86,16 @@ if (!surface) surface = createSurface(scenario, wind);
 if (typeof window !== "undefined") window.__surface = surface;
 if (typeof window !== "undefined") { window.__physics = { mode: physicsMode, note: physicsNote }; window.__surface = surface; window.__wind = wind; }
 const perf = params.get("perf") === "1" ? createPerf(view.gl, physicsMode) : null;
+// #149 ?bench=1 (bench.js, loaded only with the flag): 10 s warm-up, ?benchsec= s recorded (default 30), the
+// camera and the sea locked for the run (view.js reads __oceanBenchLock from here on, before bench.js arrives).
+let bench = null;
+if (params.get("bench") === "1") {
+  globalThis.__oceanBenchLock = true;
+  import("./bench.js").then(({ createBench, benchSeconds }) => {
+    const m = /v\d+(?:\.\d+)*(?:\s+(?:alpha|beta))?/.exec(document.title || "");
+    bench = createBench({ gl: view.gl, canvas, query: LOAD_QUERY, seconds: benchSeconds(params.get("benchsec")), version: m ? m[0] : document.title, physicsMode, island: ISLAND_PAGE ? ISLAND_TYPE : null });
+  }, (error) => { globalThis.__oceanBenchLock = false; console.error("bench:", error); window.__bench = { done: true, completed: false, error: String(error && error.message || error) }; });
+}
 
 const dir = document.querySelector("#dir");
 const spd = document.querySelector("#spd");
@@ -511,6 +523,7 @@ function frame(now) {
   // v29.2 glass UI: the stats strip reads the latest state and held-frame count (read-only).
   window.__oceanState = state; if (held) window.__oceanHeld = (window.__oceanHeld || 0) + 1;
   if (perf) perf.record(now, t1 - t0, performance.now() - t0, { held: !!waitCard, simTime, lags: surface.takeLags ? surface.takeLags() : [], passTimes: surface.passTimes });
+  if (bench) bench.record(now, { held: !!waitCard, paused: !waitCard && !!state && pause.checked, simTime });
 }
 
 if (physicsNote) {
