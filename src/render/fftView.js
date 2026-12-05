@@ -232,6 +232,7 @@ const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" 
 ` : (FFT_ISLAND && LIP_ON ? "  vLipSh = 0.0;\n" : "");
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
+uniform vec2 uFloorMain; // (#130) x: 1 for the main view's floor-grid draw, 0 for the scene pass; y: ?floorlift= metres (main view only)
 uniform vec2 uMapOrigin;
 uniform float uMapSpan;
 uniform float uHm;
@@ -499,7 +500,8 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
     // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
     // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
     // Its dry part is kept under the sea instead, out of sight under the crown.
-${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE && !CROWNGREY_OLD ? `    // Issue #10: on the beach and reef pages the floor grid's dry part lay on the bed too, the same
+${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE ? `    const float FLOOR_MAIN_DROP = 0.3;
+    // Issue #10: on the beach and reef pages the floor grid's dry part lay on the bed too, the same
     // height as the land sheet (the surface mesh, drawn on the bed above the water) but on its own,
     // coarser triangles: across the crown's relief one mesh's chords stood a few centimetres above the
     // other's, and where the floor's won the depth test it showed through as flat grey polygons (1-3 m,
@@ -509,7 +511,15 @@ ${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE && !C
     // follows the crown rather than being flattened to -0.35 m (97a0102): flattened, it most likely stopped hiding
     // the floor and coral heads behind the island in the opaque layer the blended sea is drawn over, and
     // the ship's boat-cam view lost ~1.1 ms a frame shading them.
-    vWorld.y -= 0.15 * smoothstep(0.1, 0.45, vWorld.y);
+    // (#130) In the main view (uFloorMain.x, never the scene pass, whose height the sea's refraction reads) the
+    // floor also drops 0.3 m under the bed from 0.1 m under still water up: the swash band between still
+    // water and +0.1 m was kept off the land sheet by polygonOffset alone, and where a GPU's depth test let
+    // the floor win it drew flat grey. Under -0.3 m the main view's floor is below 0.3 m of opaque sea, so
+    // nothing seen moves. The larger of the two drops, not their sum.
+    vWorld.y -= max(${CROWNGREY_OLD ? "0.0" : "0.15 * smoothstep(0.1, 0.45, vWorld.y)"}, uFloorMain.x * FLOOR_MAIN_DROP * smoothstep(-0.3, -0.1, vWorld.y));
+    // ?floorlift= (dev, #130): lifts the main view's floor grid, to stand in for a GPU whose depth test
+    // loses the floor-vs-sheet fight (0 in the scene pass and by default).
+    vWorld.y += uFloorMain.y;
 ` : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
   } else if (meta.w > 2.5 && meta.w < 3.5) {
     // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the

@@ -1168,6 +1168,13 @@ float seafloorSeeThrough() {
 
 // 0.10 #item7: ?perf10=old turns off the top-down / far-view savings (view.js, the floor behind the opaque sea).
 const PERF10_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("perf10") === "old";
+// #130 (dev): ?greyfix=old is 0.12.1's floor gate (10 m, no hysteresis), coral gated with the floor and no main-view
+// floor drop. ?floorlift=<m> lifts the main view's floor grid (uFloorMain.y), to stand in for a GPU that loses the
+// floor-vs-land-sheet depth fight in the swash band.
+const GREYFIX_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("greyfix") === "old";
+const FLOOR_LIFT = (() => { const v = Number(typeof location !== "undefined" ? new URLSearchParams(location.search).get("floorlift") : 0); return Number.isFinite(v) ? v : 0; })();
+// #130: whether the main view's floor and walls were left out last frame (the hysteresis below).
+let floorHidden = false;
 // ?skippass=rays,scene,block,clusters,walls,fftMesh (diagnosis only): leave those render passes out, to weigh them by
 // A/B frame time where the GPU pass timers are not usable (headless ANGLE/Metal: queue-polluted, or not draining).
 const SKIPPASS = (typeof location !== "undefined" ? new URLSearchParams(location.search).get("skippass") || "" : "").split(",");
@@ -4572,7 +4579,7 @@ export function createView(canvas) {
   const gpuLocs = gpuProgram ? locate(gpuProgram) : null;
   const fftLocs = fftProgram ? locate(fftProgram) : null;
   if (fftLocs) {
-    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
+    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "uFloorMain", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
       fftLocs[name] = gl.getUniformLocation(fftProgram, name);
     }
     fftLocs.subMss = gl.getUniformLocation(fftProgram, "subMssU");
@@ -6754,8 +6761,20 @@ export function createView(canvas) {
         // coral and the walls drawn here only show through the box's outer side walls. With the eye in the air (10 m up and
         // more) and inside the box's footprint no outer face can be seen: every one of their pixels is overdrawn by the sea,
         // so they are not drawn (the scene pass, which the sea refracts through, still is). ?perf10=old draws them always.
-        const hideFloor = !PERF10_OLD && !uw && eye[1] > 10 && Math.abs(eye[0]) < 0.5 * fft.L - 1 && Math.abs(eye[2]) < 0.5 * fft.L - 1;
+        // #130: with a hard 10 m line (and the footprint edge) a tiny camera move flipped the floor, coral and walls in and
+        // out. The gate now has hysteresis: hidden from 11 m up and 4 m inside the edge, shown again under 9 m or within 1 m.
+        const insideBox = (m) => Math.abs(eye[0]) < 0.5 * fft.L - m && Math.abs(eye[2]) < 0.5 * fft.L - m;
+        let hideFloor;
+        if (GREYFIX_OLD) hideFloor = !PERF10_OLD && !uw && eye[1] > 10 && insideBox(1);
+        else if (PERF10_OLD || uw) hideFloor = false;
+        else if (floorHidden) hideFloor = eye[1] > 9 && insideBox(1);
+        else hideFloor = eye[1] > 11 && insideBox(4);
+        floorHidden = hideFloor;
         globalThis.__oceanFloorHidden = hideFloor;
+        // #130: the floor grid drawn here sits lower in the swash band than the scene pass's (fftView, uFloorMain). Only
+        // with the eye in the air, where the sea in front of it is opaque: from under the water the shallow floor is
+        // seen directly, and stays where it was.
+        gl.uniform2f(locs.uFloorMain, GREYFIX_OLD || uw ? 0 : 1, FLOOR_LIFT);
         if (!hideFloor) timed("render:block", SKIPPASS.includes("block") ? () => {} : () => {
           gl.enable(gl.POLYGON_OFFSET_FILL);
           polyOffset(gl, 1.5, 2.0);
@@ -6764,7 +6783,10 @@ export function createView(canvas) {
           gl.drawElements(gl.TRIANGLES, blockMesh.count - blockMesh.wallCount, gl.UNSIGNED_INT, blockMesh.wallCount * 4);
           gl.disable(gl.POLYGON_OFFSET_FILL);
         });
-        if (clusters.program && clusters.count > 0 && !hideFloor) {
+        // #130: coral is drawn whenever the eye is above the water, whatever the floor gate: the opaque sea overdraws the
+        // submerged heads, and the ones standing out of the water no longer pop in and out with the gate. (Under the
+        // water the gate is never shut.) ?greyfix=old gates them with the floor again.
+        if (clusters.program && clusters.count > 0 && !(GREYFIX_OLD && hideFloor)) {
           timed("render:clusters", SKIPPASS.includes("clusters") ? () => {} : () => {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
@@ -6786,6 +6808,7 @@ export function createView(canvas) {
           gl.drawElements(gl.TRIANGLES, blockMesh.wallCount, gl.UNSIGNED_INT, 0);
           gl.disable(gl.BLEND); gl.cullFace(gl.BACK); gl.disable(gl.CULL_FACE);
         });
+        gl.uniform2f(locs.uFloorMain, 0, 0);
         gl.bindBuffer(gl.ARRAY_BUFFER, fftMesh.xz);
         gl.vertexAttribPointer(locs.xz, 2, gl.FLOAT, false, 0, 0);
         gl.bindBuffer(gl.ARRAY_BUFFER, fftMesh.meta);
