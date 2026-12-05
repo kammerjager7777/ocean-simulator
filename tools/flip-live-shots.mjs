@@ -400,6 +400,26 @@ if (mode === "shots") {
     report(off, "levels off");
     await off.p.close();
   }
+} else if (mode === "sheet") {
+  // (step 4 addendum) comparison sheets from a diag run's frames (--from <dir>): for each of --views q3,along,topw the flip-off
+  // frame over the flip-on frame at every moment (sheet-<view>-N.png, six moments a sheet), and the slices (sheet-slice.png)
+  const { readdirSync } = await import("node:fs");
+  const from = opt("from", ""), files = readdirSync(from);
+  const p = await b.newPage({ viewport: { width: 1920, height: 400 } });
+  const make = async (nameOut, cols, rowsOf, w) => {
+    const html = `<html><body style="margin:0;background:#111;color:#eee;font:14px monospace"><table cellspacing=2>` + rowsOf.map(([lab, fn]) => `<tr><td>${lab}</td>` + cols.map((c) => `<td>${fn(c) ? `<img width=${w} src="file://${from}/${fn(c)}"><br>${c}` : ""}</td>`).join("") + "</tr>").join("") + "</table></body></html>";
+    writeFileSync(`${out}/${nameOut}.html`, html);
+    await p.goto(`file://${out}/${nameOut}.html`, { waitUntil: "load" });
+    await p.screenshot({ path: `${out}/${nameOut}.png`, fullPage: true });
+    console.log("sheet " + nameOut + " " + cols.join(","));
+  };
+  for (const v of opt("views", "q3,along,topw").split(",")) {
+    const tags = files.filter((f) => f.startsWith(`on-${v}-t`)).map((f) => f.slice(`on-${v}-`.length, -4)).sort();
+    for (let i = 0, n = 1; i < tags.length; i += 6, n += 1) await make(`sheet-${v}-${n}`, tags.slice(i, i + 6), [["off", (t) => (files.includes(`off-${v}-${t}.png`) ? `off-${v}-${t}.png` : "")], ["on", (t) => `on-${v}-${t}.png`]], 310);
+  }
+  const sl = files.filter((f) => f.startsWith("slice-mid-t")).sort();
+  for (let i = 0, n = 1; i < sl.length; i += 3, n += 1) await make(`sheet-slice-${n}`, sl.slice(i, i + 3), [["slice", (f) => f]], 620);
+  await p.close();
 } else if (mode === "watch") {
   const flip = /(^|&)flip=1(&|$)/.test(Q);
   const until = Number(opt("until", "20"));

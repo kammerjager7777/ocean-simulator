@@ -167,9 +167,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const SLOT_NODES = Math.ceil(MAX_CELLS * 1.06);    // every slot holds any box (the one made at load too)
   const VIEW = ["surface", "particles", "both"].includes(q.get("flipview")) ? q.get("flipview") : "surface";
   const KV = Math.max(0, num("flipkv", 0)), SOR = Math.round(clamp(num("flipsor", 120), 10, 400));
-  const LEAD = clamp(num("fliplead", LEAD_DEF), 0.3, 4), LOD = q.get("fliplod") === "1", RECENTRE = q.get("fliprecentre") !== "0", FREE_SIDES = q.get("flipsides") === "free", AMP = q.get("flipamp") === "1";
+  const LEAD = clamp(num("fliplead", LEAD_DEF), 0.3, 4), LOD = q.get("fliplod") === "1", RECENTRE = q.get("fliprecentre") !== "0", FREE_SIDES = q.get("flipsides") === "free", AMP = q.get("flipamp") !== "0";   // (step 4: on by default, by ?flipampk=)
   // step 3: the frame's GPU budget for all boxes, and what a substep costs (ms a cell and SOR sweep: measured)
-  const BUDGET_MS = clamp(num("flipms", 14), 1, 5000), FRAME_DT = clamp(num("flipframe", 0), 0, 0.05), CFL = clamp(num("flipcfl", 1.0), 0.3, 2), MARGIN = clamp(num("flipmargin", 3), 0.5, 8), LAG_MAX = clamp(num("fliplag", 1e6), 0.2, 1e6);   // (step 4: no box is given up for lag unless ?fliplag= asks)
+  const BUDGET_MS = clamp(num("flipms", 14), 1, 5000), FRAME_DT = clamp(num("flipframe", 0), 0, 0.05), CFL = clamp(num("flipcfl", 1.3), 0.3, 2), MARGIN = clamp(num("flipmargin", 3), 0.5, 8), LAG_MAX = clamp(num("fliplag", 1e6), 0.2, 1e6);   // (step 4: no box is given up for lag unless ?fliplag= asks)
   // owner guidance (NOTES-3 30): one live box at a time, on the largest breaker; 20 to 30 m of the crest (?flipwide=,
   // nearest the camera; down to ?flipwidemin= when the budget asks); cells no coarser than Hb / ?fliphb= (10), and
   // Hb / ?fliphblast= (8) only when the narrowest box still does not fit; ?flipone=0 gives the stretches their boxes back
@@ -178,7 +178,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // step 4: SOR iterations a substep (?flipits=) and its relaxation factor (?flipomega=); the end zones along the crest (?fliptaper= m,
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
   // threshold in wave speeds (?flipcrest=); blobs under ?flipblob= cells are not meshed; ?flipqueue= frames of box work the sea may run ahead
-  const ITS = Math.round(clamp(num("flipits", 60), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
+  const AMP_K = clamp(num("flipampk", 0.5), 0, 1);   // how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
+  const ITS = Math.round(clamp(num("flipits", 24), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
   const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
   const BLOB = Math.round(clamp(num("flipblob", 8), 0, 40)), QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
   const ITS_FIX = Math.round(clamp(num("flipits", 0), 0, 400)), ITS_MIN = Math.round(clamp(num("flipitsmin", 24), 8, 400)), BIG = clamp(num("flipbig", 0.8), 0, 1);
@@ -598,7 +599,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     if (AMP) {
       let lo = Infinity, hi = -Infinity;
       for (let i = 0; i < nx; i += 1) { const e = seaEta(e1, (nz >> 1) * nx + i, b.bed[(nz >> 1) * nxT + i + S]); if (Number.isFinite(e)) { lo = Math.min(lo, e); hi = Math.max(hi, e); } }
-      b.amp = clamp(b.Hb / Math.max(hi - lo, 0.2), 1, 1.6);
+      b.amp = 1 + AMP_K * (clamp(b.Hb / Math.max(hi - lo, 0.2), 1, 1.6) - 1);
     }
     for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
       const m = k * nx + i, a = seaEta(e1, m, b.bed[k * nxT + i + S], b.amp), a0 = seaEta(e0, m, b.bed[k * nxT + i + S], b.amp);
