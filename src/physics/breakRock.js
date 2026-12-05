@@ -230,12 +230,20 @@ export function buildRock(B, bake, I, opts = {}) {
 //   SHEET_NF up the face from just under the water to the crown's edge (on the bed, 6 cm out from it),
 //   SHEET_NC over the crown, 4 m in from the edge (on the bed).
 // A vertex: x, y, z, the station (q + slice / SHEET_SUB), the part (0 bench, 1 face, 2 crown), its measure (metres
-// out from the waterline; height above still water; metres in from the edge), metres along the line.
-export const SHEET_SUB = 4, SHEET_NB = 24, SHEET_NF = 24, SHEET_NC = 8, SHEET_NS = SHEET_NB + SHEET_NF + SHEET_NC, SHEET_V = 7;
+// out from the waterline; height above still water; metres in from the edge), metres along the line, metres to the
+// nearer end of its stretch of cliff (the sheet tapers there).
+export const SHEET_SUB = 4, SHEET_NB = 24, SHEET_NF = 24, SHEET_NC = 8, SHEET_NS = SHEET_NB + SHEET_NF + SHEET_NC, SHEET_V = 8;
 export const ROCK_SHEET_ON = ROCK_ON && Q.get("rocksheet") !== "0";
 export function buildRockSheet(R, D, I) {
   const n = BREAK_RAYS, out = new Float32Array(n * SHEET_SUB * SHEET_NS * SHEET_V);
   const bed = (x, z) => sandbarBed(x, z, D, I), yTop = R.yTop;
+  // metres along the cliff to the nearer end of the stretch (a station that is no cliff, or a gap of 4 m)
+  const end = new Float32Array(n).fill(1e3), gap = (a, b) => Math.hypot(R.CX[b] - R.CX[a], R.CZ[b] - R.CZ[a]);
+  for (let pass = 0; pass < 2; pass += 1) for (let i = 0; i < 2 * n; i += 1) {
+    const q = pass ? (2 * n - 1 - i) % n : i % n, p = pass ? (q + 1) % n : (q + n - 1) % n;
+    if (!R.cliff[q]) { end[q] = 0; continue; }
+    const g = R.cliff[p] ? gap(p, q) : 9; end[q] = g > 4 ? 0 : Math.min(end[q], end[p] + g);
+  }
   for (let q = 0; q < n; q += 1) {
     const q1 = (q + 1) % n, pair = R.cliff[q] && R.cliff[q1] && Math.hypot(R.CX[q1] - R.CX[q], R.CZ[q1] - R.CZ[q]) < 4;
     for (let k = 0; k < SHEET_SUB; k += 1) {
@@ -251,7 +259,8 @@ export function buildRockSheet(R, D, I) {
       let xe = 4, yPrev = 0;
       for (let x = 0.05; x < 4; x += 0.05) { const y = bed(wx - nx * x, wz - nz * x); if (y >= yTop - 0.05 || (y > 0.5 * yTop && y - yPrev < 0.025)) { xe = x; break; } yPrev = y; }
       const arc = R.arc[q] + (pair ? (R.arc[q1] - R.arc[q]) * t : 0), Lb = Math.min(16, 1.1 * Math.max(R.Lp[q], 3));
-      const put = (j, x, y, z, part, m) => { const o = o0 + j * SHEET_V; out[o] = x; out[o + 1] = y; out[o + 2] = z; out[o + 4] = part; out[o + 5] = m; out[o + 6] = arc; };
+      const dEnd = pair ? end[q] + (end[q1] - end[q]) * t : end[q];
+      const put = (j, x, y, z, part, m) => { const o = o0 + j * SHEET_V; out[o] = x; out[o + 1] = y; out[o + 2] = z; out[o + 4] = part; out[o + 5] = m; out[o + 6] = arc; out[o + 7] = dEnd; };
       for (let j = 0; j < SHEET_NB; j += 1) { const d = Lb * Math.pow(j / (SHEET_NB - 1), 1.3); put(j, wx + nx * d, 0.03, wz + nz * d, 0, d); }
       for (let j = 0; j < SHEET_NF; j += 1) { const x = -0.3 + ((xe + 0.3) * j) / (SHEET_NF - 1), y = bed(wx - nx * x, wz - nz * x); put(SHEET_NB + j, wx - nx * (x - 0.06), y + 0.02, wz - nz * (x - 0.06), 1, y); }
       for (let j = 0; j < SHEET_NC; j += 1) { const e = 4 * Math.pow(j / (SHEET_NC - 1), 1.5), x = xe + e; put(SHEET_NB + SHEET_NF + j, wx - nx * x, bed(wx - nx * x, wz - nz * x) + 0.04, wz - nz * x, 2, e); }

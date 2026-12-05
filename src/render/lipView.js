@@ -59,7 +59,13 @@ St slice(int col) {
   return o;
 }
 `;
-const NOISE_GLSL = `float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// (the sky a wet skin reflects: the lip's, and the rock sheet's)
+export const SKY_GLSL = `vec3 skyAt(vec3 d) {
+  float up = clamp(d.y, 0.0, 1.0);
+  return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
+}
+`;
+export const NOISE_GLSL = `float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
   return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
 float fbm(vec2 x) { return 0.55 * vn(x) + 0.3 * vn(2.1 * x + 3.7) + 0.15 * vn(4.3 * x + 1.3); }
@@ -141,11 +147,7 @@ void main() {
 precision highp float;
 uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform float uT; uniform float uPass;
 in vec3 vW; in vec3 vN; in vec4 vA; in vec4 vB; in vec3 vC; in float vE; in float vTh; in float vSh; out vec4 o;
-${NOISE_GLSL}vec3 skyAt(vec3 d) {
-  float up = clamp(d.y, 0.0, 1.0);
-  return mix(vec3(0.72, 0.81, 0.85), vec3(0.30, 0.50, 0.78), pow(up, 0.55));
-}
-void main() {
+${NOISE_GLSL}${SKY_GLSL}void main() {
   float part = vA.x, f = vA.y, b = vA.w;
   float arc = vB.x, tau = vB.y, aL = vB.z, H = vB.w;
   if (vA.z <= 0.003) discard;
