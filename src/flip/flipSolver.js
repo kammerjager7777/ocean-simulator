@@ -114,7 +114,7 @@ export async function createFlipSolver(gpu, cfg) {
   let nx = 0, ny = 0, nz = 0, h = 1, origin = [0, 0, 0], nodes = 0, gx = 1, gy = 1, gz = 1, c = 1, frac = null, shiftN = 0;
   const pool = createFlipPool(device);
   const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-  const UNI = 176, STATS = 64, READ = STATS + 32;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
+  const UNI = 176, STATS = 64, PROF = 5, READ = STATS + 32 + PROF * 16;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
 
   const B = {
     uni: pool.buffer("flip.uni", UNI, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
@@ -168,8 +168,8 @@ export async function createFlipSolver(gpu, cfg) {
 
   let querySet = null, queryBuf = null;
   if (gpu.timestamps) {
-    querySet = device.createQuerySet({ type: "timestamp", count: 2 });
-    queryBuf = pool.buffer("flip.query", 16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
+    querySet = device.createQuerySet({ type: "timestamp", count: 2 * PROF });
+    queryBuf = pool.buffer("flip.query", 16 * PROF, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
   }
 
   // the kernels' layouts and pipelines: made once a device and kind, shared by every solver of it
@@ -312,7 +312,7 @@ export async function createFlipSolver(gpu, cfg) {
     Object.assign(st, { t: s.t0 || 0, step: 0, dt: 0, particles: s.count, cells: 0, fluidVolume: 0, volume0: 0, volSmooth: 0, volSmooth0: 0, volCount: 0, volCount0: 0,
       maxSpeed: s.maxSpeed0 ?? c, substeps: 0, residual: 0, spray: 0, foam: 0, gpuMs: null, nan: 0, divTarget: 0, inflow: 0, volBudget: 0, bud0: 0, statStep: 0, sorIters, dSpray: 0, dFoam: 0, dBubble: 0 });
     live.fade = 0; live.volRef = 0; live.spray = s.spray ?? 0; live.taper = s.taper ?? 0; live.taperK = s.taperK ?? 0; live.crest = s.crest ?? 1;
-    live.tgtAdv = s.tgtAdv ? 1 : 0; live.tgtT = s.t0 || 0; live.foamG = s.foamG ?? 0; live.tall = s.tall ? 1 : 0;
+    live.tgtAdv = s.tgtAdv ? 1 : 0; live.tgtT = s.t0 || 0; live.foamG = s.foamG ?? 0; live.tall = s.tall ? 1 : 0; live.prof = !!s.prof;
     if (BOX) {
       // the multigrid levels of this grid: halved (rounded up) while every side stays 4 cells or more
       Object.assign(mg, { cycles: 0, n1: 2, n2: 3, nc: 16, omega: 1.3, omegaC: 1.5, alpha: 1.6, gamma: 2 }, s.mg || {});
@@ -399,7 +399,13 @@ export async function createFlipSolver(gpu, cfg) {
     const enc = device.createCommandEncoder({ label: "flip.step" });
     const diagNow = !!D && st.step % diagEvery === 0;
     const timed = querySet && !diagNow;
-    let pass = enc.beginComputePass(timed ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {});
+    // (step 5) ?flipprof=1: the substep in five timed passes (particles to grid; level set, walls, rows; pressure; projection;
+    // grid to particles, compaction, seeding) for the log's profile; else one
+    const prof = timed && live.prof;
+    let seg = 0;
+    const tw = () => (timed ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 2 * seg, endOfPassWriteIndex: 2 * seg + 1 } } : {});
+    const cut = () => { if (!prof) return; pass.end(); seg += 1; pass = enc.beginComputePass(tw()); };
+    let pass = enc.beginComputePass(tw());
     const grid = (pipe, group) => { pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroups(gx, gy, gz); };
     const part = (pipe, group) => { pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroupsIndirect(B.indirect, 0); };
     if (BOX) grid(pipes.flux, G.flux);                    // (the volume budget: this step's flow through the counted region's faces)
@@ -408,6 +414,7 @@ export async function createFlipSolver(gpu, cfg) {
     if (maccormack) grid(pipes.advectMC, G.advectMC);
     grid(pipes.clearAcc, G.clearAcc);                     // 3
     part(pipes.p2g, G.p2g);
+    cut();
     if (smoothN % 2 === 1) { grid(pipes.union, G.unionS); grid(pipes.smooth, G.smooth); }   // 4
     else grid(pipes.union, G.union);
     for (let i = 0; i < (smoothN >> 1); i++) { grid(pipes.smooth, G.smoothBack); grid(pipes.smooth, G.smooth); }
@@ -417,6 +424,7 @@ export async function createFlipSolver(gpu, cfg) {
     if (BOX) grid(pipes.relax0, G.relax);                 // the ocean at the walls: velocity and φ
     grid(pipes.divCoef, G.divCoef);                       // 7
     if (diagNow) { pass.end(); enc.copyBufferToBuffer(B.velA, 0, D.velPre, 0, nodes * 16); pass = enc.beginComputePass(); }
+    cut();
     if (BOX && mg.cycles > 0) {                           // 8 (step 5): multigrid cycles, warm-started as the SOR is
       const at = (l) => { const d = MG[l].dims; return [Math.ceil(d[0] / 8), Math.ceil(d[1] / 8), Math.ceil(d[2] / 4)]; };
       const smoothL = (l, n) => {
@@ -440,10 +448,12 @@ export async function createFlipSolver(gpu, cfg) {
         pass.setPipeline(pipes.sor1); pass.dispatchWorkgroups(gx, gy, gz);
       }
     }
+    cut();
     grid(pipes.stats, G.stats);
     grid(pipes.project, G.project);                       // 9
     grid(pipes.extrap, G.extrapAB); grid(pipes.extrap, G.extrapBA); grid(pipes.extrap, G.extrapAB); grid(pipes.extrapLast, G.extrapBA);
     if (BOX) grid(pipes.relax1, G.relax);
+    cut();
     part(pipes.g2p, G.g2p);                               // 10
     if (BOX) part(pipes.relaxP, G.relaxP);
     if (BOX) { pass.setPipeline(pipes.diffuse); pass.setBindGroup(0, G.diffuse); pass.dispatchWorkgroups(Math.ceil(DCAP / 256)); }
@@ -451,13 +461,17 @@ export async function createFlipSolver(gpu, cfg) {
     grid(pipes.seed, G.seed);
     pass.setPipeline(pipes.finalize); pass.setBindGroup(0, G.finalize); pass.dispatchWorkgroups(1);
     pass.end();
-    enc.copyBufferToBuffer(B.partB, 0, B.partA, 0, capacity * PARTICLE_BYTES);
+    // (step 5) only the particles there can be: the last count read back and a quarter more (a live box; the whole 77 MB a
+    // substep before). The count grows by reseeding, a few per cent a step at most.
+    const nCopy = BOX && st.step > 4 && st.particles > 0 && st.statStep >= st.step - 3 ? Math.min(capacity, Math.ceil(1.25 * st.particles) + 65536) : capacity;
+    enc.copyBufferToBuffer(B.partB, 0, B.partA, 0, nCopy * PARTICLE_BYTES);
     // the step's numbers: the tank waits for them (collect); a live box takes them when they come, into a free buffer
     const rd = reads.find((r) => !r.busy) || null;
-    if (timed) enc.resolveQuerySet(querySet, 0, 2, queryBuf, 0);
+    const nseg = seg + 1;
+    if (timed) enc.resolveQuerySet(querySet, 0, 2 * nseg, queryBuf, 0);
     if (rd) {
       enc.copyBufferToBuffer(B.stats, 0, rd.buf, 0, STATS);
-      if (timed) enc.copyBufferToBuffer(queryBuf, 0, rd.buf, STATS, 16);
+      if (timed) enc.copyBufferToBuffer(queryBuf, 0, rd.buf, STATS + 32, 16 * nseg);
       if (BOX) enc.copyBufferToBuffer(B.bud, 0, rd.buf, STATS + 16, 16);
     }
     if (diagNow) {
@@ -476,20 +490,24 @@ export async function createFlipSolver(gpu, cfg) {
       rd.buf.mapAsync(GPUMapMode.READ).then(() => {
         const r = rd.buf.getMappedRange().slice(0);
         rd.buf.unmap(); rd.busy = false;
-        if (g0 === gen && !lost) parse(r, timed, step);
+        if (g0 === gen && !lost) parse(r, timed, step, nseg);
       }, () => { rd.busy = false; });
     }
   }
-  function parse(r, timed, step) {
+  function parse(r, timed, step, nseg = 1) {
     const s = new Uint32Array(r, 0, STATS / 4);
-    if (timed) { const q = new BigUint64Array(r.slice(STATS, STATS + 16)); st.gpuMs = Number(q[1] - q[0]) / 1e6; }
+    if (timed) {
+      const q = new BigUint64Array(r.slice(STATS + 32, STATS + 32 + 16 * nseg)), ms = [];
+      for (let i = 0; i < nseg; i += 1) ms.push(Number(q[2 * i + 1] - q[2 * i]) / 1e6);
+      st.gpuMs = ms.reduce((a, b) => a + b, 0); st.prof = nseg > 1 ? ms : null;
+    }
     const h3 = h * h * h;
     st.fluidVolume = s[0] / 1024 * h3; st.volSmooth = s[8] / 1024 * h3; st.volCount = s[9] / 1024 * h3;
     const bu = BOX ? new Int32Array(r, STATS + 16, 4) : null, bsum = bu ? bu[0] + bu[1] : 0;
     if (needV0) { needV0 = false; st.volume0 = st.fluidVolume; st.volSmooth0 = st.volSmooth; st.volCount0 = st.volCount; st.bud0 = bsum; }
     if (BOX) { st.inflow = (bsum - st.bud0) / 1024 * h3; st.volBudget = st.volume0 + st.inflow; st.statStep = step; }
     st.cells = s[1];
-    st.residual = s[2] / 1e6;
+    st.residual = s[2] / 1e6; st.resMean = s[1] > 0 ? s[13] / 256 / s[1] : 0;
     st.maxSpeed = s[3] / 65536;
     st.spray = s[4]; st.foam = s[5]; st.particles = s[6]; st.nan = s[7];
     st.dSpray = s[10]; st.dFoam = s[11]; st.dBubble = s[12];

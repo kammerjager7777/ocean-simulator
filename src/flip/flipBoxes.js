@@ -187,10 +187,14 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?fliplipfoam= 2 foam only from impacts of ?flipimpg= g and no thin-sheet white (default), 1 step 4's flags, 0 step 4 without the crest flag
   // ?flipdeep= the box's floor, breaker heights under still water, with a tall bottom row of cells down to the bed (0: step 4's floor, ?flipfloor=)
   // ?flipmg= multigrid cycles a substep (0: ?flipits= SOR sweeps)  ?flipmgn=n1,n2,nc smoothing sweeps  ?flipmga= correction scale  ?flipmgw= omega  ?flipmgg= 1 V, 2 W
+  // ?flipalign=0 the drawn barrel's stations keep the tracker's crest (step 4)  ?flipblend= m beyond a box's ends that follow it (12)
+  // ?flipprof=1 the substep's GPU time in five parts, in the stretch's last log line
+  const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 12), 2, 30), PROF = q.get("flipprof") === "1";
+  const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
   const LIPFOAM = clamp(Math.round(num("fliplipfoam", 2)), 0, 2), IMP_G = clamp(num("flipimpg", 8), 2, 60);
   const DEEP = clamp(num("flipdeep", 0), 0, 4), TALL = DEEP > 0;
-  const MGN = (q.get("flipmgn") || "").split(",").map(Number);
+  const MGN = (q.get("flipmgn") || "").split(",").map((v) => (v === "" ? NaN : Number(v)));
   const MG_OPT = { cycles: Math.round(clamp(num("flipmg", 0), 0, 4)), n1: Math.round(clamp(MGN[0] >= 0 ? MGN[0] : 2, 0, 8)), n2: Math.round(clamp(MGN[1] >= 0 ? MGN[1] : 3, 1, 8)), nc: Math.round(clamp(MGN[2] > 0 ? MGN[2] : 16, 1, 64)),
     omega: clamp(num("flipmgw", 1.3), 0.8, 1.7), omegaC: 1.5, alpha: clamp(num("flipmga", 1.6), 1, 2), gamma: Math.round(clamp(num("flipmgg", 2), 1, 2)) };
   const floorOf = (bed, y0) => (TALL ? bed : Math.max(bed, y0));   // the bed a column's water stands on (step 4: the box's false floor where the bed is deeper)
@@ -669,7 +673,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     b.oceanVolume = vol * h * h;
     return { nx, ny, nz, h, origin: [S * h, y0, 0], shift: S, waveSpeed: c, maxSpeed0: Math.max(c, 2), t0: t1, phi0, vel0, particles: parts, count,
       seed: 131 + b.id, sorIters: b.its, cfl: CFL, dtMax: 1 / 30, omega: OMEGA, spray: SPRAY_GAIN, taper: b.grp.tiles.length === 1 ? TAPER_M / h : 0, taperK: TAPER_K, crest: LIPFOAM === 1 ? CREST : -CREST,
-      tgtAdv: TGT_ADV, foamG: LIPFOAM === 2 ? IMP_G : 0, tall: TALL, mg: MG_OPT, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
+      tgtAdv: TGT_ADV, foamG: LIPFOAM === 2 ? IMP_G : 0, tall: TALL, mg: MG_OPT, prof: PROF, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
   }
 
   // the ocean's reference volume at the box's own time: through the last two reads (the box moves into shallower
@@ -872,7 +876,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       let best = 0, lines = 0;
       for (let k = ZW; k < nz - ZW; k += 1) { let n = 0; for (let i = 0; i < nx; i += 1) n += r.hf[(i + nx * k) * 4 + 2] >= 3 ? 1 : 0; if (n > best) best = n; if (n >= 12) lines += 1; }
       b.overNow = best; b.overLines = lines; b.overPeak = Math.max(b.overPeak || 0, best); b.overLinesPeak = Math.max(b.overLinesPeak || 0, lines);
-      if (st0(b)) { b.gpuSum = (b.gpuSum || 0) + st0(b).gpuMs; b.gpuN = (b.gpuN || 0) + 1; b.resMax = Math.max(b.resMax || 0, st0(b).residual || 0); b.resSum = (b.resSum || 0) + (st0(b).residual || 0); b.resN = (b.resN || 0) + 1;
+      if (st0(b)) { b.gpuSum = (b.gpuSum || 0) + st0(b).gpuMs; b.gpuN = (b.gpuN || 0) + 1; b.resMax = Math.max(b.resMax || 0, st0(b).residual || 0); b.resSum = (b.resSum || 0) + (st0(b).residual || 0); b.resN = (b.resN || 0) + 1; b.resMeanSum = (b.resMeanSum || 0) + (st0(b).resMean || 0);
+        if (st0(b).prof) { b.profSum = b.profSum || st0(b).prof.map(() => 0); st0(b).prof.forEach((v, i) => { b.profSum[i] += v; }); b.profN = (b.profN || 0) + 1; }
         b.dPeak = Math.max(b.dPeak || 0, st0(b).dSpray + st0(b).dFoam); b.dSprayPeak = Math.max(b.dSprayPeak || 0, st0(b).dSpray); b.sprayPeak = Math.max(b.sprayPeak || 0, r.ns); }
     }
     // (step 5, brief B) the box's crest on five lines across it (3 and 8 m inside each end, the middle): where its highest water is
@@ -1284,21 +1289,30 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         }
         saySkips(lip, f.simTime);
       }
-      // (step 5, brief B) the box's crest against the tracker's on the same lines, every 0.25 s: offset = box - tracker along the
-      // heading (m); tau the tracker's; tOver the time the box's line first overturned (-1: not yet)
+      // (step 5, brief B) the box's crest against the tracker's on the same five lines, at each new read of the box: offset = box
+      // less tracker along the heading (m, the tracker taken back to the read's time), low-passed over 0.3 s; lead = how long
+      // before the tracker's break (tau 0) the box's line overturned (s). Logged every 0.25 s.
       if (lip && !f.paused) for (const b of boxes) {
-        if (!b.live || !b.crestRows || b.crestT - (b.crestLog ?? -1) < 0.25 - 1e-6) continue;
-        b.crestLog = b.crestT;
-        const d = lip.data, acc = b.crestRows.map(() => [0, 0, 0, 0]);
+        if (!b.live || !b.crestRows || b.crestT === b.alignT) continue;
+        const d = lip.data, acc = b.crestRows.map(() => [0, 0, 0, 0]), dtA = Math.max(0, b.crestT - (b.alignT ?? b.crestT));
+        b.alignT = b.crestT;
         for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
           const sq = stOf(d, qi);
           if (!(sq.H > 0.3)) continue;
           const [X, Z] = toLocal(b, sq.x + sq.hx * sq.d, sq.z + sq.hz * sq.d);
           if (X < b.shift * b.h - 12 || X > (b.shift + b.nx) * b.h + 12) continue;
-          b.crestRows.forEach((r, n) => { if (Math.abs(Z - r.z) < 1) { acc[n][0] += X; acc[n][1] += sq.tau; acc[n][2] += sq.H; acc[n][3] += 1; } });
+          b.crestRows.forEach((r, n) => { if (Math.abs(Z - r.z) < 1) { acc[n][0] += X - sq.c * (f.simTime - b.crestT); acc[n][1] += sq.tau - (f.simTime - b.crestT); acc[n][2] += sq.H; acc[n][3] += 1; } });
         }
-        console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), back: +(b.shift * b.h).toFixed(2), rows: b.crestRows.map((r, n) => { const a = acc[n], m = a[3] || 1; return { z: +r.z.toFixed(1), box: +r.x.toFixed(2), y: +r.y.toFixed(2), over: r.over, tOver: +b.tOver[n].toFixed(2),
-          trk: a[3] ? +(a[0] / m).toFixed(2) : null, off: a[3] ? +(r.x - a[0] / m).toFixed(2) : null, tau: a[3] ? +(a[1] / m).toFixed(2) : null, H: a[3] ? +(a[2] / m).toFixed(2) : null }; }) })}`);
+        const al = b.align || (b.align = { off: b.crestRows.map(() => NaN), lead: b.crestRows.map(() => NaN), leadNow: 0, z: b.crestRows.map((r) => r.z) }), ka = 1 - Math.exp(-dtA / 0.3);
+        const rows = b.crestRows.map((r, n) => {
+          const a = acc[n], m = a[3] || 1, raw = a[3] ? clamp(r.x - a[0] / m, -3, 14) : NaN, tau = a[3] ? a[1] / m : NaN;
+          if (Number.isFinite(raw)) al.off[n] = Number.isFinite(al.off[n]) ? al.off[n] + ka * (raw - al.off[n]) : raw;
+          if (b.tOver[n] >= 0 && !Number.isFinite(al.lead[n]) && Number.isFinite(tau)) al.lead[n] = clamp(-(tau - (b.crestT - b.tOver[n])), -0.3, 0.8);
+          return { z: +r.z.toFixed(1), box: +r.x.toFixed(2), y: +r.y.toFixed(2), over: r.over, tOver: +b.tOver[n].toFixed(2), trk: a[3] ? +(a[0] / m).toFixed(2) : null, off: Number.isFinite(raw) ? +raw.toFixed(2) : null,
+            offLp: Number.isFinite(al.off[n]) ? +al.off[n].toFixed(2) : null, tau: a[3] ? +tau.toFixed(2) : null, H: a[3] ? +(a[2] / m).toFixed(2) : null, lead: Number.isFinite(al.lead[n]) ? +al.lead[n].toFixed(2) : null };
+        });
+        { const ls = al.lead.filter(Number.isFinite).sort((x, y) => x - y), want = ls.length ? ls[ls.length >> 1] : 0; al.leadNow += ka * (want - al.leadNow); }
+        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), rows })}`); }
       }
       // the stretches' fields for the sea, and the freed stretches' foam masks while they last
       for (const g of groups) compose(g, f.simTime, dtFrame);
@@ -1324,6 +1338,37 @@ export async function createFlipBoxes({ gl, islandGpu }) {
             if (w <= 0) continue;
             d[o + 7] *= 1 - w; d[o + 15] *= 1 - w;
           }
+        }
+        // (step 5, brief B) The drawn barrel takes its crest from the live box. The box's wave runs ahead of the tracker's
+        // (finite-amplitude speed against the linear one: 2 m at the box's birth, 8 m by the break) and overturns a little
+        // before the tracker's tau 0. The stations along a box, and ALIGN_M beyond each end on a smooth step, are moved
+        // along their heading by the box's measured offset (between the five lines; the end line's beyond the end) and
+        // their tau by its lead. Only the stations' numbers change (lipView's mesh and the sheet's move read them).
+        if (ALIGN) {
+          alignW.fill(0);
+          for (const b of boxes) {
+            const al = b.align;
+            if (!b.live || !al || !(b.kNow > 0)) continue;
+            const L = b.nz * b.h, zs = al.z, kf = clamp(b.kNow, 0, 1);
+            const offAt = (Z) => {
+              let lo = -1, hi = -1;
+              for (let n = 0; n < zs.length; n += 1) { if (!Number.isFinite(al.off[n])) continue; if (zs[n] <= Z) lo = n; else if (hi < 0) hi = n; }
+              if (lo < 0 && hi < 0) return 0;
+              if (lo < 0) return al.off[hi];
+              if (hi < 0) return al.off[lo];
+              return al.off[lo] + (al.off[hi] - al.off[lo]) * (Z - zs[lo]) / Math.max(zs[hi] - zs[lo], 1e-3);
+            };
+            for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
+              const o = qi * R;
+              if (!(d[o + 5] > 0.3)) continue;
+              const [X, Z] = toLocal(b, d[o] + d[o + 2] * d[o + 4], d[o + 1] + d[o + 3] * d[o + 4]);
+              if (Z < -ALIGN_M || Z > L + ALIGN_M || X < b.shift * b.h - 12 || X > (b.shift + b.nx) * b.h + 12) continue;
+              const u = Z < 0 ? -Z / ALIGN_M : Z > L ? (Z - L) / ALIGN_M : 0, w = kf * (1 - u * u * (3 - 2 * u));
+              if (w <= alignW[qi]) continue;
+              alignW[qi] = w; alignD[qi] = w * offAt(Z); alignT[qi] = w * al.leadNow;
+            }
+          }
+          for (let qi = 0; qi < BREAK_RAYS; qi += 1) if (alignW[qi] > 0) { d[qi * R + 4] += alignD[qi]; d[qi * R + 6] += alignT[qi]; }
         }
       }
     } catch (e) { fail(e); }
@@ -1392,6 +1437,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         diffusePeak: g.tiles.map((b) => b.dPeak || 0), diffuseSprayPeak: g.tiles.map((b) => b.dSprayPeak || 0), dropsPeak: g.tiles.map((b) => b.sprayPeak || 0), residualMean: g.tiles.map((b) => +((b.resSum || 0) / Math.max(1, b.resN || 0)).toFixed(4)), cfl: CFL, omega: OMEGA,
         // step 5: the fluid cells (the pressure's unknowns) and particles, the grid's travel, the solver
         fluidCellsMax: g.tiles.map((b) => b.cellsMax || 0), fluidCellsMean: g.tiles.map((b) => Math.round((b.cellsSum || 0) / Math.max(1, b.statN || 0))), particlesMax: g.tiles.map((b) => b.partsMax || 0), shift: g.shift, maxShift: g.maxShift,
+        residualCellMean: g.tiles.map((b) => +((b.resMeanSum || 0) / Math.max(1, b.resN || 0)).toFixed(4)), profMs: g.tiles.map((b) => (b.profSum ? b.profSum.map((v) => +(v / b.profN).toFixed(2)) : null)), align: ALIGN,
         y0: +g.y0.toFixed(2), deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, steps: g.tiles.map((b) => b.steps),
         h: +g.h.toFixed(3), hPlan: +g.hPlan.toFixed(3), dims: [g.nx, g.ny, g.nz], cells: g.nx * g.ny * g.nz, size: [+(g.nx * g.h).toFixed(1), +(g.ny * g.h).toFixed(1), +g.W.toFixed(1)], sor: g.its, costMs: +g.cost.toFixed(2), overPeak: g.tiles.map((b) => b.overPeak || 0), overLinesPeak: g.tiles.map((b) => b.overLinesPeak || 0), gpuMsMean: g.tiles.map((b) => +((b.gpuSum || 0) / Math.max(1, b.gpuN || 0)).toFixed(2)), residualMax: g.tiles.map((b) => +(b.resMax || 0).toFixed(4)), substeps: g.tiles.map((b) => b.substeps) })}`);
       // its field's weights go to 0 (one more compose); its foam mask stays for the sea while the foam does

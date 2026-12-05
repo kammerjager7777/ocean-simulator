@@ -785,8 +785,10 @@ fn seedPos(c: vec3<i32>, slot: u32, s: ptr<function, u32>) -> vec3<f32> {
   if (ca.w != 0.0) { s += ca.w * p[n + sy]; }
   if (cb.x != 0.0) { s += cb.x * p[n - sz]; }
   if (cb.y != 0.0) { s += cb.y * p[n + sz]; }
-  let res = abs(s) / HH();
-  if (res == res) { atomicMax(&stats[2], u32(min(res, 4000.0) * 1.0e6)); } else { atomicAdd(&stats[7], 1u); }
+  // (step 5) a tall bottom cell's row is its whole column's (open volume fr.w cells): per unit volume, as the other cells'.
+  // stats[13]: the sum over the fluid cells (for the mean; a cell counts 16 / s at most)
+  let res = abs(s) / (HH() * max(fr.w, 1.0));
+  if (res == res) { atomicMax(&stats[2], u32(min(res, 4000.0) * 1.0e6)); atomicAdd(&stats[13], u32(min(res, 16.0) * 256.0)); } else { atomicAdd(&stats[7], 1u); }
 }`);
 
   if (!BOX) return K;
