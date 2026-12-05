@@ -145,7 +145,7 @@ export function createSandArray(gl) {
   const S = { tex, ready: false, loaded: 0, error: null };
   const files = ["coast_sand_04-a", "coast_sand_04-n", "aerial_beach_02-a", "aerial_beach_02-n", "dark_rock-a", "dark_rock-n"];
   const load = async (name, layer) => {
-    const res = await fetch(`assets/sand/${name}.webp?v=0.12.1`);
+    const res = await fetch(`assets/sand/${name}.webp?v=0.13.0`);
     if (!res.ok) throw new Error(`${name}: ${res.status}`);
     const bmp = await createImageBitmap(await res.blob(), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
     gl.activeTexture(gl.TEXTURE0 + SAND_UNIT);
