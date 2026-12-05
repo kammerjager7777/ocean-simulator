@@ -396,7 +396,7 @@ function frame(now) {
       const v = shoreU && shoreWaves.stats.variance;
       state.breakers = shoreU ? breakers.update({ bake: shoreWaves.bake, I: islandGpu.profile, swellHs: shoreU.swellHs, windHs: v ? 4 * Math.sqrt(v[0] + v[1] + v[2]) : 0, now: performance.now() }) : null;
       if (lipTracker) state.lip = lipTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile });
-      if (rockTracker) state.rock = rockTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile, lip: state.lip });
+      if (rockTracker) state.rock = rockTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile, lip: state.lip, time: simTime });
     }
     // the chop card's swell line shows the swell that is drawn (metres, significant)
     if (window.__steep) window.__steep.swellHs = shoreU ? shoreU.swellHs : 0;

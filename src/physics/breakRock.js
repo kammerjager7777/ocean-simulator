@@ -30,6 +30,8 @@
 //      row 8: Tp; metres along the line; the collapse's strength (surging stretches only); this wave's break height
 //      row 9: where the bore's front is along the path at Tp / 4, Tp / 2, 3 Tp / 4 and Tp after the break (m)
 //      row 10: the bore's height there (m, this wave's)
+//      row 11 (stage 3, the burst: rockView.js): the jet's speed kappa v0 of this wave's impact, of the wave before's
+//              (a slot holds one wave: the one before is at tauW + T); the wave before's strength, and its Hw
 // Stage 2: which stations. Every breaking stretch of the line is followed in (not the surging ones alone): a
 // plunging or spilling wave whose path ends on a cliff keeps its lip and roller at the break point and then hits the
 // cliff as a bore like the rest (rows 4 to 6). The collapse (the whitewater from the face's foot, then the bore's
@@ -41,6 +43,7 @@ import { sandbarBed } from "./island.js";
 import { SHORE_ARRIVALS, SHORE_SWELL } from "./shoreBake.js";
 import { BREAK_STRIDE, BREAK_NONE, BREAK_RAYS, BREAK_GAMMA, XI_PLUNGE, XI_SPILL, CURL_DBG } from "./breakers.js";
 import { LIP_ROWS, ROCK_ON } from "./breakLip.js";
+import { SPRAY } from "./rockSpray.js";
 
 export { ROCK_ON };
 // ?rockdbg=1 (or ?curldbg=1 without ?rockdbg=0): the cliff points drawn on the bed, coloured by the bore's height
@@ -225,12 +228,19 @@ export function createRockTracker() {
   const n = BREAK_RAYS;
   let version = -1, st = null;
   const held = new Float32Array(n).fill(1), last = new Float32Array(n).fill(-99), arrivals = {};
+  // the impact's own draw of kappa, the last wave's jet, strength and Hw (kept when the slot turns to the next wave)
+  const kap = new Float32Array(n).fill(SPRAY.KAPPA), cur = new Float32Array(n * 3), prev = new Float32Array(n * 3);
+  // One draw of the jet's factor an impact: the same along some metres of cliff (a noise along the line, 6 m cells),
+  // another for each wave. Near enough normal: three hashes' sum.
+  const h1 = (x) => { const v = Math.sin(x * 12.9898 + 78.233) * 43758.5453; return v - Math.floor(v); };
+  const gaussAt = (cell, wave) => 2 * (h1(cell * 1.31 + wave * 7.77) + h1(cell * 2.17 + wave * 3.31 + 5) + h1(cell * 0.73 + wave * 11.3 + 9) - 1.5);
+  const kappaAt = (arcM, wave) => { const x = arcM / 6, i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return SPRAY.KAPPA * Math.exp(SPRAY.SIGMA_IMPACT * (gaussAt(i, wave) * (1 - u) + gaussAt(i + 1, wave) * u)); };
   const stats = { version: 0, stations: [], summary: null, live: 0, maxHw: 0, arrivals };
   if (typeof globalThis !== "undefined") globalThis.__rock = stats;
-  function update({ B, bake, shoreU, I, lip }) {
-    if (!ROCK_ON || !B || !bake || !shoreU || !I || !lip || LIP_ROWS < 11) return null;
+  function update({ B, bake, shoreU, I, lip, time = 0 }) {
+    if (!ROCK_ON || !B || !bake || !shoreU || !I || !lip || LIP_ROWS < 12) return null;
     if (B.version !== version) {
-      st = buildRock(B, bake, I); version = B.version; held.fill(1); last.fill(-99);
+      st = buildRock(B, bake, I); version = B.version; held.fill(1); last.fill(-99); kap.fill(SPRAY.KAPPA); cur.fill(0); prev.fill(0);
       stats.version = version; stats.stations = st ? st.stations : []; stats.summary = st ? st.summary : null;
       if (st) st.version = version;
     }
@@ -264,16 +274,20 @@ export function createRockTracker() {
       let tauW = tau - Tp[q];
       tauW -= T * Math.floor((tauW + lead) / T);
       // this wave against the line's: held from when it breaks
-      if (tauW + Tp[q] < 0) held[q] = Math.min(1.6, H / Hb);
+      // (the slot has turned to the next wave: what it held is the wave before's now)
+      if (last[q] > -90 && tauW < last[q] - 0.5 * T) { prev[q * 3] = cur[q * 3]; prev[q * 3 + 1] = cur[q * 3 + 1]; prev[q * 3 + 2] = cur[q * 3 + 2]; }
+      if (tauW + Tp[q] < 0) { held[q] = Math.min(1.6, H / Hb); kap[q] = kappaAt(arc[q], Math.round((time - tauW) / T)); }
       const sc = held[q], big = sstep(0.25, 0.6, sc), strength = cliff[q] ? str[q] * big : 0;
       if (strength > 0 && tauW >= 0 && tauW < 2) { live += 1; if (Hw[q] * sc > maxHw) maxHw = Hw[q] * sc; }
       // (the gate's check: the front's place by the shader's rule on the frame the clock passes 0)
       if (cliff[q] && last[q] < 0 && tauW >= 0 && tauW - last[q] < 0.5) arrivals[q] = { q, tauW, front: rockFrontAt(st, q, tauW + Tp[q])[0], frontBefore: rockFrontAt(st, q, last[q] + Tp[q])[0], tauWBefore: last[q], Lp: Lp[q] };
       last[q] = tauW;
+      cur[q * 3] = kap[q] * V0[q] * sc; cur[q * 3 + 1] = strength; cur[q * 3 + 2] = Hw[q] * sc;
       data[o] = CX[q]; data[o + 1] = CZ[q]; data[o + 2] = NX[q]; data[o + 3] = NZ[q];
       data[o + 4] = tauW; data[o + 5] = Hw[q] * sc; data[o + 6] = V0[q] * sc; data[o + 7] = strength;
       data[o + 8] = Rg[q] * sc; data[o + 9] = Lp[q]; data[o + 10] = yTop; data[o + 11] = Kr[q];
       data[o + 12] = x; data[o + 13] = z; data[o + 14] = HX[q]; data[o + 15] = HZ[q];
+      data[o + 28] = cur[q * 3]; data[o + 29] = prev[q * 3]; data[o + 30] = prev[q * 3 + 1]; data[o + 31] = prev[q * 3 + 2];
       data[o + 16] = Tp[q]; data[o + 17] = arc[q]; data[o + 18] = str[q] * mC[q] * big; data[o + 19] = Hb * sc;
       for (let j = 0; j < ROCK_SAMPLES; j += 1) { data[o + 20 + j] = PS[q * ROCK_SAMPLES + j]; data[o + 24 + j] = PHH[q * ROCK_SAMPLES + j] * sc; }
     }
