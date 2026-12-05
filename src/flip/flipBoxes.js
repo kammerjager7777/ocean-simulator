@@ -117,7 +117,7 @@ void main() {
 const DIFF_VS = `#version 300 es
 layout(location = 0) in vec4 aPos; layout(location = 1) in vec4 aVel;
 uniform mat4 viewProj; uniform vec4 uFrame; uniform float uTau; uniform float uPx; uniform float uK;
-uniform vec2 uLand;   // (step 6, item 5) the crest range (m, box frame) whose lip has landed: spray only there
+uniform vec2 uLand;   // (step 6, item 5) the crest range (m, box frame) whose lip has landed: spray and foam sprites only there
 uniform vec2 uKinds;  // (debug) spray, foam drawn: 1, left out: 0
 out float vAl;
 void main() {
@@ -132,7 +132,7 @@ void main() {
   gl_PointSize = clamp(px, 1.5, 14.0);
   float life = aPos.w - (spray ? 0.35 : 1.0) * tau;
   vAl = uK * (spray ? 0.6 : 0.45) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.3, life);
-  if (spray && (aPos.z < uLand.x || aPos.z > uLand.y)) vAl = 0.0;
+  if (aPos.z < uLand.x || aPos.z > uLand.y) vAl = 0.0;   // (round 9: foam too; the solver's diffuse foam rides the forming lip)
   vAl *= spray ? uKinds.x : uKinds.y;
   if (aPos.w <= 0.0 || kind < 0.5 || kind > 2.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
@@ -185,7 +185,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // step 4: SOR iterations a substep (?flipits=) and its relaxation factor (?flipomega=); the end zones along the crest (?fliptaper= m,
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
   // threshold in wave speeds (?flipcrest=); blobs under ?flipblob= cells are not meshed; ?flipqueue= frames of box work the sea may run ahead
-  const AMP_K = clamp(num("flipampk", 0.7), 0, 1);   // (step 6: 0.7, round 8: tube 30 to 36 at simRate 0.963) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
+  const AMP_K = clamp(num("flipampk", 1), 0, 1);   // (step 6b: 1, the owner's call for a bigger throw; 0.7 by URL for comparison (step 6 rounds 1 to 8)) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
   const ITS = Math.round(clamp(num("flipits", 24), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
   const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
   const BLOB = Math.round(clamp(num("flipblob", 8), 0, 40)), QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
@@ -210,6 +210,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
   // (1 and 2: flat colour, view.js)
   const SPRAY_LAND = q.get("flipsprayland") !== "0";
+  const H_FIX = clamp(num("fliphfix", 0), 0, 0.5);   // (step 6b) ?fliphfix= m: the one box's cell size pinned (it follows the stations' mean height: p6e-fps rep 0 ran at 0.13, 246 long)
   const NOSPR = (q.get("flipnospr") || "").split(",");   // (step 6 debug) leave out sprite kinds: drops (MC spray), spray (diffuse), foam (diffuse)   // (step 6, item 5) spray sprites only where the lip has landed
   const DBG_KEEP = q.get("flipkeep") === "1", DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
@@ -222,7 +223,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     omega: clamp(num("flipmgw", 1.3), 0.8, 1.7), omegaC: 1.5, alpha: clamp(num("flipmga", 1.6), 1, 2), gamma: Math.round(clamp(num("flipmgg", 2), 1, 2)) };
   const floorOf = (bed, y0) => (TALL ? bed : Math.max(bed, y0));   // the bed a column's water stands on (step 4: the box's false floor where the bed is deeper)
   const ITS_FIX = Math.round(clamp(num("flipits", 0), 0, 400)), ITS_MIN = Math.round(clamp(num("flipitsmin", 24), 8, 400)), BIG = clamp(num("flipbig", 0.8), 0, 1);
-  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.14), 0.05, 0.3);   // (step 5: 0.14 s, fewer sea frames to draw beside the box; lag stays under 0.2 s)   // (main.js: the sea's longest step, for a look at slow frames)
+  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.18), 0.05, 0.3);   // (step 6b: 0.18 s for flipampk 1; step 5: 0.14 s, fewer sea frames to draw beside the box; lag stays under 0.2 s)   // (main.js: the sea's longest step, for a look at slow frames)
   let hSeen = 0;   // the largest breaker a plan was asked for lately (fades over 30 s)
   // the sea time of a frame once the boxes run too (the frames get longer by about what the boxes cost): what a plan pays for
   const planFrame = () => FRAME_DT || Math.min(0.05, 1.1 * frameDt + 1.5e-3 * BUDGET_MS);
@@ -451,7 +452,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       fit = all.filter((s) => Math.abs(zc(s) - z0) <= 0.5 * WIDE);
       if (fit.length < 6) return null;
       const Hb = mean((s) => s.H, fit), hb = mean((s) => s.hb, fit), c = mean((s) => s.c, fit), k = mean((s) => s.k, fit);
-      const hMul = Math.max(HF, LOD ? clamp(pick.dist / 80, 1, 1.6) : 1), h = Math.max(0.05, Math.floor(hOf(Hb) * 100 + 1e-6) / 100),   // (down to the centimetre: Hb / 14 or finer; round 1's rounding put this scene's 0.1257 to 0.127 m a hair from a step)
+      const hMul = Math.max(HF, LOD ? clamp(pick.dist / 80, 1, 1.6) : 1), h = H_FIX > 0 ? H_FIX : Math.max(0.05, Math.floor(hOf(Hb) * 100 + 1e-6) / 100),   // (down to the centimetre: Hb / 14 or finer; round 1's rounding put this scene's 0.1257 to 0.127 m a hair from a step)
         HbS = 14 * h / hMul, hbS = Math.max(0.25, Math.round(hb * 4) / 4);
       const nx = Math.round((BEHIND + AHEAD) * HbS / h), y0 = TALL ? -Math.min(FLOOR * hbS, DEEP * HbS) : -FLOOR * hbS, ny = Math.max(13, Math.ceil((TOP * HbS - y0) / h - 1e-6)), nz = Math.min(SLOT_H, Math.round(WIDE / h));
       if (nx * ny * nz > MAX_CELLS || PER_COL * nx * nz > CAPACITY) { layoutWhy = `the box (${nx} x ${ny} x ${nz}) is over ?flipcells= ${MAX_CELLS} or ?flipcap= ${CAPACITY}`; return null; }
