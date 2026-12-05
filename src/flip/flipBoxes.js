@@ -196,9 +196,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const FALL = Math.round(clamp(num("flipfall", 1), 0, 2)), LAND_T = clamp(num("flipland", 0.5), 0, 3);
   const ALIGN_FADE = q.get("flipalignfade") !== "0", ALIGN_FADE_IN = q.get("flipalignfade") !== "2";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5); 2 (UNRUN): it shrinks beyond the box's ends only, the drawn lip of the box's own stations stays and rides on the box's wave (the first proof's look without the slab: a double draw)
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
-  // (step 6) the barrel's shade a column (flipShade): full where the box's own water hangs ?flipshgap= Hb (0.3) over the
-  // face, spread ?flipshx= cells (3) across and along the crest. ?flipsh=0 turns the shade off (view.js reads the same flag).
-  const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.3), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 3), 0, 8));
+  // (step 6) the barrel's shade a column (flipShade): full where the box's own water hangs ?flipshgap= Hb (0.2) over the
+  // face, spread ?flipshx= cells (5) across and along the crest. ?flipsh=0 turns the shade off (view.js reads the same flag).
+  const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
@@ -1515,7 +1515,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     return U;
   };
   function drawSea(gl2, program, locXZ, locMeta) {
-    if (dead || VIEW === "particles" || !boxes.length) return;
+    if (dead || VIEW === "particles" || !boxes.length || globalThis.__flipHideMesh) return;   // (__flipHideMesh: the see-through measure's lip mask, step 6)
     const U = seaLocs(program);
     if (!U.uFlipM || locXZ < 0 || locMeta < 0) return;
     const ab0 = gl.getParameter(gl.ARRAY_BUFFER_BINDING), key = locXZ + ":" + locMeta;

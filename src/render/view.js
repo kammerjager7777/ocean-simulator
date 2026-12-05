@@ -2320,10 +2320,10 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 // 12 m/s wind. Island on only.
 // (#131 ?flip=1 with island=1: flipSeaFs below)
 // (step 6) ?flipsh= the barrel shade's strength (1; 0 off), ?flipshtint=r,g,b its colour at full shade (the drawn barrel's
-// inside against its face in off-q3-t09.25: about 0.16, 0.39, 0.43)
+// inside against its face in off-q3-t09.25: about 0.16, 0.39, 0.43; round 2 0.14, 0.36, 0.4: the shade is seldom full)
 const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(globalThis.location.search) : new URLSearchParams("");
 const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
-const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.2,0.42,0.46").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.2, 0.42, 0.46]; })();
+const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
 const FLIP_FS = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("flip") === "1" && new URLSearchParams(globalThis.location.search).get("island") === "1";
 const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);${LEE_K > 0 ? `
@@ -2740,6 +2740,29 @@ void main() {
   if (vFlip.y > 0.5) fragColor.rgb = mix(fragColor.rgb, dot(vNormalF, eye - vWorld) < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0), 0.35);` : ""}
 }
 `;
+}
+// v0.14 #131 step 6 (brief: transparency, a real see-through measure): ?seemark=1 (debug only; without it this adds no
+// source) puts up to two black-and-white checker patches (0.5 m squares) on the bed as the sea's refracted rays see it,
+// so a marker under a lip can be compared with and without, through the lip and through open water
+// (tools/flip-live-shots.mjs --mode seethru). uSeeMark[i] = (world x, z of the centre, half size m, 1 on, 2 on with the squares swapped).
+const SEEMARK = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("seemark") === "1";
+function seeMarkFs(src) {
+  if (!SEEMARK) return src;
+  const head = "#version 300 es\n", a = "alb = mix(alb, albShore, sandK);", m = "albM = mix(albM, albShore, shoreK);";
+  if (!src.startsWith(head) || !src.includes(a) || !src.includes(m)) { console.info("[seemark] the sea shader changed: no marker"); return src; }
+  const fn = `uniform highp vec4 uSeeMark[2];
+highp vec3 seeMark(highp vec2 q, highp vec3 c) {
+  for (int i = 0; i < 2; i += 1) {
+    highp vec4 M = uSeeMark[i];
+    if (M.w < 0.5 || abs(q.x - M.x) > M.z || abs(q.y - M.y) > M.z) continue;
+    highp vec2 g = floor((q - M.xy) / 0.5);
+    bool w = (mod(g.x + g.y, 2.0) < 0.5) == (M.w > 1.5);
+    c = w ? vec3(0.9) : vec3(0.02);
+  }
+  return c;
+}
+`;
+  return head + fn + src.slice(head.length).split(a).join(a + " alb = seeMark(vWorld.xz + dr.xz * tb, alb);").split(m).join(m + " albM = seeMark(vWorld.xz + dr.xz * tb, albM);");
 }
 function toEs3(source, stage) {
   let out = source.replace(/^#extension[^\n]*\n/gm, "");
@@ -4176,7 +4199,7 @@ ${UW_KNOBS.v011 ? `#ifdef HAS_DERIV
   })() : fft;
   // Beach page: the sea fragment's four beds at vSea.xy (the coast box's centre, rest, is that point) are one.
   const fftB = BEACH_SURF && fftM.includes("float islandBed(vec2 xz)") ? islandBedOnce(fftM, ["float bedA = islandBed(vSea.xy);", ISLE_FOAM ? "float isD = -islandBed(vSea.xy);" : "smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy))", "float dSw = -islandBed(vSea.xy);", "float bC = islandBed(rest);"]) : fftM;
-  return { fragBody, cpu, gpu, fft: flipSeaFs(fftB) };
+  return { fragBody, cpu, gpu, fft: flipSeaFs(seeMarkFs(fftB)) };
 }
 
 // v29 coral / rock clusters: instanced heads seated on the drawn floor (see buildClusters).
@@ -6220,6 +6243,7 @@ export function createView(canvas) {
         }
         if (globalThis.__flipSea) globalThis.__flipSea(gl, program); // #131 ?flip=1: the sheet takes a live FLIP box's surface (fftView.js, flipAt)
         else { const lf = gl.getUniformLocation(program, "uFlipH"); if (lf) gl.uniform1i(lf, 15); } // (until the boxes are up: a unit that holds a 2D texture; no slot is on)
+        if (SEEMARK) { const l = gl.getUniformLocation(program, "uSeeMark"), v = globalThis.__seeMark; if (l) gl.uniform4fv(l, v && v.length === 8 ? v : [0, 0, 0, 0, 0, 0, 0, 0]); } // ?seemark=1 (step 6)
         {
           // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
           const lm = gl.getUniformLocation(program, "uShoreMix");
@@ -6887,7 +6911,7 @@ export function createView(canvas) {
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (rockSheet && lipView.ready && state.rock) timed("render:rocksheet", () => { rockSheet.draw(state.rock, lipView.texture, vpMat, eye, sunU, state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
-      if (lipView && lipView.ready) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (lipView && lipView.ready && !globalThis.__hideLip) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (globalThis.__flipDraw) timed("render:flip", () => { globalThis.__flipDraw(gl, vpMat, eye, sunU, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); }); // #131 ?flip=1: the FLIP boxes' spray (and the debug particles)
       if (rockView && lipView.ready && state.rock) timed("render:rock", () => { const ws = state.fx && Number.isFinite(state.fx.speed) ? state.fx.speed : 0, wd = state.fx && Number.isFinite(state.fx.dir) ? state.fx.dir : 0; rockView.draw(lipView.texture, vpMat, eye, sunU, [ws * Math.cos(wd), ws * Math.sin(wd)], state.rock.t.T); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height, state.rock || null); gl.bindVertexArray(vao); gl.useProgram(program); }

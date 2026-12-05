@@ -10,6 +10,7 @@
 //     A tiled stretch: [--boxes mid,edge] (default) the middle box and the low-z end box of the first stretch, a slice each
 //     (slice-<which>-t..png); the side view is taken for each with the stretch cut open at that box's middle (__flip.cut).
 //     [--until 3] stop this many seconds after the stretch's last break (default: its whole life).
+//   seethru: (step 6) a checker on the bed seen through the lip and through open water, on and off (see the mode).
 //   watch: run to sim time --until 20 and report console errors, [samplercheck] lines and __flip (works without flip).
 // The page runs at ?fixdt=1/60 and is held at a sim time by pausing on the first frame whose clock reaches it.
 // Serve the worktree first: python3 -m http.server 4620 --bind 127.0.0.1
@@ -285,6 +286,81 @@ if (mode === "shots") {
     }
     console.log("off: __flip is " + await off.p.evaluate(() => typeof globalThis.__flip));
     report(off, "flip off");
+    await off.p.close();
+  }
+} else if (mode === "seethru") {
+  // (step 6, brief: transparency) A checker on the bed (?seemark=1, view.js seeMarkFs), seen through the lip and through
+  // open water, flip on and (--off 1) off, at --at 9.25,9.75 on the middle box's q3 camera (as diag's). Marker L: half
+  // --half 3 m, centred --lipx 0.3 Hb shoreward of the box's crest (under the lip); marker R: the same, --refx 4 Hb
+  // shoreward (open water). Per moment: L in both phases (white and black squares swapped) with the lip drawn and with it
+  // hidden (on: the box's mesh, __flipHideMesh; off: the drawn lip, __hideLip), R in both phases. A pixel's contrast is
+  // |Lw - Lb| / (Lw + Lb) of its luminance in the two phases (1: the checker as is, 0: nothing of it). Lip pixels: where
+  // hiding the lip changes the frame; marker pixels: where the marker shows with the lip hidden (its footprint).
+  const { inflateSync } = await import("node:zlib");
+  const lum = (buf) => {
+    let o = 8, w = 0, h = 0, ct = 6; const idat = [];
+    while (o < buf.length) { const n = buf.readUInt32BE(o), t = buf.toString("ascii", o + 4, o + 8), d = buf.subarray(o + 8, o + 8 + n); if (t === "IHDR") { w = d.readUInt32BE(0); h = d.readUInt32BE(4); ct = d[9]; } if (t === "IDAT") idat.push(d); o += 12 + n; }
+    const bpp = ct === 6 ? 4 : 3, raw = inflateSync(Buffer.concat(idat)), st = w * bpp, px = new Uint8Array(w * h * bpp);
+    for (let y = 0; y < h; y += 1) { const f = raw[y * (st + 1)], s0 = y * (st + 1) + 1;
+      for (let x = 0; x < st; x += 1) { const a = x >= bpp ? px[y * st + x - bpp] : 0, u = y ? px[(y - 1) * st + x] : 0, c = x >= bpp && y ? px[(y - 1) * st + x - bpp] : 0; let v = raw[s0 + x];
+        if (f === 1) v += a; else if (f === 2) v += u; else if (f === 3) v += (a + u) >> 1; else if (f === 4) { const pp = a + u - c, pa = Math.abs(pp - a), pb = Math.abs(pp - u), pc = Math.abs(pp - c); v += pa <= pb && pa <= pc ? a : pb <= pc ? u : c; }
+        px[y * st + x] = v & 255; } }
+    const L = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i += 1) L[i] = 0.2126 * px[i * bpp] + 0.7152 * px[i * bpp + 1] + 0.0722 * px[i * bpp + 2];
+    return L;
+  };
+  const ATS = opt("at", "9.25,9.75").split(",").map(Number), HALF = Number(opt("half", "3")), LIPX = Number(opt("lipx", "0.3")), REFX = Number(opt("refx", "4"));
+  const plan = [];
+  const shoot = async (pg, m, tag, flip) => {
+    const { p } = pg, hide = (v) => p.evaluate(([v, flip]) => { if (flip) globalThis.__flipHideMesh = v; else globalThis.__hideLip = v; }, [v, flip]);
+    const mark = (k, ph) => p.evaluate(([k, ph, m]) => { const a = [0, 0, 0, 0, 0, 0, 0, 0]; if (k) a.splice(0, 4, ...m[k], ph); globalThis.__seeMark = a; }, [k, ph, m]);
+    const snap = async (name) => { await frames(p, 3); await p.waitForTimeout(150); const b = await p.screenshot(name ? { path: `${out}/${name}` } : {}); return lum(b); };
+    const who = flip ? "on" : "off";
+    await setCam(p, m.ps);
+    await hide(false); await mark("L", 1); const Lw = await snap(`${who}-q3-${tag}-L1.png`); await mark("L", 2); const Lb = await snap(`${who}-q3-${tag}-L2.png`);
+    await hide(true); await mark("L", 1); const Hw = await snap(`${who}-q3-${tag}-L1-nolip.png`); await mark("L", 2); const Hb = await snap("");
+    await hide(false); await mark("R", 1); const Rw = await snap(`${who}-q3-${tag}-R1.png`); await mark("R", 2); const Rb = await snap("");
+    await mark(null, 0); await snap(`${who}-q3-${tag}-none.png`);
+    const res = {};
+    const acc = () => ({ n: 0, c: 0, vis: 0 });
+    const A = { lip: acc(), beside: acc(), nolip: acc(), ref: acc() };
+    const add = (a, w, b) => { const c = Math.abs(w - b) / Math.max(w + b, 1); a.n += 1; a.c += c; if (c > 0.05) a.vis += 1; };
+    for (let i = 0; i < Lw.length; i += 1) {
+      const foot = Math.abs(Hw[i] - Hb[i]) > 6, lipPx = Math.abs(Lw[i] - Hw[i]) > 6 || Math.abs(Lb[i] - Hb[i]) > 6;
+      if (foot) { add(A.nolip, Hw[i], Hb[i]); add(lipPx ? A.lip : A.beside, Lw[i], Lb[i]); }
+      if (Math.abs(Rw[i] - Rb[i]) > 6) add(A.ref, Rw[i], Rb[i]);
+    }
+    for (const k in A) res[k] = { px: A[k].n, contrast: +(A[k].n ? A[k].c / A[k].n : 0).toFixed(3), seenShare: +(A[k].n ? A[k].vis / A[k].n : 0).toFixed(3) };
+    console.log(`seethru ${who} ` + JSON.stringify({ t: m.T, held: m.held, markers: m.m, ...res }));
+  };
+  const on = await open(true, "&flipdiag=1&seemark=1");
+  const s0 = await start(on);
+  const box = s0 ? await firstBox(on, s0.t) : null;
+  if (box) {
+    const sid = box.stretch, S0 = (await on.p.evaluate(() => __flip.stretches())).find((x) => x.id === sid), N = S0.boxes.length;
+    for (const T of ATS) {
+      const held = await holdAt(on, T);
+      const st = await on.p.evaluate(() => (__flip.on ? { boxes: __flip.boxes(), stretches: __flip.stretches() } : null));
+      const S = st && st.stretches.find((x) => x.id === sid);
+      if (!S) { console.log("seethru: no stretch at " + held); continue; }
+      const bx = S.boxes[N >> 1], live = st.boxes.find((x) => x.id === bx.id);
+      let X = S.xCrest;
+      if (live && live.t) { const d = await on.p.evaluate((id) => __flip.diag(id), bx.id); if (d) X = d.backX + d.boxCrest; }
+      const at = (dx) => [bx.O[0] + (X + dx) * S.ex[0] + 0.5 * bx.width * S.ez[0], bx.O[1] + (X + dx) * S.ex[1] + 0.5 * bx.width * S.ez[1]];
+      const cams = { ...DEFCAM(S.Hb, bx.width, S.width), ...CAMQ }, ps = pose(at(0), S.ex, cams.q3);
+      const m = { T, held, ps, tag: "t" + held.toFixed(2).padStart(5, "0"), m: { L: [...at(LIPX * S.Hb), HALF], R: [...at(REFX * S.Hb), HALF] } };
+      m.m.L = m.m.L.map((v) => +v.toFixed(2)); m.m.R = m.m.R.map((v) => +v.toFixed(2));
+      await shoot(on, m, m.tag, true);
+      plan.push(m);
+    }
+  }
+  report(on, "seethru on");
+  await on.p.close();
+  if (plan.length && opt("off", "1") === "1") {
+    const off = await open(false, "&seemark=1");
+    await start(off);
+    for (const m of plan) { const held = await holdAt(off, m.T); if (Math.abs(held - m.T) > 1e-3) console.log(`off: held at ${held}`); await shoot(off, m, m.tag, false); }
+    report(off, "seethru off");
     await off.p.close();
   }
 } else if (mode === "fps") {
