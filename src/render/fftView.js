@@ -249,8 +249,9 @@ uniform vec4 uFlipB[4];
 uniform vec4 uFlipC[4];
 uniform vec4 uFlipM;
 out vec3 vNormalF;
-out vec3 vFlip;
+out vec4 vFlip;
 float gFlipCell = 0.0;
+vec2 gFlipUV = vec2(-1.0);   // (step 6) the atlas place of the last flipAt's chosen stretch (flipZ reads it)
 float gFlipFoam = 0.0;   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
 vec4 flipAt(vec2 q) {
   vec4 best = vec4(0.0);
@@ -262,19 +263,31 @@ vec4 flipAt(vec2 q) {
     if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
     vec4 T = textureLod(uFlipH, C.xy + s * C.zw, 0.0);
     gFlipFoam = max(gFlipFoam, T.w);
-    if (T.y > best.y) { best = T; gFlipCell = B.w; }
+    if (T.y > best.y) { best = T; gFlipCell = B.w; gFlipUV = C.xy + s * C.zw; }
   }
   return best;
 }
+// (step 6) the field's third channel packs the column's aeration and the barrel's shade (flipBoxes.js compose: a + 16 s,
+// 4 bits each), so it is read unfiltered: four texels by hand, decoded, then mixed. -> (aeration, shade), 0..1
+vec2 flipDec(ivec2 t) { float k = floor(texelFetch(uFlipH, t, 0).z + 0.5); float sh = floor(k / 16.0); return vec2(k - 16.0 * sh, sh) / 15.0; }
+vec2 flipZ() {
+  if (gFlipUV.x < 0.0) return vec2(0.0);
+  ivec2 sz = textureSize(uFlipH, 0);
+  vec2 q = gFlipUV * vec2(sz) - 0.5, q0 = floor(q), f = q - q0;
+  ivec2 a = clamp(ivec2(q0), ivec2(0), sz - 1), b = clamp(ivec2(q0) + 1, ivec2(0), sz - 1);
+  return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
+}
 ` : "";
-const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec3(0.0);
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0);
   if (uFlipM.x > 0.5) {
     // a box's mesh: the sea's fields at its x, z, its own place and normal
     // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
     // (1 - weight), so the curl shrinks into the sheet (the sea's own height and normal at p are in vWorld, vNormal here).
     // vFlip.x: 0 only on the rim that lies on the sheet; vFlip.y: 1 + the vertex's aeration (0..1).
     float seaY = vWorld.y; vec3 seaN = vNormal;
+    gFlipUV = vec2(-1.0);
     vec4 T = flipAt(p);
+    vec2 zF = flipZ();
     float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
     float mz = meta.z - 8.0 * qR;
     float sN = mz > 2.0 ? -1.0 : 1.0;
@@ -285,9 +298,13 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec3(0.0);
     vNormal = normalize(mix(seaN, vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y), T.y) + vec3(0.0, 1e-4, 0.0));
     vSea.w = 0.0;
     vSurfY = yM;
-    vFlip = vec3(clamp(qA / 4.0, 0.0, 1.0) * step(0.004, T.y), 1.0 + qR / 15.0, gFlipFoam);
+    // (step 6, brief item 2) the barrel's shade on the jet's underside: the column's shade where the normal points down
+    float nYm = sN * sqrt(max(1.0 - dot(nH, nH), 0.0));
+    vFlip = vec4(clamp(qA / 4.0, 0.0, 1.0) * step(0.004, T.y), 1.0 + qR / 15.0, gFlipFoam, T.y * zF.y * (1.0 - smoothstep(-0.6, -0.05, nYm)));
   } else if (meta.w < 2.5 && uIsland > 0.5) {
+    gFlipUV = vec2(-1.0);
     vec4 T = flipAt(vWorld.xz);
+    vec2 zF = flipZ();
     vFlip.z = gFlipFoam;
     if (T.y > 0.0) {
       float e = max(gFlipCell, 0.5 * spacing);
@@ -298,7 +315,8 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec3(0.0);
       vWorld.y = mix(vWorld.y, T.x, T.y);
       vNormal = normalize(mix(vNormal, nB, T.y));
       vSea.w *= 1.0 - T.y;
-      vFlip.x = T.z * T.y;   // (step 4) the column's aeration: whitewater on the sheet
+      vFlip.x = zF.x * T.y;   // (step 4) the column's aeration: whitewater on the sheet
+      vFlip.w = zF.y * T.y;   // (step 6) the barrel's shade on the face under the box's own lip
     }
   }
   vNormalF = vNormal;

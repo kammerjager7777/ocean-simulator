@@ -178,7 +178,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // step 4: SOR iterations a substep (?flipits=) and its relaxation factor (?flipomega=); the end zones along the crest (?fliptaper= m,
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
   // threshold in wave speeds (?flipcrest=); blobs under ?flipblob= cells are not meshed; ?flipqueue= frames of box work the sea may run ahead
-  const AMP_K = clamp(num("flipampk", 0.5), 0, 1);   // how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
+  const AMP_K = clamp(num("flipampk", 0.7), 0, 1);   // (step 6: 0.7, round 8: tube 30 to 36 at simRate 0.963) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
   const ITS = Math.round(clamp(num("flipits", 24), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
   const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
   const BLOB = Math.round(clamp(num("flipblob", 8), 0, 40)), QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
@@ -196,6 +196,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const FALL = Math.round(clamp(num("flipfall", 1), 0, 2)), LAND_T = clamp(num("flipland", 0.5), 0, 3);
   const ALIGN_FADE = q.get("flipalignfade") !== "0", ALIGN_FADE_IN = q.get("flipalignfade") !== "2";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5); 2 (UNRUN): it shrinks beyond the box's ends only, the drawn lip of the box's own stations stays and rides on the box's wave (the first proof's look without the slab: a double draw)
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
+  // (step 6) the barrel's shade a column (flipShade): full where the box's own water hangs ?flipshgap= Hb (0.3) over the
+  // face, spread ?flipshx= cells (3) across and along the crest. ?flipsh=0 turns the shade off (view.js reads the same flag).
+  const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.3), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 3), 0, 8));
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
@@ -849,6 +852,27 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   }
   const grow = (o, key, Type, n) => { if (!o[key] || o[key].length < n) o[key] = new Type(Math.ceil(n * 1.25) + 64); return o[key]; };
   const st0 = (b) => (b.slot && b.slot.solver && b.slot.solver.stats) || null;
+  // (step 6, brief item 2) The barrel's shade, a column each, from the box's own water: where a column is overturned (two
+  // crossings or more over the face: the jet over the cavity) the water above the face (highest surface less the first)
+  // shades the face and the jet's underside, full at SH_GAP Hb; then spread SH_X cells across and along the crest with a
+  // linear fall-off (the cavity's walls beside the lip). 0..1.
+  function flipShade(hf, nx, nz, h, Hb, slot) {
+    const cols = nx * nz, S = new Float32Array(cols);
+    if (!SH_ON) return S;
+    const s0 = grow(slot, "shA", Float32Array, cols), s1 = grow(slot, "shB", Float32Array, cols), g0 = 0.6 * h, g1 = Math.max(SH_GAP * Hb, g0 + h);
+    for (let m = 0; m < cols; m += 1) { const o = m * 4; s0[m] = hf[o + 2] >= 2 ? sstep(g0, g1, hf[o + 1] - hf[o]) : 0; }
+    for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+      let v = 0;
+      for (let d = -SH_X; d <= SH_X; d += 1) { const ii = i + d; if (ii >= 0 && ii < nx) v = Math.max(v, s0[ii + nx * k] * (1 - Math.abs(d) / (SH_X + 1))); }
+      s1[i + nx * k] = v;
+    }
+    for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+      let v = 0;
+      for (let d = -SH_X; d <= SH_X; d += 1) { const kk = k + d; if (kk >= 0 && kk < nz) v = Math.max(v, s1[i + nx * kk] * (1 - Math.abs(d) / (SH_X + 1))); }
+      S[i + nx * k] = v;
+    }
+    return S;
+  }
   function useSnap(b, r, shift, t, c0, c1) {
     const g = b.grp, slot = b.slot, G = slot.gl, { nx, nz, h } = b, cols = nx * nz, x0 = shift * h;
     if (r.nx !== nx || r.nz !== nz) return;
@@ -865,6 +889,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       for (let d = -2; d <= 2 && !v; d += 1) { const kk = k + d; if (kk >= 0 && kk < nz) v = tmp[i + nx * kk]; }
       over[i + nx * k] = v;
     }
+    const Sh = flipShade(r.hf, nx, nz, h, b.Hb, slot);
     // foam: the columns that hold foam particles (at most 2048 kept), and the stretch's mask of where foam has been
     let foamCols = 0, fn = 0;
     const fl = grow(b, "foamList", Int32Array, 4096), M = g.foamMask, nxT = g.nxT, totNz = g.totNz;
@@ -976,7 +1001,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       });
       G.sni = kept;
     } else if (!r.mesh) tot.skipped += 1;
-    b.snap = { shift, t, H, A, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
+    b.snap = { shift, t, H, A, Sh, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
     if (b.tSnap0 < 0) b.tSnap0 = lastT;
     // (?flipview=particles|both: the particles, for a look at them; read on their own, not every frame)
     if (VIEW !== "surface" && !slot.partBusy) {
@@ -1127,21 +1152,23 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       const wzr = wz[kz], sunk = kz * h < cut, ez0 = clamp(Math.min(kz + 0.5, totNz - kz - 0.5) * stp, 0, 1);
       for (let a = 0; a < cx; a += 1) {
         const i = cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1)), o = (cc * cx + a) * 4;
-        let Hh = 0, ov = 0, w = 0;
+        let Hh = 0, ov = 0, sh = 0, w = 0;
         // the foam mask ends softly at the field's own walls (round 1: a straight foam line at the front wall)
         const ef = Math.min(ez0, clamp(Math.min(i + 0.5, nx - i - 0.5) * stp, 0, 1)), fm = ef * ef * (3 - 2 * ef);
         if (b0) {
           const m0 = clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff);
-          Hh = b0.snap.H[m0]; ov = b0.snap.A[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
+          Hh = b0.snap.H[m0]; ov = b0.snap.A[m0]; sh = b0.snap.Sh[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
           if (b1) {
             const m1 = clamp(S + i - b1.snap.shift, 0, nx - 1) + nx * (kz - b1.zOff);
-            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = Math.max(ov, b1.snap.A[m1]);
+            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = Math.max(ov, b1.snap.A[m1]); sh = Math.max(sh, b1.snap.Sh[m1]);
           }
           const t = clamp(Math.min(wzr, Math.min(i + 0.5, nx - i - 0.5) * stp), 0, 1);
           w = t * t * (3 - 2 * t);
           if (sunk) { Hh = g.y0 - 0.3; w = 1; }   // (__flip.cut: the sheet out of the way of a look into the stretch)
         }
-        F[o] = Hh; F[o + 1] = w; F[o + 2] = ov; F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
+        // (step 6) the third channel packs the aeration and the barrel's shade, 4 bits each (an integer 0..255, exact in
+        // RGBA16F): the sea's vertex stage reads it unfiltered, four texels by hand (fftView.js flipZ)
+        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15); F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
       }
     }
     g.dirty = true; g.hadField = any;

@@ -2319,6 +2319,12 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 // left out, by reading the slope maps up to 1.3 levels coarser): flatter, but not glass, in a
 // 12 m/s wind. Island on only.
 // (#131 ?flip=1 with island=1: flipSeaFs below)
+// (step 6) ?flipsh= the barrel shade's strength (1; 0 off), ?flipshtint=r,g,b its colour at full shade (the drawn barrel's
+// inside against its face in off-q3-t09.25: about 0.16, 0.39, 0.43)
+const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(globalThis.location.search) : new URLSearchParams("");
+const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
+const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.2,0.42,0.46").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.2, 0.42, 0.46]; })();
+const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
 const FLIP_FS = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("flip") === "1" && new URLSearchParams(globalThis.location.search).get("island") === "1";
 const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);${LEE_K > 0 ? `
   // #7 the lee: the FFT's slopes and the grid's normal lie flatter there, the short ripple patches keep more
@@ -2707,7 +2713,7 @@ function flipSeaFs(src) {
   const i = src.indexOf(decl), m = src.lastIndexOf(head);
   if (i < 0 || m < 0 || src.indexOf(decl, i + 1) >= 0) throw new Error("flip: the sea shader changed under it");
   src = src.slice(0, m) + "void seaMainF() {" + src.slice(m + head.length);
-  src = src.replace(decl, "in vec3 vNormalF;\nin vec3 vFlip;\nvec3 vNormal;");
+  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nvec3 vNormal;");
   // the sea's foam cover is faded out over the island's shallows (foamSh); where a box has laid its foam it is shown
   const fo = "    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;";
   if (src.split(fo).length === 2) src = src.replace(fo, "    foamSh = max(foamSh, clamp(vFlip.z, 0.0, 1.0));\n" + fo);
@@ -2724,7 +2730,14 @@ void main() {
     if (dot(vNormalF, eye - vWorld) < 0.0) vNormal = -vNormalF;
   }
   seaMainF();
-  if (vFlip.y > 0.5) fragColor.a *= clamp(vFlip.x, 0.0, 1.0);
+  if (vFlip.y > 0.5) fragColor.a *= clamp(vFlip.x, 0.0, 1.0);${FLIP_SH > 0 ? `
+  // (step 6, brief item 2) the box's own barrel: the face under its lip and the jet's underside are shaded by the water
+  // hanging over them (vFlip.w, from the box's columns: fftView.js flipZ), darker and bluer, as the drawn lip's
+  // barrel is (its skin and vLipSh)
+  fragColor.rgb *= mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlip.w, 0.0, 1.0));` : ""}${FLIP_SHDBG ? `
+  // ?flipshdbg=1: red = the barrel shade, green = a box mesh pixel (blue where its own normal faces away from the eye)
+  fragColor.rgb = mix(fragColor.rgb, vec3(1.0, 0.0, 0.0), clamp(vFlip.w, 0.0, 1.0));
+  if (vFlip.y > 0.5) fragColor.rgb = mix(fragColor.rgb, dot(vNormalF, eye - vWorld) < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0), 0.35);` : ""}
 }
 `;
 }
