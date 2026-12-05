@@ -18,6 +18,4 @@ Versioning reset in Dec 2026: 0.9.0 alpha follows 34.38. Semantic versioning fro
 
 0.11.1: the sea under water the colour it is from above (#107), a see-through Snell window with the sky, clouds and the ship above the water (#108), the right-hand cards and Stats in Layers, no Solo, a tidier menu (#109), shore foam as white as the whitecaps (#110), a dashed ghost while dragging the seabed depth (#111).
 
-0.12.1: curling and crashing breakers, a lip that throws over into a barrel (#66, #112-#114, #119-#122, #126, #127), sand and rock photo detail (#116), procedural coral (#117), a new galleon (#118), plus the 0.11.1 underwater and menu fixes.
-
-0.13.0: rock impacts: bores across the bench of a rocky island, bursts of spray and mist where they hit the cliff, run-up on the face, overtopping, backwash and foam (#129).
+0.13.0: rock impacts: bores across the bench of a rocky island, bursts of spray and mist where they hit the cliff, run-up on the face, overtopping, backwash and foam (#129); the island floor grid kept under the wet beach, coral drawn past the floor gate and a gate with hysteresis (#130); on top of 0.12.1's curling and crashing breakers, a lip that throws over into a barrel (#66, #112-#114, #119-#122, #126, #127), sand and rock photo detail (#116), procedural coral (#117), a new galleon (#118) and the 0.11.1 underwater and menu fixes.
