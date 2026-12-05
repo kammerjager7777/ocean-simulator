@@ -43,6 +43,8 @@ import { ROCK_DBG } from "../physics/breakRock.js";
 import { LIP_ON } from "../physics/breakLip.js";
 import { createLipView, LIP_TEX_UNIT } from "./lipView.js";
 import { createRockView, ROCK_SPRAY_ON } from "./rockView.js";
+import { createRockSheet } from "./rockSheet.js";
+import { ROCK_SHEET_ON } from "../physics/breakRock.js";
 const FAR_HALVE_DEFAULT = 0; // 05:16 horizon bar: quarter-density far rings flattened the sun25 silhouette (?farhalve=1 to test)
 const CHUNK_DEFAULT = 1; // v28 chunk (Michael 09:23): only the one square tile of sea (size slider), no horizon rings (?chunk=0 for the full sea)
 const ONE_COPY_DEFAULT = 0; // GAD 01:08: onecopy=0 (all three FFT copies at every distance)
@@ -4490,6 +4492,8 @@ export function createView(canvas) {
   const lipView = webgl2 && LIP_ON && islandDraw ? createLipView(gl) : null;
   // 0.13 #129 stage 3: the burst where a bore meets the cliff (rockView.js), from the same stations' texture
   const rockView = lipView && ROCK_SPRAY_ON ? createRockView(gl) : null;
+  // stage 4: the run-up sheet on the face, the overtopping, the backwash and its foam (rockSheet.js)
+  const rockSheet = lipView && ROCK_SHEET_ON ? createRockSheet(gl) : null;
   const lip = null;
   // v29.1 fix5 review check (?edgecheck=1, off by default): runs the SAME vertex shader with the
   // same uniforms and textures over the surface tile vertices and the wall-top vertices through
@@ -6810,6 +6814,7 @@ export function createView(canvas) {
       timed("render:fftMesh", SKIPPASS.includes("fftMesh") ? () => {} : () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (rockSheet && lipView.ready && state.rock) timed("render:rocksheet", () => { rockSheet.draw(state.rock, lipView.texture, vpMat, eye, sunU, state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lipView && lipView.ready) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (rockView && lipView.ready && state.rock) timed("render:rock", () => { const ws = state.fx && Number.isFinite(state.fx.speed) ? state.fx.speed : 0, wd = state.fx && Number.isFinite(state.fx.dir) ? state.fx.dir : 0; rockView.draw(lipView.texture, vpMat, eye, sunU, [ws * Math.cos(wd), ws * Math.sin(wd)], state.rock.t.T); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height, state.rock || null); gl.bindVertexArray(vao); gl.useProgram(program); }
