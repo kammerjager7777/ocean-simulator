@@ -126,7 +126,7 @@ fn tgtAt(i: i32, k: i32) -> Tgt {
     // column's own straight line in time: a steep face moves 3 to 4 columns in a 0.08 s sea step. Only the columns of
     // the last read count (the same time stamp); the box has moved on by about as many columns as the wave.
     let kk = clamp(k, 0, n.z - 1);
-    let x = f32(clamp(i, 0, n.x - 1)) + P.tk.w - P.ph.x * clamp(P.tm.y - P.ex.y, 0.0, 0.3) / HH();
+    let x = f32(clamp(i, 0, n.x - 1)) + P.tk.w - P.ph.x * clamp(P.tm.y - P.ex.y, 0.0, 0.6) / HH();
     let a = i32(floor(x)); let f = x - f32(a);
     let A = trackTexel(tgt, vec2<i32>(a, kk)); let B = trackTexel(tgt, vec2<i32>(a + 1, kk));
     let okA = a >= 0 && A.w > 0.5 && abs(A.z - P.ex.y) < 1.0e-3; let okB = B.w > 0.5 && abs(B.z - P.ex.y) < 1.0e-3;
