@@ -136,7 +136,7 @@ const SWASH_GLSL = SWASH10 ? `uniform vec4 uSwash;
 uniform vec2 uSwashC;${RECEDE11 ? "\nuniform float uSwashT; // (#101) the wind sea's peak period (s)" : ""}
 float boreIn(vec2 p, float D, inout float eta) {
   vec2 rel = p - uSwashC;
-  float th = atan(rel.y, rel.x);
+  float th = length(rel) < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre is NaN)
   float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
   float gS = uSwash.w > 0.0 ? 1.0 - smoothstep(uSwash.z, uSwash.w, length(rel) / kL) : 1.0;
   if (gS <= 0.0) return 0.0;

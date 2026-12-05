@@ -213,7 +213,8 @@ vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
 vec3 breakerMove(vec2 p) {
   vec2 d = p - uLipC.xy;
   float r = length(d);
-  if (uLipC.w <= 0.0 || r > uLipC.w) return vec3(0.0);
+  // (r < 1 mm: the vertex at the exact centre; atan(0, 0) is NaN on ANGLE/Metal and cut a hexagon hole, #140)
+  if (uLipC.w <= 0.0 || r > uLipC.w || r < 1e-3) return vec3(0.0);
   float th = atan(d.y, d.x);
   float qf = th / 6.28318531 * 720.0;
   float lat, rst; vec2 nrm;
@@ -320,7 +321,7 @@ const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float
   {
     vec2 rel = p - uIslandC;
     float rw = length(rel);
-    float th = atan(rel.y, rel.x);
+    float th = rw < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre)
     float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
     float r = rw / kL;
     float hS = 1.06 * spacing / kL;

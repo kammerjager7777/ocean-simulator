@@ -542,7 +542,7 @@ float sfRealBed(vec2 xz) {
 // the colour is returned as it was.
 ${ROCKY_PAGE ? `vec3 sfRock(vec2 sp, vec3 c, float y) {
   vec2 rel = sp - uIslandC;
-  float th = atan(rel.y, rel.x);
+  float th = length(rel) < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre is NaN)
   float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
   float r = length(rel) / max(1.0 + lump, 0.75);
   float w = 1.0 - smoothstep(uIsD.z - 0.25 * (uIsD.z - uIsD.x), uIsD.z, r);
@@ -3663,7 +3663,7 @@ ${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // face triangles whose corners all sit near the foot ring left a few pale specks.
     {
       vec2 rq = rest - uIslandC;
-      float thq = atan(rq.y, rq.x);
+      float thq = length(rq) < 1e-3 ? 0.0 : atan(rq.y, rq.x); // (#140)
       float kq = max(1.0 + 0.055 * sin(3.0 * thq) + 0.032 * sin(5.0 * thq + 1.7) + 0.018 * sin(8.0 * thq + 0.4), 0.75);
       if (length(rq) / kq < uIsA.y + 0.1) cover = max(cover, smoothstep(0.1, 0.3, vWorld.y));
     }

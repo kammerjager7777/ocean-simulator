@@ -1184,7 +1184,7 @@ function trig(n, b, a = 1) {
 // angle cost more than the rest of the beach bed: here they are cos / sin (n th) from the powers of the
 // unit vector (complex products, exact to float). The same numbers as the JS bed's own trig (1e-6 m).
 const GLSL_HEAD_ANGLE = {
-  polar: `  float th = atan(rz, rx);
+  polar: `  float th = rx * rx + rz * rz < 1e-6 ? 0.0 : atan(rz, rx); // (#140: atan(0, 0) at the centre is NaN)
   float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
   float r = sqrt(rx * rx + rz * rz) / max(1.0 + lump, 0.75);
 `,
@@ -1316,7 +1316,7 @@ float sweEdgeW(vec2 q, float half_, float wD) { return 1.0 - smoothstep(0.80, 0.
 ` : `
 float sweEdgeW(vec2 q, float half_, float wD) {
   vec2 u = q / max(half_, 1.0);
-  float th = atan(u.y, u.x);
+  float th = length(q) < 1e-3 ? 0.0 : atan(u.y, u.x); // (#140: atan(0, 0) at the centre is NaN)
   float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
   float n = 0.6 * sin(5.3 * u.x + 2.0 * sin(3.1 * u.y) + 1.1) + 0.4 * sin(6.7 * u.y - 1.7 * sin(4.3 * u.x) + 0.4);
   float eR = 1.0 - smoothstep(0.80, 0.96, length(u) / max(1.0 + lump, 0.75) * (1.0 + 0.1 * n));
