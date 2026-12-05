@@ -3,6 +3,7 @@
 // ?fliptank=reef (default: the slope ends in a shelf 1.2 m deep) | beach (the slope runs up to a dry beach).
 // URL: ?flipdx= cell size (0.16)   ?flipalpha= FLIP ratio (0.95)   ?flipview=surface|particles|both|slice
 //      ?flipcam=side|three|front   ?flippause=1 start paused (the test tool steps with __flip.stepTo)
+//      ?flipkv= volume control gain, 1/s (0.5; 0: off)
 import { GRAVITY } from "../physics/gravity.js";
 import { initFlipGpu, flipFallback, flipModule, flipCompileAll } from "./flipGpu.js";
 import { createFlipSolver, flipSolverSources, FLIP_ALPHA } from "./flipSolver.js";
@@ -237,7 +238,7 @@ export async function runFlipTank() {
     const scene = buildScene(h, capacity, SEED, seedTop);
     solver = await createFlipSolver(gpu, {
       ...scene, capacity, waveSpeed: WAVE_C, bedWgsl: BED_WGSL, bedY: (x) => bedY(x), seed: SEED,
-      alpha: num("flipalpha", FLIP_ALPHA), kd: num("flipkd", undefined), kdBand: num("flipkdband", undefined), sorIters: Math.round(num("flipsor", 120)), smooth: num("flipsmooth", 0), smoothN: num("flipsmoothn", 1), diag: num("flipdiag", 0), advect: q.get("flipadv") === "mc" ? "mc" : "sl", diagShoreX: 55,
+      alpha: num("flipalpha", FLIP_ALPHA), kd: num("flipkd", undefined), kdBand: num("flipkdband", undefined), kv: num("flipkv", 0.5), sorIters: Math.round(num("flipsor", 120)), smooth: num("flipsmooth", 0), smoothN: num("flipsmoothn", 1), diag: num("flipdiag", 0), advect: q.get("flipadv") === "mc" ? "mc" : "sl", diagShoreX: 55,
       maxSpeed0: WAVE_C * TANK.H / (TANK.h0 + TANK.H),
     });
     surface = await createFlipSurface(gpu, solver, flipPrelude(BED_WGSL));
@@ -377,6 +378,8 @@ export async function runFlipTank() {
     t: st.t, particles: st.particles, cells: st.cells, fluidVolume: st.fluidVolume, volume0: st.volume0, maxSpeed: st.maxSpeed,
     substeps: st.substeps, residual: st.residual, spray: st.spray, foam: st.foam, gpuMs: st.gpuMs,
     step: st.step, dt: st.dt, nan: st.nan, capacity, h, dims: solver.dims, c: WAVE_C,
+    // the same volume by a smoothed Heaviside (ε = 1.5h) and by the count of cells with φ < 0; the volume control's target
+    volSmooth: st.volSmooth, volSmooth0: st.volSmooth0, volCount: st.volCount, volCount0: st.volCount0, divTarget: st.divTarget,
   });
   globalThis.__flip = {
     on: true, reason: "",

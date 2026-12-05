@@ -230,6 +230,27 @@ vec3 breakerMove(vec2 p) {
 const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" && new URLSearchParams(location.search).get("lipsea") === "0") ? `  vLipSh = 0.0;
   if (meta.w < 2.5 && uIsland > 0.5) { vWorld += breakerMove(vWorld.xz); vLipSh = gLipShade; float keep = 1.0 - gLipCover; vFoam *= keep; vBroken *= keep; vRecent *= keep; }
 ` : (FFT_ISLAND && LIP_ON ? "  vLipSh = 0.0;\n" : "");
+// v0.14 #131 stage 2b (?flip=1 only: without it this is no source at all). Under a live FLIP box the sea's sheet is
+// lowered out of the way of the box's own surface (flipBoxes.js seaUniforms): uFlipA = the box's origin (x, z) and
+// heading, uFlipB = its footprint along the heading (x0, x1), its width, and how far the sheet goes down. Nothing at
+// the walls (where the box's surface is the sea's: its outer cells are held to the sea), all of it 1.2 m in.
+const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "1";
+const FLIP_VERT_DECL = FLIP_SEA ? `
+uniform vec4 uFlipA[2];
+uniform vec4 uFlipB[2];
+float flipSink(vec2 p) {
+  float s = 0.0;
+  for (int i = 0; i < 2; i += 1) {
+    vec4 A = uFlipA[i], B = uFlipB[i];
+    if (B.w <= 0.0) continue;
+    vec2 r = p - A.xy;
+    float X = dot(r, A.zw), Z = dot(r, vec2(-A.w, A.z));
+    s = max(s, B.w * smoothstep(0.45, 1.2, min(min(X - B.x, B.y - X), min(Z, B.z - Z))));
+  }
+  return s;
+}
+` : "";
+const FLIP_VERT_MAIN = FLIP_SEA ? "  if (meta.w < 2.5 && uIsland > 0.5) vWorld.y -= flipSink(vWorld.xz);\n" : "";
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
 uniform vec2 uFloorMain; // (#130) x: 1 for the main view's floor-grid draw, 0 for the scene pass; y: ?floorlift= metres (main view only)
@@ -823,7 +844,7 @@ uniform float antiTile;  // 1: mixed copies away from the tile; 0: plain repeat 
 uniform float block;     // v29: 1 = the cut-away block (tile only, physics fields to the very edge, walls and floor)
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 uniform float uCutT;     // #47 island off: 0 = floor and wall bottoms at 38% of the column, 1 = at the true depth (seabed.js cutT)
-${ISLAND_VERT_DECL}${LIP_VERT_DECL}
+${ISLAND_VERT_DECL}${LIP_VERT_DECL}${FLIP_VERT_DECL}
 ${BED_GLSL}${RIPPLE_GLSL}${SHIP_WAKE_GLSL}
 ${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
@@ -1233,7 +1254,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
     vWorld.y -= 0.3 + 0.0005 * d;
   }
   ${ISLAND_VERT_MAIN}
-${LIP_VERT_MAIN}  gl_Position = viewProj * vec4(vWorld, 1.0);
+${LIP_VERT_MAIN}${FLIP_VERT_MAIN}  gl_Position = viewProj * vec4(vWorld, 1.0);
 }
 `;
 // Beach page: the vertex's own bed at p, asked for by shoreFade (twice: shoreMod and the pixel weight),

@@ -6173,6 +6173,7 @@ export function createView(canvas) {
           if (lu) { gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, lipView.texture); gl.uniform1i(lu, LIP_TEX_UNIT); gl.activeTexture(gl.TEXTURE0); }
           if (lc) gl.uniform4f(lc, C.cx || 0, C.cz || 0, lipCell(state), lipView.ready ? 1.25 * (C.Rbank || 0) + 30 : 0);
         }
+        if (globalThis.__flipSea) globalThis.__flipSea(gl, program); // #131 ?flip=1: the sheet goes under a live FLIP box (fftView.js, flipSink)
         {
           // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
           const lm = gl.getUniformLocation(program, "uShoreMix");
@@ -6839,6 +6840,7 @@ export function createView(canvas) {
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (rockSheet && lipView.ready && state.rock) timed("render:rocksheet", () => { rockSheet.draw(state.rock, lipView.texture, vpMat, eye, sunU, state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lipView && lipView.ready) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (globalThis.__flipDraw) timed("render:flip", () => { globalThis.__flipDraw(gl, vpMat, eye, sunU); gl.bindVertexArray(vao); gl.useProgram(program); }); // #131 ?flip=1: the FLIP boxes' surfaces
       if (rockView && lipView.ready && state.rock) timed("render:rock", () => { const ws = state.fx && Number.isFinite(state.fx.speed) ? state.fx.speed : 0, wd = state.fx && Number.isFinite(state.fx.dir) ? state.fx.dir : 0; rockView.draw(lipView.texture, vpMat, eye, sunU, [ws * Math.cos(wd), ws * Math.sin(wd)], state.rock.t.T); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height, state.rock || null); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });

@@ -4,6 +4,7 @@
 // Cubes have their corners at the cell centres, with one ghost layer outside the box (φ mirrored to air) so the
 // liquid is closed where it meets a wall: the side view shows the cut through the water.
 import { flipModule } from "./flipGpu.js";
+import { flipPrelude } from "./flipKernels.js";
 
 // Case table, built by tracing the surface's polygon loops on the cube faces (same result class as the
 // classic table: watertight across cubes because every face is resolved from its own four corners only).
@@ -73,14 +74,15 @@ export function mcTable() {
   return { table, width, maxTris };
 }
 
-const mcWgsl = (prelude, width) => /* wgsl */`
+// open (a live box, 2b): the x/z walls are not closed; the surface runs on half a cell past them, where the sea is.
+const mcWgsl = (prelude, width, open = false) => /* wgsl */`
 ${prelude}
 fn phiMC(c: vec3<i32>) -> f32 {
   let cc = clamp(c, vec3<i32>(0), NN() - 1);
   var v = phi[nidx(cc)];
   let x = cellPos(cc);
   v = max(v, bedY(x.x, x.z) - x.y - 0.3 * HH());       // under the bed is not liquid (the sand hides the join)
-  if (any(c != cc)) { v = max(abs(v), 1e-4 * HH()); }   // ghost layer outside the box: air, crossing on the wall
+  if (${open ? "c.y != cc.y" : "any(c != cc)"}) { v = max(abs(v), 1e-4 * HH()); }   // ghost layer outside the box: air, crossing on the wall
   return v;
 }
 fn gradMC(c: vec3<i32>) -> vec3<f32> {
@@ -100,9 +102,10 @@ const TW: u32 = ${width}u;
 
 export const MC_VCAP = 1 << 20, MC_ICAP = 6 << 20;
 // the three MC kernels' WGSL
-export function flipSurfaceCode(prelude, vcap = MC_VCAP, icap = MC_ICAP) {
+export function flipSurfaceCode(prelude, vcap = MC_VCAP, icap = MC_ICAP, { box = false } = {}) {
   const { width } = mcTable();
-  const head = mcWgsl(prelude, width);
+  const head = mcWgsl(prelude, width, box);
+  const bedV = box ? "@group(0) @binding(5) var bedTex: texture_2d<f32>;\n" : "", bedT = box ? "@group(0) @binding(6) var bedTex: texture_2d<f32>;\n" : "";
   const main = /* wgsl */`
 @compute @workgroup_size(8, 8, 4) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let c = vec3<i32>(gid);
@@ -114,7 +117,7 @@ export function flipSurfaceCode(prelude, vcap = MC_VCAP, icap = MC_ICAP) {
 @group(0) @binding(2) var<storage, read_write> verts: array<u32>;
 @group(0) @binding(3) var<storage, read_write> edges: array<u32>;
 @group(0) @binding(4) var<storage, read_write> count: array<atomic<u32>>;
-const VCAP: u32 = ${vcap}u;
+${bedV}const VCAP: u32 = ${vcap}u;
 ` + main + /* wgsl */`
   let c0 = c - vec3<i32>(1);
   let p0 = phiMC(c0);
@@ -139,9 +142,10 @@ const VCAP: u32 = ${vcap}u;
 @group(0) @binding(3) var<storage, read> tab: array<i32>;
 @group(0) @binding(4) var<storage, read_write> index: array<u32>;
 @group(0) @binding(5) var<storage, read_write> count: array<atomic<u32>>;
-const ICAP: u32 = ${icap}u;
+${bedT}const ICAP: u32 = ${icap}u;
 ` + main + /* wgsl */`
   let c0 = c - vec3<i32>(1);
+  ${box ? "if (c.x == 0 || c.z == 0 || c.x == NN().x || c.z == NN().z) { return; }   // open walls: no cube reaches past the box (its far edges have no vertex)" : ""}
   var m = 0u;
   for (var k = 0; k < 8; k++) { if (phiMC(c0 + corner(k)) < 0.0) { m |= (1u << u32(k)); } }
   if (m == 0u || m == 255u) { return; }
@@ -157,7 +161,7 @@ const ICAP: u32 = ${icap}u;
     index[base + q] = edges[nidx(c + off) * 3u + a];
   }
 }`;
-  const codeF = prelude + /* wgsl */`
+  const codeF = (box ? flipPrelude("") : prelude) + /* wgsl */`
 @group(0) @binding(1) var<storage, read_write> count: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> draw: array<u32>;
 @compute @workgroup_size(1) fn main() {
@@ -168,51 +172,65 @@ const ICAP: u32 = ${icap}u;
 }`;
   return { codeV, codeT, codeF };
 }
-export const flipSurfaceSources = (prelude, vcap, icap) => {
-  const c = flipSurfaceCode(prelude, vcap, icap);
+export const flipSurfaceSources = (prelude, vcap, icap, opt) => {
+  const c = flipSurfaceCode(prelude, vcap, icap, opt);
   return [["flip.mc.verts", c.codeV], ["flip.mc.tris", c.codeT], ["flip.mc.final", c.codeF]];
 };
 
-export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, icap = MC_ICAP } = {}) {
+export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, icap = MC_ICAP, box = false } = {}) {
   const { device } = gpu;
-  const { B, pool, nodes, dims } = solver;
-  const [nx, ny, nz] = dims;
+  const { B, pool } = solver;
   const { table } = mcTable();
   const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
   const S = {
-    verts: pool.buffer("flip.mc.verts", vcap * 16, ST | GPUBufferUsage.VERTEX),
-    index: pool.buffer("flip.mc.index", icap * 4, ST | GPUBufferUsage.INDEX),
-    edges: pool.buffer("flip.mc.edges", nodes * 12, ST),
+    verts: pool.buffer("flip.mc.verts", vcap * 16, ST | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC),
+    index: pool.buffer("flip.mc.index", icap * 4, ST | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC),
+    edges: pool.buffer("flip.mc.edges", solver.nodesCap * 12, ST),
     table: pool.buffer("flip.mc.table", table.byteLength, ST, table),
     count: pool.buffer("flip.mc.count", 16, ST),
     draw: pool.buffer("flip.mc.draw", 32, ST | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC),
   };
-  const { codeV, codeT, codeF } = flipSurfaceCode(prelude, vcap, icap);
-  const mk = async (label, code, types) => {
-    const layout = device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        ...types.map((t, i) => ({ binding: i + 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: t === "rw" ? "storage" : "read-only-storage" } }))],
-    });
+  const { codeV, codeT, codeF } = flipSurfaceCode(prelude, vcap, icap, { box });
+  const mk = async (label, code, types, tex) => {
+    const entries = [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      ...types.map((t, i) => ({ binding: i + 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: t === "rw" ? "storage" : "read-only-storage" } }))];
+    if (tex) entries.push({ binding: types.length + 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } });
+    const layout = device.createBindGroupLayout({ entries });
     const module = await flipModule(device, code, label);
     const pipe = await device.createComputePipelineAsync({ label, layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint: "main" } });
-    return { layout, pipe };
+    return { layout, pipe, tex };
   };
-  const group = (k, bufs) => device.createBindGroup({ layout: k.layout, entries: [B.uni, ...bufs].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+  const group = (k, bufs) => {
+    const entries = [B.uni, ...bufs].map((buffer, binding) => ({ binding, resource: { buffer } }));
+    if (k.tex) entries.push({ binding: bufs.length + 1, resource: solver.bedView });
+    return device.createBindGroup({ layout: k.layout, entries });
+  };
   device.pushErrorScope("validation");
-  const kv = await mk("flip.mc.verts", codeV, ["r", "rw", "rw", "rw"]);
-  const kt = await mk("flip.mc.tris", codeT, ["r", "r", "r", "rw", "rw"]);
-  const kf = await mk("flip.mc.final", codeF, ["rw", "rw"]);
-  const gv = group(kv, [B.phi, S.verts, S.edges, S.count]);
-  const gt = group(kt, [B.phi, S.edges, S.table, S.index, S.count]);
-  const gf = group(kf, [S.count, S.draw]);
+  const kv = await mk("flip.mc.verts", codeV, ["r", "rw", "rw", "rw"], box);
+  const kt = await mk("flip.mc.tris", codeT, ["r", "r", "r", "rw", "rw"], box);
+  const kf = await mk("flip.mc.final", codeF, ["rw", "rw"], false);
+  let gv, gt, gf;
+  // (a live box: again after every solver.load, the bed texture is new)
+  const rebind = () => {
+    gv = group(kv, [B.phi, S.verts, S.edges, S.count]);
+    gt = group(kt, [B.phi, S.edges, S.table, S.index, S.count]);
+    gf = group(kf, [S.count, S.draw]);
+  };
+  rebind();
   const err = await device.popErrorScope();
   if (err) throw new Error("mc pipeline: " + err.message);
-  const gx = Math.ceil((nx + 1) / 8), gy = Math.ceil((ny + 1) / 8), gz = Math.ceil((nz + 1) / 4);
+
+  // 2b: the mesh read back for the WebGL scene. One staging buffer: [draw 32 B][vertices][indices]; the sizes copied
+  // are last time's counts with room to grow, and a mesh that outgrew them is skipped for a frame.
+  let stage = null, lastV = 0, lastI = 0;
+  const RD = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
 
   return {
-    buffers: S, vcap, icap,
+    buffers: S, vcap, icap, rebind,
     // rebuild the mesh from the solver's current φ
     encode(enc) {
+      const [nx, ny, nz] = solver.dims;
+      const gx = Math.ceil((nx + 1) / 8), gy = Math.ceil((ny + 1) / 8), gz = Math.ceil((nz + 1) / 4);
       const pass = enc.beginComputePass();
       pass.setPipeline(kv.pipe); pass.setBindGroup(0, gv); pass.dispatchWorkgroups(gx, gy, gz);
       pass.setPipeline(kt.pipe); pass.setBindGroup(0, gt); pass.dispatchWorkgroups(gx, gy, gz);
@@ -222,6 +240,27 @@ export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, 
     vertexLayout: { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "snorm16x2" }] },
     draw(pass) {
       pass.setVertexBuffer(0, S.verts); pass.setIndexBuffer(S.index, "uint32"); pass.drawIndexedIndirect(S.draw, 0);
+    },
+    resetRead() { lastV = 0; lastI = 0; },
+    // Rebuild the mesh and hand it to use(nv, ni, vertexBytes: Uint8Array, indices: Uint32Array) while it is mapped.
+    // Resolves true when a whole mesh was handed over.
+    async read(use) {
+      if (!stage) stage = pool.buffer("flip.mc.stage", 32 + vcap * 16 + icap * 4, RD);
+      const cv = Math.min(vcap, Math.ceil(lastV * 1.3) + 8192), ci = Math.min(icap, Math.ceil(lastI * 1.3) + 49152);
+      const enc = device.createCommandEncoder({ label: "flip.mc.read" });
+      this.encode(enc);
+      enc.copyBufferToBuffer(S.draw, 0, stage, 0, 32);
+      enc.copyBufferToBuffer(S.verts, 0, stage, 32, cv * 16);
+      enc.copyBufferToBuffer(S.index, 0, stage, 32 + cv * 16, ci * 4);
+      device.queue.submit([enc.finish()]);
+      await stage.mapAsync(GPUMapMode.READ, 0, 32 + cv * 16 + ci * 4);
+      const r = stage.getMappedRange(0, 32 + cv * 16 + ci * 4);
+      const d = new Uint32Array(r, 0, 8), ni = d[0], nv = d[5];
+      lastV = nv; lastI = ni;
+      const ok = nv <= cv && ni <= ci;
+      if (ok) use(nv, ni, new Uint8Array(r, 32, nv * 16), new Uint32Array(r, 32 + cv * 16, ni));
+      stage.unmap();
+      return ok;
     },
   };
 }

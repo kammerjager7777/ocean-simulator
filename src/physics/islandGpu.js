@@ -990,6 +990,69 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     return data;
   }
 
+  // v0.14 #131 (?flip=1, flipBoxes.js): the drawn height (drawnAt, as the probe) on grids of points, each into its
+  // own rectangle of one float target W x H, read back without waiting (sync: now). regions: [{ x, y, w, h, o: [x, z],
+  // ax: [dx, dz], az: [dx, dz] }]: the point of texel (x + a, y + b) is o + a ax + b az. Returns the texels (sync), or
+  // { poll() }: the texels once the read has landed, null before. Built on first use: without flip nothing here runs.
+  let grid = null;
+  function gridProbe(W, H, regions, oceanTex, L, physN, r2, hs, sync = false) {
+    let out = null, pbo = null, fence = null;
+    guard(() => {
+      if (!grid) {
+        const [pr, l] = probeProgram(PROBE_COMMON + `uniform vec4 uGA; uniform vec4 uGB;
+void main() { vec2 q = floor(gl_FragCoord.xy) - uGB.zw; o = drawnAt(uGA.xy + uGA.zw * q.x + uGB.xy * q.y); }`, ["uGA", "uGB"], "island grid probe link");
+        grid = { pr, l, fbs: new Map() };
+      }
+      const key = W + "x" + H;
+      let fb = grid.fbs.get(key);
+      if (!fb) {
+        const t = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, W, H);
+        for (const q of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, q, gl.NEAREST);
+        fb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+        if (grid.fbs.size > 12) grid.fbs.clear(); // (their textures go with the page; a dozen sizes is already odd)
+        grid.fbs.set(key, fb);
+      }
+      const blend = gl.isEnabled(gl.BLEND), depth = gl.isEnabled(gl.DEPTH_TEST), scissor = gl.isEnabled(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
+      gl.useProgram(grid.pr);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      probeUniforms(grid.pr, grid.l, oceanTex, L, physN, r2, hs);
+      for (const r of regions) {
+        gl.viewport(r.x, r.y, r.w, r.h);
+        gl.uniform4f(grid.l.uGA, r.o[0], r.o[1], r.ax[0], r.ax[1]);
+        gl.uniform4f(grid.l.uGB, r.az[0], r.az[1], r.x, r.y);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      if (sync) { out = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, out); }
+      else {
+        pbo = gl.createBuffer();
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, W * H * 16, gl.STREAM_READ);
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, 0);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+      }
+      if (blend) gl.enable(gl.BLEND); if (depth) gl.enable(gl.DEPTH_TEST); if (scissor) gl.enable(gl.SCISSOR_TEST);
+    });
+    if (sync) return out;
+    return {
+      poll() {
+        if (!fence || gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED) return null;
+        const data = new Float32Array(W * H * 4);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, data);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        gl.deleteSync(fence); gl.deleteBuffer(pbo); fence = null; pbo = null;
+        return data;
+      },
+    };
+  }
+
   // The island vertex code's steps on the CPU: the drawn height at (x, z) from the sea height
   // there (faded FFT + shore waves) and the solver's depth (sweH, or under 0 off its grid).
   function drawnHeight(x, z, eta, sweH, r2, hs) {
@@ -1239,7 +1302,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   }
 
   return {
-    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, section, sectionNow, drawnHeight,
+    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, gridProbe, section, sectionNow, drawnHeight,
     setShoreWaves(u) { shoreNow = u || null; },
     get shoreRow() { return HM + ny; },
     get depth() { return bedDepth; },

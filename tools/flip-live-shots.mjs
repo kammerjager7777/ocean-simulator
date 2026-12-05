@@ -1,0 +1,301 @@
+// v0.14 #131 stage 2b: frames, box stats and frame rates of the FLIP breaker boxes in the live island sim.
+// node tools/flip-live-shots.mjs <outDir> [--port 4620] [--q "island=1&islandtype=beach&swellH=2&swellT=8"]
+//   [--mode shots|fps|watch] [--size 1600x900] [--t0 6] [--maxT 60]
+//   shots: flip on, then (unless --off 0) the same sim times and cameras with flip off (the mesh lip).
+//     [--rel -2,-1,0,0.5,1,...]  s after the box's break   [--views side,three,top]   [--flipq "flipview=particles"]
+//     [--cam side=ex,ey,ez:tx,ty,tz:fov]  eye and target, metres from the crest's middle (along heading, up, along crest)
+//   fps: flip on and off turn about (--reps 2), each --secs 10 of wall time from the first box's spawn, one camera.
+//   diag: the box's own middle slice every --step 0.25 s of its life, with its numbers. [--page three,side,top] adds page
+//     frames from cameras that follow the box's crest (on-<view>-tNN.NN.png); [--off 1] the same times and cameras with flip off.
+//   watch: run to sim time --until 20 and report console errors, [samplercheck] lines and __flip (works without flip).
+// The page runs at ?fixdt=1/60 and is held at a sim time by pausing on the first frame whose clock reaches it.
+// Serve the worktree first: python3 -m http.server 4620 --bind 127.0.0.1
+import { mkdirSync, writeFileSync } from "node:fs";
+const PW = process.env.PLAYWRIGHT || "/Users/michael-dev/tools/shot/node_modules/playwright/index.mjs";
+const { chromium } = await import(PW);
+const args = process.argv.slice(2);
+const out = args[0];
+if (!out || out.startsWith("--")) { console.error("usage: node tools/flip-live-shots.mjs <outDir> [options]"); process.exit(2); }
+const opt = (k, d) => { const i = args.indexOf("--" + k); return i > 0 ? args[i + 1] : d; };
+const opts = (k) => args.flatMap((a, i) => (a === "--" + k ? [args[i + 1]] : []));
+const port = opt("port", "4620"), mode = opt("mode", "shots");
+const Q = opt("q", "island=1&islandtype=beach&swellH=2&swellT=8"), FLIPQ = opt("flipq", "");
+const [W, H] = opt("size", "1600x900").split("x").map(Number);
+const T0 = Number(opt("t0", "6")), MAXT = Number(opt("maxT", "60"));
+const REL = opt("rel", "-2,-1,-0.5,0,0.25,0.5,0.75,1,1.5,2,3,4").split(",").map(Number);
+const VIEWS = opt("views", "side,three,top").split(",");
+const FIXDT = Number(opt("fixdt", String(1 / 60)));   // --fixdt 0: the page's own clock (frame rates in real time)
+mkdirSync(out, { recursive: true });
+
+const b = await chromium.launch({ args: ["--enable-unsafe-webgpu", "--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=metal"] });
+
+// the page held at a sim time: the clock's text is watched and Pause is set on the first frame at or past __holdAt
+const INIT = () => {
+  window.__holdAt = Infinity; window.__heldAt = -1;
+  const arm = () => {
+    const c = document.querySelector("#clock"), pz = document.querySelector("#pause");
+    if (!c || !pz) { setTimeout(arm, 50); return; }
+    new MutationObserver(() => {
+      const m = /Sim time ([\d.]+)/.exec(c.textContent || "");
+      if (!m) return;
+      window.__simT = Number(m[1]);
+      if (window.__simT >= window.__holdAt - 1e-6 && !pz.checked) { pz.checked = true; window.__heldAt = window.__simT; }
+    }).observe(c, { childList: true, characterData: true, subtree: true });
+  };
+  arm();
+};
+async function open(flip, extra = "") {
+  const p = await b.newPage({ viewport: { width: W, height: H } });
+  const log = { errs: [], flip: [], sampler: [] };
+  p.on("console", (m) => {
+    const t = m.text();
+    if (t.startsWith("[samplercheck]")) log.sampler.push((m.type() === "error" ? "ERROR " : "") + t);
+    if (m.type() === "error") log.errs.push(t);
+    else if (t.startsWith("[flip]")) { log.flip.push(t); console.log((flip ? "on  " : "off ") + t); }
+  });
+  p.on("pageerror", (e) => log.errs.push("pageerror " + e.message));
+  await p.addInitScript(INIT);
+  const url = `http://127.0.0.1:${port}/?${Q}${FIXDT > 0 ? "&fixdt=" + FIXDT.toFixed(6) : ""}${flip ? "&flip=1" + (FLIPQ ? "&" + FLIPQ : "") : ""}${extra}`;
+  console.log((flip ? "on  " : "off ") + url);
+  await p.goto(url, { waitUntil: "load" });
+  await p.addStyleTag({ content: "body > *:not(#sea) { visibility: hidden !important; }" });
+  await p.waitForFunction(() => globalThis.__oceanState && globalThis.__oceanView, null, { timeout: 300000 });
+  return { p, log, flip };
+}
+// run to sim time T and hold there; with flip on, until every live box has reached it and its mesh has come back
+async function holdAt(pg, T) {
+  const { p } = pg;
+  await p.evaluate((T) => { window.__heldAt = -1; window.__holdAt = T; document.querySelector("#pause").checked = false; }, T);
+  await p.waitForFunction(() => window.__heldAt >= 0, null, { timeout: 900000, polling: 50 });
+  if (pg.flip) {
+    await p.waitForFunction(() => { const f = globalThis.__flip; if (!f || !f.on || !f.boxes) return true; return f.boxes().every((x) => x.phase === "seed" || (x.t ?? 0) >= window.__heldAt - 0.02 || x.t >= x.tFree - 0.02); }, null, { timeout: 300000, polling: 100 }).catch(() => console.log("box did not reach the hold time"));
+  }
+  await p.waitForTimeout(600);
+  return p.evaluate(() => window.__heldAt);
+}
+const frames = (p, n = 3) => p.evaluate((n) => new Promise((r) => { const f = () => { n -= 1; if (n <= 0) r(); else requestAnimationFrame(f); }; requestAnimationFrame(f); }), n);
+
+// the strongest plunging station of the break line now: where the cameras are built before any box exists
+const station = (p) => p.evaluate(() => {
+  const lip = globalThis.__oceanState && globalThis.__oceanState.lip;
+  if (!lip || !lip.data) return null;
+  const d = lip.data, R = (lip.rows || 8) * 4, n = Math.floor(d.length / R);
+  let best = null;
+  for (let q = 0; q < n; q += 1) {
+    const o = q * R, s = d[o + 5] * d[o + 7];
+    if (d[o + 7] >= 0.5 && (!best || s > best.s + 1e-6)) best = { q, s, x: d[o], z: d[o + 1], hx: d[o + 2], hz: d[o + 3], d: d[o + 4], H: d[o + 5], tau: d[o + 6], str: d[o + 7], c: d[o + 9], hb: d[o + 10] };
+  }
+  let plunging = 0;
+  for (let q = 0; q < n; q += 1) if (d[q * R + 7] >= 0.5) plunging += 1;
+  return best ? { ...best, plunging, n } : { none: true, n };
+});
+// a camera from a frame: C the middle of the crest (world x, z), ex the heading; offsets along heading, up, along crest
+const DEFCAM = (Hb, Wd) => ({
+  // side: from inside the box (no sea sheet or mesh lip there), in the trough in front of the crest, looking along it
+  // side: from just outside the box's side, level with the wave, looking along the crest into the box's cut end
+  side: { eye: [0.4 * Hb, 1.0, -(0.5 * Wd + 3)], tgt: [0.2 * Hb, 0.5, 0], fov: 55 },
+  three: { eye: [6 * Hb, 1.5 * Hb, -(0.5 * Wd + 3.5)], tgt: [0, 0.3 * Hb, 0], fov: 45 },
+  top: { eye: [1.5 * Hb, 12 * Hb, 0.01], tgt: [1.5 * Hb, 0, 0], fov: 40 },
+  wide: { eye: [14 * Hb, 5 * Hb, -(0.5 * Wd + 14)], tgt: [0, 0, 0], fov: 50 },
+});
+const CAMQ = {};
+for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: Number(f || 45) }; }
+function pose(C, ex, cam) {
+  const ez = [-ex[1], ex[0]];
+  const at = (o) => [C[0] + o[0] * ex[0] + o[2] * ez[0], o[1], C[1] + o[0] * ex[1] + o[2] * ez[1]];
+  const eye = at(cam.eye), t = at(cam.tgt);
+  let d = [t[0] - eye[0], t[1] - eye[1], t[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
+  return { eye, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: cam.fov };
+}
+const setCam = async (p, ps) => { await p.evaluate((ps) => globalThis.__oceanViewCmd.free(true, ps), ps); await frames(p, 4); await p.waitForTimeout(250); };
+
+// to T0, then the camera on the strongest plunging station (the same in a flip-off page: nothing here reads flip)
+async function start(pg, wait = true) {
+  await holdAt(pg, T0);
+  let st = await station(pg.p), t = T0;
+  while (wait && (!st || st.none) && t < MAXT) { t += 1; await holdAt(pg, t); st = await station(pg.p); }
+  if (!st || st.none) { console.log("no plunging station by t " + t); return null; }
+  const C = [st.x + st.hx * st.d, st.z + st.hz * st.d], ex = [st.hx, st.hz];
+  const cams = { ...DEFCAM(st.H, 12), ...CAMQ };
+  await setCam(pg.p, pose(C, ex, cams.wide));
+  console.log((pg.flip ? "on  " : "off ") + "station " + JSON.stringify({ t, ...st }));
+  return { st, C, ex, t };
+}
+// step on until a box is past seeding; → its info
+async function firstBox(pg, from) {
+  let t = from;
+  while (t < MAXT) {
+    t += 0.25; await holdAt(pg, t);
+    const r = await pg.p.evaluate(() => { const f = globalThis.__flip; return f ? { on: f.on, reason: f.reason, boxes: f.on ? f.boxes() : [] } : { on: true, boxes: [] }; });
+    if (!r.on) { console.log("fallback: " + r.reason); return null; }
+    const bx = r.boxes.find((x) => x.phase !== "seed");
+    if (bx) return bx;
+  }
+  console.log("no box by t " + t);
+  return null;
+}
+const report = (pg, what) => {
+  const prob = pg.log.sampler.filter((s) => /^ERROR|collision|problem/i.test(s));
+  console.log(`${what}: console errors ${pg.log.errs.length}${pg.log.errs.length ? " " + pg.log.errs.slice(0, 8).join(" | ").slice(0, 1500) : ""}`);
+  if (pg.log.sampler.length) console.log(`${what}: [samplercheck] lines ${pg.log.sampler.length}, problems ${prob.length}${prob.length ? " " + prob.slice(0, 6).join(" | ") : ""}`);
+};
+const name = (tag, view, rel) => `${out}/${tag}-${view}-r${rel >= 0 ? "+" : "-"}${Math.abs(rel).toFixed(2)}.png`;
+
+if (mode === "shots") {
+  const on = await open(true);
+  const s0 = await start(on);
+  const plan = [];
+  let box = s0 ? await firstBox(on, s0.t) : null;
+  if (box) {
+    console.log("box " + JSON.stringify(box));
+    const id = box.id;
+    for (const rel of REL) {
+      const T = Math.max(box.tBreak + rel, box.tSpawn + 0.05);
+      if (T > box.tFree + 0.3) break;
+      const held = await holdAt(on, T);
+      const all = await on.p.evaluate(() => (__flip.on ? __flip.boxes() : null));
+      if (!all) { console.log("fallback: " + await on.p.evaluate(() => __flip.reason)); break; }
+      const cur = all.find((x) => x.id === id);
+      if (cur) box = cur;
+      console.log("row " + JSON.stringify({ rel, held, live: all.length, ...(cur ? { phase: cur.phase, age: cur.age, particles: cur.particles, fluidCells: cur.fluidCells, volume: cur.volume, oceanVolume: cur.oceanVolume, drift: cur.drift,
+        volSmooth: cur.volSmooth, volCount: cur.volCount, maxSpeed: cur.maxSpeed, residual: cur.residual, dt: cur.dt, substeps: cur.substeps, gpuMs: cur.gpuMs, shift: cur.shift, nan: cur.nan, mesh: cur.mesh } : { gone: true }) }));
+      // the crest's middle now: where the box's own clock puts it (kept after the box is freed)
+      const xC = 4 * box.Hb + Math.min(box.travelMax, box.c * (held - box.tSpawn));
+      const C = [box.O[0] + xC * box.ex[0] + 0.5 * box.width * box.ez[0], box.O[1] + xC * box.ex[1] + 0.5 * box.width * box.ez[1]];
+      const cams = { ...DEFCAM(box.Hb, box.width), ...CAMQ }, shots = [];
+      for (const v of VIEWS) {
+        const ps = pose(C, box.ex, cams[v]);
+        await setCam(on.p, ps);
+        await on.p.screenshot({ path: name("on", v, rel) });
+        shots.push({ v, ps });
+      }
+      plan.push({ rel, T: held, shots });
+    }
+    const hist = await on.p.evaluate((id) => (__flip.on ? { history: __flip.history(id), stats: __flip.stats(), boxes: __flip.boxes() } : null), id);
+    if (hist) { writeFileSync(`${out}/history.json`, JSON.stringify(hist, null, 1)); console.log("stats " + JSON.stringify(hist.stats)); console.log("history rows " + (hist.history ? hist.history.length : 0)); for (const r of hist.history || []) console.log("hist " + JSON.stringify(r)); }
+  }
+  report(on, "flip on");
+  await on.p.close();
+  if (plan.length && opt("off", "1") !== "0") {
+    const off = await open(false);
+    await start(off);
+    for (const m of plan) {
+      const held = await holdAt(off, m.T);
+      if (Math.abs(held - m.T) > 1e-3) console.log(`off: held at ${held}, on was ${m.T}`);
+      for (const s of m.shots) { await setCam(off.p, s.ps); await off.p.screenshot({ path: name("off", s.v, m.rel) }); }
+    }
+    console.log("off: __flip is " + await off.p.evaluate(() => typeof globalThis.__flip));
+    report(off, "flip off");
+    await off.p.close();
+  }
+} else if (mode === "diag") {
+  // the box in its own frame every --step 0.25 s from its spawn to its end: slice-tNN.NN.png (the middle z slice: water by
+  // speed, particles, bed, the ocean target in red, the mesh's top in green, the tracker's crest in magenta) and a
+  // "diag" line (the box's crest against the tracker's, columns overturned, mesh against φ); --page three,top adds page frames
+  const step = Number(opt("step", "0.25")), pageViews = opt("page", "") ? opt("page", "").split(",") : [];
+  const on = await open(true, "&flipdiag=1");
+  const plan = []; let camX = null;
+  const s0 = await start(on);
+  let box = s0 ? await firstBox(on, s0.t) : null;
+  if (box) {
+    console.log("box " + JSON.stringify(box));
+    const id = box.id;
+    for (let T = (await on.p.evaluate(() => window.__heldAt)); T < box.tFree - 0.05; T += step) {
+      const held = await holdAt(on, T);
+      const d = await on.p.evaluate((id) => (globalThis.__flip.on && globalThis.__flip.diag ? globalThis.__flip.diag(id) : null), id);
+      if (!d) { console.log("no diag at " + held + ": " + await on.p.evaluate(() => (globalThis.__flip.on ? "box gone" : globalThis.__flip.reason))); break; }
+      const tag = "t" + held.toFixed(2).padStart(5, "0");
+      writeFileSync(`${out}/slice-${tag}.png`, Buffer.from(d.png.split(",")[1], "base64"));
+      delete d.png;
+      console.log("diag " + JSON.stringify({ held, ...d }));
+      const all = await on.p.evaluate(() => __flip.boxes());
+      const cur = all.find((x) => x.id === id);
+      if (cur) { box = cur; console.log("row " + JSON.stringify({ held, live: all.length, phase: cur.phase, age: cur.age, particles: cur.particles, fluidCells: cur.fluidCells, volume: cur.volume, oceanVolume: cur.oceanVolume, drift: cur.drift,
+        volSmooth: cur.volSmooth, maxSpeed: cur.maxSpeed, residual: cur.residual, dt: cur.dt, substeps: cur.substeps, gpuMs: cur.gpuMs, shift: cur.shift, nan: cur.nan, mesh: cur.mesh })); }
+      // the cameras follow the box's own crest (never backwards, at most 2.5 m a step)
+      const xNow = d.backX + d.boxCrest;
+      camX = camX === null ? xNow : Math.max(camX, Math.min(xNow, camX + 2.5));
+      const C = [box.O[0] + camX * box.ex[0] + 0.5 * box.width * box.ez[0], box.O[1] + camX * box.ex[1] + 0.5 * box.width * box.ez[1]];
+      const cams = { ...DEFCAM(box.Hb, box.width), ...CAMQ }, shots = [];
+      for (const v of pageViews) { const ps = pose(C, box.ex, cams[v]); await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-${v}-${tag}.png` }); shots.push({ v, ps }); }
+      plan.push({ T: held, tag, shots });
+    }
+    const hist = await on.p.evaluate(() => (__flip.on ? __flip.stats() : null));
+    if (hist) console.log("stats " + JSON.stringify(hist));
+  }
+  report(on, "diag");
+  await on.p.close();
+  if (plan.length && pageViews.length && opt("off", "0") === "1") {
+    const off = await open(false);
+    await start(off);
+    for (const m of plan) {
+      const held = await holdAt(off, m.T);
+      if (Math.abs(held - m.T) > 1e-3) console.log(`off: held at ${held}, on was ${m.T}`);
+      for (const sh of m.shots) { await setCam(off.p, sh.ps); await off.p.screenshot({ path: `${out}/off-${sh.v}-${m.tag}.png` }); }
+    }
+    console.log("off: __flip is " + await off.p.evaluate(() => typeof globalThis.__flip));
+    report(off, "flip off");
+    await off.p.close();
+  }
+} else if (mode === "fps") {
+  const secs = Number(opt("secs", "10")), reps = Number(opt("reps", "2")), view = opt("view", "three");
+  let Ts = null, ps = null;
+  const measure = (p, ms) => p.evaluate((ms) => new Promise((res) => {
+    const t0 = performance.now(), s0 = window.__simT, h0 = window.__oceanHeld || 0; let n = 0, live = 0;
+    const f = () => {
+      n += 1; if (globalThis.__flip && globalThis.__flip.on && globalThis.__flip.boxes().some((x) => x.phase !== "seed")) live += 1;
+      const el = performance.now() - t0;
+      if (el >= ms) res({ wall: el / 1000, frames: n, fps: n / (el / 1000), simAdvance: window.__simT - s0, heldFrames: (window.__oceanHeld || 0) - h0, liveFrames: live }); else requestAnimationFrame(f);
+    };
+    requestAnimationFrame(f);
+  }), ms);
+  for (let r = 0; r < reps; r += 1) for (const flip of [true, false]) {
+    const pg = await open(flip);
+    const s0 = await start(pg);
+    if (!s0) { await pg.p.close(); continue; }
+    if (flip) {
+      const box = await firstBox(pg, s0.t);
+      if (!box) { report(pg, "fps on"); await pg.p.close(); continue; }
+      if (Ts === null) {
+        Ts = await pg.p.evaluate(() => window.__heldAt);
+        const xC = 4 * box.Hb + Math.min(box.travelMax, box.c * (box.tBreak - box.tSpawn));
+        const C = [box.O[0] + xC * box.ex[0] + 0.5 * box.width * box.ez[0], box.O[1] + xC * box.ex[1] + 0.5 * box.width * box.ez[1]];
+        ps = pose(C, box.ex, { ...DEFCAM(box.Hb, box.width), ...CAMQ }[view]);
+        console.log("fps box " + JSON.stringify({ id: box.id, dims: box.dims, cells: box.cells, particles: box.particles, h: box.h, Hb: box.Hb, tSpawn: box.tSpawn, tBreak: box.tBreak, tFree: box.tFree }));
+      } else await holdAt(pg, Ts);
+    } else {
+      if (Ts === null) { console.log("fps: no flip-on time to match"); await pg.p.close(); continue; }
+      await holdAt(pg, Ts);
+    }
+    await setCam(pg.p, ps);
+    await pg.p.evaluate(() => { window.__holdAt = Infinity; window.__heldAt = -1; document.querySelector("#pause").checked = false; });
+    const m = await measure(pg.p, secs * 1000);
+    m.simRate = m.simAdvance / m.wall;   // sim seconds a wall second: 1 is real time
+    console.log(`fps ${flip ? "on " : "off"} rep ${r} ` + JSON.stringify(m) + (flip ? " boxes " + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, gpuMs: x.gpuMs, substeps: x.substeps, particles: x.particles })) : "fallback " + __flip.reason))) : ""));
+    await pg.p.screenshot({ path: `${out}/fps-${flip ? "on" : "off"}-${r}.png` });
+    report(pg, `fps ${flip ? "on" : "off"} rep ${r}`);
+    await pg.p.close();
+  }
+} else if (mode === "watch") {
+  const flip = /(^|&)flip=1(&|$)/.test(Q);
+  const until = Number(opt("until", "20"));
+  // (the query is taken as given: flip=1 in --q turns the boxes on here)
+  const p = await b.newPage({ viewport: { width: W, height: H } });
+  const pg = { p, log: { errs: [], flip: [], sampler: [] }, flip };
+  p.on("console", (m) => { const t = m.text(); if (t.startsWith("[samplercheck]")) pg.log.sampler.push((m.type() === "error" ? "ERROR " : "") + t); if (m.type() === "error") pg.log.errs.push(t); else if (t.startsWith("[flip]")) console.log(t); });
+  p.on("pageerror", (e) => pg.log.errs.push("pageerror " + e.message));
+  await p.addInitScript(INIT);
+  const url = `http://127.0.0.1:${port}/?${Q}&fixdt=${FIXDT.toFixed(6)}`;
+  console.log(url);
+  await p.goto(url, { waitUntil: "load" });
+  await p.waitForFunction(() => globalThis.__oceanState && globalThis.__oceanView, null, { timeout: 300000 });
+  const s0 = await start(pg, false);
+  if (s0) { const cams = { ...DEFCAM(s0.st.H, 12), ...CAMQ }; await setCam(p, pose(s0.C, s0.ex, cams[opt("view", "wide")])); }
+  await holdAt(pg, until);
+  await p.screenshot({ path: `${out}/watch.png` });
+  console.log("__flip: " + await p.evaluate(() => (typeof globalThis.__flip === "undefined" ? "undefined" : JSON.stringify(__flip.on ? { stats: __flip.stats(), boxes: __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, dims: x.dims, particles: x.particles, drift: x.drift })), past: __flip.past() } : { on: false, reason: __flip.reason }))));
+  console.log("sampler lines: " + pg.log.sampler.length); for (const s of pg.log.sampler.slice(0, 40)) console.log("  " + s.slice(0, 300));
+  report(pg, "watch");
+  await p.close();
+}
+await b.close();

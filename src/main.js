@@ -306,6 +306,13 @@ const breakers = shoreWaves && CURL_ON ? createBreakers() : null;
 const lipTracker = breakers && LIP_ON ? createLipTracker() : null;
 // 0.13 #129: the surging stretches' bores and where they hit a cliff (breakRock.js), into the lip tracker's rows 4-6
 const rockTracker = lipTracker && ROCK_ON ? createRockTracker() : null;
+// v0.14 #131 stage 2b: ?flip=1 puts Narrow Band FLIP boxes on the plunging crests (flip/flipBoxes.js, WebGPU). Loaded
+// only then; on any failure it logs "[flip] fallback: ..." and the mesh curl stays as it is.
+let flipBoxes = null;
+if (params.get("flip") === "1") {
+  if (islandGpu && lipTracker) import("./flip/flipBoxes.js").then((m) => m.createFlipBoxes({ gl: view.gl, islandGpu })).then((b) => { flipBoxes = b; }, (e) => { console.info("[flip] fallback: " + (e && e.message || e)); globalThis.__flip = { on: false, reason: String(e && e.message || e) }; });
+  else { console.info("[flip] fallback: needs island=1 with the breaker layer on"); globalThis.__flip = { on: false, reason: "needs island=1 with the breaker layer on" }; }
+}
 function frame(now) {
   // Next frame first: an exception in this one must not stop the loop (v27.1; a stopped
   // loop is why a ?perf=1 run could end without its __perf line).
@@ -318,7 +325,8 @@ function frame(now) {
   applySteepness();
   // Before any reader asks for the island this frame (island.js useIsland rebuilds it on a new tide).
   if (islandOn) setIslandTide(tideIn ? Number(tideIn.value) : 0);
-  const waitCard = surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG;
+  // (#131: the sea's clock also waits for a FLIP box that has not reached it yet)
+  const waitCard = (surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG) || !!(flipBoxes && state && !pause.checked && flipBoxes.behind(simTime));
   if (!waitCard) last = now;
   const t0 = performance.now();
   if (perf) perf.beginPhysics();
@@ -462,6 +470,8 @@ function frame(now) {
       const up = surface.uiPts;
       if (up) islandProbePts.set(up.subarray(0, 8), 32);
       islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0, simTime);
+      // #131: the FLIP boxes: spawn, seed and drive them from this frame's sea, and take the lip off the stations they cover
+      if (flipBoxes) flipBoxes.update({ lip: state.lip, simTime, paused: pause.checked, oceanTex: state.gpu.A, L: state.gpu.fft.L, N: state.gpu.fft.N, r2, hs: H0, I: islandGpu.profile, depth: islandGpu.depth });
       // The cross-section (key 3) plots the drawn height too: texels 20..83 of the surface's
       // probe readback (the FFT height along the line) are replaced by the island's section, the
       // same packing (4 heights a texel, + 1000 where breaking), the faded FFT + shore waves and the

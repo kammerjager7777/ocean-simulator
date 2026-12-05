@@ -21,9 +21,12 @@ struct Params {
   tm: vec4<f32>,     // dt, time, FLIP alpha, gravity
   ph: vec4<f32>,     // wave speed c, SOR omega, drift gain k_d (x 1/dt), drift dead band
   it: vec4<u32>,     // step number, seed, particles per cell, φ smoothing λ (f32 bits)
+  bx: vec4<f32>,     // live box (2b): 1 = open x/z walls, fade weight (0..1), ghost cells, relaxation zone cells
+  tk: vec4<f32>,     // live box: track textures' origin x, z, texels per metre, grid shift along the track (cells)
+  vc: vec4<f32>,     // volume control: divergence target (1/s); stats margin (cells off the x/z walls); 0; 0
 };
 @group(0) @binding(0) var<uniform> P: Params;
-struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bits 8-15 age
+struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bits 8-15 age
 const SCALE: f32 = 65536.0;
 const BIG: i32 = 2147483647;
 const RP: f32 = ${RP_H.toFixed(4)};     // particle radius for the particle level set, in h
@@ -43,6 +46,53 @@ fn axisIs(c: i32) -> vec3<bool> { return vec3<i32>(0, 1, 2) == vec3<i32>(c); }
 fn axisE(c: i32) -> vec3<i32> { return select(vec3<i32>(0), vec3<i32>(1), axisIs(c)); }
 fn pcg(v: u32) -> u32 { let s = v * 747796405u + 2891336453u; let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
 ${bedWgsl}
+`;
+
+// 2b: the bed of a live box, sampled per column of its track (a strip of the island's bed along the wave's heading,
+// one texel a grid column, fixed in space while the box's grid moves along it). Bilinear, by textureLoad.
+export const BOX_BED_WGSL = /* wgsl */`
+fn trackTexel(t: texture_2d<f32>, i: vec2<i32>) -> vec4<f32> { let d = vec2<i32>(textureDimensions(t)); return textureLoad(t, clamp(i, vec2<i32>(0), d - 1), 0); }
+fn bedY(x: f32, z: f32) -> f32 {
+  let g = (vec2<f32>(x, z) - P.tk.xy) * P.tk.z - 0.5;
+  let b = floor(g); let f = g - b; let i = vec2<i32>(b);
+  return mix(mix(trackTexel(bedTex, i).x, trackTexel(bedTex, i + vec2<i32>(1, 0)).x, f.x),
+             mix(trackTexel(bedTex, i + vec2<i32>(0, 1)).x, trackTexel(bedTex, i + vec2<i32>(1, 1)).x, f.x), f.y);
+}
+fn bedN(x: f32, z: f32) -> vec3<f32> { let e = 0.5 / P.tk.z; return normalize(vec3<f32>(bedY(x - e, z) - bedY(x + e, z), 2.0 * e, bedY(x, z - e) - bedY(x, z + e))); }
+`;
+// 2b: the ocean's values a live box is driven to at its four vertical faces (PLAN.md "Ocean-driven boundaries").
+// tgt: one texel a track column: (η at its probe time, ∂η/∂t, the probe's sim time, 1 once probed).
+// zoneW: 1 in the ghost cells (bx.z of them) and outside the box, (1 − s)² over the bx.w cells inside them, at
+// least the fade weight everywhere. tgtVel: the tank's seeding form, u = c η / (h_d + η) along the heading,
+// v = ∂η/∂t (y − bed) / (h_d + η); nothing where the still water is under 0.1 m (the swash).
+const ZONE = /* wgsl */`
+fn zoneW(i: i32, k: i32) -> f32 {
+  let n = NN();
+  // vc.z = 1: the side (z) walls are not driven: closed and free-slip, the wave runs along the crest up to them
+  let side = P.vc.z < 0.5;
+  if (i < 0 || i >= n.x || (side && (k < 0 || k >= n.z))) { return 1.0; }
+  var d = f32(min(i, n.x - 1 - i));
+  if (side) { d = min(d, f32(min(k, n.z - 1 - k))); }
+  var w = 1.0;
+  if (d >= P.bx.z) { let s = clamp((d - P.bx.z + 0.5) / P.bx.w, 0.0, 1.0); w = (1.0 - s) * (1.0 - s); }
+  return max(w, P.bx.y);
+}
+struct Tgt { eta: f32, etat: f32, ok: bool };
+fn tgtAt(i: i32, k: i32) -> Tgt {
+  let n = NN();
+  let t = trackTexel(tgt, vec2<i32>(clamp(i, 0, n.x - 1) + i32(P.tk.w), clamp(k, 0, n.z - 1)));
+  var o: Tgt;
+  o.ok = t.w > 0.5; o.etat = t.y; o.eta = t.x + t.y * clamp(P.tm.y - t.z, -0.1, 0.3);
+  return o;
+}
+fn tgtVel(T: Tgt, x: f32, z: f32, y: f32) -> vec3<f32> {
+  let yb = max(bedY(x, z), P.org.y);          // (the box's floor where the bed is deeper: the column the box has)
+  let hd = max(-yb, 0.0);
+  let col = max(hd + T.eta, 0.3);
+  let wet = smoothstep(0.1, 0.5, hd);
+  // (c is the box's own column's: sqrt(g (h_d + η)); the stations' c is the speed at the break depth only)
+  return vec3<f32>(sqrt(9.81 * col) * T.eta / col * wet, T.etat * clamp((y - yb) / col, 0.0, 1.2) * wet, 0.0);
+}
 `;
 
 // trilinear samplers over a named buffer
@@ -93,10 +143,15 @@ const VEC4 = "array<vec4<f32>>", F32 = "array<f32>", I32 = "array<i32>", U32 = "
 const AI32 = "array<atomic<i32>>", AU32 = "array<atomic<u32>>";
 
 // name → { binds, code, kind: grid | part | one }
-export function flipKernels(bedWgsl) {
+// box: the kernels of a live box (2b). Its bed is a texture (bedTex, bound in every kernel after the buffers), its
+// x/z walls are open, and it has four more kernels: relax, relaxP, shift, fracK. Without it: the tank's, as in 2a.
+export function flipKernels(bedWgsl, { box = false } = {}) {
   const K = {};
-  const def = (name, kind, binds, body) => {
-    const decl = binds.map(([v, type, acc], i) => `@group(0) @binding(${i + 1}) var<storage, ${acc === "rw" ? "read_write" : "read"}> ${v}: ${type};`).join("\n");
+  const BOX = !!box;
+  const def = (name, kind, binds0, body) => {
+    const binds = BOX ? [...binds0, ["bedTex", "texture_2d<f32>", "tex"]] : binds0;
+    const decl = binds.map(([v, type, acc], i) => (acc === "tex" ? `@group(0) @binding(${i + 1}) var ${v}: ${type};`
+      : `@group(0) @binding(${i + 1}) var<storage, ${acc === "rw" ? "read_write" : "read"}> ${v}: ${type};`)).join("\n");
     K[name] = { name, kind, binds, code: flipPrelude(bedWgsl) + decl + "\n" + body };
   };
 
@@ -105,6 +160,7 @@ export function flipKernels(bedWgsl) {
   def("advectP", "part", [["parts", PART, "rw"], ["vel", VEC4, "r"], ["phi", F32, "r"], ["cnt", U32, "r"]],
     SAMPLE_VEL("vel") + SAMPLE_PHI("phi") + PART_MAIN + /* wgsl */`
   var p = parts[i];
+  if ((p.flags & 4u) != 0u) { return; }
   let h = HH(); let dt = P.tm.x; let grav = P.tm.w;
   let g = toGrid(p.pos);
   let ph = phi_phi(g);
@@ -129,7 +185,8 @@ export function flipKernels(bedWgsl) {
   // box walls
   let lo = P.org.xyz + 0.02 * h;
   let hi = P.org.xyz + (vec3<f32>(NN()) - 0.02) * h;
-  let q = clamp(p.pos, lo, hi);
+  var dead = false;
+${BOX ? "  if (p.pos.x < lo.x || p.pos.x > hi.x || p.pos.z < lo.z || p.pos.z > hi.z) { dead = true; }   // through an open wall: gone\n" : ""}  let q = clamp(p.pos, lo, hi);
   if (q.x != p.pos.x) { p.vel.x = 0.0; }
   if (q.y != p.pos.y) { p.vel.y = 0.0; }
   if (q.z != p.pos.z) { p.vel.z = 0.0; }
@@ -143,7 +200,7 @@ export function flipKernels(bedWgsl) {
     if (vn < 0.0) { p.vel -= vn * nb; }
   }
   let ageBits = u32(clamp(p.age * 32.0, 0.0, 255.0));
-  p.flags = select(0u, 1u, spray) | select(0u, 2u, foam) | (ageBits << 8u);
+  p.flags = select(0u, 1u, spray) | select(0u, 2u, foam) | select(0u, 4u, dead) | (ageBits << 8u);
   parts[i] = p;
 }`);
 
@@ -215,7 +272,7 @@ fn rangeC(g: vec3<f32>, c: i32) -> vec2<f32> {
   // 3b. P2G: trilinear weights per face (atomicAdd, i32 fixed point), particle level set (atomicMin), count
   def("p2g", "part", [["parts", PART, "r"], ["acc", AI32, "rw"], ["cnt", U32, "r"]], PART_MAIN + /* wgsl */`
   let p = parts[i];
-  if ((p.flags & 1u) != 0u) { return; }
+  if ((p.flags & 5u) != 0u) { return; }
   let h = HH();
   let g = toGrid(p.pos);
   let pv = clamp(p.vel, vec3<f32>(-60.0), vec3<f32>(60.0));
@@ -381,6 +438,7 @@ const NB = array<vec3<i32>, 6>(vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0), vec3<i32
   var div = (a[1] * vel[nx].x - a[0] * u.x + a[3] * vel[ny].y - a[2] * u.y + a[5] * vel[nz].z - a[4] * u.z) / h;
   let rho = f32(acc[n * 8u + 7u]) / (f32(P.it.z) * max(fr.w, 0.25));
   div -= P.ph.z / P.tm.x * clamp(rho - 1.0 - P.ph.w, 0.0, 1.0);   // only real clumps: see NOTES-2a (the plan's form pumped volume)
+  div -= P.vc.x;                                                    // volume control (Kim et al. 2007): the divergence asked for
   let phc = phi[n];
   var co = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   var diag = 0.0;
@@ -426,6 +484,7 @@ override PARITY: u32 = 0u;
   var mask = 0u;
   for (var a = 0; a < 3; a++) {
     if (fr[a] <= 0.0) { u[a] = 0.0; continue; }
+    if (c[a] == 0 || c[a] == NN()[a]) { mask |= (1u << u32(a)); continue; }   // an open wall of a live box: its velocity is given (relax)
     let R = c; let L = c - axisE(a);
     let fR = isFluid(R); let fL = isFluid(L);
     if (!fR && !fL) { continue; }
@@ -474,6 +533,7 @@ override LAST: u32 = 0u;
   def("g2p", "part", [["parts", PART, "rw"], ["vel", VEC4, "r"], ["velOld", VEC4, "r"], ["phi", F32, "r"], ["cnt", U32, "r"], ["stats", AU32, "rw"]],
     SAMPLE_VEL("vel") + SAMPLE_VEL("velOld") + SAMPLE_PHI("phi") + PART_MAIN + /* wgsl */`
   var p = parts[i];
+  if ((p.flags & 4u) != 0u) { return; }
   let spray = (p.flags & 1u) != 0u;
   if (!spray) {
     let g = toGrid(p.pos);
@@ -502,6 +562,7 @@ override LAST: u32 = 0u;
   let p = parts[i];
   let spray = (p.flags & 1u) != 0u;
   if (any(p.pos != p.pos) || any(p.vel != p.vel)) { return; }
+  if ((p.flags & 4u) != 0u) { return; }
   if (spray && p.age > 3.0) { return; }
   if (!spray && phi_phi(toGrid(p.pos)) < -(BAND_R + 0.5) * HH()) { return; }
   let ci = vec3<i32>(floor(toGrid(p.pos)));
@@ -588,7 +649,17 @@ fn seedPos(c: vec3<i32>, slot: u32, s: ptr<function, u32>) -> vec3<f32> {
   let x = cellPos(c);
   var f = select(0.0, 1.0, ph < 0.0);                  // cut cell with its centre under the bed: wet or dry
   if (x.y >= bedY(x.x, x.z)) { f = clamp(0.5 - ph / HH(), 0.0, 1.0); }
-  if (f > 0.0) { atomicAdd(&stats[0], u32(round(f * fr.w * 1024.0))); }
+  // the same volume two more ways (brief 2b): a smoothed Heaviside of φ, ε = 1.5h (stats[8]), and the plain count
+  // of cells with φ < 0 (stats[9]). In a live box only the cells off the relaxation zones are counted (vc.y).
+  let mg = i32(P.vc.y);
+  let inner = mg <= 0 || (c.x >= mg && c.x < NN().x - mg && c.z >= mg && c.z < NN().z - mg);
+  if (inner) {
+    if (f > 0.0) { atomicAdd(&stats[0], u32(round(f * fr.w * 1024.0))); }
+    var fs = f;
+    if (x.y >= bedY(x.x, x.z)) { let xe = clamp(-ph / (1.5 * HH()), -1.0, 1.0); fs = 0.5 * (1.0 + xe + sin(3.14159265 * xe) / 3.14159265); }
+    if (fs > 0.0) { atomicAdd(&stats[8], u32(round(fs * fr.w * 1024.0))); }
+    if (ph < 0.0) { atomicAdd(&stats[9], u32(round(fr.w * 1024.0))); }
+  }
   let cb = coefB[n];
   if (cb.z == 0.0) { return; }
   atomicAdd(&stats[1], 1u);
@@ -603,6 +674,104 @@ fn seedPos(c: vec3<i32>, slot: u32, s: ptr<function, u32>) -> vec3<f32> {
   if (cb.y != 0.0) { s += cb.y * p[n + sz]; }
   let res = abs(s) / HH();
   if (res == res) { atomicMax(&stats[2], u32(min(res, 4000.0) * 1.0e6)); } else { atomicAdd(&stats[7], 1u); }
+}`);
+
+  if (!BOX) return K;
+
+  // ---- 2b: the live box's own kernels ----
+  // The relaxation zone on the grid: q ← (1 − w) q + w q_ocean for the face velocities (twice a step: before the
+  // divergence, PASS 0, and after the projection, PASS 1) and for φ (PASS 0: after the redistance, so the pressure
+  // solve sees it). The wall faces themselves have w = 1: the ocean's velocity is the box's boundary condition.
+  def("relax", "grid", [["vel", VEC4, "rw"], ["phi", F32, "rw"], ["frac", VEC4, "r"], ["tgt", "texture_2d<f32>", "tex"]], ZONE + /* wgsl */`
+override PASS: u32 = 0u;
+` + GRID_MAIN + /* wgsl */`
+  let nn = NN(); let h = HH();
+  let fr = frac[n];
+  var u = vel[n];
+  let x = P.org.xyz + vec3<f32>(c) * h;
+  let T = tgtAt(min(c.x, nn.x - 1), min(c.z, nn.z - 1));
+  if (!T.ok) { return; }
+  if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) {
+    let w = max(zoneW(c.x - 1, c.z), zoneW(c.x, c.z));
+    if (w > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, w); }
+  }
+  if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) {
+    let w = zoneW(c.x, c.z);
+    if (w > 0.0) { u.y = mix(u.y, tgtVel(T, x.x + 0.5 * h, x.z + 0.5 * h, x.y).y, w); }
+  }
+  if (P.vc.z > 0.5 && (c.z == 0 || c.z == nn.z)) { u.z = 0.0; }
+  else if (c.x < nn.x && c.y < nn.y && fr.z > 0.0) {
+    let w = max(zoneW(c.x, c.z - 1), zoneW(c.x, c.z));
+    if (w > 0.0) { u.z = mix(u.z, 0.0, w); }
+  }
+  vel[n] = u;
+  if (PASS == 0u && inCell(c)) {
+    let w = zoneW(c.x, c.z);
+    if (w > 0.0) { phi[n] = mix(phi[n], clamp(x.y + 0.5 * h - T.eta, -PHI_MAX * h, PHI_MAX * h), w); }
+  }
+}`);
+
+  // The same for the particles: in the zone their velocity goes to the ocean's; where the ocean rules (w ≥ 0.75)
+  // one whose sphere stands above the ocean's surface is taken out (the resampling refills under it).
+  def("relaxP", "part", [["parts", PART, "rw"], ["cnt", U32, "r"], ["tgt", "texture_2d<f32>", "tex"]], ZONE + PART_MAIN + /* wgsl */`
+  var p = parts[i];
+  if ((p.flags & 5u) != 0u) { return; }
+  let ci = vec3<i32>(floor(toGrid(p.pos)));
+  let w = zoneW(ci.x, ci.z);
+  if (w <= 0.0) { return; }
+  let T = tgtAt(ci.x, ci.z);
+  if (!T.ok) { return; }
+  if (w >= 0.75 && p.pos.y - T.eta > -(RP - 0.37) * HH()) { p.flags = p.flags | 4u; parts[i] = p; return; }
+  p.vel = mix(p.vel, tgtVel(T, p.pos.x, p.pos.z, p.pos.y), w);
+  parts[i] = p;
+}`);
+
+  // The box moves one cell along the track (+x): every array one cell back. The new front column is a copy of
+  // the old one; it lies in the ghost layer, where the next step's relaxation gives it the ocean's values.
+  def("shift", "grid", [["vel", VEC4, "r"], ["phi", F32, "r"], ["p", F32, "r"], ["velOut", VEC4, "rw"], ["phiOut", F32, "rw"], ["pOut", F32, "rw"]], GRID_MAIN + /* wgsl */`
+  let nn = NN();
+  velOut[n] = vel[nidx(vec3<i32>(min(c.x + 1, nn.x), c.y, c.z))];
+  let m = nidx(vec3<i32>(min(c.x + 1, nn.x - 1), c.y, c.z));
+  phiOut[n] = phi[m];
+  pOut[n] = p[m];
+}`);
+
+  // Cut-cell fractions from the bed texture (flipSolver.js bedFractions, on the GPU: the grid moves, so they are
+  // redone at every shift). 2 x 2 samples a face. The x/z wall faces are open (their velocity is the ocean's);
+  // floor and lid are closed. Cells under 10 % open are solid, with all their faces.
+  def("fracK", "grid", [["frac", VEC4, "rw"]], /* wgsl */`
+fn cellV(c: vec3<i32>) -> f32 {
+  if (!inCell(c)) { return 1.0; }
+  let x = P.org.xyz + vec3<f32>(c) * HH();
+  var s = 0.0;
+  for (var m = 0; m < 2; m++) { for (var q = 0; q < 2; q++) {
+    s += clamp((x.y + HH() - bedY(x.x + (0.25 + 0.5 * f32(m)) * HH(), x.z + (0.25 + 0.5 * f32(q)) * HH())) / HH(), 0.0, 1.0);
+  } }
+  return 0.25 * s;
+}
+` + GRID_MAIN + /* wgsl */`
+  let nn = NN(); let h = HH();
+  let x = P.org.xyz + vec3<f32>(c) * h;
+  var o = vec4<f32>(0.0);
+  let vC = cellV(c);
+  if (c.y < nn.y && c.z < nn.z) {
+    o.x = 0.5 * (clamp((x.y + h - bedY(x.x, x.z + 0.25 * h)) / h, 0.0, 1.0) + clamp((x.y + h - bedY(x.x, x.z + 0.75 * h)) / h, 0.0, 1.0));
+    if (min(cellV(c - vec3<i32>(1, 0, 0)), vC) < 0.1) { o.x = 0.0; }
+  }
+  if (c.x < nn.x && c.z < nn.z && c.y > 0 && c.y < nn.y) {
+    var s = 0.0;
+    for (var m = 0; m < 2; m++) { for (var q = 0; q < 2; q++) {
+      if (bedY(x.x + (0.25 + 0.5 * f32(m)) * h, x.z + (0.25 + 0.5 * f32(q)) * h) < x.y) { s += 0.25; }
+    } }
+    o.y = s;
+    if (min(cellV(c - vec3<i32>(0, 1, 0)), vC) < 0.1) { o.y = 0.0; }
+  }
+  if (c.x < nn.x && c.y < nn.y) {
+    o.z = 0.5 * (clamp((x.y + h - bedY(x.x + 0.25 * h, x.z)) / h, 0.0, 1.0) + clamp((x.y + h - bedY(x.x + 0.75 * h, x.z)) / h, 0.0, 1.0));
+    if (min(cellV(c - vec3<i32>(0, 0, 1)), vC) < 0.1) { o.z = 0.0; }
+  }
+  if (inCell(c) && vC >= 0.1) { o.w = vC; }
+  frac[n] = o;
 }`);
 
   return K;
