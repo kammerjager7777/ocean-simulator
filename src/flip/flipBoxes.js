@@ -88,15 +88,18 @@ function mulberry32(a) {
 const SPRAY_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in float aAge;
 uniform mat4 viewProj; uniform float uTau; uniform float uPx; uniform float uK;
+uniform vec4 uFr; uniform vec2 uLand;   // (step 6, item 5) the box's frame (origin, heading) and the crest range (m) whose lip has landed
 out float vAl;
 void main() {
   float tau = uTau;
+  float zB = dot(aPos.xz - uFr.xy, vec2(-uFr.w, uFr.z));
   vec3 p = aPos + aVel * tau - vec3(0.0, 4.905 * tau * tau, 0.0);
   gl_Position = viewProj * vec4(p, 1.0);
   float px = 0.16 / max(gl_Position.w * uPx, 1e-5);
   gl_PointSize = clamp(px, 1.5, 12.0);
   float age = aAge + tau;
   vAl = uK * 0.55 * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(-0.35, -0.05, p.y) * (1.0 - smoothstep(1.6, 2.6, age));
+  if (zB < uLand.x || zB > uLand.y) vAl = 0.0;   // no white over a lip that has not landed yet
   if (vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const SPRAY_FS = `#version 300 es
@@ -114,6 +117,7 @@ void main() {
 const DIFF_VS = `#version 300 es
 layout(location = 0) in vec4 aPos; layout(location = 1) in vec4 aVel;
 uniform mat4 viewProj; uniform vec4 uFrame; uniform float uTau; uniform float uPx; uniform float uK;
+uniform vec2 uLand;   // (step 6, item 5) the crest range (m, box frame) whose lip has landed: spray only there
 out float vAl;
 void main() {
   float kind = aVel.w, tau = uTau;
@@ -127,6 +131,7 @@ void main() {
   gl_PointSize = clamp(px, 1.5, 14.0);
   float life = aPos.w - (spray ? 0.35 : 1.0) * tau;
   vAl = uK * (spray ? 0.6 : 0.45) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.3, life);
+  if (spray && (aPos.z < uLand.x || aPos.z > uLand.y)) vAl = 0.0;
   if (aPos.w <= 0.0 || kind < 0.5 || kind > 2.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const PART_VS = `#version 300 es
@@ -202,6 +207,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
   // (1 and 2: flat colour, view.js)
+  const SPRAY_LAND = q.get("flipsprayland") !== "0";   // (step 6, item 5) spray sprites only where the lip has landed
   const DBG_KEEP = q.get("flipkeep") === "1", DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
@@ -246,9 +252,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     // every WGSL module compiles before anything is made, so one load reports every compile error
     await flipCompileAll(device, [...flipSolverSources(BOX_BED_WGSL, { box: true }), ...flipSurfaceSources(flipPrelude(BOX_BED_WGSL), VCAP, ICAP, { box: true, blob: BLOB, thin: LIPFOAM !== 2 })]);
     sprayProg = glProgram(gl, SPRAY_VS, SPRAY_FS, "flip spray");
-    for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint"]) SU[k] = gl.getUniformLocation(sprayProg, k);
+    for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint", "uFr", "uLand"]) SU[k] = gl.getUniformLocation(sprayProg, k);
     diffProg = glProgram(gl, DIFF_VS, SPRAY_FS, "flip diffuse");
-    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint"]) DU[k] = gl.getUniformLocation(diffProg, k);
+    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand"]) DU[k] = gl.getUniformLocation(diffProg, k);
     // the sea's atlas of stretch fields (RGBA16F, filtered): height, weight, overhang, foam mask
     { const t0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
       atlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, atlas);
@@ -1540,6 +1546,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     if (any) { gl.uniform4f(U.uFlipM, 0, 0, 0, 0); if (DBG_NODEPTH) gl.enable(gl.DEPTH_TEST); }
     gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, ab0);
   }
+  // (step 6, item 5) the crest range (box frame, m) over which the box's spray is drawn: the rows whose lip has landed
+  // (useSnap: overturned LAND_T s ago, the same range the impact foam uses), a row's width round them; all with ?flipsprayland=0
+  const landZ = (b) => (!SPRAY_LAND || b.landLo == null ? [-1e9, 1e9] : b.landHi < b.landLo ? [1e9, -1e9] : [(b.landLo - 1) * b.h, (b.landHi + 2) * b.h]);
   // After the lip (view.js): the boxes' spray, and that of freed boxes while it flies; the debug particles.
   function draw(gl2, vp, eye, sun, radPx) {
     if (dead) return;
@@ -1570,12 +1579,13 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         if (!b.slot || !b.live || !(b.slot.gl.ny > 0)) continue;
         gl.bindVertexArray(b.slot.gl.yvao);
         gl.uniform1f(SU.uTau, clamp(lastT - b.slot.gl.yT, 0, 0.5)); gl.uniform1f(SU.uK, Math.max(b.kNow, 0.3));
+        gl.uniform4f(SU.uFr, b.O[0], b.O[1], b.ex[0], b.ex[1]); gl.uniform2fv(SU.uLand, landZ(b));
         gl.drawArrays(gl.POINTS, 0, b.slot.gl.ny);
       }
       for (const o of orphans) {
         if (o.kind === "diff") continue;
         gl.bindVertexArray(o.vao);
-        gl.uniform1f(SU.uTau, Math.max(0, lastT - o.t)); gl.uniform1f(SU.uK, 1);
+        gl.uniform1f(SU.uTau, Math.max(0, lastT - o.t)); gl.uniform1f(SU.uK, 1); gl.uniform4f(SU.uFr, 0, 0, 1, 0); gl.uniform2f(SU.uLand, -1e9, 1e9);
         gl.drawArrays(gl.POINTS, 0, o.n);
       }
       // (step 4) the diffuse particles: spray and foam sprites
@@ -1586,14 +1596,14 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         if (!b.slot || !b.live || !(b.slot.gl.nd > 0)) continue;
         gl.bindVertexArray(b.slot.gl.dvao);
         gl.uniform4f(DU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
-        gl.uniform1f(DU.uTau, clamp(lastT - b.slot.gl.dT, 0, 0.5)); gl.uniform1f(DU.uK, Math.max(b.kNow, 0.3));
+        gl.uniform1f(DU.uTau, clamp(lastT - b.slot.gl.dT, 0, 0.5)); gl.uniform1f(DU.uK, Math.max(b.kNow, 0.3)); gl.uniform2fv(DU.uLand, landZ(b));
         gl.drawArrays(gl.POINTS, 0, b.slot.gl.nd);
       }
       for (const o of orphans) {
         if (o.kind !== "diff") continue;
         gl.bindVertexArray(o.vao);
         gl.uniform4f(DU.uFrame, o.frame[0], o.frame[1], o.frame[2], o.frame[3]);
-        gl.uniform1f(DU.uTau, Math.max(0, lastT - o.t)); gl.uniform1f(DU.uK, 1);
+        gl.uniform1f(DU.uTau, Math.max(0, lastT - o.t)); gl.uniform1f(DU.uK, 1); gl.uniform2f(DU.uLand, -1e9, 1e9);
         gl.drawArrays(gl.POINTS, 0, o.n);
       }
       gl.depthMask(true);
