@@ -20,6 +20,13 @@ import { createPerf } from "./perf.js";
 import { rippleHeight, prune as pruneRipples } from "./physics/ripples.js";
 import { updateShipFx } from "./physics/shipFx.js";
 
+// v0.14 #131 stage 2a: ?flip=tank runs the Narrow Band FLIP test tank alone on its own WebGPU canvas. Nothing
+// below runs then (no WebGL context, no ocean); without it nothing of src/flip/ is loaded.
+if (typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "tank") {
+  (await import("./flip/flipTank.js")).runFlipTank();
+  await new Promise(() => {});
+}
+
 // ?chopSpectrum=pm (or =elfouhaily) picks the chop band's spectrum for A/B comparison.
 // It only changes that band's scenario setting; nothing else reads it.
 if (typeof location !== "undefined") {
