@@ -190,6 +190,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?flipalign=0 the drawn barrel's stations keep the tracker's crest (step 4)  ?flipblend= m beyond a box's ends that follow it (12)
   // ?flipprof=1 the substep's GPU time in five parts, in the stretch's last log line
   // ?flipfollow= how much of the box's crest offset the grid's travel takes (1; 0: step 4, the tracker's speed)
+  const PROBE_PAD = Math.round(clamp(num("flippad", 32), 0, 64));
   const FOLLOW = clamp(num("flipfollow", 1), 0, 1.5), FOLLOW_MAX = 12;
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
@@ -574,13 +575,16 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     return Number.isFinite(e) ? Math.max(e * sstep(0.02, 0.7, Math.max(0, -bed)), bed + 0.02) : NaN;
   };
   const cellWorld = (b, i, k, s) => toWorld(b, (s + i + 0.5) * b.h, (k + 0.5) * b.h);
-  function probeFull(b, f, sync) {
+  // (step 5, round 4) pad: columns read in front of the box as well. Until the next read comes the box moves on, by more than
+  // the wave where it follows its own crest: without them the front zone had no target for up to 8 columns at a 0.12 s sea
+  // step, the new front columns came in empty and the box drained (p5c-37-12: volume -100 %).
+  function probeFull(b, f, sync, pad = 0) {
     const o = cellWorld(b, 0, 0, b.shift);
-    return islandGpu.gridProbe(b.nx, b.nz, [{ x: 0, y: 0, w: b.nx, h: b.nz, o, ax: [b.ex[0] * b.h, b.ex[1] * b.h], az: [b.ez[0] * b.h, b.ez[1] * b.h] }], f.oceanTex, f.L, f.N, f.r2, f.hs, sync);
+    return islandGpu.gridProbe(b.nx + pad, b.nz, [{ x: 0, y: 0, w: b.nx + pad, h: b.nz, o, ax: [b.ex[0] * b.h, b.ex[1] * b.h], az: [b.ez[0] * b.h, b.ez[1] * b.h] }], f.oceanTex, f.L, f.N, f.r2, f.hs, sync);
   }
   // a probe's heights into the track-sized target (η, ∂η/∂t from the last read of the same column, its time, 1)
   function applyProbe(b, pr, data) {
-    const { nx, nz, nxT, tgt } = b, s = pr.shift;
+    const { nx, nz, nxT, tgt } = b, s = pr.shift, W = nx + (pr.pad || 0);
     const put = (i, k, eta) => {
       const I = i + s;
       if (I < 0 || I >= nxT || !Number.isFinite(eta)) return;
@@ -591,14 +595,14 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     };
     const solver = b.slot.solver, cl = (x0, w) => { const a = clamp(x0, 0, nxT), e = clamp(x0 + w, 0, nxT); return [a, e - a]; };
     {
-      for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) put(i, k, seaEta(data, k * nx + i, b.bed[k * nxT + Math.min(i + s, nxT - 1)], b.amp));
-      const [x0, w] = cl(s, nx);
+      for (let k = 0; k < nz; k += 1) for (let i = 0; i < W; i += 1) put(i, k, seaEta(data, k * W + i, b.bed[k * nxT + Math.min(i + s, nxT - 1)], b.amp));
+      const [x0, w] = cl(s, W);
       solver.writeTarget(tgt, x0, 0, w, nz, pr.t);
       // the ocean's water over the box's inner columns: the reference its volume is held against
       let vol = 0;
       for (let k = ZW; k < nz - ZW; k += 1) for (let i = ZW; i < nx - ZW; i += 1) {
         const I = Math.min(i + s, nxT - 1);
-        const e = seaEta(data, k * nx + i, b.bed[k * nxT + I], b.amp);
+        const e = seaEta(data, k * W + i, b.bed[k * nxT + I], b.amp);
         if (Number.isFinite(e)) vol += Math.max(0, e - floorOf(b.bed[k * nxT + I], b.y0));
       }
       b.oceanVolume = vol * b.h * b.h; b.lastFull = pr.t;
@@ -1434,7 +1438,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         if (b.probe) { const data = b.probe.handle.poll(); if (data) { applyProbe(b, b.probe, data); b.probe = null; } }
         if (g.t >= b.tFree - CATCH || (g.forceOut >= 0 && f.simTime - g.forceOut > 0.85)) { free(b, g.forceOut >= 0 ? "lag" : "done"); continue; }
         if (!b.probe && !f.paused && f.simTime > (b.probeT ?? -1) + 1e-4) {
-          b.probe = { kind: "full", shift: b.shift, t: f.simTime, handle: probeFull(b, f, false) };
+          b.probe = { kind: "full", shift: b.shift, t: f.simTime, pad: PROBE_PAD, handle: probeFull(b, f, false, PROBE_PAD) };
           b.probeT = f.simTime;
         }
       }
