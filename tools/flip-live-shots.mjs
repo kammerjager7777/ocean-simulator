@@ -93,7 +93,12 @@ const station = (p) => p.evaluate(() => {
   return best ? { ...best, plunging, n } : { none: true, n };
 });
 // a camera from a frame: C the middle of the crest (world x, z), ex the heading; offsets along heading, up, along crest
-const DEFCAM = (Hb, Wd) => ({
+// (step 3) q3, along, topw take the whole stretch in (Ws: its width): from in front and above, along the crest from
+// off its low-z end, and from straight above
+const DEFCAM = (Hb, Wd, Ws = Wd) => ({
+  q3: { eye: [9 * Hb, 5 * Hb, -(0.3 * Ws + 8)], tgt: [0.5 * Hb, 0, 0], fov: 50 },
+  along: { eye: [1.5 * Hb, 1.3 * Hb, -(0.5 * Ws + 7)], tgt: [0.5 * Hb, 0.3 * Hb, 0], fov: 50 },
+  back: { eye: [-9 * Hb, 4 * Hb, 0.3 * Ws + 8], tgt: [1.5 * Hb, 0, 0], fov: 50 },
   // side: from inside the box (no sea sheet or mesh lip there), in the trough in front of the crest, looking along it
   // side: from just outside the box's side, level with the wave, looking along the crest into the box's cut end
   side: { eye: [0.4 * Hb, 1.0, -(0.5 * Wd + 3)], tgt: [0.2 * Hb, 0.5, 0], fov: 55 },
@@ -231,12 +236,13 @@ if (mode === "shots") {
         console.log(`diag ${w} ` + JSON.stringify({ held, ...d }));
         cur[w] = c; liveW.push(w);
         console.log(`row ${w} ` + JSON.stringify({ held, id, live: st.boxes.length, phase: c.phase, age: c.age, particles: c.particles, fluidCells: c.fluidCells, volume: c.volume, oceanVolume: c.oceanVolume, drift: c.drift,
-          volSmooth: c.volSmooth, maxSpeed: c.maxSpeed, residual: c.residual, dt: c.dt, substeps: c.substeps, gpuMs: c.gpuMs, shift: c.shift, nan: c.nan, mesh: c.mesh, lo: c.lo, hi: c.hi }));
+          volSmooth: c.volSmooth, maxSpeed: c.maxSpeed, residual: c.residual, dt: c.dt, substeps: c.substeps, gpuMs: c.gpuMs, shift: c.shift, nan: c.nan, mesh: c.mesh, lo: c.lo, hi: c.hi,
+          volume0: c.volume0, inflow: c.inflow, volBudget: c.volBudget, driftBudget: c.driftBudget, lag: c.lag, weight: c.weight, sor: c.sor, spray: c.spray, foam: c.foam }));
         // the cameras follow the box's own crest (never backwards, at most 2.5 m a step)
         const xNow = d.backX + d.boxCrest;
         camX[w] = camX[w] == null ? xNow : Math.max(camX[w], Math.min(xNow, camX[w] + 2.5));
       }
-      console.log("live " + JSON.stringify({ held, boxes: S.boxes.map((x) => x.phase), all: st.boxes.length }));
+      console.log("live " + JSON.stringify({ held, boxes: S.boxes.map((x) => x.phase), weights: S.boxes.map((x) => +(x.weight || 0).toFixed(2)), lag: +S.lag.toFixed(3), all: st.boxes.length }));
       const at = (bx, X) => [bx.O[0] + X * S.ex[0] + 0.5 * bx.width * S.ez[0], bx.O[1] + X * S.ex[1] + 0.5 * bx.width * S.ez[1]];
       for (const v of pageViews) {
         if (v === "side") {
@@ -250,7 +256,7 @@ if (mode === "shots") {
           }
         } else {
           // on the middle box's place (live or not yet), at the stretch's crest
-          const bx = S.boxes[N >> 1], cams = { ...DEFCAM(S.Hb, bx.width), ...CAMQ }, ps = pose(at(bx, camX.mid ?? S.xCrest), S.ex, cams[v]);
+          const bx = S.boxes[N >> 1], cams = { ...DEFCAM(S.Hb, bx.width, S.width), ...CAMQ }, ps = pose(at(bx, camX.mid ?? S.xCrest), S.ex, cams[v]);
           await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-${v}-${tag}.png` });
           shots.push({ name: v, ps });
         }
@@ -259,6 +265,12 @@ if (mode === "shots") {
     }
     const hist = await on.p.evaluate(() => (__flip.on ? __flip.stats() : null));
     if (hist) console.log("stats " + JSON.stringify(hist));
+    // (step 3) the watched boxes' volume against their own budget, a row each 0.25 s of their life
+    for (const w of which) {
+      const id = S0.boxes[tileOf[w]].id;
+      const rows = await on.p.evaluate((id) => (globalThis.__flip.on ? __flip.history(id) : null), id);
+      if (rows) for (const r of rows) console.log(`budget ${w} ` + JSON.stringify({ id, t: r.t, phase: r.phase, V: r.volume, V0: r.volume0, inflow: r.inflow, budget: r.volBudget, driftBudget: r.driftBudget, driftOcean: r.drift, lag: r.lag, weight: r.weight, dt: r.dt, substeps: r.substeps, gpuMs: r.gpuMs, maxSpeed: r.maxSpeed, residual: r.residual, particles: r.particles, spray: r.spray, foam: r.foam }));
+    }
   }
   report(on, "diag");
   await on.p.close();
@@ -278,11 +290,12 @@ if (mode === "shots") {
   const secs = Number(opt("secs", "10")), reps = Number(opt("reps", "2")), view = opt("view", "three");
   let Ts = null, ps = null;
   const measure = (p, ms) => p.evaluate((ms) => new Promise((res) => {
-    const t0 = performance.now(), s0 = window.__simT, h0 = window.__oceanHeld || 0; let n = 0, live = 0;
+    const t0 = performance.now(), s0 = window.__simT, h0 = window.__oceanHeld || 0; let n = 0, live = 0, over = 0, lines = 0, lag = 0;
     const f = () => {
-      n += 1; if (globalThis.__flip && globalThis.__flip.on && globalThis.__flip.boxes().some((x) => x.phase !== "seed")) live += 1;
+      n += 1;
+      if (globalThis.__flip && globalThis.__flip.on) { const bs = globalThis.__flip.boxes(); if (bs.some((x) => x.phase !== "seed")) live += 1; for (const x of bs) { over = Math.max(over, x.overNow || 0); lines = Math.max(lines, x.overLines || 0); lag = Math.max(lag, x.lag || 0); } }
       const el = performance.now() - t0;
-      if (el >= ms) res({ wall: el / 1000, frames: n, fps: n / (el / 1000), simAdvance: window.__simT - s0, heldFrames: (window.__oceanHeld || 0) - h0, liveFrames: live }); else requestAnimationFrame(f);
+      if (el >= ms) res({ wall: el / 1000, frames: n, fps: n / (el / 1000), simAdvance: window.__simT - s0, heldFrames: (window.__oceanHeld || 0) - h0, liveFrames: live, overturnedPeak: over, overturnedLines12: lines, lagMax: lag }); else requestAnimationFrame(f);
     };
     requestAnimationFrame(f);
   }), ms);
@@ -308,7 +321,8 @@ if (mode === "shots") {
     await pg.p.evaluate(() => { window.__holdAt = Infinity; window.__heldAt = -1; document.querySelector("#pause").checked = false; });
     const m = await measure(pg.p, secs * 1000);
     m.simRate = m.simAdvance / m.wall;   // sim seconds a wall second: 1 is real time
-    console.log(`fps ${flip ? "on " : "off"} rep ${r} ` + JSON.stringify(m) + (flip ? " boxes " + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, gpuMs: x.gpuMs, substeps: x.substeps, particles: x.particles })) : "fallback " + __flip.reason))) : ""));
+    console.log(`fps ${flip ? "on " : "off"} rep ${r} ` + JSON.stringify(m) + (flip ? " boxes " + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, gpuMs: x.gpuMs, substeps: x.substeps, particles: x.particles, h: x.h, hPlan: x.hPlan, dims: x.dims, sor: x.sor, lag: x.lag, weight: x.weight, overPeak: x.overPeak, residual: x.residual })) : "fallback " + __flip.reason))) : ""));
+    if (flip) console.log(`fps on rep ${r} stats ` + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.stats() : null))));
     await pg.p.screenshot({ path: `${out}/fps-${flip ? "on" : "off"}-${r}.png` });
     report(pg, `fps ${flip ? "on" : "off"} rep ${r}`);
     await pg.p.close();

@@ -1,13 +1,11 @@
-// v0.14 #131 stage 2b: FLIP breaker boxes in the live island sim (?flip=1, with island=1). PLAN.md "Box size",
-// "Seeding", "Ocean-driven boundaries", "Budgets", "WebGPU feature detection"; brief-2b.md.
+// v0.14 #131 FLIP breaker boxes in the live island sim (?flip=1, with island=1). PLAN.md "Box size", "Seeding",
+// "Ocean-driven boundaries", "Budgets", "WebGPU feature detection"; brief-2b.md, brief-3.md.
 //
-// A plunging stretch of the swell's break line (breakLip.js: the stations with a plunging strength) gets a box of
-// Narrow Band FLIP water a few seconds before its crest breaks. The box is seeded from the sea that is drawn there
+// A plunging stretch of the swell's break line (breakLip.js: the stations with a plunging strength) gets boxes of
+// Narrow Band FLIP water two seconds before its crest breaks. A box is seeded from the sea that is drawn there
 // (islandGpu.gridProbe: the FFT sea, the shore swell and the solver's water, without the lip's own shaping), is
 // driven by that sea at its four vertical faces (relaxation zones), travels with the crest along a fixed strip of
-// the bed (the track), and is given back after the bore has run. While it lives, the stations it covers carry no
-// lip (their strengths go to 0 before the view reads them), the sea's sheet is lowered under it (fftView.js,
-// flipSink) and its own marching-cubes surface is read back and drawn into the WebGL scene.
+// the bed (the track), and is given back after the bore has run.
 //
 // Frames. Track frame of a box: X along the stretch's mean heading (shoreward), Y world up, Z along the crest,
 // origin O (world x, z) at the back left corner at spawn. world = O + X ex + Z ez, ez = (-ex.z, ex.x).
@@ -16,12 +14,31 @@
 // A stretch is tiled (2b fix): its boxes share one frame, cell size, length, floor and clock, lie side by side along the
 // crest and overlap by twice a relaxation zone (OV cells), so each one's side zone lies in its neighbour's free
 // water and is driven by that water, not by the ocean (flipKernels.js relax, sideW). The stretch is laid out (its
-// frame and its boxes' places) when the first of its stations' tau crosses −lead; each box is then made when its own
-// stations cross −lead (a crest breaks along the line, not all at once), joins its neighbours, and fades and is freed
+// frame and its boxes' places) when the first of its stations' tau crosses -lead; each box is then made when its own
+// stations cross -lead (a crest breaks along the line, not all at once), joins its neighbours, and fades and is freed
 // on its own clock.
 //
-// URL: ?flipmax= live boxes (8)  ?fliph= cell size over the plan's Hb/14 (1)  ?flipcells= cells a box (1.2e6)  ?flipcap= particles a box (800000)
-//      ?flipview=surface|particles|both  ?flipkv= volume control gain 1/s (0)  ?flipsor= SOR iterations (120)
+// Step 3 (brief-3.md part 2):
+//  - Real time. The sea's clock never waits. A stretch follows it with what a fixed GPU budget a frame (?flipms=)
+//    pays for: its substeps are submitted and nothing is waited for (the numbers and the meshes come back through
+//    double-buffered reads and the newest one is used). The cell size of a stretch is chosen when it is laid out, from
+//    the measured cost of a cell and SOR sweep, so that its boxes keep up; a stretch that still falls a second
+//    behind is faded out early.
+//  - Blend. The sea's sheet is not lowered: inside a stretch it takes the box's own surface (the water standing on
+//    the bed, a column each), blended with the ocean's over MARGIN metres from the walls (compose: one field a
+//    stretch in an atlas the sea's vertex stage reads, fftView.js flipAt). The marching-cubes mesh only adds what
+//    stands clear of that sheet (lip, barrel roof, detached sheets), drawn by the sea's own program (drawSea) and
+//    faded with the same weight. The mesh lip is suppressed by that weight too.
+//  - Hand-back. Spray particles are drawn as the lip's spray is (lipView.js's look) and fly on after their box is
+//    gone; foam particles lay foam into the sea's own foam cover (gpuSurface.js, as the ship's white water does), all
+//    the time and once more when the box is freed. A freed box's weight has gone to 0 before: no pop.
+//  - Volume. A box's drift is judged against its own budget: V(t) - [V0 + the water that has crossed the faces of
+//    the counted region] (flipKernels.js flux; flipSolver.js stats.volBudget).
+//
+// URL: ?flipmax= live boxes (8)  ?fliph= cell size over the plan's Hb/14 (1; the budget may make it coarser)  ?flipcells= cells a box (1.2e6)
+//      ?flipcap= particles a box (800000)  ?flipms= GPU ms a frame for all boxes (14)  ?flipframe= s of sea time a frame the plan assumes (measured)
+//      ?flipcost= ms a cell and SOR sweep (measured)  ?flipcfl= CFL number (1.3)  ?flipmargin= blend margin, m (3)
+//      ?flipview=surface|particles|both  ?flipkv= volume control gain 1/s (0)  ?flipsor= SOR iterations at 60 cells of height (120)
 //      ?fliplead= seconds before the break a box is made (2)  ?fliplod=0
 //      ?flipfloor= the box's floor in break depths (1.5)  ?flipeta=drawn the box follows the drawn sea, the solver's water included
 //      ?flipdiag=1 __flip.diag(id): the box's middle slice (numbers and a picture)  ?fliprecentre=0 the box laid on the tracker's crest, not the sea's own
@@ -33,7 +50,8 @@ import { LIP_ROWS, lipLandTime } from "../physics/breakLip.js";
 import { initFlipGpu, flipFallback, flipCompileAll } from "./flipGpu.js";
 import { createFlipSolver, flipSolverSources, FLIP_ALPHA } from "./flipSolver.js";
 import { flipPrelude, flipRadius, BOX_BED_WGSL, PARTICLE_BYTES } from "./flipKernels.js";
-import { createFlipSurface, flipSurfaceSources } from "./flipSurface.js";
+import { createFlipSurface, flipSurfaceSources, SPRAY_CAP } from "./flipSurface.js";
+import { FLIP_TEX_UNIT } from "../render/fftView.js";
 
 const GHOST = 2, ZONE = 4, ZW = GHOST + ZONE;      // cells: the ocean's own values, then the blend (w = (1 - s)^2)
 const LEAD_DEF = 2.0;                              // s before the break a box is made (fixed: the cleanest overturn, NOTES-2b 21-25)
@@ -43,11 +61,18 @@ const PLAN_T = 7;                                  // s a stretch waits for its 
 const OV = 2 * ZW;                                 // cells two neighbouring boxes of a stretch share
 const SPREAD = 5;                                  // breaker heights: the most a stretch's bent crest may lengthen its boxes
 const BORE_T = 2.5, FADE_T = 1.5;                  // s after the lip has landed; then the fade back to the ocean
-const BEHIND = 4, AHEAD = 10;                      // box length, in breaker heights behind and in front of the crest
-const TOP = 1.6;                                   // and its lid, breaker heights above still water
+// (step 3, owner guidance: the budget goes to fewer, finer cells) the box is trimmed to what the plunge needs: 3 + 6
+// breaker heights along the heading (was 4 + 10), lid at 1.4 (was 1.6). ?flipbehind= ?flipahead= ?fliptop=
+const QS_ = new URLSearchParams(globalThis.location ? globalThis.location.search : "");
+const qn_ = (k, d, lo, hi) => { const v = parseFloat(QS_.get(k)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
+const BEHIND = qn_("flipbehind", 3, 2, 6), AHEAD = qn_("flipahead", 6, 3, 12);   // box length, in breaker heights behind and in front of the crest
+const TOP = qn_("fliptop", 1.4, 1.1, 2);           // and its lid, breaker heights above still water
 const PER_COL = 42;                                // particles a column at the peak (live: 21 seeded, 27 once the band has filled, over 31 in the bore)
-const FLOOR_DEF = 1.5;                                 // the box's floor, break depths under still water, where the bed is deeper
-const LAG = 0.036;                                 // s a box may trail the sea before the sea's clock waits for it
+const FLOOR_DEF = 1.15;                                // the box's floor, break depths under still water, where the bed is deeper
+const LAG_DEF = 1.0;                               // s a stretch may trail the sea before it is faded out early
+const U_PLAN = 2.2;                                // the fastest water of a breaking box, in wave speeds (the plan's guess for the step)
+const AW = 256, SLOT_H = 512, SLOTS = 4;           // the sea's atlas of stretch fields: a slot a stretch
+const GHOST_T = 8;                                 // s a freed stretch's foam mask is kept for the sea
 const VCAP = 1 << 19, ICAP = 3 << 19;              // mesh vertices and indices a box
 const MAX_SUB = 4;                                 // substeps a frame (PLAN.md "Budgets")
 const CATCH = 0.002;                               // s: a box this close behind the sea's clock is level with it
@@ -58,45 +83,31 @@ function mulberry32(a) {
   return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 
-const MESH_VS = `#version 300 es
-layout(location = 0) in vec3 aPos; layout(location = 1) in vec2 aOct;
-uniform mat4 viewProj; uniform vec4 uFrame; uniform vec3 uBed;
-out vec3 vW; out vec3 vN; out float vBed; out float vZ;
+// The boxes' spray: points on a free flight from where and how fast they were when last read (drawn as the lip's
+// spray is: lipView.js sfs).
+const SPRAY_VS = `#version 300 es
+layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in float aAge;
+uniform mat4 viewProj; uniform float uTau; uniform float uPx; uniform float uK;
+out float vAl;
 void main() {
-  vec3 n = vec3(aOct, 1.0 - abs(aOct.x) - abs(aOct.y));
-  float t = max(-n.z, 0.0);
-  n.x += n.x >= 0.0 ? -t : t; n.y += n.y >= 0.0 ? -t : t;
-  n = normalize(n);
-  vec2 ex = uFrame.zw, ez = vec2(-ex.y, ex.x);
-  vW = vec3(uFrame.x + aPos.x * ex.x + aPos.z * ez.x, aPos.y, uFrame.y + aPos.x * ex.y + aPos.z * ez.y);
-  vN = vec3(n.x * ex.x + n.z * ez.x, n.y, n.x * ex.y + n.z * ez.y);
-  vBed = uBed.x + uBed.y * aPos.x + uBed.z * aPos.z; vZ = aPos.z;
-  gl_Position = viewProj * vec4(vW, 1.0);
+  float tau = uTau;
+  vec3 p = aPos + aVel * tau - vec3(0.0, 4.905 * tau * tau, 0.0);
+  gl_Position = viewProj * vec4(p, 1.0);
+  float px = 0.16 / max(gl_Position.w * uPx, 1e-5);
+  gl_PointSize = clamp(px, 1.5, 12.0);
+  float age = aAge + tau;
+  vAl = uK * 0.55 * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(-0.35, -0.05, p.y) * (1.0 - smoothstep(1.6, 2.6, age));
+  if (vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
-// The tank's water (flipTank.js fsWater): the sea's constants (view.js), no texture.
-const MESH_FS = `#version 300 es
-precision highp float;
-in vec3 vW; in vec3 vN; in float vBed; in float vZ;
-uniform vec3 eye; uniform vec3 uSun; uniform vec3 dayTint; uniform vec2 uClip;
-out vec4 o;
-const vec3 SKY_H = vec3(0.6627, 0.7961, 0.8784), SKY_Z = vec3(0.3098, 0.5608, 0.7686), SAND = vec3(0.48145, 0.38216, 0.29125);
-const vec3 A_W = vec3(0.35, 0.06, 0.02), B_B = vec3(0.0005, 0.0011, 0.0024) + 0.0035 * vec3(0.75, 1.75, 0.9);
+const SPRAY_FS = `#version 300 es
+precision mediump float;
+uniform vec3 dayTint;
+in float vAl; out vec4 o;
 void main() {
-  if (vZ < uClip.x || vZ > uClip.y) discard;   // a tile draws its own part of the stretch: up to the seam with its neighbour
-  vec3 Kd = 1.15 * A_W + B_B, Rinf = 0.33 * B_B / Kd;
-  vec3 V = normalize(eye - vW), n = normalize(vN);
-  if (dot(n, V) < 0.0) n = -n;
-  float F = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, V), 0.0, 1.0), 5.0);
-  vec3 R = reflect(-V, n);
-  vec3 sky = mix(SKY_H, SKY_Z, sqrt(clamp(R.y, 0.0, 1.0)));
-  float seen = smoothstep(-0.04, 0.14, R.y);
-  vec3 Rw = Rinf + (SAND - Rinf) * exp(-2.0 * Kd * max(vW.y - vBed, 0.0));
-  vec3 L = normalize(uSun);
-  vec3 body = 0.8 * Rw * (0.7 + 0.5 * max(dot(n, L), 0.0));
-  float spec = pow(max(dot(n, normalize(L + V)), 0.0), 220.0) * 2.5;
-  float wr = min(F * 1.3, 1.0) * seen;
-  vec3 lin = body * (1.0 - wr) + sky * wr + vec3(1.0, 0.96, 0.88) * spec;
-  o = vec4(pow(max(lin * 1.075, vec3(0.0)), vec3(1.0 / 2.2)) * dayTint, 1.0);
+  vec2 c = gl_PointCoord * 2.0 - 1.0; float r2 = dot(c, c);
+  if (r2 > 1.0 || vAl <= 0.003) discard;
+  vec3 col = mix(vec3(0.70, 0.78, 0.84), vec3(0.97, 0.98, 0.98), 0.5 + 0.5 * clamp(0.5 - 0.5 * c.y, 0.0, 1.0));
+  o = vec4(col * dayTint, vAl * exp(-2.5 * r2) * (1.0 - r2));
 }`;
 const PART_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in uint aFlags;
@@ -137,17 +148,33 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const VIEW = ["surface", "particles", "both"].includes(q.get("flipview")) ? q.get("flipview") : "surface";
   const KV = Math.max(0, num("flipkv", 0)), SOR = Math.round(clamp(num("flipsor", 120), 10, 400));
   const LEAD = clamp(num("fliplead", LEAD_DEF), 0.3, 4), LOD = q.get("fliplod") !== "0", RECENTRE = q.get("fliprecentre") !== "0", FREE_SIDES = q.get("flipsides") === "free", AMP = q.get("flipamp") === "1";
+  // step 3: the frame's GPU budget for all boxes, and what a substep costs (ms a cell and SOR sweep: measured)
+  const BUDGET_MS = clamp(num("flipms", 14), 1, 5000), FRAME_DT = clamp(num("flipframe", 0), 0, 0.05), CFL = clamp(num("flipcfl", 1.3), 0.3, 2), MARGIN = clamp(num("flipmargin", 3), 0.5, 8), LAG_MAX = clamp(num("fliplag", LAG_DEF), 0.2, 1e6);
+  // owner guidance (NOTES-3 30): one live box at a time, on the largest breaker; 20 to 30 m of the crest (?flipwide=,
+  // nearest the camera; down to ?flipwidemin= when the budget asks); cells no coarser than Hb / ?fliphb= (10), and
+  // Hb / ?fliphblast= (8) only when the narrowest box still does not fit; ?flipone=0 gives the stretches their boxes back
+  const ONE = num("flipone", 1) > 0.5, WIDE = clamp(num("flipwide", 24), 8, 200), WIDE_MIN = Math.min(WIDE, clamp(num("flipwidemin", 14), 8, 200));
+  const CELLS = clamp(num("fliphb", 10), 4, 20), CELLS_LAST = Math.min(CELLS, clamp(num("fliphblast", 8), 4, 20));
+  const ITS_FIX = Math.round(clamp(num("flipits", 0), 0, 400)), ITS_MIN = Math.round(clamp(num("flipitsmin", 24), 8, 400)), BIG = clamp(num("flipbig", 0.8), 0, 1);
+  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.08), 0.05, 0.12);   // (main.js: the sea's longest step, for a look at slow frames)
+  let hSeen = 0;   // the largest breaker a plan was asked for lately (fades over 30 s)
+  // the sea time of a frame once the boxes run too (the frames get longer by about what the boxes cost): what a plan pays for
+  const planFrame = () => FRAME_DT || Math.min(0.05, 1.1 * frameDt + 1.5e-3 * BUDGET_MS);
+  let msIter = clamp(num("flipcost", 1.8e-7), 1e-9, 1e-5), frameDt = FRAME_DT || 1 / 30, costFrom = q.has("flipcost") ? "url" : "guess";
+  const itsFor = (ny) => ITS_FIX || clamp(Math.round(SOR * ny / 200), Math.min(ITS_MIN, SOR), SOR);   // (0.6 a cell of height, 24 at least: round 3)        // SOR sweeps: with the grid's height
+  const subMs = (cells, its) => cells * msIter * (2 * its + 25);                            // GPU ms a substep of a box
+  const dtPlan = (h, c) => Math.min(1 / 30, CFL * h / (U_PLAN * Math.max(c, 1)));           // the step a box is expected to take at its break
 
   let dead = false, reason = "";
-  const boxes = [], groups = [], slots = [], past = [];
-  const tot = { spawned: 0, freed: 0, steps: 0, skipped: 0, stretches: 0, late: 0, capped: 0 };
+  const boxes = [], groups = [], slots = [], past = [], ghosts = [], orphans = [], foamQ = [];
+  const tot = { spawned: 0, freed: 0, steps: 0, skipped: 0, stretches: 0, late: 0, capped: 0, overBudget: 0, lagged: 0, snaps: 0, snapBusy: 0, foamLaid: 0 };
   let nextId = 1, nextGroup = 1, lastSpawnTry = -1, cutAt = null;
   const fail = (why) => {
     if (dead) return null;
     dead = true; reason = String(why && why.message ? why.message : why);
     for (const s of slots) { try { s.solver.destroy(); } catch { /* the device may be gone */ } }
-    slots.length = 0; boxes.length = 0; groups.length = 0;
-    delete globalThis.__flipDraw; delete globalThis.__flipSea;
+    slots.length = 0; boxes.length = 0; groups.length = 0; ghosts.length = 0; orphans.length = 0; foamQ.length = 0;
+    delete globalThis.__flipDraw; delete globalThis.__flipSeaDraw; delete globalThis.__oceanFlipFoamK;   // (__flipSea stays: it turns the sea's fields off)
     flipFallback(reason);
     return null;
   };
@@ -157,12 +184,18 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const { device } = gpu;
   gpu.onLost((r) => fail(r));
   device.addEventListener("uncapturederror", (e) => { console.error("[flip] GPU error: " + e.error.message); fail("GPU error: " + e.error.message); });
-  let meshProg, partProg, MU = {}, PU = {};
+  let sprayProg, partProg, SU = {}, PU = {}, atlas = null;
   try {
     // every WGSL module compiles before anything is made, so one load reports every compile error
     await flipCompileAll(device, [...flipSolverSources(BOX_BED_WGSL, { box: true }), ...flipSurfaceSources(flipPrelude(BOX_BED_WGSL), VCAP, ICAP, { box: true })]);
-    meshProg = glProgram(gl, MESH_VS, MESH_FS, "flip mesh");
-    for (const k of ["viewProj", "uFrame", "uBed", "eye", "uSun", "dayTint", "uClip"]) MU[k] = gl.getUniformLocation(meshProg, k);
+    sprayProg = glProgram(gl, SPRAY_VS, SPRAY_FS, "flip spray");
+    for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint"]) SU[k] = gl.getUniformLocation(sprayProg, k);
+    // the sea's atlas of stretch fields (RGBA16F, filtered): height, weight, overhang, foam mask
+    { const t0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
+      atlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, atlas);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, AW, SLOT_H * SLOTS);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+      gl.bindTexture(gl.TEXTURE_2D, t0); }
     partProg = glProgram(gl, PART_VS, PART_FS, "flip particles");
     for (const k of ["viewProj", "uFrame", "uPx", "uC", "uClip"]) PU[k] = gl.getUniformLocation(partProg, k);
   } catch (e) { return fail(e); }
@@ -174,11 +207,16 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     try { fn(); } finally { gl.bindVertexArray(vao0); gl.bindBuffer(gl.ARRAY_BUFFER, ab0); }
   }
   function makeGl() {
-    const g = { vao: gl.createVertexArray(), vbo: gl.createBuffer(), ibo: gl.createBuffer(), ni: 0, pvao: gl.createVertexArray(), pbo: gl.createBuffer(), np: 0 };
-    withBuffers(g.vao, () => {
-      gl.bindBuffer(gl.ARRAY_BUFFER, g.vbo); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.ibo);
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.SHORT, true, 16, 12);
+    // svao: the mesh for the sea's program (x, z | y, normal x, normal z, in the tile: 24 B; its attributes are placed
+    // when it is first drawn: drawSea); yvao: the spray's points (position, velocity, age: 28 B); pvao: debug particles
+    const g = { svao: gl.createVertexArray(), svbo: gl.createBuffer(), sibo: gl.createBuffer(), sni: 0, sKey: "", yvao: gl.createVertexArray(), ybo: gl.createBuffer(), ny: 0, yT: 0,
+      pvao: gl.createVertexArray(), pbo: gl.createBuffer(), np: 0 };
+    withBuffers(g.svao, () => { gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.sibo); });
+    withBuffers(g.yvao, () => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, g.ybo);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
     });
     withBuffers(g.pvao, () => {
       gl.bindBuffer(gl.ARRAY_BUFFER, g.pbo);
@@ -203,7 +241,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       s = { solver, surface, gl: makeGl(), partStage: null };
       slots.push(s);
     }
-    s.busy = true; s.gl.ni = 0; s.gl.np = 0;
+    s.busy = true; s.gl.sni = 0; s.gl.np = 0; s.gl.ny = 0; s.partBusy = false;
     return s;
   }
 
@@ -212,6 +250,20 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const n = 9 * 9 * 9;
     const warm = await acquire({ nx: 8, ny: 8, nz: 8, h: 0.2, origin: [0, -1, 0], waveSpeed: 1, phi0: new Float32Array(n).fill(1), vel0: new Float32Array(n * 4),
       particles: new Float32Array(8), count: 0, seed: 1, track: { nxT: 16, nz: 8, ox: 0, oz: 0, bed: new Float32Array(128).fill(-0.5), tgt: new Float32Array(512) } });
+    // what a cell and SOR sweep costs on this GPU: a few steps of a half-full box of 197 000 cells, timed by the GPU
+    if (gpu.timestamps && !q.has("flipcost")) {
+      const bx = 96, by = 32, bz = 64, bn = (bx + 1) * (by + 1) * (bz + 1), phi0 = new Float32Array(bn), its = 60, st = warm.solver.stats;
+      for (let k = 0; k <= bz; k += 1) for (let j = 0; j <= by; j += 1) for (let i = 0; i <= bx; i += 1) phi0[i + (bx + 1) * (j + (by + 1) * k)] = clamp((j + 0.5 - by / 2) * 0.2, -1.2, 1.2);
+      warm.solver.load({ nx: bx, ny: by, nz: bz, h: 0.2, origin: [0, -3.2, 0], waveSpeed: 3, phi0, vel0: new Float32Array(bn * 4), particles: new Float32Array(8), count: 0, seed: 1, sorIters: its,
+        track: { nxT: bx + 4, nz: bz, ox: 0, oz: 0, bed: new Float32Array((bx + 4) * bz).fill(-2.9), tgt: new Float32Array((bx + 4) * bz * 4) } });
+      warm.surface.rebind(); warm.surface.resetRead();
+      for (let round = 0; round < 2 && !dead; round += 1) {
+        const want = st.step + 2;
+        warm.solver.submit(1 / 120); warm.solver.submit(1 / 120);
+        for (let w = 0; w < 80 && st.statStep < want && !dead; w += 1) await new Promise((r) => setTimeout(r, 25));
+      }
+      if (st.gpuMs > 0 && st.statStep >= 2) { msIter = clamp(1.9 * st.gpuMs / (bx * by * bz * (2 * its + 25)), 1.4e-7, 2.6e-7); costFrom = "bench"; }   // (1.9: the page's own frames share the GPU; round 1 measured live boxes at 1.7 to 1.9 x the bench alone. Kept inside what live boxes have measured, 1.5 to 2.3e-7: round 2's bench read 5.7e-7 on a busy machine and no box was ever made)
+    }
     warm.busy = false;
   } catch (e) { return fail(e); }
   if (dead) return null;
@@ -304,7 +356,10 @@ export async function createFlipBoxes({ gl, islandGpu }) {
 
   // The boxes of a stretch: one frame, size, grid and floor for all of them, a bed strip each (PLAN.md "Box size").
   // room: the boxes the budget still has. With too few for the whole stretch, the part nearest the camera is laid.
-  function layout(pick, lip, f, adv = 0, room = MAX_LIVE) {
+  // avail (step 3): the GPU ms a frame the stretch may cost. The plan's cell size (Hb / 14) is kept when the stretch
+  // then keeps up with the sea; otherwise the cells are made coarser, 7 % at a time and up to Hb / 5, until it does;
+  // a stretch that would still cost too much gets fewer boxes, or none (null, said by the caller).
+  function layout(pick, lip, f, adv = 0, room = MAX_LIVE, avail = BUDGET_MS) {
     const d = lip.data, I = f.I, all = pick.run.map((qi) => stOf(d, qi)), V = globalThis.__oceanView;
     let hx = 0, hz = 0;
     for (const s of all) { hx += s.hx * s.str; hz += s.hz * s.str; }
@@ -317,11 +372,14 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const hOf = (H) => clamp(H / 14, 0.08, 0.20) * Math.max(HF, LOD ? clamp(pick.dist / 80, 1, 1.6) : 1);
     const bedAt = (x, z) => sandbarBed(x, z, f.depth, I);
     const camZ = V && V.eye ? (V.eye[0] - pick.cx) * ez[0] + (V.eye[2] - pick.cz) * ez[1] : 0;
-    // two passes: the whole stretch gives the sizes, which may cut it to the part the budget covers; that part gives them again
-    let fit = all, G = null;
-    for (let pass = 0; pass < 2; pass += 1) {
+    let fit = all, G = null, mul = 1, trimmed = false, wide = ONE ? WIDE : 1e9;
+    let zA = Infinity, zB = -Infinity;
+    for (const s of all) { const z = zc(s); zA = Math.min(zA, z); zB = Math.max(zB, z); }
+    for (let it = 0; it < 120 && !G; it += 1) {
+      // the stretch of crest the box takes: `wide` metres of it, nearest the camera
+      if (zB - zA > wide) { const z0 = clamp(camZ, zA + 0.5 * wide, zB - 0.5 * wide); fit = all.filter((s) => Math.abs(zc(s) - z0) <= 0.5 * wide); }
       if (fit.length < 6) return null;
-      const Hb = mean((s) => s.H, fit), hb = mean((s) => s.hb, fit), c = mean((s) => s.c, fit), k = mean((s) => s.k, fit), h = hOf(Hb);
+      const Hb = mean((s) => s.H, fit), hb = mean((s) => s.hb, fit), c = mean((s) => s.c, fit), k = mean((s) => s.k, fit), hPlan = hOf(Hb), h = hPlan * mul;
       let zmin = Infinity, zmax = -Infinity, xmin = Infinity, xmax = -Infinity;
       for (const s of fit) { const z = zc(s), x = xc(s); zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); xmin = Math.min(xmin, x); xmax = Math.max(xmax, x); }
       // the crest's own spread along the heading (a bent break line, stations breaking up to TAU_RUN apart) lengthens the box
@@ -334,20 +392,29 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         const X = xBack + (i / 8) * nx * h, Z = zmin + (j / 16) * (zmax - zmin);
         minBed = Math.min(minBed, bedAt(pick.cx + X * ex[0] + Z * ez[0], pick.cz + X * ex[1] + Z * ez[1]));
       }
-      const y0 = Math.max(minBed - h, -FLOOR * hb), ny = Math.ceil((TOP * Hb - y0) / h);
-      const nzMax = Math.min(Math.floor(CAPACITY / (PER_COL * nx)), Math.floor(MAX_CELLS / (nx * ny)));
+      const y0 = Math.max(minBed - h, -FLOOR * hb), ny = Math.max(13, Math.ceil((TOP * Hb - y0) / h));
+      const nzMax = Math.min(Math.floor(CAPACITY / (PER_COL * nx)), Math.floor(MAX_CELLS / (nx * ny)), SLOT_H);
       if (nzMax < OV + 12) return null;
       const want = Math.max(Math.round((zmax - zmin) / h), Math.min(24, nzMax));
       const need = Math.max(1, Math.ceil((want - OV) / (nzMax - OV)));
-      if (pass === 0 && need > room) {
+      if (need > room && !trimmed) {
         // not the whole stretch: the window of `room` boxes nearest the camera
         const Ww = (room * (nzMax - OV) + OV) * h, z0 = clamp(camZ, zmin + 0.5 * Ww, Math.max(zmin + 0.5 * Ww, zmax - 0.5 * Ww));
-        fit = all.filter((s) => Math.abs(zc(s) - z0) <= 0.5 * Ww);
+        fit = all.filter((s) => Math.abs(zc(s) - z0) <= 0.5 * Ww); trimmed = true;
         continue;
       }
       const N = Math.min(need, room), nz = Math.min(nzMax, Math.ceil((want + (N - 1) * OV) / N)), total = N * nz - (N - 1) * OV;
-      G = { Hb, hb, c, k, h, nx, ny, nz, N, y0, total, xBack, zMid: 0.5 * (zmin + zmax), zmin, zmax, spreadRaw, capped: fit.length < all.length || need > room, stations: fit.length, of: all.length };
-      break;
+      // what it costs a frame: its boxes' substeps at the step they take when the wave breaks
+      const its = itsFor(ny), per = subMs(nx * ny * nz, its) * planFrame() / dtPlan(h, c), cost = N * per;
+      if (cost > avail) {
+        if (h * 1.04 <= clamp(Hb / CELLS, 0.08, 0.45) && nx / 1.04 >= 24) { mul *= 1.04; trimmed = false; fit = all; continue; }
+        if (ONE && wide > WIDE_MIN + 0.01 && zB - zA > WIDE_MIN) { wide = Math.max(WIDE_MIN, 0.88 * Math.min(wide, zB - zA)); trimmed = false; fit = all; continue; }
+        if (h * 1.04 <= clamp(Hb / CELLS_LAST, 0.08, 0.45) && nx / 1.04 >= 24) { mul *= 1.04; trimmed = false; fit = all; continue; }
+        const can = Math.floor(1.15 * avail / per);
+        if (can < 1) return null;
+        if (can < N) { room = can; trimmed = false; fit = all; continue; }
+      }
+      G = { Hb, hb, c, k, h, hPlan, nx, ny, nz, N, y0, total, xBack, zMid: 0.5 * (zmin + zmax), zmin, zmax, spreadRaw, capped: fit.length < all.length || need > room, stations: fit.length, of: all.length, its, cost };
     }
     if (!G) return null;
     const { Hb, hb, c, k, h, nx, ny, nz, N, y0 } = G, W = G.total * h;
@@ -370,8 +437,12 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const nxT = nx + maxShift + 4;
     let hd = 0;   // the stations' headings against the frame's, degrees (the most)
     for (const s of fit) hd = Math.max(hd, Math.abs(Math.atan2(s.hx * ez[0] + s.hz * ez[1], s.hx * ex[0] + s.hz * ex[1])) * 180 / Math.PI);
-    const g = { id: 0, tiles: [], ex, ez, O, W, h, nx, ny, nz, y0, nxT, Hb, hb, c, k, aL, tauMax, tauMin, maxShift, shift: 0, pick, adv, running: false,
-      tSpawn: f.simTime, spreadRaw: G.spreadRaw, headings: hd, capped: G.capped, stations: G.stations, of: G.of, dist: pick.dist, bedAt };
+    const cx = Math.min(nx, AW), cz = Math.min(G.total, SLOT_H);
+    const g = { id: 0, tiles: [], ex, ez, O, W, h, nx, ny, nz, y0, nxT, Hb, hb, c, k, aL, tauMax, tauMin, maxShift, shift: 0, pick, adv,
+      tSpawn: f.simTime, spreadRaw: G.spreadRaw, headings: hd, capped: G.capped, stations: G.stations, of: G.of, dist: pick.dist, bedAt,
+      // step 3: its clock (the time its live boxes are at), its share of the frame's budget, and its field for the sea
+      t: f.simTime, lag: 0, lagMax: 0, credit: 0, cost: G.cost, its: G.its, hPlan: G.hPlan, forceOut: -1, totNz: G.total, slot: -1, cx, cz, dispShift: 0, dirty: false,
+      field: new Float32Array(cx * cz * 4), pz: new Float32Array(G.total), wz: new Float32Array(G.total), foamMask: new Float32Array(nxT * G.total), foamAny: 0 };
     for (let t = 0; t < N; t += 1) {
       const zOff = t * (nz - OV), Ot = [O[0] + ez[0] * zOff * h, O[1] + ez[1] * zOff * h];
       g.tiles.push({ id: 0, grp: g, idx: t, zOff, lo: null, hi: null, q0: pick.qi, run: [pick.run[0], pick.run[pick.run.length - 1]], stations: 0, Hb, hb, c, k, h, nx, ny, nz, nxT, y0, W: nz * h, O: Ot, ex, ez, bed: null, tgt: null,
@@ -379,7 +450,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         // (and no further than the stretch's own stations: the ones next to it that are already past the window are not its)
         own: [Math.max(zOff * h + (t > 0 ? ZW * h : -1), G.zmin - (G.zMid - 0.5 * W) - 0.05), Math.min(zOff * h + (t < N - 1 ? (nz - ZW) * h : nz * h + 1), G.zmax - (G.zMid - 0.5 * W) + 0.05)],
         aL, tau0: 0, pick, adv, maxShift, dist: pick.dist, prio: pick.prio, shift: 0, phase: "plan", live: false, building: false, history: [], mesh: null,
-        tAsk: f.simTime, tSpawn: 0, tBreak: 0, tLand: 0, tFade: 0, tFree: 0, oceanVolume: 0, lastFull: -1, probe: null, steps: 0, substeps: 0, lastLog: -1 });
+        tAsk: f.simTime, tSpawn: 0, tBreak: 0, tLand: 0, tFade: 0, tFree: 0, oceanVolume: 0, lastFull: -1, probe: null, steps: 0, substeps: 0, lastLog: -1,
+        cells: nx * ny * nz, its: G.its, snap: null, tSnap0: -1, statSeen: 0, kNow: 0 });
     }
     return g;
   }
@@ -419,22 +491,6 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     }
   }
   const clipOf = (b) => [b.lo ? (OV - 1) * b.h : -1, b.hi ? (b.nz - 1) * b.h : b.W + 1];
-  // the runs of neighbouring live boxes that have a mesh: [{ z0, z1 }] along the crest from the stretch's origin
-  function runsOf(g) {
-    const out = []; let cur = null;
-    for (const b of g.tiles) {
-      if (b.live && b.mesh) { if (cur) cur.z1 = b.zOff * b.h + b.W; else { cur = { z0: b.zOff * b.h, z1: b.zOff * b.h + b.W }; out.push(cur); } }
-      else cur = null;
-    }
-    return out;
-  }
-  // how far inside the live boxes of a stretch a point is (m; under 0: outside)
-  function insideLive(g, x, z) {
-    const rx = x - g.O[0], rz = z - g.O[1], X = rx * g.ex[0] + rz * g.ex[1], Z = rx * g.ez[0] + rz * g.ez[1], x0 = g.shift * g.h;
-    let best = -Infinity;
-    for (const r of runsOf(g)) best = Math.max(best, Math.min(X - x0, x0 + g.nx * g.h - X, Z - r.z0, r.z1 - Z));
-    return best;
-  }
   const bedCol = (b, X, Z) => { // the track's bed, bilinear (the WGSL bedY)
     const gx = X / b.h - 0.5, gz = Z / b.h - 0.5, i0 = Math.floor(gx), k0 = Math.floor(gz), fx = gx - i0, fz = gz - k0;
     const at = (i, k) => b.bed[clamp(k, 0, b.nz - 1) * b.nxT + clamp(i, 0, b.nxT - 1)];
@@ -553,7 +609,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     for (let k = ZW; k < nz - ZW; k += 1) for (let i = ZW; i < nx - ZW; i += 1) vol += Math.max(0, eta[k * nx + i] - Math.max(b.bed[k * nxT + i + S], y0));
     b.oceanVolume = vol * h * h;
     return { nx, ny, nz, h, origin: [S * h, y0, 0], shift: S, waveSpeed: c, maxSpeed0: Math.max(c, 2), t0: t1, phi0, vel0, particles: parts, count,
-      seed: 131 + b.id, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
+      seed: 131 + b.id, sorIters: b.its, cfl: CFL, dtMax: 1 / 30, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
   }
 
   // the ocean's reference volume at the box's own time: through the last two reads (the box moves into shallower
@@ -570,6 +626,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const st = b.slot.solver.stats, V = st.fluidVolume, Vo = refAt(b, st.t);
     return { t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, particles: st.particles, fluidCells: st.cells, shift: b.shift,
       volume: +V.toFixed(2), oceanVolume: +Vo.toFixed(2), drift: Vo > 0 ? +(100 * (V - Vo) / Vo).toFixed(2) : null,
+      // step 3: against the box's own budget (V0 + what crossed the counted region's faces), in % of V0
+      volume0: +st.volume0.toFixed(2), inflow: +st.inflow.toFixed(2), volBudget: +st.volBudget.toFixed(2), driftBudget: st.volume0 > 0 ? +(100 * (V - st.volBudget) / st.volume0).toFixed(2) : null,
+      lag: +b.grp.lag.toFixed(3), weight: +b.kNow.toFixed(2), sor: b.its, overNow: b.overNow || 0, overPeak: b.overPeak || 0, overLines: b.overLines || 0,
       volSmooth: +st.volSmooth.toFixed(2), volCount: +st.volCount.toFixed(2), maxSpeed: +st.maxSpeed.toFixed(2), residual: st.residual, dt: +st.dt.toFixed(5),
       substeps: b.substeps, full: st.particles >= CAPACITY, spray: st.spray, foam: st.foam, gpuMs: st.gpuMs === null ? null : +st.gpuMs.toFixed(1), nan: st.nan };
   };
@@ -585,97 +644,318 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       length: Lx, width: b.W, travelMax: b.maxShift * b.h, y0: b.y0, top: TOP * b.Hb, O: b.O, ex: b.ex, ez: b.ez, x0, xCrest, crest: toWorld(b, xCrest, 0.5 * b.W),
       stations: b.stations, run: b.run, dist: +b.dist.toFixed(1), capacity: CAPACITY,
       // its stretch: which of its boxes this is (0 at the low-z end), its neighbours, the part of its width it draws
-      stretch: b.grp.id, tile: b.idx, tiles: b.grp.tiles.length, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null, clip: clipOf(b), tau0: +b.tau0.toFixed(3), mesh: b.mesh ? { verts: b.mesh.nv, indices: b.mesh.ni } : null };
+      stretch: b.grp.id, tile: b.idx, tiles: b.grp.tiles.length, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null, clip: clipOf(b), tau0: +b.tau0.toFixed(3),
+      hPlan: +b.grp.hPlan.toFixed(4), costMs: +(b.grp.cost / b.grp.tiles.length).toFixed(2),
+      mesh: b.snap ? { verts: b.snap.nv, indices: b.snap.ni, kept: b.snap.kept, spray: b.snap.ns, foamCols: b.snap.foamCols, t: +b.snap.t.toFixed(3) } : null };
   };
+  // ---- hand-back: foam into the sea's own foam cover (gpuSurface.js lays the emitters as it does the ship's) ----
+  const frnd = mulberry32(977);
+  function pushFoam(x, z, r, f, res) {
+    let bt = foamQ[foamQ.length - 1];
+    if (!bt || bt.n >= 64) { if (foamQ.length >= 6) return; bt = { pts: new Float32Array(256), res: new Float32Array(64), n: 0 }; foamQ.push(bt); }
+    bt.pts.set([x, z, r, f], bt.n * 4); bt.res[bt.n] = res; bt.n += 1; tot.foamLaid += 1;
+  }
+  // a box's foam particles (the columns that hold some, from its last read): a few emitters a frame while it lives,
+  // weighted as the box is; a last, denser set that stays (residual foam) when it is freed
+  function layFoam(b, last) {
+    const n = b.foamN | 0;
+    if (!n || !b.snap || !b.foamList) return;
+    const want = last ? Math.min(96, n) : Math.min(12, n), x0 = b.snap.shift * b.h, k = last ? 1 : b.kNow;
+    if (k < 0.05) return;
+    for (let e = 0; e < want; e += 1) {
+      const j = Math.min(n - 1, Math.floor(frnd() * n)), m = b.foamList[j * 2], cnt = b.foamList[j * 2 + 1];
+      const i = m % b.nx, kz = (m - i) / b.nx;
+      const w = toWorld(b, x0 + (i + frnd()) * b.h, (kz + frnd()) * b.h);
+      const f = Math.min(0.9, 0.3 + 0.08 * cnt) * k;
+      pushFoam(w[0], w[1], 0.7 + 0.9 * frnd() + (last ? 0.4 : 0), f, Math.min(0.9, last ? 0.85 * f + 0.2 : 0.7 * f));
+    }
+  }
+  globalThis.__oceanFlipFoamK = () => (dead || !foamQ.length ? [] : foamQ.splice(0, foamQ.length));
+
   function free(b, why) {
     const i = boxes.indexOf(b);
     if (i >= 0) boxes.splice(i, 1);
     tot.freed += 1;
     past.push({ id: b.id, info: b.slot ? info(b) : null, history: b.history });
     if (past.length > 16) past.shift();
-    console.info(`[flip] box free ${JSON.stringify({ id: b.id, stretch: b.grp.id, tile: b.idx, why, t: +(b.slot ? b.slot.solver.stats.t : 0).toFixed(2), steps: b.steps })}`);
-    if (b.slot) { b.slot.solver.setNeighbours(null, null, 0); b.slot.busy = false; b.slot.gl.ni = 0; b.slot.gl.np = 0; }
-    b.slot = null; b.dead = true; b.live = false; b.phase = "done"; b.mesh = null; b.bed = null; b.tgt = null;
+    console.info(`[flip] box free ${JSON.stringify({ id: b.id, stretch: b.grp.id, tile: b.idx, why, t: +(b.slot ? b.slot.solver.stats.t : 0).toFixed(2), steps: b.steps, weight: +b.kNow.toFixed(3), spray: b.sprayN | 0, foamCols: b.foamN | 0 })}`);
+    if (b.slot) {
+      // its spray flies on without it (its own buffer: the slot's goes to the next box), its foam is laid once more
+      if (b.sprayN > 0 && b.sprayData && orphans.length < 24) {
+        const o = { vao: gl.createVertexArray(), bo: gl.createBuffer(), n: b.sprayN, t: b.sprayT };
+        withBuffers(o.vao, () => {
+          gl.bindBuffer(gl.ARRAY_BUFFER, o.bo); gl.bufferData(gl.ARRAY_BUFFER, b.sprayData.subarray(0, b.sprayN * 7), gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+          gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+          gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+        });
+        orphans.push(o);
+      }
+      layFoam(b, true);
+      b.slot.solver.setNeighbours(null, null, 0); b.slot.busy = false; b.slot.gl.sni = 0; b.slot.gl.np = 0; b.slot.gl.ny = 0;
+    }
+    b.slot = null; b.dead = true; b.live = false; b.phase = "done"; b.snap = null; b.bed = null; b.tgt = null; b.foamList = null; b.sprayData = null; b.kNow = 0;
     if (cutAt && cutAt.b === b) cutAt = null;
     relink(b.grp);
   }
 
-  // the mesh (and the debug particles) of a box into its WebGL buffers; resolves when they are in
-  async function readBack(b) {
-    const s = b.slot, g = s.gl, x0 = b.shift * b.h;
-    if (VIEW !== "particles") {
-      const ok = await s.surface.read((nv, ni, vb, ib) => {
-        withBuffers(g.vao, () => {
-          gl.bindBuffer(gl.ARRAY_BUFFER, g.vbo); gl.bufferData(gl.ARRAY_BUFFER, vb, gl.DYNAMIC_DRAW);
-          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, ib, gl.DYNAMIC_DRAW);
-        });
-        g.ni = ni;
-        b.mesh = { nv, ni, x0, x1: x0 + b.nx * b.h };
-        if (DIAG) { // the mesh's top on the middle line, a column each cell: is the surface drawn the one in φ?
-          const top = new Float32Array(b.nx).fill(-1e9), f32 = new Float32Array(vb.buffer, vb.byteOffset, nv * 4), zm = 0.5 * b.W;
-          for (let v = 0; v < nv; v += 1) {
-            if (Math.abs(f32[v * 4 + 2] - zm) > b.h) continue;
-            const i = Math.floor((f32[v * 4] - x0) / b.h);
-            if (i >= 0 && i < b.nx && f32[v * 4 + 1] > top[i]) top[i] = f32[v * 4 + 1];
-          }
-          b.meshTop = top;
-        }
-      });
-      if (!ok) tot.skipped += 1;
+  // ---- a box's water read back for the sea (flipSurface.js snapshot): nobody waits for it ----
+  let seaL = 250;
+  function takeSnap(b) {
+    const g = b.grp, slot = b.slot, shift = b.shift, t = slot.solver.stats.t, clip = clipOf(b);
+    const cz = cutAt && cutAt.g === g ? cutAt.Z - b.zOff * b.h : -1e9;
+    const ok = slot.surface.snapshot((r) => {
+      if (dead || b.dead || b.slot !== slot) return;
+      try { useSnap(b, r, shift, t, Math.max(clip[0], cz), clip[1]); } catch (e) { fail(e); }
+    });
+    if (ok) tot.snaps += 1; else tot.snapBusy += 1;
+  }
+  const grow = (o, key, Type, n) => { if (!o[key] || o[key].length < n) o[key] = new Type(Math.ceil(n * 1.25) + 64); return o[key]; };
+  const st0 = (b) => (b.slot && b.slot.solver && b.slot.solver.stats) || null;
+  function useSnap(b, r, shift, t, c0, c1) {
+    const g = b.grp, slot = b.slot, G = slot.gl, { nx, nz, h } = b, cols = nx * nz, x0 = shift * h;
+    if (r.nx !== nx || r.nz !== nz) return;
+    // the columns: the water standing on the bed; overturned (or water in the air over it), spread to two columns round
+    const H = new Float32Array(cols), over = new Uint8Array(cols), raw = grow(slot, "sRaw", Uint8Array, cols), tmp = grow(slot, "sTmp", Uint8Array, cols);
+    for (let m = 0; m < cols; m += 1) { const o = m * 4, f0 = r.hf[o]; H[m] = f0; raw[m] = r.hf[o + 2] >= 3 || r.hf[o + 1] - f0 > 1.2 * h ? 1 : 0; }
+    for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+      let v = 0;
+      for (let d = -2; d <= 2 && !v; d += 1) { const ii = i + d; if (ii >= 0 && ii < nx) v = raw[ii + nx * k]; }
+      tmp[i + nx * k] = v;
     }
-    if (VIEW !== "surface") {
-      const n = s.solver.stats.particles;
-      if (!s.partStage) s.partStage = s.solver.pool.buffer("flip.part.stage", CAPACITY * PARTICLE_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+      let v = 0;
+      for (let d = -2; d <= 2 && !v; d += 1) { const kk = k + d; if (kk >= 0 && kk < nz) v = tmp[i + nx * kk]; }
+      over[i + nx * k] = v;
+    }
+    // foam: the columns that hold foam particles (at most 2048 kept), and the stretch's mask of where foam has been
+    let foamCols = 0, fn = 0;
+    const fl = grow(b, "foamList", Int32Array, 4096), M = g.foamMask, nxT = g.nxT, totNz = g.totNz;
+    for (let m = 0; m < cols; m += 1) {
+      const cnt = r.foam[m];
+      if (!cnt) continue;
+      foamCols += 1;
+      if (fn < 2048) { fl[fn * 2] = m; fl[fn * 2 + 1] = cnt; fn += 1; } else if (frnd() < 2048 / foamCols) { const j = Math.floor(frnd() * 2048); fl[j * 2] = m; fl[j * 2 + 1] = cnt; }
+      const i = m % nx, k = (m - i) / nx, I = shift + i, kz = b.zOff + k;
+      for (let dk = -2; dk <= 2; dk += 1) for (let di = -2; di <= 2; di += 1) {
+        const a = I + di, c = kz + dk;
+        if (a >= 0 && a < nxT && c >= 0 && c < totNz) M[a + nxT * c] = 1;
+      }
+    }
+    b.foamN = fn;
+    if (foamCols) g.foamAny = 1;
+    {
+      let best = 0, lines = 0;
+      for (let k = ZW; k < nz - ZW; k += 1) { let n = 0; for (let i = 0; i < nx; i += 1) n += r.hf[(i + nx * k) * 4 + 2] >= 3 ? 1 : 0; if (n > best) best = n; if (n >= 12) lines += 1; }
+      b.overNow = best; b.overLines = lines; b.overPeak = Math.max(b.overPeak || 0, best); b.overLinesPeak = Math.max(b.overLinesPeak || 0, lines);
+      if (st0(b)) { b.gpuSum = (b.gpuSum || 0) + st0(b).gpuMs; b.gpuN = (b.gpuN || 0) + 1; b.resMax = Math.max(b.resMax || 0, st0(b).residual || 0); }
+    }
+    // spray: world position and velocity, age (drawn on a free flight from here until the next read)
+    const ns = r.ns, sd = grow(b, "sprayData", Float32Array, SPRAY_CAP * 7);
+    for (let p = 0; p < ns; p += 1) {
+      const o = p * 8, q = p * 7, X = r.spray[o], Z = r.spray[o + 2], u = r.spray[o + 4], w = r.spray[o + 6];
+      sd[q] = b.O[0] + X * b.ex[0] + Z * b.ez[0]; sd[q + 1] = r.spray[o + 1]; sd[q + 2] = b.O[1] + X * b.ex[1] + Z * b.ez[1];
+      sd[q + 3] = u * b.ex[0] + w * b.ez[0]; sd[q + 4] = r.spray[o + 5]; sd[q + 5] = u * b.ex[1] + w * b.ez[1]; sd[q + 6] = r.spray[o + 3];
+    }
+    b.sprayN = ns; b.sprayT = lastT;
+    withBuffers(G.yvao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, G.ybo); gl.bufferData(gl.ARRAY_BUFFER, sd.subarray(0, Math.max(ns, 1) * 7), gl.DYNAMIC_DRAW); });
+    G.ny = ns; G.yT = lastT;
+    // the mesh for the sea's program: only what stands clear of the sheet (the columns' water) where the water
+    // overturns, and only this box's own part of the stretch (up to the seam with its neighbour)
+    let kept = 0, nvK = 0;
+    if (r.mesh && VIEW !== "particles") {
+      const nv = r.nv, ni = r.ni, f32 = new Float32Array(r.vb.buffer, r.vb.byteOffset, nv * 4), i16 = new Int16Array(r.vb.buffer, r.vb.byteOffset, nv * 8);
+      const aw = grow(slot, "sAw", Float32Array, nv), remap = grow(slot, "sMap", Int32Array, nv), vout = grow(slot, "sV", Float32Array, nv * 6), idx = grow(slot, "sI", Uint32Array, ni);
+      const e0 = 0.35 * h, e1 = 1.1 * h, half = 0.5 * seaL;
+      for (let v = 0; v < nv; v += 1) {
+        const gx = (f32[v * 4] - x0) / h - 0.5, gz = f32[v * 4 + 2] / h - 0.5;
+        const i0 = clamp(Math.floor(gx), 0, nx - 2), k0 = clamp(Math.floor(gz), 0, nz - 2), fx = clamp(gx - i0, 0, 1), fz = clamp(gz - k0, 0, 1), m = i0 + nx * k0;
+        const Hc = (H[m] * (1 - fx) + H[m + 1] * fx) * (1 - fz) + (H[m + nx] * (1 - fx) + H[m + nx + 1] * fx) * fz;
+        aw[v] = over[clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1)] ? sstep(e0, e1, f32[v * 4 + 1] - Hc) : 0;
+        remap[v] = -1;
+      }
+      const put = (v) => {
+        if (remap[v] >= 0) return remap[v];
+        const X = f32[v * 4], y = f32[v * 4 + 1], Z = f32[v * 4 + 2], o = nvK * 6;
+        const wx = b.O[0] + X * b.ex[0] + Z * b.ez[0], wz = b.O[1] + X * b.ex[1] + Z * b.ez[1];
+        // the normal: octahedral, track frame → world x, z (its y's sign rides on z: +4 where it points down)
+        let n0 = i16[v * 8 + 6] / 32767, n1 = i16[v * 8 + 7] / 32767, n2 = 1 - Math.abs(n0) - Math.abs(n1);
+        const tt = Math.max(-n2, 0);
+        n0 += n0 >= 0 ? -tt : tt; n1 += n1 >= 0 ? -tt : tt;
+        const nl = Math.hypot(n0, n1, n2) || 1; n0 /= nl; n1 /= nl; n2 /= nl;
+        const nwx = clamp(n0 * b.ex[0] + n2 * b.ez[0], -1, 1), nwz = clamp(n0 * b.ex[1] + n2 * b.ez[1], -1, 1);
+        vout[o] = wx; vout[o + 1] = wz; vout[o + 2] = y;
+        vout[o + 3] = nwx + 4 * Math.round(aw[v] * 15); vout[o + 4] = nwz + (n1 < 0 ? 4 : 0); vout[o + 5] = Math.abs(wx) < half && Math.abs(wz) < half ? 1 : 0;
+        remap[v] = nvK;
+        return nvK++;
+      };
+      for (let q2 = 0; q2 + 2 < ni; q2 += 3) {
+        const a = r.ib[q2], bb = r.ib[q2 + 1], c = r.ib[q2 + 2];
+        if (a >= nv || bb >= nv || c >= nv || aw[a] + aw[bb] + aw[c] <= 0) continue;
+        const zc = (f32[a * 4 + 2] + f32[bb * 4 + 2] + f32[c * 4 + 2]) / 3;
+        if (zc < c0 || zc >= c1) continue;
+        idx[kept] = put(a); idx[kept + 1] = put(bb); idx[kept + 2] = put(c); kept += 3;
+      }
+      withBuffers(G.svao, () => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, G.svbo); gl.bufferData(gl.ARRAY_BUFFER, vout.subarray(0, Math.max(nvK, 1) * 6), gl.DYNAMIC_DRAW);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx.subarray(0, Math.max(kept, 3)), gl.DYNAMIC_DRAW);
+      });
+      G.sni = kept;
+    } else if (!r.mesh) tot.skipped += 1;
+    b.snap = { shift, t, H, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
+    if (b.tSnap0 < 0) b.tSnap0 = lastT;
+    // (?flipview=particles|both: the particles, for a look at them; read on their own, not every frame)
+    if (VIEW !== "surface" && !slot.partBusy) {
+      const n = slot.solver.stats.particles;
+      if (!slot.partStage) slot.partStage = slot.solver.pool.buffer("flip.part.stage", CAPACITY * PARTICLE_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
       if (n > 0) {
         const enc = device.createCommandEncoder();
-        enc.copyBufferToBuffer(s.solver.B.partA, 0, s.partStage, 0, n * PARTICLE_BYTES);
+        enc.copyBufferToBuffer(slot.solver.B.partA, 0, slot.partStage, 0, n * PARTICLE_BYTES);
         device.queue.submit([enc.finish()]);
-        await s.partStage.mapAsync(GPUMapMode.READ, 0, n * PARTICLE_BYTES);
-        const view = new Uint8Array(s.partStage.getMappedRange(0, n * PARTICLE_BYTES));
-        withBuffers(g.pvao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, g.pbo); gl.bufferData(gl.ARRAY_BUFFER, view, gl.DYNAMIC_DRAW); });
-        s.partStage.unmap();
+        slot.partBusy = true;
+        slot.partStage.mapAsync(GPUMapMode.READ, 0, n * PARTICLE_BYTES).then(() => {
+          if (!dead && b.slot === slot) {
+            const view = new Uint8Array(slot.partStage.getMappedRange(0, n * PARTICLE_BYTES));
+            withBuffers(G.pvao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, G.pbo); gl.bufferData(gl.ARRAY_BUFFER, view, gl.DYNAMIC_DRAW); });
+            G.np = n;
+          }
+          slot.partStage.unmap(); slot.partBusy = false;
+        }, () => { slot.partBusy = false; });
       }
-      g.np = n;
-      if (!b.mesh) b.mesh = { nv: 0, ni: 0, x0, x1: x0 + b.nx * b.h };
     }
-    // the bed under the mesh as a plane (the water's colour by depth), from the track's corners under the box now
-    const iA = clamp(b.shift, 0, b.nxT - 1), iB = clamp(b.shift + b.nx - 1, 0, b.nxT - 1), kB = b.nz - 1;
-    const b00 = b.bed[iA], b10 = b.bed[iB], b01 = b.bed[kB * b.nxT + iA], b11 = b.bed[kB * b.nxT + iB];
-    const bx = 0.5 * ((b10 - b00) + (b11 - b01)) / Math.max(b.nx * b.h, 1e-3), bz = 0.5 * ((b01 - b00) + (b11 - b10)) / Math.max(b.W, 1e-3);
-    b.bedPlane = [0.25 * (b00 + b10 + b01 + b11) - bx * (x0 + 0.5 * b.nx * b.h) - bz * 0.5 * b.W, bx, bz];
   }
 
-  // bring a stretch's live boxes up to the sea's clock, together: the grids' shift, at most MAX_SUB substeps (each
-  // substep's side zones read the neighbours as they then are), the neighbours' water into the shared cells once more,
-  // then the meshes
+  // ---- a stretch follows the sea's clock (step 3: the sea never waits) ----
+  // Once a frame: the grids' shift, then as many substeps of all its live boxes as bring it to the sea's time, as
+  // far as its share of the frame's GPU budget pays for them (a substep's cost: subMs, measured), then the
+  // neighbours' water into the shared cells and a read of each box's water for the sea. Nothing is waited for.
   const timeOf = (b) => b.slot.solver.stats.t;
-  async function advance(g, simTime) {
+  function advance(g, f) {
     const tiles = liveOf(g);
-    const want = Math.min(g.maxShift, Math.floor(g.c * (simTime - g.tSpawn) / g.h));
+    if (!tiles.length) return;
+    const want = Math.min(g.maxShift, Math.floor(g.c * (g.t - g.tSpawn) / g.h));
     for (let n = 0; n < 2 && g.shift < want; n += 1) { for (const b of tiles) { b.slot.solver.shiftOne(); b.shift += 1; } g.shift += 1; }
-    let n = 0;
-    const plan = tiles.map((b) => {
-      const solver = b.slot.solver, t0 = solver.stats.t, f = clamp((t0 - b.tFade) / FADE_T, 0, 1);
-      solver.live.volRef = refAt(b, simTime);
-      solver.live.fade = f > 0 ? Math.min(1, 0.05 * f / (1.02 - f)) : 0;
-      const span = Math.min(simTime, b.tFree) - t0, cfl = solver.cflDt();
-      if (span > CATCH) n = Math.max(n, clamp(Math.ceil(span / cfl - 1e-6), 1, MAX_SUB));
-      return { b, span, cfl };
-    });
-    for (const q of plan) { q.n = q.span > CATCH ? n : 0; q.b.substeps = q.n; q.b.steps += q.n; tot.steps += q.n; }
-    for (let i = 0; i < n; i += 1) for (const q of plan) if (q.n) q.b.slot.solver.submit(Math.min(q.span / n, q.cfl));
-    if (n) for (const b of tiles) b.slot.solver.sync();
-    const waits = [];
-    for (const q of plan) { waits.push(readBack(q.b)); if (q.n) waits.push(q.b.slot.solver.collect()); }
-    await Promise.all(waits);
-    if (dead) return;
+    let dt = 1 / 30, cost = 0;
     for (const b of tiles) {
-      if (b.dead || !b.slot) continue;
-      const st = b.slot.solver.stats;
-      if (st.nan > 0 && !b.nanSaid) { b.nanSaid = true; console.info(`[flip] box ${b.id}: ${st.nan} NaN at t ${st.t.toFixed(2)}`); }
-      b.phase = phaseOf(b, st.t);
-      if (st.t - b.lastLog >= 0.25 - 1e-6) { b.lastLog = st.t; b.history.push(row(b)); }
+      const solver = b.slot.solver, fd = clamp((g.t - b.tFade) / FADE_T, 0, 1);
+      solver.live.volRef = refAt(b, f.simTime);
+      solver.live.fade = fd > 0 ? Math.min(1, 0.05 * fd / (1.02 - fd)) : 0;
+      dt = Math.min(dt, solver.cflDt()); cost += subMs(b.cells, b.its);
     }
+    const behind = f.simTime - g.t;
+    g.lag = Math.max(0, behind); g.lagMax = Math.max(g.lagMax, g.lag);
+    let n = 0;
+    if (behind > CATCH) {   // (also while the sea is paused: a box that trails comes up to the held time)
+      const need = clamp(Math.ceil(behind / dt - 1e-6), 1, MAX_SUB);
+      g.credit = Math.min(g.credit + BUDGET_MS * (g.share || 1), Math.max(2 * BUDGET_MS, 1.5 * cost));
+      n = Math.min(need, Math.floor(g.credit / Math.max(cost, 1e-6)));
+      if (n > 0) {
+        const step = Math.min(dt, behind / n);
+        for (let i = 0; i < n; i += 1) {
+          for (const b of tiles) { const d = g.t + step - timeOf(b); if (d > CATCH) b.slot.solver.submit(Math.min(d, 1 / 30)); }
+          g.t += step;
+        }
+        g.credit -= n * cost;
+        for (const b of tiles) { b.slot.solver.sync(); b.steps += n; }
+        tot.steps += n * tiles.length;
+      }
+    }
+    for (const b of tiles) {
+      b.substeps = n;
+      if (n > 0 || !b.snap) takeSnap(b);
+      const st = b.slot.solver.stats;
+      if (st.statStep !== b.statSeen) {
+        b.statSeen = st.statStep;
+        // what a cell and sweep costs, from this box's last timed substep (the next stretch is laid out with it)
+        if (st.gpuMs > 0 && costFrom !== "url") { const smp = st.gpuMs / (b.cells * (2 * b.its + 25)); msIter += 0.04 * (clamp(smp, 0.25 * msIter, 4 * msIter) - msIter); costFrom = "live"; }
+        if (st.nan > 0 && !b.nanSaid) { b.nanSaid = true; console.info(`[flip] box ${b.id}: ${st.nan} NaN at t ${st.t.toFixed(2)}`); }
+      }
+      b.phase = phaseOf(b, g.t);
+      if (st.statStep > 0 && g.t - b.lastLog >= 0.25 - 1e-6) { b.lastLog = g.t; b.history.push(row(b)); }
+    }
+    // a stretch the budget cannot keep at the sea's time is given back early (its weight goes to 0 over 0.8 s)
+    if (g.lag > LAG_MAX && g.forceOut < 0 && f.simTime - g.tLive > 1.5) {
+      g.forceOut = f.simTime; tot.lagged += 1;
+      console.info(`[flip] lag ${JSON.stringify({ stretch: g.id, t: +f.simTime.toFixed(2), lag: +g.lag.toFixed(2), dt: +dt.toFixed(4), costMs: +cost.toFixed(2), budgetMs: +(BUDGET_MS * (g.share || 1)).toFixed(2), why: "the stretch is over a second behind the sea: faded out and freed" })}`);
+    }
+  }
+
+  // ---- the stretch's field for the sea (fftView.js flipAt): height, weight, overhang, foam mask a column ----
+  // Weight: each live box's own weight (in over 0.6 s after its first read, out over its fade), blended across the
+  // overlaps, then worn down to 0 at the walls: over MARGIN metres from the front and back walls and from the ends
+  // of the live boxes along the crest. A box whose weight goes to 0 so lets its neighbours' margin grow in its place:
+  // nothing pops when it is freed.
+  const tileK = (b, t) => {
+    if (!b.live || !b.snap) return 0;
+    const g = b.grp;
+    let k = sstep(0, 0.6, t - b.tSnap0) * (1 - sstep(b.tFade + 0.15 * FADE_T, b.tFree - 0.05, g.t));
+    if (g.forceOut >= 0) k *= 1 - sstep(0, 0.8, t - g.forceOut);
+    return k;
+  };
+  let scrA = new Float32Array(1024), scrB = new Float32Array(1024);
+  function compose(g, simTime, dtFrame) {
+    const { nx, h, nxT, cx, cz, totNz, field: F, pz: P, wz } = g;
+    let S = -1, any = false;
+    for (const b of g.tiles) { b.kNow = tileK(b, simTime); if (b.live && b.snap) { S = Math.max(S, b.snap.shift); any = true; } }
+    if (g.foamAny) { // the foam mask fades (5 s)
+      const dk = Math.exp(-Math.max(dtFrame, 0) / 5), M = g.foamMask; let mx = 0;
+      for (let m = 0; m < M.length; m += 1) { const v = M[m]; if (v > 0) { const u = v * dk; M[m] = u < 0.02 ? 0 : u; if (u > mx) mx = u; } }
+      g.foamAny = mx >= 0.02 ? 1 : 0;
+    }
+    if (!any && !g.foamAny && !g.hadField) return;
+    if (S < 0) S = g.dispShift;
+    g.dispShift = S;
+    if (scrA.length < totNz) { scrA = new Float32Array(totNz + 64); scrB = new Float32Array(totNz + 64); }
+    scrA.fill(0, 0, totNz); scrB.fill(0, 0, totNz);
+    const share = (b, c) => { let wt = 1; if (b.lo && b.lo.snap) wt = Math.min(wt, (c + 0.5) / OV); if (b.hi && b.hi.snap) wt = Math.min(wt, (b.nz - c - 0.5) / OV); return wt; };
+    for (const b of g.tiles) {
+      if (!b.live || !b.snap) continue;
+      for (let c = 0; c < b.nz; c += 1) { const wt = share(b, c); scrA[b.zOff + c] += wt * b.kNow; scrB[b.zOff + c] += wt; }
+    }
+    const stp = h / MARGIN, stpZ = 0.5 * stp;   // (the ends along the crest over twice the margin: there the box's wave meets the sea's own, at another moment of its break)
+    let prev = 0;
+    for (let kz = 0; kz < totNz; kz += 1) { P[kz] = scrB[kz] > 0 ? scrA[kz] / scrB[kz] : 0; prev = wz[kz] = Math.min(P[kz], prev + stpZ); }
+    prev = 0;
+    for (let kz = totNz - 1; kz >= 0; kz -= 1) prev = wz[kz] = Math.min(wz[kz], prev + stpZ);
+    const cut = cutAt && cutAt.g === g ? cutAt.Z : -1e9, M = g.foamMask;
+    for (let cc = 0; cc < cz; cc += 1) {
+      const kz = cz === totNz ? cc : Math.round(cc * (totNz - 1) / (cz - 1));
+      let b0 = null, b1 = null, w0 = 0, w1 = 0;
+      for (const b of g.tiles) {
+        if (!b.live || !b.snap) continue;
+        const c = kz - b.zOff;
+        if (c < 0 || c >= b.nz) continue;
+        if (!b0) { b0 = b; w0 = share(b, c); } else if (!b1) { b1 = b; w1 = share(b, c); }
+      }
+      const wzr = wz[kz], sunk = kz * h < cut, ez0 = clamp(Math.min(kz + 0.5, totNz - kz - 0.5) * stp, 0, 1);
+      for (let a = 0; a < cx; a += 1) {
+        const i = cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1)), o = (cc * cx + a) * 4;
+        let Hh = 0, ov = 0, w = 0;
+        // the foam mask ends softly at the field's own walls (round 1: a straight foam line at the front wall)
+        const ef = Math.min(ez0, clamp(Math.min(i + 0.5, nx - i - 0.5) * stp, 0, 1)), fm = ef * ef * (3 - 2 * ef);
+        if (b0) {
+          const m0 = clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff);
+          Hh = b0.snap.H[m0]; ov = b0.snap.over[m0];
+          if (b1) {
+            const m1 = clamp(S + i - b1.snap.shift, 0, nx - 1) + nx * (kz - b1.zOff);
+            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = Math.max(ov, b1.snap.over[m1]);
+          }
+          const t = clamp(Math.min(wzr, Math.min(i + 0.5, nx - i - 0.5) * stp), 0, 1);
+          w = t * t * (3 - 2 * t);
+          if (sunk) { Hh = g.y0 - 0.3; w = 1; }   // (__flip.cut: the sheet out of the way of a look into the stretch)
+        }
+        F[o] = Hh; F[o + 1] = w; F[o + 2] = ov; F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
+      }
+    }
+    g.dirty = true; g.hadField = any;
+  }
+  // the stretch's weight at a world point (0 outside it)
+  function weightAt(g, x, z) {
+    const rx = x - g.O[0], rz = z - g.O[1], X = rx * g.ex[0] + rz * g.ex[1], Z = rx * g.ez[0] + rz * g.ez[1];
+    const i = Math.floor(X / g.h) - g.dispShift, kz = Math.floor(Z / g.h);
+    if (i < 0 || i >= g.nx || kz < 0 || kz >= g.totNz) return 0;
+    const a = g.cx === g.nx ? i : Math.round(i * (g.cx - 1) / (g.nx - 1)), cc = g.cz === g.totNz ? kz : Math.round(kz * (g.cz - 1) / (g.totNz - 1));
+    return g.field[(cc * g.cx + a) * 4 + 1];
   }
 
   // ---- ?flipdiag=1: the box in its own frame (brief review, round 6) ----
@@ -696,10 +976,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const b = boxes.find((x) => x.id === id);
     if (dead || !b || !b.slot) return null;
     const grp = b.grp;
-    while (grp.running) await new Promise((r) => setTimeout(r, 4));
-    if (b.dead || !b.slot) return null;
-    grp.running = true;
-    try {
+    {
       const s = b.slot, solver = s.solver, st = solver.stats, { nx, ny, nz, h, y0 } = b, sx = nx + 1, sy = ny + 1, plane = sx * sy, k = nz >> 1, np = st.particles;
       if (!s.diagStage) s.diagStage = solver.pool.buffer("flip.diag.stage", Math.max(SLOT_NODES, solver.nodesCap) + CAPACITY * PARTICLE_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
       const enc = device.createCommandEncoder();
@@ -770,28 +1047,53 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       g.fillText(`box ${b.id}  t ${st.t.toFixed(2)} s  age ${(st.t - b.tSpawn).toFixed(2)}  ${b.phase}  crest: box ${out.boxCrest} m  tracker ${out.trackerCrest} (magenta)  target ${out.oceanCrest} (red)  4Hb ${out.want} (grey)  overturned cols ${over}  mesh top green, max diff ${out.meshDiff} m`, 6, ny * S + 15);
       out.png = cv.toDataURL("image/png");
       return out;
-    } finally { grp.running = false; }
+    }
   }
 
   // ---- once a frame, from main.js: after the lip tracker, before the view draws ----
   // f: { lip, simTime, paused, oceanTex, L, N, r2, hs, I, depth }
-  let lagNow = LAG, lastT = -1, lastLip = null;
+  let lastT = -1, lastLip = null, budgetSaid = -1;
+  const slotOwner = new Array(SLOTS).fill(null);
+  function takeSlot(g) {
+    let n = slotOwner.indexOf(null);
+    if (n < 0 && ghosts.length) { const old = ghosts.shift(); n = old.slot; old.slot = -1; }   // the oldest freed stretch's foam mask goes
+    if (n < 0) return false;
+    slotOwner[n] = g; g.slot = n;
+    return true;
+  }
   function update(f) {
     if (dead) return;
-    // (a box may trail by two frames of the sea's own step: its numbers and mesh come back a frame or two after they are asked for)
-    if (lastT >= 0 && f.simTime > lastT) lagNow = clamp(2.2 * (f.simTime - lastT), LAG, 0.12);
-    lastT = f.simTime; lastLip = f.lip || lastLip;
+    const dtFrame = lastT >= 0 ? Math.max(0, f.simTime - lastT) : 0;
+    if (!FRAME_DT && dtFrame > 0.002 && dtFrame < 0.06) frameDt += 0.05 * (dtFrame - frameDt);   // the sea time a frame, for the plan's budget
+    lastT = f.simTime; lastLip = f.lip || lastLip; seaL = f.L || seaL;
     const lip = f.lip;
     try {
       if (lip && !f.paused) crossings(lip);
+      // the frame's budget is shared by the stretches with live boxes as their planned costs are
+      let sum = 0;
+      for (const g of groups) if (liveOf(g).length) sum += g.cost;
+      for (const g of groups) g.share = sum > 0 ? Math.max(g.cost / sum, g.cost / BUDGET_MS) : 1;
       for (const g of groups.slice()) stepStretch(g, f, lip);
-      // a new stretch: laid out when an armed station is found, with the boxes the budget still has (the boxes other
-      // stretches have planned are theirs)
+      // a new stretch: laid out when an armed station is found, with the boxes and the GPU budget still free (the
+      // boxes other stretches have planned are theirs)
       if (lip && !f.paused && f.simTime !== lastSpawnTry) {
         lastSpawnTry = f.simTime;
-        const room = MAX_LIVE - boxes.length - groups.reduce((a, g) => a + g.tiles.filter((b) => b.phase === "plan").length, 0);
-        const pick = room > 0 ? pickSpawn(lip, f) : null;
-        let g = pick ? layout(pick, lip, f, 0, room) : null;
+        const room = ONE ? (groups.length ? 0 : 1) : MAX_LIVE - boxes.length - groups.reduce((a, g) => a + g.tiles.filter((b) => b.phase === "plan").length, 0);
+        const avail = BUDGET_MS - groups.reduce((a, g) => a + g.cost, 0);
+        let pick = room > 0 ? pickSpawn(lip, f) : null;
+        hSeen *= Math.exp(-Math.max(dtFrame, 0) / 30);
+        if (pick && ONE) {
+          // the one box is for the largest breaker: a crest under BIG x the largest seen lately stays the sea's own
+          hSeen = Math.max(hSeen, pick.s.H);
+          if (pick.s.H < BIG * hSeen) { for (const qi of pick.run) armed[qi] = 0; tot.small = (tot.small || 0) + 1; pick = null; }
+        }
+        const fieldFree = slotOwner.includes(null) || ghosts.length > 0;
+        let g = pick && fieldFree && avail > 0.1 * BUDGET_MS ? layout(pick, lip, f, 0, room, avail) : null;
+        if (pick && !g && f.simTime - budgetSaid > 0.5) {
+          budgetSaid = f.simTime; tot.overBudget += 1;
+          console.info(`[flip] skip ${JSON.stringify({ t: +f.simTime.toFixed(2), station: pick.qi, H: +pick.s.H.toFixed(2), dist: +pick.dist.toFixed(0), availMs: +avail.toFixed(2), budgetMs: BUDGET_MS, msIter: +msIter.toExponential(2),
+            why: !fieldFree ? "four stretches already have a field in the sea's atlas" : "no box of this stretch fits the frame's GPU budget (or the stretch is too short)" })}`);
+        }
         if (g && RECENTRE) {
           // (?fliprecentre=0 turns this off) the stretch is laid again with the sea's own crest (the highest water on the
           // middle line of the box the armed station is in) 4 Hb from the back
@@ -801,35 +1103,44 @@ export async function createFlipBoxes({ gl, islandGpu }) {
           const e0 = probeFull(b, f, true);
           const sea = crestOf(b, (i) => seaEta(e0, (b.nz >> 1) * b.nx + i, b.bed[(b.nz >> 1) * b.nxT + i])).x, trk = rx * g.ex[0] + rz * g.ex[1];
           g.seaLead = sea - trk;   // the sea's own crest ahead of the tracker's there (m)
-          const g2 = Math.abs(g.seaLead) > g.h ? layout(pick, lip, f, g.seaLead, room) : null;
+          const g2 = Math.abs(g.seaLead) > g.h ? layout(pick, lip, f, g.seaLead, room, avail) : null;
           if (g2) { g2.seaLead = g.seaLead; g = g2; }
         }
-        if (g) {
+        if (g && takeSlot(g)) {
           g.id = nextGroup++;
           for (const b of g.tiles) b.id = nextId++;
           for (const qi of pick.run) armed[qi] = 0;   // (a station starts one plan a crest)
           groups.push(g); tot.stretches += 1; if (g.capped) tot.capped += 1;
           console.info(`[flip] stretch plan ${JSON.stringify({ id: g.id, t: +f.simTime.toFixed(2), boxes: g.tiles.map((b) => b.id), stations: g.stations, of: g.of, capped: g.capped, tau: [+g.tauMin.toFixed(2), +g.tauMax.toFixed(2)], lead: LEAD,
-            Hb: +g.Hb.toFixed(2), hb: +g.hb.toFixed(2), h: +g.h.toFixed(3), dims: [g.nx, g.ny, g.nz], overlap: OV, width: +g.W.toFixed(1), length: +(g.nx * g.h).toFixed(1), spread: +g.spreadRaw.toFixed(1), headings: +g.headings.toFixed(1),
-            seaLead: +(g.seaLead || 0).toFixed(2), c: +g.c.toFixed(2), aL: +g.aL.toFixed(2), y0: +g.y0.toFixed(2), track: g.nxT, travel: +(g.maxShift * g.h).toFixed(1), dist: +g.dist.toFixed(0) })}`);
+            Hb: +g.Hb.toFixed(2), hb: +g.hb.toFixed(2), h: +g.h.toFixed(3), hPlan: +g.hPlan.toFixed(3), dims: [g.nx, g.ny, g.nz], overlap: OV, width: +g.W.toFixed(1), length: +(g.nx * g.h).toFixed(1), spread: +g.spreadRaw.toFixed(1), headings: +g.headings.toFixed(1),
+            seaLead: +(g.seaLead || 0).toFixed(2), c: +g.c.toFixed(2), aL: +g.aL.toFixed(2), y0: +g.y0.toFixed(2), track: g.nxT, travel: +(g.maxShift * g.h).toFixed(1), dist: +g.dist.toFixed(0),
+            // step 3: what the frame's budget made of it
+            sor: g.its, costMs: +g.cost.toFixed(2), availMs: +avail.toFixed(2), budgetMs: BUDGET_MS, msIter: +msIter.toExponential(2), costFrom, frameDt: +frameDt.toFixed(4), planFrame: +planFrame().toFixed(4), dtPlan: +dtPlan(g.h, g.c).toFixed(4), slot: g.slot })}`);
           stepStretch(g, f, lip, true);
         }
         saySkips(lip, f.simTime);
       }
-      // no double draw: the stations the live boxes cover carry no lip (plunging and spilling strengths to 0,
-      // eased over the edge cells), before the view uploads them
+      // the stretches' fields for the sea, and the freed stretches' foam masks while they last
+      for (const g of groups) compose(g, f.simTime, dtFrame);
+      for (const g of ghosts.slice()) {
+        compose(g, f.simTime, dtFrame);
+        if (!g.foamAny || f.simTime > g.ghostUntil) { ghosts.splice(ghosts.indexOf(g), 1); if (g.slot >= 0) { slotOwner[g.slot] = null; g.slot = -1; } }
+      }
+      // the boxes' foam into the sea's cover; the spray of freed boxes until it has landed
+      if (!f.paused) for (const b of boxes) if (b.live && b.snap && b.foamN) layFoam(b, false);
+      for (let i = orphans.length - 1; i >= 0; i -= 1) if (f.simTime - orphans[i].t > 2.8) { const o = orphans[i]; gl.deleteBuffer(o.bo); gl.deleteVertexArray(o.vao); orphans.splice(i, 1); }
+      // no double draw: the stations a stretch covers carry no lip (plunging and spilling strengths go down as the
+      // stretch's weight comes up, over the same margin), before the view uploads them
       if (lip) {
         const d = lip.data;
         for (const g of groups) {
-          if (!runsOf(g).length) continue;
-          const edge = Math.max(4 * g.h, 1.2);
+          if (!g.hadField) continue;
           for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
             const o = qi * R;
             if (d[o + 7] <= 0 && d[o + 15] <= 0) continue;
-            const w = insideLive(g, d[o] + d[o + 2] * d[o + 4], d[o + 1] + d[o + 3] * d[o + 4]);
+            const w = weightAt(g, d[o] + d[o + 2] * d[o + 4], d[o + 1] + d[o + 3] * d[o + 4]);
             if (w <= 0) continue;
-            const keep = 1 - sstep(0, edge, w);
-            d[o + 7] *= keep; d[o + 15] *= keep;
+            d[o + 7] *= 1 - w; d[o + 15] *= 1 - w;
           }
         }
       }
@@ -839,16 +1150,16 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // solver and join, live ones are probed, advanced and freed.
   let acquiring = Promise.resolve();
   function stepStretch(g, f, lip, first = false) {
-    if (!liveOf(g).length && !g.running) g.shift = Math.min(g.maxShift, Math.max(g.shift, Math.floor(g.c * (f.simTime - g.tSpawn) / g.h)));
+    if (!liveOf(g).length) { g.t = f.simTime; g.shift = Math.min(g.maxShift, Math.max(g.shift, Math.floor(g.c * (f.simTime - g.tSpawn) / g.h))); }
     for (const b of g.tiles) {
       if (b.phase === "plan") {
         if (!lip || f.paused) continue;
         const tm = tileTau(b, lip);
         if (tm.n < 2 || tm.max < -LEAD) continue;
         const late = tm.max > -LEAD + GRACE + (first ? 0.05 : 0.02), full = boxes.length >= MAX_LIVE;
-        if (late || full) {
+        if (late || full || g.forceOut >= 0) {
           b.phase = "missed"; tot.late += tm.n;
-          console.info(`[flip] skip ${JSON.stringify({ t: +f.simTime.toFixed(2), box: b.id, stretch: g.id, tile: b.idx, stations: tm.n, tau: +tm.max.toFixed(2), lead: LEAD, why: late ? "its stations were past the spawn window" : "no box free (flipmax)" })}`);
+          console.info(`[flip] skip ${JSON.stringify({ t: +f.simTime.toFixed(2), box: b.id, stretch: g.id, tile: b.idx, stations: tm.n, tau: +tm.max.toFixed(2), lead: LEAD, why: late ? "its stations were past the spawn window" : full ? "no box free (flipmax)" : "its stretch is being given back (lag)" })}`);
           continue;
         }
         // the first of two reads of the sea a frame apart (η and ∂η/∂t), at the stretch's shift now
@@ -858,13 +1169,16 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         boxes.push(b); tot.spawned += 1;
       } else if (b.phase === "seed") {
         if (b.building) {
-          // its solver is there: it joins between two advances, at the stretch's shift
-          if (b.ready && !g.running) {
-            while (b.shift < g.shift) { b.slot.solver.shiftOne(); b.shift += 1; }
-            b.live = true; b.building = false; b.phase = "build"; b.lastFull = b.tSpawn; b.slot.solver.live.volRef = b.oceanVolume;
+          // its solver is there: it joins at the stretch's shift and clock
+          if (b.ready) {
+            const solver = b.slot.solver, had = liveOf(g).length > 0;
+            while (b.shift < g.shift) { solver.shiftOne(); b.shift += 1; }
+            if (had) { for (let n = 0; n < 16 && g.t - timeOf(b) > CATCH; n += 1) solver.submit(Math.min(solver.cflDt(), g.t - timeOf(b))); }
+            else { g.t = b.tSpawn; g.tLive = f.simTime; g.credit = 2 * BUDGET_MS; }
+            b.live = true; b.building = false; b.phase = "build"; b.lastFull = b.tSpawn; solver.live.volRef = b.oceanVolume;
             relink(g);
-            console.info(`[flip] box spawn ${JSON.stringify({ id: b.id, stretch: g.id, tile: b.idx, of: g.tiles.length, t: +b.tSpawn.toFixed(2), tau: +b.tau0.toFixed(2), tauFirst: +b.tauMax.toFixed(2), stations: b.stations, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null,
-              cells: b.nx * b.ny * b.nz, particles: b.seedCount, shift: b.shift, tBreak: +b.tBreak.toFixed(2), tFree: +b.tFree.toFixed(2), seed: b.seed, gpuMB: Math.round(slots.reduce((a, x) => a + x.solver.pool.bytes, 0) / 1048576) })}`);
+            console.info(`[flip] box spawn ${JSON.stringify({ id: b.id, stretch: g.id, tile: b.idx, of: g.tiles.length, t: +b.tSpawn.toFixed(2), joined: +f.simTime.toFixed(2), tau: +b.tau0.toFixed(2), tauFirst: +b.tauMax.toFixed(2), stations: b.stations, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null,
+              cells: b.cells, h: +b.h.toFixed(3), sor: b.its, particles: b.seedCount, shift: b.shift, tBreak: +b.tBreak.toFixed(2), tFree: +b.tFree.toFixed(2), seed: b.seed, gpuMB: Math.round(slots.reduce((a, x) => a + x.solver.pool.bytes, 0) / 1048576) })}`);
           }
         } else if (f.simTime > b.t0 + 1e-4) {
           const t1 = f.simTime, scene = buildScene(b, b.e0, probeFull(b, f, true), b.t0, t1);
@@ -879,78 +1193,135 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       } else if (b.live) {
         // the ocean at the walls: a read in flight lands here, the next one is asked for when the clock has moved
         if (b.probe) { const data = b.probe.handle.poll(); if (data) { applyProbe(b, b.probe, data); b.probe = null; } }
-        if (!g.running && timeOf(b) >= b.tFree - CATCH) { free(b, "done"); continue; }
+        if (g.t >= b.tFree - CATCH || (g.forceOut >= 0 && f.simTime - g.forceOut > 0.85)) { free(b, g.forceOut >= 0 ? "lag" : "done"); continue; }
         if (!b.probe && !f.paused && f.simTime > (b.probeT ?? -1) + 1e-4) {
           b.probe = { kind: "full", shift: b.shift, t: f.simTime, handle: probeFull(b, f, false) };
           b.probeT = f.simTime;
         }
       }
     }
-    const live = liveOf(g);
-    if (!g.running && live.some((b) => timeOf(b) < Math.min(f.simTime, b.tFree) - CATCH)) {
-      g.running = true;
-      advance(g, f.simTime).then(() => { g.running = false; }, (e) => { g.running = false; fail(e); });
-    }
+    advance(g, f);
     // the stretch is over when none of its boxes is live or still to come (a planned box whose stations never cross is given up after PLAN_T)
     const open = g.tiles.filter((b) => b.phase === "seed" || b.live).length, planned = g.tiles.filter((b) => b.phase === "plan");
-    if (!open && !g.running && (!planned.length || f.simTime > g.tSpawn + PLAN_T)) {
+    if (!open && (!planned.length || f.simTime > g.tSpawn + PLAN_T || g.forceOut >= 0)) {
       if (planned.length) console.info(`[flip] skip ${JSON.stringify({ t: +f.simTime.toFixed(2), stretch: g.id, boxes: planned.map((b) => b.id), why: "their stations never crossed -lead as plunging: the stretch is over" })}`);
       groups.splice(groups.indexOf(g), 1); g.dead = true;
-      console.info(`[flip] stretch end ${JSON.stringify({ id: g.id, t: +f.simTime.toFixed(2), made: g.tiles.filter((b) => b.phase === "done").length, of: g.tiles.length })}`);
+      console.info(`[flip] stretch end ${JSON.stringify({ id: g.id, t: +f.simTime.toFixed(2), made: g.tiles.filter((b) => b.phase === "done").length, of: g.tiles.length, lagMax: +g.lagMax.toFixed(3), h: +g.h.toFixed(3), hPlan: +g.hPlan.toFixed(3), dims: [g.nx, g.ny, g.nz], cells: g.nx * g.ny * g.nz, size: [+(g.nx * g.h).toFixed(1), +(g.ny * g.h).toFixed(1), +g.W.toFixed(1)], sor: g.its, costMs: +g.cost.toFixed(2), overPeak: g.tiles.map((b) => b.overPeak || 0), overLinesPeak: g.tiles.map((b) => b.overLinesPeak || 0), gpuMsMean: g.tiles.map((b) => +((b.gpuSum || 0) / Math.max(1, b.gpuN || 0)).toFixed(2)), residualMax: g.tiles.map((b) => +(b.resMax || 0).toFixed(4)), substeps: g.tiles.map((b) => b.substeps) })}`);
+      // its field's weights go to 0 (one more compose); its foam mask stays for the sea while the foam does
+      compose(g, f.simTime, 0);
+      if (g.foamAny) { g.ghostUntil = f.simTime + GHOST_T; ghosts.push(g); }
+      else if (g.slot >= 0) { g.clear = true; }
     }
   }
-  // the sea's clock waits while a box is behind it (main.js holds the step, as it does for a slow card)
-  const behind = (simTime) => !dead && boxes.some((b) => b.building || (b.live && timeOf(b) < Math.min(simTime, b.tFree) - lagNow));
+  // (step 3) the sea's clock never waits for a box
+  const behind = () => false;
 
-  // ---- drawing, from view.js after the lip (depth-tested against the scene, depth written) ----
-  function draw(gl2, vp, eye, sun) {
-    if (dead || !boxes.length) return;
-    const cullOn = gl.isEnabled(gl.CULL_FACE), blendOn = gl.isEnabled(gl.BLEND), depthOn = gl.isEnabled(gl.DEPTH_TEST);
-    gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(true);
-    const day = globalThis.__oceanDay;
+  // ---- drawing ----
+  // The sea's own program draws the boxes' meshes (view.js, right after the sea's sheet: same uniforms, same state).
+  const seaU = new Map();
+  const seaLocs = (program) => {
+    let U = seaU.get(program);
+    if (!U) { U = {}; for (const k of ["uFlipA", "uFlipB", "uFlipC", "uFlipM", "uFlipH"]) U[k] = gl.getUniformLocation(program, k); seaU.set(program, U); }
+    return U;
+  };
+  function drawSea(gl2, program, locXZ, locMeta) {
+    if (dead || VIEW === "particles" || !boxes.length) return;
+    const U = seaLocs(program);
+    if (!U.uFlipM || locXZ < 0 || locMeta < 0) return;
+    const ab0 = gl.getParameter(gl.ARRAY_BUFFER_BINDING), key = locXZ + ":" + locMeta;
+    let any = false;
     for (const b of boxes) {
-      if (!b.slot || !b.mesh || !b.live) continue;
-      const g = b.slot.gl, clip = clipOf(b);
-      // (__flip.cut: a debug cut across the stretch, nothing drawn on its low-z side)
-      const cz = cutAt && cutAt.g === b.grp ? cutAt.Z - b.zOff * b.h : -1e9, c0 = Math.max(clip[0], cz), c1 = clip[1];
-      if (c0 >= c1) continue;
-      if (g.ni > 0 && VIEW !== "particles") {
-        gl.useProgram(meshProg); gl.bindVertexArray(g.vao);
-        gl.uniformMatrix4fv(MU.viewProj, false, vp); gl.uniform4f(MU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
-        gl.uniform3f(MU.uBed, b.bedPlane[0], b.bedPlane[1], b.bedPlane[2]); gl.uniform2f(MU.uClip, c0, c1);
-        gl.uniform3f(MU.eye, eye[0], eye[1], eye[2]); gl.uniform3f(MU.uSun, sun[0], sun[1], sun[2]);
-        gl.uniform3f(MU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
-        gl.drawElements(gl.TRIANGLES, g.ni, gl.UNSIGNED_INT, 0);
+      if (!b.slot || !b.live || !b.snap || !(b.slot.gl.sni > 0) || b.kNow <= 0.003) continue;
+      const G = b.slot.gl;
+      gl.bindVertexArray(G.svao);
+      if (G.sKey !== key) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, G.svbo);
+        gl.enableVertexAttribArray(locXZ); gl.vertexAttribPointer(locXZ, 2, gl.FLOAT, false, 24, 0);
+        gl.enableVertexAttribArray(locMeta); gl.vertexAttribPointer(locMeta, 4, gl.FLOAT, false, 24, 8);
+        G.sKey = key;
       }
-      if (g.np > 0 && VIEW !== "surface") {
-        gl.useProgram(partProg); gl.bindVertexArray(g.pvao);
+      if (!any) { gl.uniform4f(U.uFlipM, 1, 0, 0, 0); any = true; }
+      gl.drawElements(gl.TRIANGLES, G.sni, gl.UNSIGNED_INT, 0);
+    }
+    if (any) gl.uniform4f(U.uFlipM, 0, 0, 0, 0);
+    gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, ab0);
+  }
+  // After the lip (view.js): the boxes' spray, and that of freed boxes while it flies; the debug particles.
+  function draw(gl2, vp, eye, sun, radPx) {
+    if (dead) return;
+    const anySpray = orphans.length > 0 || boxes.some((b) => b.live && b.slot && b.slot.gl.ny > 0);
+    const anyPart = VIEW !== "surface" && boxes.some((b) => b.live && b.slot && b.slot.gl.np > 0);
+    if (!anySpray && !anyPart) return;
+    const cullOn = gl.isEnabled(gl.CULL_FACE), blendOn = gl.isEnabled(gl.BLEND), depthOn = gl.isEnabled(gl.DEPTH_TEST);
+    const day = globalThis.__oceanDay;
+    gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST);
+    if (anyPart) {
+      gl.disable(gl.BLEND); gl.depthMask(true);
+      gl.useProgram(partProg);
+      for (const b of boxes) {
+        if (!b.slot || !b.live || !(b.slot.gl.np > 0)) continue;
+        const clip = clipOf(b);
+        gl.bindVertexArray(b.slot.gl.pvao);
         gl.uniformMatrix4fv(PU.viewProj, false, vp); gl.uniform4f(PU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
-        gl.uniform2f(PU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3], 0.5 * b.h); gl.uniform1f(PU.uC, b.c); gl.uniform2f(PU.uClip, c0, c1);
-        gl.drawArrays(gl.POINTS, 0, g.np);
+        gl.uniform2f(PU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3], 0.5 * b.h); gl.uniform1f(PU.uC, b.c); gl.uniform2f(PU.uClip, clip[0], clip[1]);
+        gl.drawArrays(gl.POINTS, 0, b.slot.gl.np);
       }
+    }
+    if (anySpray && VIEW !== "particles") {
+      gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.depthMask(false);
+      gl.useProgram(sprayProg);
+      gl.uniformMatrix4fv(SU.viewProj, false, vp); gl.uniform1f(SU.uPx, radPx > 0 ? radPx : 0.001);
+      gl.uniform3f(SU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
+      for (const b of boxes) {
+        if (!b.slot || !b.live || !(b.slot.gl.ny > 0)) continue;
+        gl.bindVertexArray(b.slot.gl.yvao);
+        gl.uniform1f(SU.uTau, clamp(lastT - b.slot.gl.yT, 0, 0.5)); gl.uniform1f(SU.uK, Math.max(b.kNow, 0.3));
+        gl.drawArrays(gl.POINTS, 0, b.slot.gl.ny);
+      }
+      for (const o of orphans) {
+        gl.bindVertexArray(o.vao);
+        gl.uniform1f(SU.uTau, Math.max(0, lastT - o.t)); gl.uniform1f(SU.uK, 1);
+        gl.drawArrays(gl.POINTS, 0, o.n);
+      }
+      gl.depthMask(true);
     }
     gl.bindVertexArray(null);
-    if (cullOn) gl.enable(gl.CULL_FACE); if (blendOn) gl.enable(gl.BLEND); if (!depthOn) gl.disable(gl.DEPTH_TEST);
+    if (cullOn) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
+    if (blendOn) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
+    if (!depthOn) gl.disable(gl.DEPTH_TEST);
   }
-  // the sea's sheet under a box (fftView.js flipSink): its frame, its footprint, how far the sheet is lowered
-  const seaA = new Float32Array(16), seaB = new Float32Array(16);
+  // The sea's program before it draws (view.js): the stretches' fields (the atlas on its unit, the slots' frames).
+  // After a fallback this still runs and turns every slot off.
+  const seaA = new Float32Array(SLOTS * 4), seaB = new Float32Array(SLOTS * 4), seaC = new Float32Array(SLOTS * 4);
   function seaUniforms(gl2, program) {
-    const la = gl.getUniformLocation(program, "uFlipA"), lb = gl.getUniformLocation(program, "uFlipB");
-    if (!la || !lb) return;
-    seaA.fill(0); seaB.fill(0);
-    let n = 0;
-    for (const g of groups) {
-      if (dead || VIEW === "particles") continue;
-      for (const r of runsOf(g)) {
-        if (n >= 4) break;
-        seaA.set([g.O[0] + g.ez[0] * r.z0, g.O[1] + g.ez[1] * r.z0, g.ex[0], g.ex[1]], n * 4);
-        seaB.set([g.shift * g.h, (g.shift + g.nx) * g.h, r.z1 - r.z0, 1.6 * g.Hb + 0.5], n * 4);
-        n += 1;
+    const U = seaLocs(program);
+    if (!U.uFlipB) return;
+    seaA.fill(0); seaB.fill(0); seaC.fill(0);
+    gl.activeTexture(gl.TEXTURE0 + FLIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, atlas);
+    for (let n = 0; n < SLOTS; n += 1) {
+      const g = slotOwner[n];
+      if (!g || dead) continue;
+      if (g.dirty) {
+        const flip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), al = gl.getParameter(gl.UNPACK_ALIGNMENT);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, n * SLOT_H, g.cx, g.cz, gl.RGBA, gl.FLOAT, g.field);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip); gl.pixelStorei(gl.UNPACK_ALIGNMENT, al);
+        g.dirty = false;
+        if (g.clear) { slotOwner[n] = null; g.slot = -1; continue; }   // (a stretch that ended without foam: its zeroed field went up once)
       }
+      if (VIEW === "particles" || (!g.hadField && !g.foamAny)) continue;
+      const o = toWorld(g, (g.dispShift + 0.5) * g.h, 0.5 * g.h);
+      seaA.set([o[0], o[1], g.ex[0], g.ex[1]], n * 4);
+      seaB.set([1 / ((g.nx - 1) * g.h), 1 / ((g.totNz - 1) * g.h), 1, g.h], n * 4);
+      seaC.set([0.5 / AW, (n * SLOT_H + 0.5) / (SLOT_H * SLOTS), (g.cx - 1) / AW, (g.cz - 1) / (SLOT_H * SLOTS)], n * 4);
     }
-    gl.uniform4fv(la, seaA); gl.uniform4fv(lb, seaB);
+    gl.uniform4fv(U.uFlipA, seaA); gl.uniform4fv(U.uFlipB, seaB); gl.uniform4fv(U.uFlipC, seaC);
+    if (U.uFlipM) gl.uniform4f(U.uFlipM, 0, 0, 0, 0);
+    if (U.uFlipH) gl.uniform1i(U.uFlipH, FLIP_TEX_UNIT);
+    gl.activeTexture(gl.TEXTURE0);
   }
   globalThis.__flipDraw = draw;
+  globalThis.__flipSeaDraw = drawSea;
   globalThis.__flipSea = seaUniforms;
 
   const api = {
@@ -962,18 +1333,22 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     boxes: () => boxes.map(info),
     stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped,
       stretchesSpawned: tot.stretches, stretchesCapped: tot.capped, stationsSkipped: tot.late, lead: LEAD,
+      // step 3: the budget and what follows the sea how closely
+      budgetMs: BUDGET_MS, msIter, costFrom, frameDt, plannedMs: groups.reduce((a, g) => a + g.cost, 0), overBudget: tot.overBudget, lagged: tot.lagged,
+      lag: groups.map((g) => ({ id: g.id, lag: +g.lag.toFixed(3), lagMax: +g.lagMax.toFixed(3), h: g.h, hPlan: g.hPlan, sor: g.its, costMs: +g.cost.toFixed(2) })),
+      snaps: tot.snaps, snapBusy: tot.snapBusy, foamLaid: tot.foamLaid, ghosts: ghosts.length, sprayFlying: orphans.reduce((a, o) => a + o.n, 0),
       slots: slots.map((s) => ({ busy: !!s.busy, nodesCap: s.solver.nodesCap, bytes: s.solver.pool.bytes })), capacity: CAPACITY, maxCells: MAX_CELLS, view: VIEW,
       timestamps: !!gpu.timestamps, sor: SOR, kv: KV }),
-    // a box's rows, one each 0.25 s of its life (live or one of the last 8 freed)
+    // a box's rows, one each 0.25 s of its life (live or one of the last 16 freed)
     history: (id) => { const b = boxes.find((x) => x.id === id); if (b) return b.history.slice(); const p = past.find((x) => x.id === id); return p ? p.history.slice() : null; },
     diag,
     // debug: draw nothing of box id's stretch on the low-z side of the box's middle (a side camera then looks into the cut); 0 ends it
     cut: (id) => { const b = boxes.find((x) => x.id === id); cutAt = b ? { g: b.grp, b, Z: b.zOff * b.h + 0.5 * b.W } : null; return !!cutAt; },
     // the stretches and all their boxes, the planned ones too: [{ id, t0, Hb, ex, xCrest (along the track), boxes: [{ id, tile, phase, O, width }] }]
-    stretches: () => groups.map((g) => ({ id: g.id, t0: g.tSpawn, Hb: g.Hb, h: g.h, c: g.c, ex: g.ex, ez: g.ez, O: g.O, width: g.W, length: g.nx * g.h, shift: g.shift, xCrest: BEHIND * g.Hb + g.shift * g.h,
-      boxes: g.tiles.map((b) => ({ id: b.id, tile: b.idx, phase: b.phase, live: b.live, O: b.O, width: b.W, tBreak: b.tBreak, tFree: b.tFree })) })),
+    stretches: () => groups.map((g) => ({ id: g.id, t0: g.tSpawn, Hb: g.Hb, h: g.h, c: g.c, ex: g.ex, ez: g.ez, O: g.O, width: g.W, length: g.nx * g.h, shift: g.shift, xCrest: BEHIND * g.Hb + g.shift * g.h, t: g.t, lag: g.lag,
+      boxes: g.tiles.map((b) => ({ id: b.id, tile: b.idx, phase: b.phase, live: b.live, O: b.O, width: b.W, tBreak: b.tBreak, tFree: b.tFree, weight: b.kNow })) })),
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
-  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps })}`);
+  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, budgetMs: BUDGET_MS, msIter: +msIter.toExponential(2), costFrom })}`);
   return api;
 }

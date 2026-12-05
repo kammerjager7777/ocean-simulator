@@ -112,7 +112,7 @@ export async function createFlipSolver(gpu, cfg) {
   let nx = 0, ny = 0, nz = 0, h = 1, origin = [0, 0, 0], nodes = 0, gx = 1, gy = 1, gz = 1, c = 1, frac = null, shiftN = 0;
   const pool = createFlipPool(device);
   const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-  const UNI = 144, STATS = 64;
+  const UNI = 144, STATS = 64, READ = STATS + 32;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
 
   const B = {
     uni: pool.buffer("flip.uni", UNI, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
@@ -133,8 +133,16 @@ export async function createFlipSolver(gpu, cfg) {
     ncnt: pool.buffer("flip.ncnt", 16, ST),
     indirect: pool.buffer("flip.indirect", 32, ST | GPUBufferUsage.INDIRECT),
     stats: pool.buffer("flip.stats", STATS, ST),
-    read: pool.buffer("flip.read", STATS + 16, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
+    read: pool.buffer("flip.read", READ, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
   };
+  // (a live box, step 3) its numbers come back without anybody waiting: two read buffers, a step's numbers go into
+  // one that is free (and are left out when both are still on their way); the volume budget's counters
+  if (BOX) {
+    B.read2 = pool.buffer("flip.read2", READ, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    B.bud = pool.buffer("flip.bud", 16, ST);
+  }
+  const reads = BOX ? [{ buf: B.read, busy: false }, { buf: B.read2, busy: false }] : [{ buf: B.read, busy: false }];
+  let gen = 0;
   // ?flipdiag: whole-field readbacks for the per-step diagnostics (the tank only)
   const diagEvery = BOX ? 0 : Math.max(0, Math.round(cfg.diag || 0));
   const RD = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
@@ -197,7 +205,8 @@ export async function createFlipSolver(gpu, cfg) {
     };
     if (BOX) {
       bindNb();
-      G.shift = bg("shift", { vel: B.velA, phi: B.phi, p: B.p, velOut: B.velB, phiOut: B.phiT1, pOut: B.phiT2 });
+      G.shift = bg("shift", { vel: B.velA, phi: B.phi, p: B.p, velOut: B.velB, phiOut: B.phiT1, pOut: B.phiT2, frac: B.frac, bud: B.bud });
+      G.flux = bg("flux", { vel: B.velA, phi: B.phi, frac: B.frac, bud: B.bud });
       G.fracK = bg("fracK", { frac: B.frac });
     }
   }
@@ -221,7 +230,7 @@ export async function createFlipSolver(gpu, cfg) {
   }
 
   const alpha = cfg.alpha ?? FLIP_ALPHA, kd = cfg.kd ?? DRIFT_KD, kdBand = cfg.kdBand ?? DRIFT_BAND;
-  const sorIters = cfg.sorIters ?? SOR_ITERS;
+  let sorIters = cfg.sorIters ?? SOR_ITERS, cflN = 0.6, dtCap = BOX ? 1 / 30 : 1 / 120;
   const smooth = Math.min(1, Math.max(0, cfg.smooth || 0));
   const maccormack = cfg.advect === "mc";
   const smoothN = smooth > 0 ? Math.max(1, Math.round(cfg.smoothN || 1)) : 0;
@@ -230,6 +239,8 @@ export async function createFlipSolver(gpu, cfg) {
   const st = {
     t: 0, step: 0, dt: 0, particles: 0, cells: 0, fluidVolume: 0, volume0: 0, volSmooth: 0, volSmooth0: 0, volCount: 0, volCount0: 0,
     maxSpeed: 1, substeps: 0, residual: 0, spray: 0, foam: 0, gpuMs: null, nan: 0, capacity, divTarget: 0,
+    // (a live box) the volume its own budget gives it: volume0 + what has come in through the counted region's faces
+    inflow: 0, volBudget: 0, bud0: 0, statStep: 0, sorIters,
   };
   // live box: the relaxation's fade weight (0..1), ghost and zone cells, the stats margin; the volume the control aims at
   const live = { fade: 0, ghost: 2, zone: 4, margin: 6, volRef: 0, freeSides: !!cfg.freeSides };
@@ -254,6 +265,9 @@ export async function createFlipSolver(gpu, cfg) {
     nx = s.nx; ny = s.ny; nz = s.nz; h = s.h; origin = s.origin.slice(); nodes = nodesOf(s); c = s.waveSpeed;
     gx = Math.ceil((nx + 1) / 8); gy = Math.ceil((ny + 1) / 8); gz = Math.ceil((nz + 1) / 4);
     shiftN = s.shift || 0; lost = false; nbLo = nbHi = null; nbOv = 0;   // (shift: a box seeded part-way along its track; origin[0] is then shift h)
+    gen += 1;                                                             // (numbers of the scene before, still on their way, are dropped)
+    sorIters = Math.round(s.sorIters ?? cfg.sorIters ?? SOR_ITERS); cflN = s.cfl ?? 0.6; dtCap = s.dtMax ?? (BOX ? 1 / 30 : 1 / 120);
+    if (BOX) device.queue.writeBuffer(B.bud, 0, new Int32Array(4));
     if (s.seed != null) seedNow = s.seed;
     device.queue.writeBuffer(B.velA, 0, s.vel0, 0, nodes * 4);
     device.queue.writeBuffer(B.phi, 0, s.phi0, 0, nodes);
@@ -262,7 +276,7 @@ export async function createFlipSolver(gpu, cfg) {
     device.queue.writeBuffer(B.ncnt, 0, new Uint32Array(4));
     device.queue.writeBuffer(B.indirect, 0, new Uint32Array([Math.ceil(s.count / 256), 1, 1, 0, 6, s.count, 0, 0]));
     Object.assign(st, { t: s.t0 || 0, step: 0, dt: 0, particles: s.count, cells: 0, fluidVolume: 0, volume0: 0, volSmooth: 0, volSmooth0: 0, volCount: 0, volCount0: 0,
-      maxSpeed: s.maxSpeed0 ?? c, substeps: 0, residual: 0, spray: 0, foam: 0, gpuMs: null, nan: 0, divTarget: 0 });
+      maxSpeed: s.maxSpeed0 ?? c, substeps: 0, residual: 0, spray: 0, foam: 0, gpuMs: null, nan: 0, divTarget: 0, inflow: 0, volBudget: 0, bud0: 0, statStep: 0, sorIters });
     live.fade = 0; live.volRef = 0;
     const enc = device.createCommandEncoder({ label: "flip.load" });
     enc.clearBuffer(B.p);
@@ -307,7 +321,7 @@ export async function createFlipSolver(gpu, cfg) {
 
   // dt = min(1/120, 0.6 h / max|u|), |u|max from the previous step
   // (a live box takes up to 1/30 s in one substep while the CFL number allows it)
-  const cflDt = () => Math.min(BOX ? 1 / 30 : 1 / 120, 0.6 * h / Math.max(st.maxSpeed, 1e-3));
+  const cflDt = () => Math.min(dtCap, cflN * h / Math.max(st.maxSpeed, 1e-3));
 
   // one substep; resolves when its stats are back
   // One substep is submit(dt), then collect() for its numbers. A live box submits a frame's substeps one after the
@@ -331,6 +345,7 @@ export async function createFlipSolver(gpu, cfg) {
     let pass = enc.beginComputePass(timed ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {});
     const grid = (pipe, group) => { pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroups(gx, gy, gz); };
     const part = (pipe, group) => { pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroupsIndirect(B.indirect, 0); };
+    if (BOX) grid(pipes.flux, G.flux);                    // (the volume budget: this step's flow through the counted region's faces)
     part(pipes.advectP, G.advectP);                       // 1
     grid(pipes.advectG, G.advectG);                       // 2
     if (maccormack) grid(pipes.advectMC, G.advectMC);
@@ -361,8 +376,14 @@ export async function createFlipSolver(gpu, cfg) {
     pass.setPipeline(pipes.finalize); pass.setBindGroup(0, G.finalize); pass.dispatchWorkgroups(1);
     pass.end();
     enc.copyBufferToBuffer(B.partB, 0, B.partA, 0, capacity * PARTICLE_BYTES);
-    enc.copyBufferToBuffer(B.stats, 0, B.read, 0, STATS);
-    if (timed) { enc.resolveQuerySet(querySet, 0, 2, queryBuf, 0); enc.copyBufferToBuffer(queryBuf, 0, B.read, STATS, 16); }
+    // the step's numbers: the tank waits for them (collect); a live box takes them when they come, into a free buffer
+    const rd = reads.find((r) => !r.busy) || null;
+    if (timed) enc.resolveQuerySet(querySet, 0, 2, queryBuf, 0);
+    if (rd) {
+      enc.copyBufferToBuffer(B.stats, 0, rd.buf, 0, STATS);
+      if (timed) enc.copyBufferToBuffer(queryBuf, 0, rd.buf, STATS, 16);
+      if (BOX) enc.copyBufferToBuffer(B.bud, 0, rd.buf, STATS + 16, 16);
+    }
     if (diagNow) {
       enc.copyBufferToBuffer(B.velA, 0, D.velPost, 0, nodes * 16);
       enc.copyBufferToBuffer(B.phi, 0, D.phi, 0, nodes * 4);
@@ -373,23 +394,38 @@ export async function createFlipSolver(gpu, cfg) {
     st.t += dt; st.step++; st.dt = dt;
     diagLast = diagNow; timedLast = timed;
     if (BOX && st.step === 1) needV0 = true;
+    if (BOX && rd) {
+      const g0 = gen, step = st.step;
+      rd.busy = true;
+      rd.buf.mapAsync(GPUMapMode.READ).then(() => {
+        const r = rd.buf.getMappedRange().slice(0);
+        rd.buf.unmap(); rd.busy = false;
+        if (g0 === gen && !lost) parse(r, timed, step);
+      }, () => { rd.busy = false; });
+    }
   }
-  let timedLast = false;
-  async function collect() {
-    if (lost) return st;
-    await B.read.mapAsync(GPUMapMode.READ);
-    const r = B.read.getMappedRange();
-    const s = new Uint32Array(r.slice(0, STATS));
-    const timed = timedLast, diagNow = diagLast;
+  function parse(r, timed, step) {
+    const s = new Uint32Array(r, 0, STATS / 4);
     if (timed) { const q = new BigUint64Array(r.slice(STATS, STATS + 16)); st.gpuMs = Number(q[1] - q[0]) / 1e6; }
-    B.read.unmap();
     const h3 = h * h * h;
     st.fluidVolume = s[0] / 1024 * h3; st.volSmooth = s[8] / 1024 * h3; st.volCount = s[9] / 1024 * h3;
-    if (needV0) { needV0 = false; st.volume0 = st.fluidVolume; st.volSmooth0 = st.volSmooth; st.volCount0 = st.volCount; }
+    const bu = BOX ? new Int32Array(r, STATS + 16, 4) : null, bsum = bu ? bu[0] + bu[1] : 0;
+    if (needV0) { needV0 = false; st.volume0 = st.fluidVolume; st.volSmooth0 = st.volSmooth; st.volCount0 = st.volCount; st.bud0 = bsum; }
+    if (BOX) { st.inflow = (bsum - st.bud0) / 1024 * h3; st.volBudget = st.volume0 + st.inflow; st.statStep = step; }
     st.cells = s[1];
     st.residual = s[2] / 1e6;
     st.maxSpeed = s[3] / 65536;
     st.spray = s[4]; st.foam = s[5]; st.particles = s[6]; st.nan = s[7];
+  }
+  let timedLast = false;
+  async function collect() {
+    if (lost) return st;
+    if (BOX) return st;                                  // (a live box does not wait: submit's own reads)
+    await B.read.mapAsync(GPUMapMode.READ);
+    const r = B.read.getMappedRange().slice(0);
+    const timed = timedLast, diagNow = diagLast;
+    B.read.unmap();
+    parse(r, timed, st.step);
     if (diagNow) await diagnose();
     return st;
   }
@@ -494,7 +530,7 @@ export async function createFlipSolver(gpu, cfg) {
 
   return {
     cfg, B, pool, nodesCap, capacity, stats: st, step, submit, collect, cflDt, load, shiftOne, writeTarget, live, setNeighbours, sync,
-    get nodes() { return nodes; }, get dims() { return [nx, ny, nz]; }, get h() { return h; }, get origin() { return origin; }, get shift() { return shiftN; },
+    get nodes() { return nodes; }, get dims() { return [nx, ny, nz]; }, get h() { return h; }, get origin() { return origin; }, get shift() { return shiftN; }, get sorIters() { return sorIters; },
     get bedView() { return bedTex ? bedTex.createView() : null; },
     markLost() { lost = true; },
     destroy() { lost = true; pool.destroy(); if (bedTex) bedTex.destroy(); if (tgtTex) tgtTex.destroy(); bedTex = tgtTex = null; },

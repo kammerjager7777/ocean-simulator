@@ -321,12 +321,12 @@ function frame(now) {
   // timestamp is the start of that frame, which on a slow start is earlier (measured -0.37 s).
   // One backwards step of that size is what blew the island's shallow-water solver up to
   // 1e24 m columns (drawn on the reef since A0 as spikes into the sky).
-  const dt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, (now - last) / 1000));
+  const dt = fixDt > 0 ? fixDt : Math.max(0, Math.min(globalThis.__flipDtCap || 0.05, (now - last) / 1000));
   applySteepness();
   // Before any reader asks for the island this frame (island.js useIsland rebuilds it on a new tide).
   if (islandOn) setIslandTide(tideIn ? Number(tideIn.value) : 0);
-  // (#131: the sea's clock also waits for a FLIP box that has not reached it yet)
-  const waitCard = (surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG) || !!(flipBoxes && state && !pause.checked && flipBoxes.behind(simTime));
+  // (#131 step 3: the sea's clock never waits for a FLIP box; the boxes follow it, flipBoxes.js advance)
+  const waitCard = surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG;
   if (!waitCard) last = now;
   const t0 = performance.now();
   if (perf) perf.beginPhysics();
@@ -437,7 +437,7 @@ function frame(now) {
       // cMax is the swash solver's own: still depth below dHi (6 m) plus the 0.45 D crest cap
       // and 3 m/s of flow, about 12.2 m/s. At dx ≈ 0.89 m a 0.018 s step is the limit, so a
       // 60 fps frame needs one; a long capture frame (dt capped at 0.05 s) needs three.
-      const seaDt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, dt));
+      const seaDt = fixDt > 0 ? fixDt : Math.max(0, Math.min(globalThis.__flipDtCap || 0.05, dt));
       const cMax = islandGpu.cMax;
       const dtCfl = 0.25 * islandGpu.dx / cMax;
       const nCfl = Math.max(1, Math.ceil(seaDt / Math.max(dtCfl, 1e-4)));

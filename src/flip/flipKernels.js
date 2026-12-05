@@ -200,7 +200,16 @@ export function flipKernels(bedWgsl, { box = false } = {}) {
     let v1 = vel_vel(g);
     let v2 = vel_vel(toGrid(p.pos + 0.5 * dt * v1));
     p.pos += dt * v2;
-  }
+${BOX ? `    // (step 3) a fast drop: water under two cells away on every side is air. It flies free as spray from here (p2g
+    // leaves spray out, so it is off the mesh) and is foam again where it lands. The old test above (1.5 h outside
+    // the level set) never fired in a live box: 0 spray particles in every run of steps 2b and 3.
+    if (ph > -1.2 * h && length(p.vel) > 0.6 * P.ph.x) {
+      if (phi_phi(g + vec3<f32>(0.0, 2.0, 0.0)) > 0.0 && phi_phi(g - vec3<f32>(0.0, 2.0, 0.0)) > 0.0 && phi_phi(g + vec3<f32>(2.0, 0.0, 0.0)) > 0.0 &&
+          phi_phi(g - vec3<f32>(2.0, 0.0, 0.0)) > 0.0 && phi_phi(g + vec3<f32>(0.0, 0.0, 2.0)) > 0.0 && phi_phi(g - vec3<f32>(0.0, 0.0, 2.0)) > 0.0) {
+        spray = true; foam = false; p.age = 0.0;
+      }
+    }
+` : ""}  }
   if (foam) { p.age += dt; if (p.age > 5.0) { foam = false; p.age = 0.0; } }
   // box walls
   let lo = P.org.xyz + 0.02 * h;
@@ -569,7 +578,8 @@ override LAST: u32 = 0u;
     }
   }
   let sp = length(p.vel);
-  if (sp == sp) { atomicMax(&stats[3], u32(min(sp, 1000.0) * 65536.0)); } else { atomicAdd(&stats[7], 1u); }
+  // (a live box: spray flies free and does not set the step)
+  if (sp == sp) { if (!(spray && P.bx.x > 0.5)) { atomicMax(&stats[3], u32(min(sp, 1000.0) * 65536.0)); } } else { atomicAdd(&stats[7], 1u); }
   if (spray) { atomicAdd(&stats[4], 1u); }
   if ((p.flags & 2u) != 0u) { atomicAdd(&stats[5], 1u); }
 }`);
@@ -777,12 +787,57 @@ override PASS: u32 = 0u;
 
   // The box moves one cell along the track (+x): every array one cell back. The new front column is a copy of
   // the old one; it lies in the ghost layer, where the next step's relaxation gives it the ocean's values.
-  def("shift", "grid", [["vel", VEC4, "r"], ["phi", F32, "r"], ["p", F32, "r"], ["velOut", VEC4, "rw"], ["phiOut", F32, "rw"], ["pOut", F32, "rw"]], GRID_MAIN + /* wgsl */`
+  // (step 3) The water the counted region (the cells off the zones, as in stats) gains at its front and loses at its
+  // back by the move goes into bud[1], in the stats' units (cells x 1024): the box's own volume budget.
+  def("shift", "grid", [["vel", VEC4, "r"], ["phi", F32, "r"], ["p", F32, "r"], ["velOut", VEC4, "rw"], ["phiOut", F32, "rw"], ["pOut", F32, "rw"], ["frac", VEC4, "r"], ["bud", AI32, "rw"]], GRID_MAIN + /* wgsl */`
   let nn = NN();
+  let mg = i32(P.vc.y);
+  if (inCell(c) && mg > 0 && c.z >= mg && c.z < nn.z - mg && (c.x == mg || c.x == nn.x - mg)) {
+    let fr = frac[n];
+    if (fr.w > 0.0) {
+      let x = cellPos(c) - vec3<f32>(HH(), 0.0, 0.0);      // (the origin has already moved on a cell)
+      var f = select(0.0, 1.0, phi[n] < 0.0);
+      if (x.y >= bedY(x.x, x.z)) { f = clamp(0.5 - phi[n] / HH(), 0.0, 1.0); }
+      let q = i32(round(f * fr.w * 1024.0));
+      if (q > 0) { atomicAdd(&bud[1], select(q, -q, c.x == mg)); }
+    }
+  }
   velOut[n] = vel[nidx(vec3<i32>(min(c.x + 1, nn.x), c.y, c.z))];
   let m = nidx(vec3<i32>(min(c.x + 1, nn.x - 1), c.y, c.z));
   phiOut[n] = phi[m];
   pOut[n] = p[m];
+}`);
+
+  // (step 3) The box's volume budget: the water that crosses the faces of the counted region (the cells off the
+  // relaxation zones, as in stats) in this step, u.n x open fraction x wet fraction x dt / h, into bud[0] in the
+  // stats' units (cells x 1024, in positive). What the zones put in or take out reaches the region through these
+  // faces, so it is counted as inflow. Run first in a step: the velocity that carries the water in this step.
+  def("flux", "grid", [["vel", VEC4, "r"], ["phi", F32, "r"], ["frac", VEC4, "r"], ["bud", AI32, "rw"]], GRID_MAIN + /* wgsl */`
+  let nn = NN(); let mg = i32(P.vc.y);
+  if (mg <= 0 || c.y >= nn.y) { return; }
+  let h = HH(); let k = P.tm.x / h * 1024.0;
+  let x = P.org.xyz + vec3<f32>(c) * h;
+  var q = 0.0;
+  if ((c.x == mg || c.x == nn.x - mg) && c.z >= mg && c.z < nn.z - mg) {
+    let a = frac[n].x;
+    if (a > 0.0) {
+      let pf = 0.5 * (phi[n] + phi[nidx(c - vec3<i32>(1, 0, 0))]);
+      var f = select(0.0, 1.0, pf < 0.0);
+      if (x.y + 0.5 * h >= bedY(x.x, x.z + 0.5 * h)) { f = clamp(0.5 - pf / h, 0.0, 1.0); }
+      q += select(-1.0, 1.0, c.x == mg) * vel[n].x * a * f;
+    }
+  }
+  if ((c.z == mg || c.z == nn.z - mg) && c.x >= mg && c.x < nn.x - mg) {
+    let a = frac[n].z;
+    if (a > 0.0) {
+      let pf = 0.5 * (phi[n] + phi[nidx(c - vec3<i32>(0, 0, 1))]);
+      var f = select(0.0, 1.0, pf < 0.0);
+      if (x.y + 0.5 * h >= bedY(x.x + 0.5 * h, x.z)) { f = clamp(0.5 - pf / h, 0.0, 1.0); }
+      q += select(-1.0, 1.0, c.z == mg) * vel[n].z * a * f;
+    }
+  }
+  let qi = i32(round(q * k));
+  if (qi != 0) { atomicAdd(&bud[0], qi); }
 }`);
 
   // Cut-cell fractions from the bed texture (flipSolver.js bedFractions, on the GPU: the grid moves, so they are

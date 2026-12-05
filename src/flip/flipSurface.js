@@ -172,9 +172,71 @@ ${bedT}const ICAP: u32 = ${icap}u;
 }`;
   return { codeV, codeT, codeF };
 }
+// (step 3, a live box) What the sea's sheet and the hand-back need of a box, a column of cells each:
+// hfield: (the surface of the water standing on the bed: the first water-to-air crossing going up, or just under the
+//          bed where the bed is dry; the highest crossing; the number of crossings (3 or more: overturned, or water
+//          in the air over it); the bed).
+// pick:   the spray particles (position, age; velocity, index), up to SPRAY_CAP, their count in pk[0]; and the
+//         number of foam particles a column from pk[4] on.
+export const SPRAY_CAP = 4096;
+export function flipFieldCode(prelude) {
+  const codeH = prelude + /* wgsl */`
+@group(0) @binding(1) var<storage, read> phi: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hf: array<f32>;
+@group(0) @binding(3) var bedTex: texture_2d<f32>;
+@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let nn = NN();
+  let i = i32(gid.x); let k = i32(gid.y);
+  if (i >= nn.x || k >= nn.z) { return; }
+  let h = HH();
+  let bed = bedY(P.org.x + (f32(i) + 0.5) * h, P.org.z + (f32(k) + 0.5) * h);
+  var first = max(bed, P.org.y) - 0.05;
+  var top = first; var cnt = 0.0; var got = false; var started = false;
+  for (var j = 0; j < nn.y - 1; j++) {
+    let yc = P.org.y + (f32(j) + 0.5) * h;
+    if (yc < bed - 0.5 * h) { continue; }
+    let a = phi[nidx(vec3<i32>(i, j, k))];
+    let a1 = phi[nidx(vec3<i32>(i, j + 1, k))];
+    if (!started) { started = true; if (a >= 0.0) { got = true; } }
+    if ((a < 0.0) != (a1 < 0.0)) {
+      let yx = yc + h * a / (a - a1);
+      cnt += 1.0;
+      if (a < 0.0) {
+        if (!got) { first = yx; got = true; }
+        top = max(top, yx);
+      }
+    }
+  }
+  let o = u32(i + nn.x * k) * 4u;
+  hf[o] = first; hf[o + 1u] = top; hf[o + 2u] = cnt; hf[o + 3u] = bed;
+}`;
+  const codeP = flipPrelude("") + /* wgsl */`
+@group(0) @binding(1) var<storage, read> parts: array<Particle>;
+@group(0) @binding(2) var<storage, read> cnt: array<u32>;
+@group(0) @binding(3) var<storage, read_write> pk: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> spray: array<vec4<f32>>;
+const SCAP: u32 = ${SPRAY_CAP}u;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= cnt[0]) { return; }
+  let p = parts[i];
+  if ((p.flags & 4u) != 0u) { return; }
+  if ((p.flags & 1u) != 0u) {
+    let s = atomicAdd(&pk[0], 1u);
+    if (s < SCAP) { spray[s * 2u] = vec4<f32>(p.pos, p.age); spray[s * 2u + 1u] = vec4<f32>(p.vel, f32(i)); }
+  } else if ((p.flags & 2u) != 0u) {
+    let g = vec3<i32>(floor(toGrid(p.pos)));
+    let nn = NN();
+    if (g.x >= 0 && g.x < nn.x && g.z >= 0 && g.z < nn.z) { atomicAdd(&pk[4u + u32(g.x + nn.x * g.z)], 1u); }
+  }
+}`;
+  return { codeH, codeP };
+}
 export const flipSurfaceSources = (prelude, vcap, icap, opt) => {
   const c = flipSurfaceCode(prelude, vcap, icap, opt);
-  return [["flip.mc.verts", c.codeV], ["flip.mc.tris", c.codeT], ["flip.mc.final", c.codeF]];
+  const out = [["flip.mc.verts", c.codeV], ["flip.mc.tris", c.codeT], ["flip.mc.final", c.codeF]];
+  if (opt && opt.box) { const f = flipFieldCode(prelude); out.push(["flip.hfield", f.codeH], ["flip.pick", f.codeP]); }
+  return out;
 };
 
 export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, icap = MC_ICAP, box = false } = {}) {
@@ -209,12 +271,24 @@ export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, 
   const kv = await mk("flip.mc.verts", codeV, ["r", "rw", "rw", "rw"], box);
   const kt = await mk("flip.mc.tris", codeT, ["r", "r", "r", "rw", "rw"], box);
   const kf = await mk("flip.mc.final", codeF, ["rw", "rw"], false);
+  // (step 3) a live box's fields for the sea and the hand-back (flipFieldCode)
+  const colsCap = box ? Math.ceil(solver.nodesCap / 12) : 0;
+  let kh = null, kp = null, gh = null, gp = null;
+  if (box) {
+    S.hf = pool.buffer("flip.hf", colsCap * 16, ST | GPUBufferUsage.COPY_SRC);
+    S.pk = pool.buffer("flip.pk", 16 + colsCap * 4, ST | GPUBufferUsage.COPY_SRC);
+    S.spray = pool.buffer("flip.spray", SPRAY_CAP * 32, ST | GPUBufferUsage.COPY_SRC);
+    const f = flipFieldCode(prelude);
+    kh = await mk("flip.hfield", f.codeH, ["r", "rw"], true);
+    kp = await mk("flip.pick", f.codeP, ["r", "r", "rw", "rw"], false);
+  }
   let gv, gt, gf;
   // (a live box: again after every solver.load, the bed texture is new)
   const rebind = () => {
     gv = group(kv, [B.phi, S.verts, S.edges, S.count]);
     gt = group(kt, [B.phi, S.edges, S.table, S.index, S.count]);
     gf = group(kf, [S.count, S.draw]);
+    if (box) { gh = group(kh, [B.phi, S.hf]); gp = group(kp, [B.partA, B.cnt, S.pk, S.spray]); }
   };
   rebind();
   const err = await device.popErrorScope();
@@ -222,8 +296,10 @@ export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, 
 
   // 2b: the mesh read back for the WebGL scene. One staging buffer: [draw 32 B][vertices][indices]; the sizes copied
   // are last time's counts with room to grow, and a mesh that outgrew them is skipped for a frame.
-  let stage = null, lastV = 0, lastI = 0;
+  let stage = null, lastV = 0, lastI = 0, gen = 0;
   const RD = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
+  const SNAP_V = Math.min(vcap, 1 << 18), SNAP_I = Math.min(icap, 6 << 18), snaps = [];
+  const SNAP_BYTES = 48 + colsCap * 20 + SPRAY_CAP * 32 + SNAP_V * 16 + SNAP_I * 4;
 
   return {
     buffers: S, vcap, icap, rebind,
@@ -241,7 +317,52 @@ export async function createFlipSurface(gpu, solver, prelude, { vcap = MC_VCAP, 
     draw(pass) {
       pass.setVertexBuffer(0, S.verts); pass.setIndexBuffer(S.index, "uint32"); pass.drawIndexedIndirect(S.draw, 0);
     },
-    resetRead() { lastV = 0; lastI = 0; },
+    resetRead() { lastV = 0; lastI = 0; gen += 1; },
+    colsCap,
+    // (step 3, a live box) The mesh, the columns' fields and the spray of the solver's water now, read back without
+    // anybody waiting: two staging buffers, the read goes into one that is free. → false when both are on their way
+    // (or the box has more columns than the buffers hold). use({ nv, ni, vb, ib, mesh (false: it outgrew the copy and
+    // is left out this time), nx, nz, hf (4 floats a column), foam (a count a column), ns, spray (8 floats each) })
+    // is called while the buffer is mapped: what is kept must be copied.
+    snapshot(use) {
+      const [nx, , nz] = solver.dims, cols = nx * nz;
+      if (!box || cols > colsCap) return false;
+      let sg = snaps.find((x) => !x.busy);
+      if (!sg && snaps.length < 2) { sg = { busy: false, buf: pool.buffer("flip.snap" + snaps.length, SNAP_BYTES, RD) }; snaps.push(sg); }
+      if (!sg) return false;
+      const cv = Math.min(SNAP_V, Math.ceil(lastV * 1.3) + 8192), ci = Math.min(SNAP_I, Math.ceil(lastI * 1.3) + 49152);
+      const oH = 48, oF = oH + cols * 16, oS = oF + cols * 4, oV = oS + SPRAY_CAP * 32, oI = oV + cv * 16, total = oI + ci * 4;
+      const enc = device.createCommandEncoder({ label: "flip.snap" });
+      enc.clearBuffer(S.pk, 0, 16 + cols * 4);
+      this.encode(enc);
+      const pass = enc.beginComputePass();
+      pass.setPipeline(kh.pipe); pass.setBindGroup(0, gh); pass.dispatchWorkgroups(Math.ceil(nx / 8), Math.ceil(nz / 8), 1);
+      pass.setPipeline(kp.pipe); pass.setBindGroup(0, gp); pass.dispatchWorkgroupsIndirect(B.indirect, 0);
+      pass.end();
+      enc.copyBufferToBuffer(S.draw, 0, sg.buf, 0, 32);
+      enc.copyBufferToBuffer(S.pk, 0, sg.buf, 32, 16);
+      enc.copyBufferToBuffer(S.hf, 0, sg.buf, oH, cols * 16);
+      enc.copyBufferToBuffer(S.pk, 16, sg.buf, oF, cols * 4);
+      enc.copyBufferToBuffer(S.spray, 0, sg.buf, oS, SPRAY_CAP * 32);
+      enc.copyBufferToBuffer(S.verts, 0, sg.buf, oV, cv * 16);
+      enc.copyBufferToBuffer(S.index, 0, sg.buf, oI, ci * 4);
+      device.queue.submit([enc.finish()]);
+      const g0 = gen;
+      sg.busy = true;
+      sg.buf.mapAsync(GPUMapMode.READ, 0, total).then(() => {
+        try {
+          if (g0 === gen) {
+            const r = sg.buf.getMappedRange(0, total);
+            const d = new Uint32Array(r, 0, 12), ni = d[0], nv = d[5], ns = Math.min(d[8], SPRAY_CAP);
+            lastV = nv; lastI = ni;
+            const mesh = nv <= cv && ni <= ci;
+            use({ nv: mesh ? nv : 0, ni: mesh ? ni : 0, mesh, vb: new Uint8Array(r, oV, (mesh ? nv : 0) * 16), ib: new Uint32Array(r, oI, mesh ? ni : 0), nx, nz,
+              hf: new Float32Array(r, oH, cols * 4), foam: new Uint32Array(r, oF, cols), ns, spray: new Float32Array(r, oS, ns * 8) });
+          }
+        } finally { sg.buf.unmap(); sg.busy = false; }
+      }, () => { sg.busy = false; });
+      return true;
+    },
     // Rebuild the mesh and hand it to use(nv, ni, vertexBytes: Uint8Array, indices: Uint32Array) while it is mapped.
     // Resolves true when a whole mesh was handed over.
     async read(use) {

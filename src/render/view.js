@@ -2318,6 +2318,8 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 // they are drawn out and laid flatter (down to a third of their slope, and the shortest of them
 // left out, by reading the slope maps up to 1.3 levels coarser): flatter, but not glass, in a
 // 12 m/s wind. Island on only.
+// (#131 ?flip=1 with island=1: flipSeaFs below)
+const FLIP_FS = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("flip") === "1" && new URLSearchParams(globalThis.location.search).get("island") === "1";
 const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);${LEE_K > 0 ? `
   // #7 the lee: the FFT's slopes and the grid's normal lie flatter there, the short ripple patches keep more
   // (rideP), so the sea behind the island is calmer and shorter.
@@ -2337,7 +2339,7 @@ const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65,
   // coarser), as much as the FFT was faded, and ridden on the swell: up to 2.3 times as steep and finer
   // (read up to 0.6 levels finer) on a crest, half as steep and coarser in a trough, never glass.
   { float shW = (1.0 - clamp(vSea.w, 0.0, 1.0)) * smoothstep(0.15, 0.6, -islandBed(vSea.xy));
-    if (shW > 0.01) {
+    if (shW > 0.01${FLIP_FS ? " && vFlip.y < 0.5" : ""}) {
       float rS = 1.0 + clamp(2.6 * uSwMod * vSwB.x, -0.5, 1.3);
       float lS = max(vSea.z - 0.6 * max(rS - 1.0, 0.0) + 1.2 * max(1.0 - rS, 0.0), 0.0);
       vec3 sA = seaNormalPix(vSea.xy, lS), sB = seaNormalPix(vSea.xy, lS + 2.5);
@@ -2695,6 +2697,31 @@ ${INNER_SURF ? `          // #4 (34.35) the inner surf: the last ~12 m before th
       freshV = max(freshV, farW * coreF * mix(0.6, 1.0, laceF));${SEAM_DBG === 9 ? "\n      seamF = vec3(clamp(fpM, 0.0, 1.0), clamp(fpS, 0.0, 1.0), nF);" : ""}
     }` : ""));
   return src;
+}
+// v0.14 #131 step 3 (?flip=1 with island=1 only): the sea's fragment stage also draws the FLIP boxes' meshes (fftView.js,
+// FLIP_VERT_MAIN). vFlip.y marks a mesh pixel: its normal is turned to the eye (a lip's underside, a barrel's roof)
+// and it is drawn with vFlip.x of its opacity. No sampler is added.
+function flipSeaFs(src) {
+  if (!FLIP_FS) return src;
+  const decl = "in vec3 vNormal;", head = "void main() {";
+  const i = src.indexOf(decl), m = src.lastIndexOf(head);
+  if (i < 0 || m < 0 || src.indexOf(decl, i + 1) >= 0) throw new Error("flip: the sea shader changed under it");
+  src = src.slice(0, m) + "void seaMainF() {" + src.slice(m + head.length);
+  src = src.replace(decl, "in vec3 vNormalF;\nin vec3 vFlip;\nvec3 vNormal;");
+  // the sea's foam cover is faded out over the island's shallows (foamSh); where a box has laid its foam it is shown
+  const fo = "    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;";
+  if (src.split(fo).length === 2) src = src.replace(fo, "    foamSh = max(foamSh, clamp(vFlip.z, 0.0, 1.0));\n" + fo);
+  return src + `
+void main() {
+  vNormal = vNormalF;
+  if (vFlip.y > 0.5) {
+    if (vFlip.x < 0.004) discard;
+    if (dot(vNormalF, eye - vWorld) < 0.0) vNormal = -vNormalF;
+  }
+  seaMainF();
+  if (vFlip.y > 0.5) fragColor.a *= clamp(vFlip.x, 0.0, 1.0);
+}
+`;
 }
 function toEs3(source, stage) {
   let out = source.replace(/^#extension[^\n]*\n/gm, "");
@@ -4131,7 +4158,7 @@ ${UW_KNOBS.v011 ? `#ifdef HAS_DERIV
   })() : fft;
   // Beach page: the sea fragment's four beds at vSea.xy (the coast box's centre, rest, is that point) are one.
   const fftB = BEACH_SURF && fftM.includes("float islandBed(vec2 xz)") ? islandBedOnce(fftM, ["float bedA = islandBed(vSea.xy);", ISLE_FOAM ? "float isD = -islandBed(vSea.xy);" : "smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy))", "float dSw = -islandBed(vSea.xy);", "float bC = islandBed(rest);"]) : fftM;
-  return { fragBody, cpu, gpu, fft: fftB };
+  return { fragBody, cpu, gpu, fft: flipSeaFs(fftB) };
 }
 
 // v29 coral / rock clusters: instanced heads seated on the drawn floor (see buildClusters).
@@ -6173,7 +6200,8 @@ export function createView(canvas) {
           if (lu) { gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, lipView.texture); gl.uniform1i(lu, LIP_TEX_UNIT); gl.activeTexture(gl.TEXTURE0); }
           if (lc) gl.uniform4f(lc, C.cx || 0, C.cz || 0, lipCell(state), lipView.ready ? 1.25 * (C.Rbank || 0) + 30 : 0);
         }
-        if (globalThis.__flipSea) globalThis.__flipSea(gl, program); // #131 ?flip=1: the sheet goes under a live FLIP box (fftView.js, flipSink)
+        if (globalThis.__flipSea) globalThis.__flipSea(gl, program); // #131 ?flip=1: the sheet takes a live FLIP box's surface (fftView.js, flipAt)
+        else { const lf = gl.getUniformLocation(program, "uFlipH"); if (lf) gl.uniform1i(lf, 15); } // (until the boxes are up: a unit that holds a 2D texture; no slot is on)
         {
           // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
           const lm = gl.getUniformLocation(program, "uShoreMix");
@@ -6836,11 +6864,13 @@ export function createView(canvas) {
       // 34.33: not from under the water (the hull hides the inside from below; its near-black edge showed as a black seam)
       if (state.boat && webgl2 && !uw && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
       timed("render:fftMesh", SKIPPASS.includes("fftMesh") ? () => {} : () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
+      // #131 ?flip=1: the FLIP boxes' overhangs (lip, barrel roof, detached sheets), through the sea's own program
+      if (globalThis.__flipSeaDraw) timed("render:flipsea", () => { globalThis.__flipSeaDraw(gl, program, locs.xz, locs.meta); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (rockSheet && lipView.ready && state.rock) timed("render:rocksheet", () => { rockSheet.draw(state.rock, lipView.texture, vpMat, eye, sunU, state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lipView && lipView.ready) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
-      if (globalThis.__flipDraw) timed("render:flip", () => { globalThis.__flipDraw(gl, vpMat, eye, sunU); gl.bindVertexArray(vao); gl.useProgram(program); }); // #131 ?flip=1: the FLIP boxes' surfaces
+      if (globalThis.__flipDraw) timed("render:flip", () => { globalThis.__flipDraw(gl, vpMat, eye, sunU, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); }); // #131 ?flip=1: the FLIP boxes' spray (and the debug particles)
       if (rockView && lipView.ready && state.rock) timed("render:rock", () => { const ws = state.fx && Number.isFinite(state.fx.speed) ? state.fx.speed : 0, wd = state.fx && Number.isFinite(state.fx.dir) ? state.fx.dir : 0; rockView.draw(lipView.texture, vpMat, eye, sunU, [ws * Math.cos(wd), ws * Math.sin(wd)], state.rock.t.T); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height, state.rock || null); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });

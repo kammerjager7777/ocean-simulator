@@ -230,27 +230,71 @@ vec3 breakerMove(vec2 p) {
 const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" && new URLSearchParams(location.search).get("lipsea") === "0") ? `  vLipSh = 0.0;
   if (meta.w < 2.5 && uIsland > 0.5) { vWorld += breakerMove(vWorld.xz); vLipSh = gLipShade; float keep = 1.0 - gLipCover; vFoam *= keep; vBroken *= keep; vRecent *= keep; }
 ` : (FFT_ISLAND && LIP_ON ? "  vLipSh = 0.0;\n" : "");
-// v0.14 #131 stage 2b (?flip=1 only: without it this is no source at all). Under a live FLIP box the sea's sheet is
-// lowered out of the way of the box's own surface (flipBoxes.js seaUniforms): uFlipA = the box's origin (x, z) and
-// heading, uFlipB = its footprint along the heading (x0, x1), its width, and how far the sheet goes down. Nothing at
-// the walls (where the box's surface is the sea's: its outer cells are held to the sea), all of it 1.2 m in.
+// v0.14 #131 step 3 (?flip=1 only: without it this is no source at all). Inside a live FLIP stretch the sea's sheet
+// takes the box's own water surface, blended with the ocean's over a margin (flipBoxes.js composes the field and the
+// weight): uFlipH is one atlas of up to four stretches' fields, a texel a column of the box: (height of the water
+// standing on the bed: the first surface going up, blend weight 0..1, overhang near here 0..1, foam laid here lately).
+// uFlipA = world x, z of column (0, 0)'s centre and the heading; uFlipB = 1 / the field's span along the heading and
+// along the crest (m), on, cell size; uFlipC = the stretch's rectangle in the atlas (texel centres: u0, v0, du, dv).
+// The same program draws the boxes' marching-cubes meshes (uFlipM.x = 1; flipBoxes.js drawSea): xz = world x, z,
+// meta = (y, normal x + 4 x how clear of the sheet it stands (0..15), normal z (+4 where the normal points down), 1 in
+// the tile). Only what stands clear of the sheet is kept (lip, roof, detached sheets): vFlip.x is its opacity, vFlip.y
+// marks the mesh for the fragment stage, vFlip.z is the foam mask.
 const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "1";
+export const FLIP_TEX_UNIT = 29;
 const FLIP_VERT_DECL = FLIP_SEA ? `
+uniform highp sampler2D uFlipH;
 uniform vec4 uFlipA[4];
 uniform vec4 uFlipB[4];
-float flipSink(vec2 p) {
-  float s = 0.0;
+uniform vec4 uFlipC[4];
+uniform vec4 uFlipM;
+out vec3 vNormalF;
+out vec3 vFlip;
+float gFlipCell = 0.0;
+float gFlipFoam = 0.0;   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
+vec4 flipAt(vec2 q) {
+  vec4 best = vec4(0.0);
   for (int i = 0; i < 4; i += 1) {
-    vec4 A = uFlipA[i], B = uFlipB[i];
-    if (B.w <= 0.0) continue;
-    vec2 r = p - A.xy;
-    float X = dot(r, A.zw), Z = dot(r, vec2(-A.w, A.z));
-    s = max(s, B.w * smoothstep(0.45, 1.2, min(min(X - B.x, B.y - X), min(Z, B.z - Z))));
+    vec4 A = uFlipA[i], B = uFlipB[i], C = uFlipC[i];
+    if (B.z <= 0.0) continue;
+    vec2 r = q - A.xy;
+    vec2 s = vec2(dot(r, A.zw), dot(r, vec2(-A.w, A.z))) * B.xy;
+    if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
+    vec4 T = textureLod(uFlipH, C.xy + s * C.zw, 0.0);
+    gFlipFoam = max(gFlipFoam, T.w);
+    if (T.y > best.y) { best = T; gFlipCell = B.w; }
   }
-  return s;
+  return best;
 }
 ` : "";
-const FLIP_VERT_MAIN = FLIP_SEA ? "  if (meta.w < 2.5 && uIsland > 0.5) vWorld.y -= flipSink(vWorld.xz);\n" : "";
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec3(0.0);
+  if (uFlipM.x > 0.5) {
+    // a box's mesh: the sea's fields at its x, z, its own place and normal
+    vec4 T = flipAt(p);
+    float sN = meta.z > 2.0 ? -1.0 : 1.0;
+    float qA = floor((meta.y + 2.0) / 4.0);          // how clear of the sheet the vertex stands, 0..15 (flipBoxes.js useSnap)
+    vec2 nH = vec2(meta.y - 4.0 * qA, meta.z - (sN < 0.0 ? 4.0 : 0.0));
+    vWorld = vec3(p.x, meta.x, p.y);
+    vNormal = vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y);
+    vSea.w = 0.0;
+    vSurfY = meta.x;
+    vFlip = vec3(T.y * qA / 15.0, 1.0, gFlipFoam);
+  } else if (meta.w < 2.5 && uIsland > 0.5) {
+    vec4 T = flipAt(vWorld.xz);
+    vFlip.z = gFlipFoam;
+    if (T.y > 0.0) {
+      float e = max(gFlipCell, 0.5 * spacing);
+      vec4 a = flipAt(vWorld.xz - vec2(e, 0.0)), b = flipAt(vWorld.xz + vec2(e, 0.0));
+      vec4 c2 = flipAt(vWorld.xz - vec2(0.0, e)), d2 = flipAt(vWorld.xz + vec2(0.0, e));
+      float hL = a.y > 0.0 ? a.x : T.x, hR = b.y > 0.0 ? b.x : T.x, hB = c2.y > 0.0 ? c2.x : T.x, hF = d2.y > 0.0 ? d2.x : T.x;
+      vec3 nB = normalize(vec3(hL - hR, 2.0 * e, hB - hF));
+      vWorld.y = mix(vWorld.y, T.x, T.y);
+      vNormal = normalize(mix(vNormal, nB, T.y));
+      vSea.w *= 1.0 - T.y;
+    }
+  }
+  vNormalF = vNormal;
+` : "";
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
 uniform vec2 uFloorMain; // (#130) x: 1 for the main view's floor-grid draw, 0 for the scene pass; y: ?floorlift= metres (main view only)
@@ -1082,7 +1126,7 @@ ${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of pos
   // must not morph to open-sea neighbour averages (meta.yz) nor hang skirts: every edge vertex
   // reads its own physics texel, exactly like the wall-top vertex at the same x, z.
   vec2 mYZ = block > 0.5 ? vec2(0.0) : meta.yz;
-  bool tile = block > 0.5 || (p.x >= -half_ - 1e-3 && p.y >= -half_ - 1e-3 && p.x < half_ - 0.5 * spacing && p.y < half_ - 0.5 * spacing);
+${FLIP_SEA ? "  if (uFlipM.x > 0.5) mYZ = vec2(0.0); // (#131) a FLIP box's mesh: meta carries its height and normal\n" : ""}  bool tile = block > 0.5 || (p.x >= -half_ - 1e-3 && p.y >= -half_ - 1e-3 && p.x < half_ - 0.5 * spacing && p.y < half_ - 0.5 * spacing);
   float h; vec2 sh; vec2 sl; vec3 sq; vec3 n;
   vec2 slx = vec2(0.0); vec3 sqx = vec3(0.0); bool pixDone = false;
   // per-pixel normals: their detail is limited by the pixel footprint only (the mesh no

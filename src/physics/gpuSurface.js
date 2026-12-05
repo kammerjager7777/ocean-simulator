@@ -2183,7 +2183,8 @@ export function createGpuSurface(gl, scenario, wind) {
           gl.uniform1f(u.uLod, FOAM_LOD);
         });
         kCur = 1 - kCur;
-        { const sf = globalThis.__oceanShipFoamK; // #67 the ship's white water into the step just written
+        // (#131 ?flip=1: the FLIP boxes' foam the same way, flipBoxes.js foamBatches: sets of up to 64 emitters)
+        for (const sf of [globalThis.__oceanShipFoamK, ...(globalThis.__oceanFlipFoamK ? globalThis.__oceanFlipFoamK() : [])]) { // #67 the ship's white water into the step just written
           if (sf && sf.n > 0) { const Q = programs.shipSplat, QU = Q.uniforms;
             gl.useProgram(Q.program); gl.bindFramebuffer(gl.FRAMEBUFFER, fbs.cover[1 - kCur].fb); gl.viewport(0, 0, M, M);
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.A); gl.uniform1i(QU.tA, 0);
