@@ -118,6 +118,7 @@ const DIFF_VS = `#version 300 es
 layout(location = 0) in vec4 aPos; layout(location = 1) in vec4 aVel;
 uniform mat4 viewProj; uniform vec4 uFrame; uniform float uTau; uniform float uPx; uniform float uK;
 uniform vec2 uLand;   // (step 6, item 5) the crest range (m, box frame) whose lip has landed: spray only there
+uniform vec2 uKinds;  // (debug) spray, foam drawn: 1, left out: 0
 out float vAl;
 void main() {
   float kind = aVel.w, tau = uTau;
@@ -132,6 +133,7 @@ void main() {
   float life = aPos.w - (spray ? 0.35 : 1.0) * tau;
   vAl = uK * (spray ? 0.6 : 0.45) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.3, life);
   if (spray && (aPos.z < uLand.x || aPos.z > uLand.y)) vAl = 0.0;
+  vAl *= spray ? uKinds.x : uKinds.y;
   if (aPos.w <= 0.0 || kind < 0.5 || kind > 2.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const PART_VS = `#version 300 es
@@ -207,7 +209,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
   // (1 and 2: flat colour, view.js)
-  const SPRAY_LAND = q.get("flipsprayland") !== "0";   // (step 6, item 5) spray sprites only where the lip has landed
+  const SPRAY_LAND = q.get("flipsprayland") !== "0";
+  const NOSPR = (q.get("flipnospr") || "").split(",");   // (step 6 debug) leave out sprite kinds: drops (MC spray), spray (diffuse), foam (diffuse)   // (step 6, item 5) spray sprites only where the lip has landed
   const DBG_KEEP = q.get("flipkeep") === "1", DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
@@ -254,7 +257,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     sprayProg = glProgram(gl, SPRAY_VS, SPRAY_FS, "flip spray");
     for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint", "uFr", "uLand"]) SU[k] = gl.getUniformLocation(sprayProg, k);
     diffProg = glProgram(gl, DIFF_VS, SPRAY_FS, "flip diffuse");
-    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand"]) DU[k] = gl.getUniformLocation(diffProg, k);
+    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand", "uKinds"]) DU[k] = gl.getUniformLocation(diffProg, k);
     // the sea's atlas of stretch fields (RGBA16F, filtered): height, weight, overhang, foam mask
     { const t0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
       atlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, atlas);
@@ -726,7 +729,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const st = b.slot ? b.slot.solver.stats : null, x0 = b.shift * b.h, Lx = b.nx * b.h;
     const cen = toWorld(b, x0 + 0.5 * Lx, 0.5 * b.W), xCrest = BEHIND * b.Hb + Math.min(b.maxShift * b.h, b.c * Math.max(0, (st ? st.t : b.tAsk) - b.tSpawn));
     const r = st && b.phase !== "seed" ? row(b) : {};
-    return { id: b.id, Hb: +b.Hb.toFixed(3), h: +b.h.toFixed(4), dims: [b.nx, b.ny, b.nz], cells: b.nx * b.ny * b.nz, particles: r.particles ?? 0, age: r.age ?? 0, phase: b.phase,
+    return { id: b.id, land: [b.landLo ?? -1, b.landHi ?? -1], Hb: +b.Hb.toFixed(3), h: +b.h.toFixed(4), dims: [b.nx, b.ny, b.nz], cells: b.nx * b.ny * b.nz, particles: r.particles ?? 0, age: r.age ?? 0, phase: b.phase,
       pos: [cen[0], 0.5 * (b.y0 + TOP * b.Hb), cen[1]], heading: +(Math.atan2(b.ex[1], b.ex[0]) * 180 / Math.PI).toFixed(2),
       volume: r.volume ?? 0, oceanVolume: r.oceanVolume ?? 0, drift: r.drift ?? null, gpuMs: r.gpuMs ?? null,
       // more than the brief asks: what a camera or a table needs
@@ -1572,6 +1575,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     }
     if (anySpray && VIEW !== "particles") {
       gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.depthMask(false);
+      if (!NOSPR.includes("drops")) {
       gl.useProgram(sprayProg);
       gl.uniformMatrix4fv(SU.viewProj, false, vp); gl.uniform1f(SU.uPx, radPx > 0 ? radPx : 0.001);
       gl.uniform3f(SU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
@@ -1588,8 +1592,10 @@ export async function createFlipBoxes({ gl, islandGpu }) {
         gl.uniform1f(SU.uTau, Math.max(0, lastT - o.t)); gl.uniform1f(SU.uK, 1); gl.uniform4f(SU.uFr, 0, 0, 1, 0); gl.uniform2f(SU.uLand, -1e9, 1e9);
         gl.drawArrays(gl.POINTS, 0, o.n);
       }
+      }
       // (step 4) the diffuse particles: spray and foam sprites
       gl.useProgram(diffProg);
+      gl.uniform2f(DU.uKinds, NOSPR.includes("spray") ? 0 : 1, NOSPR.includes("foam") ? 0 : 1);
       gl.uniformMatrix4fv(DU.viewProj, false, vp); gl.uniform1f(DU.uPx, radPx > 0 ? radPx : 0.001);
       gl.uniform3f(DU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
       for (const b of boxes) {
