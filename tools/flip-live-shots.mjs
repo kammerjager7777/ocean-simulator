@@ -313,7 +313,7 @@ if (mode === "shots") {
   const plan = [];
   const shoot = async (pg, m, tag, flip) => {
     const { p } = pg, hide = (v) => p.evaluate(([v, flip]) => { if (flip) globalThis.__flipHideMesh = v; else globalThis.__hideLip = v; }, [v, flip]);
-    const mark = (k, ph) => p.evaluate(([k, ph, m]) => { const a = [0, 0, 0, 0, 0, 0, 0, 0]; if (k) a.splice(0, 4, ...m[k], ph); globalThis.__seeMark = a; }, [k, ph, m]);
+    const mark = (k, ph) => p.evaluate(([k, ph, m]) => { const a = [0, 0, 0, 0, 0, 0, 0, 0]; if (k) a.splice(0, 4, ...m[k], ph); globalThis.__seeMark = a; }, [k, ph, m.m]);
     const snap = async (name) => { await frames(p, 3); await p.waitForTimeout(150); const b = await p.screenshot(name ? { path: `${out}/${name}` } : {}); return lum(b); };
     const who = flip ? "on" : "off";
     await setCam(p, m.ps);

@@ -242,6 +242,7 @@ const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" 
 // marks the mesh for the fragment stage, vFlip.z is the foam mask.
 const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "1";
 export const FLIP_TEX_UNIT = 29;
+const FLIP_SHTOP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipshtop") ?? 0.6) : 0.6; return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.6; })();
 const FLIP_VERT_DECL = FLIP_SEA ? `
 uniform highp sampler2D uFlipH;
 uniform vec4 uFlipA[4];
@@ -298,9 +299,11 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0);
     vNormal = normalize(mix(seaN, vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y), T.y) + vec3(0.0, 1e-4, 0.0));
     vSea.w = 0.0;
     vSurfY = yM;
-    // (step 6, brief item 2) the barrel's shade on the jet's underside: the column's shade where the normal points down
+    // (step 6, brief item 2) the barrel's shade on the jet: full on its down-facing underside; its other faces over the
+    // cavity take ?flipshtop= of it (0.6, round 3): the sea's colour for a mesh pixel is a column of water from its height
+    // down to the sand, but a thin lip over the barrel shows the dark cavity behind it, not the bed
     float nYm = sN * sqrt(max(1.0 - dot(nH, nH), 0.0));
-    vFlip = vec4(clamp(qA / 4.0, 0.0, 1.0) * step(0.004, T.y), 1.0 + qR / 15.0, gFlipFoam, T.y * zF.y * (1.0 - smoothstep(-0.6, -0.05, nYm)));
+    vFlip = vec4(clamp(qA / 4.0, 0.0, 1.0) * step(0.004, T.y), 1.0 + qR / 15.0, gFlipFoam, T.y * zF.y * mix(${FLIP_SHTOP.toFixed(3)}, 1.0, 1.0 - smoothstep(-0.6, -0.05, nYm)));
   } else if (meta.w < 2.5 && uIsland > 0.5) {
     gFlipUV = vec2(-1.0);
     vec4 T = flipAt(vWorld.xz);
