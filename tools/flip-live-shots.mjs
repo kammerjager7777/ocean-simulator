@@ -309,7 +309,7 @@ if (mode === "shots") {
     for (let i = 0; i < w * h; i += 1) L[i] = 0.2126 * px[i * bpp] + 0.7152 * px[i * bpp + 1] + 0.0722 * px[i * bpp + 2];
     return L;
   };
-  const ATS = opt("at", "9.25,9.75").split(",").map(Number), HALF = Number(opt("half", "3")), LIPX = Number(opt("lipx", "0.3")), REFX = Number(opt("refx", "4"));
+  const ATS = opt("at", "9.25,9.75").split(",").map(Number), HALF = Number(opt("half", "4")), LIPX = Number(opt("lipx", "-2")), REFX = Number(opt("refx", "2.5"));   // (round 3: +0.3 Hb put the marker 4 m shoreward of the lip on screen; the eye's rays through the lip reach the bed seaward of it)
   const plan = [];
   const shoot = async (pg, m, tag, flip) => {
     const { p } = pg, hide = (v) => p.evaluate(([v, flip]) => { if (flip) globalThis.__flipHideMesh = v; else globalThis.__hideLip = v; }, [v, flip]);
@@ -359,7 +359,15 @@ if (mode === "shots") {
   if (plan.length && opt("off", "1") === "1") {
     const off = await open(false, "&seemark=1");
     await start(off);
-    for (const m of plan) { const held = await holdAt(off, m.T); if (Math.abs(held - m.T) > 1e-3) console.log(`off: held at ${held}`); await shoot(off, m, m.tag, false); }
+    // off: the drawn lip stands where its strongest plunging station is (not where the box's crest is): its own q3 camera and markers
+    for (const m of plan) {
+      const held = await holdAt(off, m.T); if (Math.abs(held - m.T) > 1e-3) console.log(`off: held at ${held}`);
+      const st = await station(off.p);
+      if (!st || st.none) { console.log("seethru off: no plunging station at " + held); continue; }
+      const C = [st.x + st.hx * st.d, st.z + st.hz * st.d], ex = [st.hx, st.hz], ps = pose(C, ex, { ...DEFCAM(st.H, 12), ...CAMQ }.q3);
+      const at = (dx) => [+(C[0] + dx * ex[0]).toFixed(2), +(C[1] + dx * ex[1]).toFixed(2)];
+      await shoot(off, { ...m, ps, m: { L: [...at(LIPX * st.H), HALF], R: [...at(REFX * st.H), HALF] } }, m.tag, false);
+    }
     report(off, "seethru off");
     await off.p.close();
   }
