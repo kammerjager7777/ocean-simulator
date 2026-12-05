@@ -1,5 +1,6 @@
 // v0.14 #131 stage 2a: the Narrow Band FLIP test tank (?flip=tank). A standalone page on its own WebGPU canvas:
 // a solitary wave (H 2.0 m on 4.5 m) runs up a 1:10 slope and plunges. PLAN.md "2a tank, exact scene".
+// ?fliptank=reef (default: the slope ends in a shelf 1.2 m deep) | beach (the slope runs up to a dry beach).
 // URL: ?flipdx= cell size (0.16)   ?flipalpha= FLIP ratio (0.95)   ?flipview=surface|particles|both|slice
 //      ?flipcam=side|three|front   ?flippause=1 start paused (the test tool steps with __flip.stepTo)
 import { GRAVITY } from "../physics/gravity.js";
@@ -11,8 +12,18 @@ import { createFlipDebug, flipDebugSources, CAM_WGSL, CAM_BYTES } from "./flipDe
 
 // ---- the scene (exact) ----
 export const TANK = { x0: 0, x1: 68, y0: -5, y1: 4, z0: 0, z1: 4, h0: 4.5, H: 2.0, crestX: 16, toeX: 18, shoreX: 63 };
-const bedY = (x) => Math.max(-TANK.h0, (x - TANK.shoreX) * 0.1);
-const BED_WGSL = /* wgsl */`
+// ?fliptank=reef (default) | beach. Same wave, grid and walls; only the bed differs.
+// reef: y = -4.5 for x < 18, 1:10 up to y = -1.2 at x = 51, then a flat shelf at -1.2 to the end wall (a reef-edge
+//       break like the island's: the lip lands in 1.2 m of water).
+// beach: the first 2a scene: 1:10 all the way, y = 0 at x = 63, +0.5 at 68 (the wave breaks at the shoreline).
+export const TANK_SCENE = new URLSearchParams(globalThis.location?.search ?? "").get("fliptank") === "beach" ? "beach" : "reef";
+const REEF = TANK_SCENE === "reef";
+const SHELF_Y = -1.2, SHELF_X = TANK.toeX + (SHELF_Y + TANK.h0) * 10;   // 51
+const bedY = (x) => { const y = Math.max(-TANK.h0, (x - TANK.shoreX) * 0.1); return REEF ? Math.min(y, SHELF_Y) : y; };
+const BED_WGSL = REEF ? /* wgsl */`
+fn bedY(x: f32, z: f32) -> f32 { return min(max(-4.5, (x - 63.0) * 0.1), -1.2); }
+fn bedN(x: f32, z: f32) -> vec3<f32> { if (x < 18.0 || x > 51.0) { return vec3<f32>(0.0, 1.0, 0.0); } return normalize(vec3<f32>(-0.1, 1.0, 0.0)); }
+` : /* wgsl */`
 fn bedY(x: f32, z: f32) -> f32 { return max(-4.5, (x - 63.0) * 0.1); }
 fn bedN(x: f32, z: f32) -> vec3<f32> { if (x < 18.0) { return vec3<f32>(0.0, 1.0, 0.0); } return normalize(vec3<f32>(-0.1, 1.0, 0.0)); }
 `;
@@ -240,7 +251,7 @@ export async function runFlipTank() {
 
     // sand: the bed's top and its cut face toward the glass; far wall quad
     const X1 = scene.origin[0] + scene.nx * h, Z1 = scene.origin[2] + scene.nz * h, Y0 = scene.origin[1], Y1 = scene.origin[1] + scene.ny * h;
-    const xs = [TANK.x0, TANK.toeX, X1], sv = [];
+    const xs = REEF ? [TANK.x0, TANK.toeX, SHELF_X, X1] : [TANK.x0, TANK.toeX, X1], sv = [];
     const quad = (a, b, c, d, n) => { for (const p of [a, b, c, a, c, d]) sv.push(...p, ...n); };
     for (let s = 0; s + 1 < xs.length; s++) {
       const xa = xs[s], xb = xs[s + 1], ya = bedY(xa), yb = bedY(xb);
@@ -288,7 +299,8 @@ export async function runFlipTank() {
       const d = Math.max(36.5 / (t * aspect), 5.2 / t);
       return { eye: [mid[0], -0.4, -d], target: [mid[0], -0.4, 2], fov };
     },
-    three: () => ({ eye: [71, 5, -10], target: [58, 0.3, 2], fov: 40 }),      // 3/4 view of the break zone (it is at x 55-66, not 35-60)
+    // 3/4 view of the break zone: x 58-67 on the shelf (reef) or the shoreline (beach)
+    three: () => (REEF ? { eye: [74, 5, -10], target: [62, 0.2, 2], fov: 40 } : { eye: [71, 5, -10], target: [58, 0.3, 2], fov: 40 }),
     front: () => ({ eye: [73, 3.2, 2], target: [45, -0.5, 2], fov: 40 }),     // from the beach, into the wave
   };
   let camName = CAMS[q.get("flipcam")] ? q.get("flipcam") : "side";
@@ -339,7 +351,7 @@ export async function runFlipTank() {
     }
     pass.end();
     device.queue.submit([enc.finish()]);
-    debug.setHud(st, `\nh ${h} m  grid ${solver.dims.join(" × ")}  view ${view}  cam ${camUser ? "user" : camName}`);
+    debug.setHud(st, `\n${TANK_SCENE}  h ${h} m  grid ${solver.dims.join(" × ")}  view ${view}  cam ${camUser ? "user" : camName}`);
   }
 
   // ---- stepping: every solver step goes through one queue, so the live loop and stepTo never interleave ----
