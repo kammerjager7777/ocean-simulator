@@ -35,7 +35,7 @@ struct Params {
                      // read; foam only from impacts of this many g (0: step 4's flags); 1 = the bottom row of cells reaches down to the bed
 };
 @group(0) @binding(0) var<uniform> P: Params;
-struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bits 8-15 age
+struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bit3 has fallen (step 5), bits 8-15 age
 const SCALE: f32 = 65536.0;
 const BIG: i32 = 2147483647;
 const RP: f32 = ${RP_H.toFixed(4)};     // particle radius for the particle level set, in h
@@ -261,7 +261,7 @@ ${BOX ? "  if (p.pos.x < lo.x || p.pos.x > hi.x || p.pos.z < lo.z || p.pos.z > h
     if (vn < 0.0) { p.vel -= vn * nb; }
   }
   let ageBits = u32(clamp(p.age * 32.0, 0.0, 255.0));
-  p.flags = select(0u, 1u, spray) | select(0u, 2u, foam) | select(0u, 4u, dead) | (ageBits << 8u);
+  p.flags = select(0u, 1u, spray) | select(0u, 2u, foam) | select(0u, 4u, dead) | (p.flags & 8u) | (ageBits << 8u);
   parts[i] = p;
 }`);
 
@@ -621,7 +621,11 @@ override LAST: u32 = 0u;
         let inner = cg.x >= mg && cg.x < nn.x - mg && cg.z >= mg && cg.z < nn.z - mg;
         let head = f32(u32(vel[nidx(cg)].w) >> 3u) / 16.0;
         let imp = head / max(-ph / HH(), 0.5);
-        if (inner && ph > -1.5 * HH() && imp > P.ex.z && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
+        // (proof review) ... and only of water that has fallen first: bit 3 marks a particle that was near the surface with next
+        // to no pressure under it and going down faster than 1 m/s (the thrown lip, the bore's tumbling front). The water
+        // behind the crest that the back zone's ocean target squeezes never fell: it whitened the whole crest (p5-proof 8.25).
+        if (inner && ph > -1.5 * HH() && imp < 0.3 && un.y < -1.0) { p.flags = p.flags | 8u; }
+        if (inner && ph > -1.5 * HH() && imp > P.ex.z && (p.flags & 10u) == 8u) { p.flags = p.flags | 2u; p.age = 0.0; }
       } else if (abs(ph) < HH() && rel > 0.3 * P.ph.x && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
 ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the water near the surface. Potentials: trapped air
       // (the particle's speed against the grid's: what FLIP keeps of the turbulence), wave crest (fast water moving

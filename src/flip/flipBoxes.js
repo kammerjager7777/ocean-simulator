@@ -192,6 +192,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?flipfollow= how much of the box's crest offset the grid's travel takes (1; 0: step 4, the tracker's speed)
   const PROBE_PAD = Math.round(clamp(num("flippad", 32), 0, 64));
   const FOLLOW = clamp(num("flipfollow", 1), 0, 1.5), FOLLOW_MAX = 12;
+  const ALIGN_FADE = q.get("flipalignfade") !== "0";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5)
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
@@ -1384,7 +1385,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
               alignW[qi] = w; alignD[qi] = w * offAt(Z); alignT[qi] = w * al.leadNow;
             }
           }
-          for (let qi = 0; qi < BREAK_RAYS; qi += 1) if (alignW[qi] > 0) { d[qi * R + 4] += alignD[qi]; d[qi * R + 6] += alignT[qi]; }
+          // (proof review) ... and its plunging lip shrinks to nothing toward the box over the same zone: a full drawn lip moved 8 to 12 m
+          // forward of the sheet's own swell stood in the shallows as a dark detached slab (p5-proof on-q3-t09.25, t09.75)
+          for (let qi = 0; qi < BREAK_RAYS; qi += 1) if (alignW[qi] > 0) { d[qi * R + 4] += alignD[qi]; d[qi * R + 6] += alignT[qi]; if (ALIGN_FADE) d[qi * R + 7] *= 1 - alignW[qi]; }
         }
       }
     } catch (e) { fail(e); }
