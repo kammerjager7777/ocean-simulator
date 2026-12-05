@@ -230,11 +230,12 @@ export function createRockTracker() {
   const held = new Float32Array(n).fill(1), last = new Float32Array(n).fill(-99), arrivals = {};
   // the impact's own draw of kappa, the last wave's jet, strength and Hw (kept when the slot turns to the next wave)
   const kap = new Float32Array(n).fill(SPRAY.KAPPA), cur = new Float32Array(n * 3), prev = new Float32Array(n * 3);
-  // One draw of the jet's factor an impact: the same along some metres of cliff (a noise along the line, 6 m cells),
-  // another for each wave. Near enough normal: three hashes' sum.
+  // One draw of the jet's factor an impact: the same along some metres of cliff (a noise along the line, in cells
+  // 3 to 8 m long: the length and where the cells lie drawn anew each wave), another for each wave: some stretches
+  // throw a tall plume and others a low splash, and not the same ones next time. Near enough normal: three hashes' sum.
   const h1 = (x) => { const v = Math.sin(x * 12.9898 + 78.233) * 43758.5453; return v - Math.floor(v); };
   const gaussAt = (cell, wave) => 2 * (h1(cell * 1.31 + wave * 7.77) + h1(cell * 2.17 + wave * 3.31 + 5) + h1(cell * 0.73 + wave * 11.3 + 9) - 1.5);
-  const kappaAt = (arcM, wave) => { const x = arcM / 6, i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return SPRAY.KAPPA * Math.exp(SPRAY.SIGMA_IMPACT * (gaussAt(i, wave) * (1 - u) + gaussAt(i + 1, wave) * u)); };
+  const kappaAt = (arcM, wave) => { const x = arcM / (SPRAY.CELL[0] + (SPRAY.CELL[1] - SPRAY.CELL[0]) * h1(wave * 5.13 + 2)) + 17 * h1(wave * 3.71 + 4), i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return SPRAY.KAPPA * Math.exp(SPRAY.SIGMA_IMPACT * (gaussAt(i, wave) * (1 - u) + gaussAt(i + 1, wave) * u)); };
   const stats = { version: 0, stations: [], summary: null, live: 0, maxHw: 0, arrivals };
   if (typeof globalThis !== "undefined") globalThis.__rock = stats;
   function update({ B, bake, shoreU, I, lip, time = 0 }) {

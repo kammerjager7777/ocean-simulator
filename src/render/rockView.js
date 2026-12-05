@@ -18,6 +18,8 @@ import { LIP_TEX_UNIT } from "./lipView.js";
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 export const ROCK_SPRAY_ON = ROCK_ON && Q.get("rockspray") !== "0";
 export const ROCK_SPRAY_N = Math.max(1000, Math.min(2000000, Number(Q.get("rocksprayn")) || 300000));
+// ?rockpop=a|b|c: one population alone (drops, spume, mist): a debug view
+const POP_ONLY = { a: 0, b: 1, c: 2 }[Q.get("rockpop")] ?? -1;
 const f = (v) => Number(v).toFixed(5);
 const rad = (d) => f((d * Math.PI) / 180);
 
@@ -29,7 +31,7 @@ uniform highp sampler2D uLip; uniform mat4 viewProj; uniform vec3 uEye; uniform 
 uniform vec2 uWind;   // the air's velocity at spray height, m/s (x, z)
 uniform float uPer;   // the swell's period, s
 uniform float uPx;
-out vec4 vCol; out float vSoft;
+out vec4 vCol; out float vSoft; out float vSeed;
 const float G = ${f(GRAVITY)};
 float hsh(float n) { return fract(sin(n * 12.9898 + 78.233) * 43758.5453); }
 // Gunn & Kinzer (1949): the terminal speed of a drop D mm across
@@ -41,9 +43,10 @@ ${GK.slice(1).map((r, i) => `  if (D <= ${f(r[0])}) return mix(${f(GK[i][1])}, $
 float lnCosh(float x) { x = abs(x); return x + log(1.0 + exp(-2.0 * x)) - 0.693147; }
 void main() {
   float id = float(gl_VertexID);
-  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vCol = vec4(0.0); vSoft = 0.0;
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vCol = vec4(0.0); vSoft = 0.0; vSeed = 0.0;
   float rp = hsh(id * 0.377 + 3.0);
   int pop = rp < ${f(S.SHARE_A)} ? 0 : rp < ${f(S.SHARE_A + S.SHARE_B)} ? 1 : 2;
+  if (${POP_ONLY} >= 0 && pop != ${POP_ONLY}) return;
   float r1 = hsh(id * 0.731 + 1.0), r2 = hsh(id * 1.913 + 2.0), r3 = hsh(id * 0.71 + 13.17), r4 = hsh(id * 1.37 + 5.0), r5 = hsh(id * 2.1 + 3.7);
   float r6 = hsh(id * 0.9 + 5.3), r7 = hsh(id * 0.3 + 9.1), r8 = hsh(id * 3.1 + 2.3), r9 = hsh(id * 0.53 + 6.1), r10 = hsh(id * 1.71 + 4.4);
   float life = pop == 0 ? ${f(S.LIFE_A)} : pop == 1 ? mix(${f(S.LIFE_B[0])}, ${f(S.LIFE_B[1])}, r2) : mix(${f(S.LIFE_C[0])}, ${f(S.LIFE_C[1])}, r2);
@@ -73,7 +76,8 @@ void main() {
   vec2 n = c4.zw, tg = vec2(-n.y, n.x), hd = n * cos(ph) + tg * sin(ph);
   float ve = v * ${f(Math.sqrt(S.LOSS))};
   vec3 V = vec3(hd.x * sin(th), cos(th), hd.y * sin(th)) * ve;
-  float tb = mix(${f(S.TB1)}, ${f(S.TB0)}, smoothstep(${f(S.TB_V0)}, ${f(S.TB_V1)}, v));
+  // (not before half its rise time: a fast sheet carries its water most of the way up)
+  float tb = max(mix(${f(S.TB1)}, ${f(S.TB0)}, smoothstep(${f(S.TB_V0)}, ${f(S.TB_V1)}, v)), ${f(S.TB_RISE)} * V.y / G);
   // the sheet: from the water piled on the wall (the bore's height), ballistic
   vec2 x0 = c4.xy + tg * (r10 - 0.5) * 0.9 + n * 0.15;
   float ts = min(age, tb);
@@ -91,15 +95,21 @@ void main() {
     p.y += dy;
     p.xz += uWind * s + (V.xz - uWind) * tau * (1.0 - exp(-s / tau));
   }
-  // it ends on the water, or on the island (inside the cliff's line and under its top)
+  // spume and mist spread as they go (the air's own churn: a puff's middle wanders as the puff grows), up and down
+  // as well as sideways, so they hang as a ragged haze and not as a level sheet. ASSUMPTION: 0.5 and 1.1 m sqrt(s).
+  if (pop > 0) p += (vec3(hsh(id * 0.47 + 8.1), hsh(id * 0.83 + 1.9), hsh(id * 1.29 + 6.7)) - 0.5) * vec3(1.0, 0.8, 1.0) * (pop == 1 ? 0.5 : 1.1) * sqrt(s) * 2.0;
+  // it ends on the water, or on the island (inside the cliff's line and under its top): a drop that lands, spume
+  // that settles on the rock. Mist goes on over the top with the wind.
   if (p.y < 0.0) return;
-  if (dot(p.xz - c4.xy, n) < 0.0 && p.y < c6.z) return;
-  // what is drawn: the sheet's dense white; drops; spume thinning as it spreads; a puff of mist that grows and fades
+  float over = step(dot(p.xz - c4.xy, n), 0.0);
+  if (over > 0.5 && p.y < c6.z + (pop == 1 ? 0.25 : 0.05)) return;
+  // what is drawn: the sheet's dense white; drops; spume thinning as it spreads; mist: many small faint puffs near
+  // the wall that grow and thin out, each far too thin to hide what is behind it (the rock shows through the haze)
   float drop = smoothstep(0.0, 0.12, s);
   float sizeM, al;
   if (pop == 0) { sizeM = mix(0.05, 0.13, r10) * (1.0 + 0.4 * s); al = 0.6; }
-  else if (pop == 1) { sizeM = 0.22 + 0.45 * s + 0.2 * r10; al = 0.08 / (1.0 + 1.2 * s); }
-  else { sizeM = 0.7 + 1.2 * sqrt(s) * (0.7 + 0.6 * r10); al = 0.04 * 0.7 / sizeM; }
+  else if (pop == 1) { sizeM = 0.2 + 0.4 * s + 0.2 * r10; al = 0.055 / (1.0 + 1.5 * s); }
+  else { sizeM = 0.3 + 0.8 * sqrt(s) * (0.7 + 0.6 * r10); al = 0.016 * 0.3 / sizeM; }
   sizeM = mix(mix(0.12, 0.24, r10), sizeM, drop); al = mix(0.38, al, drop);
   al *= smoothstep(0.0, 0.04, age) * (1.0 - smoothstep(0.7 * life, life, age));
   vec4 qp = viewProj * vec4(p, 1.0);
@@ -111,18 +121,27 @@ void main() {
   float fs = pow(max(dot(vd, L), 0.0), 6.0) * smoothstep(-0.05, 0.15, L.y);
   float white = mix(mix(0.9, 0.8, float(pop) * 0.5), 0.97, 1.0 - drop);
   vCol = vec4(mix(vec3(0.74, 0.81, 0.87), vec3(0.98), white) * dayTint * (1.0 + 0.8 * fs), al);
-  vSoft = pop == 2 ? mix(1.0, 0.0, 1.0 - drop) : 0.0;
+  vSoft = pop == 0 ? 0.0 : drop * (pop == 2 ? 1.0 : 0.6); vSeed = r7 * 61.0 + r9 * 17.0;
   gl_Position = qp;
 }`;
   const fs = `#version 300 es
 precision highp float;
-in vec4 vCol; in float vSoft; out vec4 o;
+in vec4 vCol; in float vSoft; in float vSeed; out vec4 o;
+float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 x) { vec2 i = floor(x), f = x - i; f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
 void main() {
   vec2 c = gl_PointCoord * 2.0 - 1.0; float r2 = dot(c, c);
-  if (r2 > 1.0 || vCol.a <= 0.003) discard;
-  // lit from above; a puff of mist is softer at its edge than a drop
+  if (r2 > 1.0 || vCol.a <= 0.0005) discard;
+  // lit from above
   vec3 col = vCol.rgb * mix(0.86, 1.0, clamp(0.5 - 0.5 * c.y, 0.0, 1.0));
-  o = vec4(col, vCol.a * exp(-mix(2.5, 3.5, vSoft) * r2) * (1.0 - r2));
+  float a = vCol.a * exp(-mix(2.5, 3.5, vSoft) * r2) * (1.0 - r2);
+  // a puff of spume or mist is no disc: its edge is torn (a noise of the puff's own, eating in from the rim)
+  if (vSoft > 0.0) {
+    float nz = 0.6 * vn(c * 1.7 + vSeed) + 0.4 * vn(c * 3.9 + 1.7 * vSeed);
+    a *= mix(1.0, smoothstep(0.15 + 0.5 * r2, 0.55 + 0.5 * r2, nz) * 1.8, vSoft);
+  }
+  o = vec4(col, a);
 }`;
   const sh = (t, src) => { const x = gl.createShader(t); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.error("rock spray compile fail", gl.getShaderInfoLog(x)); return x; };
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);

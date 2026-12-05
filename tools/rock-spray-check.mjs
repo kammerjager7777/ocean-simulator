@@ -13,7 +13,7 @@ const { islandAt, clampShelfDepth, SHELF_DEFAULT } = await import("../src/physic
 const { peakPeriodFor } = await import("../src/physics/shoreWaves.js");
 const { detectBreakers } = await import("../src/physics/breakers.js");
 const { buildRock } = await import("../src/physics/breakRock.js");
-const { SPRAY, terminalSpeed, dropRise, sprayPoint, sheetTop, breakupTime } = await import("../src/physics/rockSpray.js");
+const { SPRAY, terminalSpeed, dropRise, sprayPoint, sheetTop, breakupTime, sheetUp } = await import("../src/physics/rockSpray.js");
 const g = 9.81, f = (v, d = 2) => v.toFixed(d);
 
 function front(size, H, T) {
@@ -26,7 +26,7 @@ console.log(`kappa: median ${f(kMed)}, p95 ${f(k95)} (sigma ${f(SPRAY.SIGMA, 4)}
 console.log("\n1. the sheet (no breakup): top above its start = 0.6 (v cos tilt)^2 / 2g; above still water with a start at Hw / 2");
 for (const [size, H, T] of [[250, 2.5, 8], [250, 2, 12], [250, 1, 8], [250, 0.5, 8], [1000, 2.5, 8]]) {
   const s = front(size, H, T), m = s.front;
-  const row = [kMed, k95].map((k) => { const v = k * m.v0; return `kappa ${f(k, 1)}: v ${f(v, 1)} m/s, vertical ${f(sheetTop(v, 0))} m, tilted 20 deg ${f(sheetTop(v))} m (+${f(m.Hw / 2)} = ${f(sheetTop(v) + m.Hw / 2)} m above still water), breakup at ${f(breakupTime(v))} s`; });
+  const row = [kMed, k95].map((k) => { const v = k * m.v0; return `kappa ${f(k, 1)}: v ${f(v, 1)} m/s, vertical ${f(sheetTop(v, 0))} m, tilted 20 deg ${f(sheetTop(v))} m (+${f(m.Hw / 2)} = ${f(sheetTop(v) + m.Hw / 2)} m above still water), breakup at ${f(breakupTime(v))} s (rise ${f(sheetUp(v) / g)} s)`; });
   console.log(` ${size} m, ${H} m ${T} s: v0 = u f(Fr) = ${f(m.v0)} m/s (u ${f(m.u)}, Fr ${f(m.Fr)}), cliff top ${f(s.yTop)} m\n   ${row.join("\n   ")}`);
 }
 console.log(" plan 1.5 (u 3.6 m/s): v0 median 10.7 m/s -> 3.5 m; p95 21 m/s -> 13 m (0.6 v^2 / 2g, vertical)");
@@ -54,7 +54,7 @@ console.log("\n3. with the shader's breakup (250 m, 2.5 m 8 s, start at Hw / 2, 
 { const s = front(250, 2.5, 8), m = s.front;
   for (const k of [kMed, k95]) {
     const v = k * m.v0, cells = [];
-    for (const D of [4, 2, 0.5, 0.2, 0.03]) {
+    for (const D of [4, 2, 1, 0.5, 0.2, 0.03]) {
       let top = 0, tt = 0; for (let t = 0; t < 8; t += 0.002) { const z = sprayPoint({ v, y0: m.Hw / 2, D }, t)[2]; if (z > top) { top = z; tt = t; } }
       cells.push(`${D} mm: ${f(top)} m at ${f(tt)} s`);
     }
