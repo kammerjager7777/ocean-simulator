@@ -194,8 +194,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const FOLLOW = clamp(num("flipfollow", 1), 0, 1.5), FOLLOW_MAX = 12;
   // ?flipfall= when an impact needs a fall before it to make foam: 1 until that part of the lip has landed, ?flipland= s after it overturned (default 0.5); 2 always (first final proof); 0 never (first proof)
   const FALL = Math.round(clamp(num("flipfall", 1), 0, 2)), LAND_T = clamp(num("flipland", 0.5), 0, 3);
-  const ALIGN_FADE = q.get("flipalignfade") !== "0";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5)
+  const ALIGN_FADE = q.get("flipalignfade") !== "0", ALIGN_FADE_IN = q.get("flipalignfade") !== "2";   // ?flipalignfade=0: the neighbours' lip keeps its size (rounds 2 to 5); 2 (UNRUN): it shrinks beyond the box's ends only, the drawn lip of the box's own stations stays and rides on the box's wave (the first proof's look without the slab: a double draw)
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
+  const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
   const LIPFOAM = clamp(Math.round(num("fliplipfoam", 2)), 0, 2), IMP_G = clamp(num("flipimpg", 8), 2, 60);
@@ -1392,12 +1393,12 @@ export async function createFlipBoxes({ gl, islandGpu }) {
               if (Z < -ALIGN_M || Z > L + ALIGN_M || X < b.shift * b.h - 12 || X > (b.shift + b.nx) * b.h + 12) continue;
               const u = Z < 0 ? -Z / ALIGN_M : Z > L ? (Z - L) / ALIGN_M : 0, w = kf * (1 - u * u * (3 - 2 * u));
               if (w <= alignW[qi]) continue;
-              alignW[qi] = w; alignD[qi] = w * offAt(Z); alignT[qi] = w * al.leadNow;
+              alignW[qi] = w; alignD[qi] = w * offAt(Z); alignT[qi] = w * al.leadNow; alignIn[qi] = u === 0 ? 1 : 0;
             }
           }
           // (proof review) ... and its plunging lip shrinks to nothing toward the box over the same zone: a full drawn lip moved 8 to 12 m
           // forward of the sheet's own swell stood in the shallows as a dark detached slab (p5-proof on-q3-t09.25, t09.75)
-          for (let qi = 0; qi < BREAK_RAYS; qi += 1) if (alignW[qi] > 0) { d[qi * R + 4] += alignD[qi]; d[qi * R + 6] += alignT[qi]; if (ALIGN_FADE) d[qi * R + 7] *= 1 - alignW[qi]; }
+          for (let qi = 0; qi < BREAK_RAYS; qi += 1) if (alignW[qi] > 0) { d[qi * R + 4] += alignD[qi]; d[qi * R + 6] += alignT[qi]; if (ALIGN_FADE && (ALIGN_FADE_IN || alignIn[qi] === 0)) d[qi * R + 7] *= 1 - alignW[qi]; }
         }
       }
     } catch (e) { fail(e); }
