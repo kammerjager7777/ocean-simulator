@@ -2711,6 +2711,11 @@ function flipSeaFs(src) {
   // the sea's foam cover is faded out over the island's shallows (foamSh); where a box has laid its foam it is shown
   const fo = "    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;";
   if (src.split(fo).length === 2) src = src.replace(fo, "    foamSh = max(foamSh, clamp(vFlip.z, 0.0, 1.0));\n" + fo);
+  // (step 4) whitewater from the box: a mesh pixel's aeration (vFlip.y - 1) and the sheet's column aeration (vFlip.x) are
+  // foam cover, drawn with the sea's own fresh-foam look (opaque, lit white). No sampler.
+  const fc = "    color = mix(waterB, foamCol, fa);";
+  if (src.split(fc).length === 2) src = src.replace(fc, "    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, vFlip.y - 1.0) : smoothstep(0.05, 0.6, vFlip.x);\n      if (fwF > 0.0) { foamCol = mix(foamCol, foamWhiteG, 0.85 * fwF); fa = max(fa, fwF); } }\n" + fc);
+  else console.info("[flip] sea shader: the foam hook was not found (whitewater from the box is off)");
   return src + `
 void main() {
   vNormal = vNormalF;

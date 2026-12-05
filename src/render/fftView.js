@@ -270,15 +270,22 @@ vec4 flipAt(vec2 q) {
 const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec3(0.0);
   if (uFlipM.x > 0.5) {
     // a box's mesh: the sea's fields at its x, z, its own place and normal
+    // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
+    // (1 - weight), so the curl shrinks into the sheet (the sea's own height and normal at p are in vWorld, vNormal here).
+    // vFlip.x: 0 only on the rim that lies on the sheet; vFlip.y: 1 + the vertex's aeration (0..1).
+    float seaY = vWorld.y; vec3 seaN = vNormal;
     vec4 T = flipAt(p);
-    float sN = meta.z > 2.0 ? -1.0 : 1.0;
+    float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
+    float mz = meta.z - 8.0 * qR;
+    float sN = mz > 2.0 ? -1.0 : 1.0;
     float qA = floor((meta.y + 2.0) / 4.0);          // how clear of the sheet the vertex stands, 0..15 (flipBoxes.js useSnap)
-    vec2 nH = vec2(meta.y - 4.0 * qA, meta.z - (sN < 0.0 ? 4.0 : 0.0));
-    vWorld = vec3(p.x, meta.x, p.y);
-    vNormal = vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y);
+    vec2 nH = vec2(meta.y - 4.0 * qA, mz - (sN < 0.0 ? 4.0 : 0.0));
+    float yM = mix(mix(seaY, T.x, T.y), meta.x, T.y);
+    vWorld = vec3(p.x, yM, p.y);
+    vNormal = normalize(mix(seaN, vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y), T.y) + vec3(0.0, 1e-4, 0.0));
     vSea.w = 0.0;
-    vSurfY = meta.x;
-    vFlip = vec3(T.y * qA / 15.0, 1.0, gFlipFoam);
+    vSurfY = yM;
+    vFlip = vec3(clamp(qA / 4.0, 0.0, 1.0) * step(0.004, T.y), 1.0 + qR / 15.0, gFlipFoam);
   } else if (meta.w < 2.5 && uIsland > 0.5) {
     vec4 T = flipAt(vWorld.xz);
     vFlip.z = gFlipFoam;
@@ -291,6 +298,7 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec3(0.0);
       vWorld.y = mix(vWorld.y, T.x, T.y);
       vNormal = normalize(mix(vNormal, nB, T.y));
       vSea.w *= 1.0 - T.y;
+      vFlip.x = T.z * T.y;   // (step 4) the column's aeration: whitewater on the sheet
     }
   }
   vNormalF = vNormal;

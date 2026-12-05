@@ -326,7 +326,10 @@ function frame(now) {
   // Before any reader asks for the island this frame (island.js useIsland rebuilds it on a new tide).
   if (islandOn) setIslandTide(tideIn ? Number(tideIn.value) : 0);
   // (#131 step 3: the sea's clock never waits for a FLIP box; the boxes follow it, flipBoxes.js advance)
-  const waitCard = surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG;
+  // (#131 step 4: a frame whose FLIP box work is still on the GPU waits for it, as for the card: the next step takes the wall time, up to
+  // the cap, so a slow GPU lowers the frame rate and not the sea's speed. Such a frame draws nothing: the GPU is the box's.)
+  const flipWait = !!(flipBoxes && flipBoxes.busy && state && !pause.checked && flipBoxes.busy());
+  const waitCard = (surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG) || flipWait;
   if (!waitCard) last = now;
   const t0 = performance.now();
   if (perf) perf.beginPhysics();
@@ -514,7 +517,7 @@ function frame(now) {
       }
     }
   }
-  if (!noDraw || pause.checked || (capT && capT.length && simTime >= capT[0] - 1e-6)) view.draw(state, flags.checked);
+  if ((!noDraw || pause.checked || (capT && capT.length && simTime >= capT[0] - 1e-6)) && !flipWait) view.draw(state, flags.checked);
   const fine = state.chopPatch && state.chopPatch.modes
     ? ` · Fine chop on its own ${state.chopPatch.size} m patch (${state.chopPatch.longest.toFixed(1)} to ${state.chopPatch.shortest.toFixed(1)} m waves): ${state.chopPatch.significantHeight.toFixed(2)} m`
     : "";

@@ -237,7 +237,8 @@ if (mode === "shots") {
         cur[w] = c; liveW.push(w);
         console.log(`row ${w} ` + JSON.stringify({ held, id, live: st.boxes.length, phase: c.phase, age: c.age, particles: c.particles, fluidCells: c.fluidCells, volume: c.volume, oceanVolume: c.oceanVolume, drift: c.drift,
           volSmooth: c.volSmooth, maxSpeed: c.maxSpeed, residual: c.residual, dt: c.dt, substeps: c.substeps, gpuMs: c.gpuMs, shift: c.shift, nan: c.nan, mesh: c.mesh, lo: c.lo, hi: c.hi,
-          volume0: c.volume0, inflow: c.inflow, volBudget: c.volBudget, driftBudget: c.driftBudget, lag: c.lag, weight: c.weight, sor: c.sor, spray: c.spray, foam: c.foam }));
+          volume0: c.volume0, inflow: c.inflow, volBudget: c.volBudget, driftBudget: c.driftBudget, lag: c.lag, lagShown: c.lagShown, weight: c.weight, sor: c.sor, spray: c.spray, foam: c.foam,
+          tubeNow: c.tubeNow, tubePeak: c.tubePeak, tubeLines: c.tubeLines, tubeLinesPeak: c.tubeLinesPeak, overNow: c.overNow, overPeak: c.overPeak, dSpray: c.dSpray, dFoam: c.dFoam, dBubble: c.dBubble, residualMean: c.residualMean }));
         // the cameras follow the box's own crest (never backwards, at most 2.5 m a step)
         const xNow = d.backX + d.boxCrest;
         camX[w] = camX[w] == null ? xNow : Math.max(camX[w], Math.min(xNow, camX[w] + 2.5));
@@ -289,17 +290,23 @@ if (mode === "shots") {
 } else if (mode === "fps") {
   const secs = Number(opt("secs", "10")), reps = Number(opt("reps", "2")), view = opt("view", "three");
   let Ts = null, ps = null;
-  const measure = (p, ms) => p.evaluate((ms) => new Promise((res) => {
-    const t0 = performance.now(), s0 = window.__simT, h0 = window.__oceanHeld || 0; let n = 0, live = 0, over = 0, lines = 0, lag = 0;
+  // (step 4) --simsecs N: stop after N s of sea time (a slow box still runs through its break), --secs is then the wall cap.
+  // fps = the frames that stepped the sea (a frame that waits for the box draws nothing) a wall second; fpsMin, simRateMin:
+  // the worst whole wall second. lagMax: the sea's time less the time of the box water drawn (clockLagMax: before a frame's substeps).
+  const simSecs = Number(opt("simsecs", "0"));
+  const measure = (p, ms) => p.evaluate(([ms, simSecs]) => new Promise((res) => {
+    const t0 = performance.now(), s0 = window.__simT, h0 = window.__oceanHeld || 0; let n = 0, live = 0, over = 0, lines = 0, lag = 0, clockLag = 0, tube = 0, tubeLines = 0, dPeak = 0;
+    let w0 = t0, wS = s0, wH = h0, wN = 0, fpsMin = Infinity, rateMin = Infinity;
     const f = () => {
-      n += 1;
-      if (globalThis.__flip && globalThis.__flip.on) { const bs = globalThis.__flip.boxes(); if (bs.some((x) => x.phase !== "seed")) live += 1; for (const x of bs) { over = Math.max(over, x.overNow || 0); lines = Math.max(lines, x.overLines || 0); lag = Math.max(lag, x.lag || 0); } }
-      const el = performance.now() - t0;
-      if (el >= ms) res({ wall: el / 1000, frames: n, fps: n / (el / 1000), simAdvance: window.__simT - s0, heldFrames: (window.__oceanHeld || 0) - h0, liveFrames: live, overturnedPeak: over, overturnedLines12: lines, lagMax: lag }); else requestAnimationFrame(f);
+      n += 1; wN += 1;
+      if (globalThis.__flip && globalThis.__flip.on) { const bs = globalThis.__flip.boxes(); if (bs.some((x) => x.phase !== "seed")) live += 1; for (const x of bs) { over = Math.max(over, x.overNow || 0); lines = Math.max(lines, x.overLines || 0); lag = Math.max(lag, x.lagShown || 0); clockLag = Math.max(clockLag, x.lag || 0); tube = Math.max(tube, x.tubePeak || 0); tubeLines = Math.max(tubeLines, x.tubeLinesPeak || 0); dPeak = Math.max(dPeak, x.dPeak || 0); } }
+      const now = performance.now(), el = now - t0, held = (window.__oceanHeld || 0) - h0;
+      if (now - w0 >= 1000) { const hd = (window.__oceanHeld || 0) - wH; fpsMin = Math.min(fpsMin, (wN - hd) / ((now - w0) / 1000)); rateMin = Math.min(rateMin, (window.__simT - wS) / ((now - w0) / 1000)); w0 = now; wS = window.__simT; wH = window.__oceanHeld || 0; wN = 0; }
+      if (el >= ms || (simSecs > 0 && window.__simT - s0 >= simSecs)) res({ wall: el / 1000, frames: n, rafFps: n / (el / 1000), fps: (n - held) / (el / 1000), fpsMin, simAdvance: window.__simT - s0, simRateMin: rateMin, heldFrames: held, liveFrames: live, tubePeak: tube, tubeLines12: tubeLines, overturnedPeak: over, overturnedLines12: lines, lagMax: lag, clockLagMax: clockLag, diffusePeak: dPeak }); else requestAnimationFrame(f);
     };
     requestAnimationFrame(f);
-  }), ms);
-  for (let r = 0; r < reps; r += 1) for (const flip of [true, false]) {
+  }), [ms, simSecs]);
+  for (let r = 0; r < reps; r += 1) for (const flip of (opt("off", "1") === "0" ? [true] : [true, false])) {
     const pg = await open(flip);
     const s0 = await start(pg);
     if (!s0) { await pg.p.close(); continue; }
@@ -321,7 +328,7 @@ if (mode === "shots") {
     await pg.p.evaluate(() => { window.__holdAt = Infinity; window.__heldAt = -1; document.querySelector("#pause").checked = false; });
     const m = await measure(pg.p, secs * 1000);
     m.simRate = m.simAdvance / m.wall;   // sim seconds a wall second: 1 is real time
-    console.log(`fps ${flip ? "on " : "off"} rep ${r} ` + JSON.stringify(m) + (flip ? " boxes " + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, gpuMs: x.gpuMs, substeps: x.substeps, particles: x.particles, h: x.h, hPlan: x.hPlan, dims: x.dims, sor: x.sor, lag: x.lag, weight: x.weight, overPeak: x.overPeak, residual: x.residual })) : "fallback " + __flip.reason))) : ""));
+    console.log(`fps ${flip ? "on " : "off"} rep ${r} ` + JSON.stringify(m) + (flip ? " boxes " + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, gpuMs: x.gpuMs, substeps: x.substeps, particles: x.particles, h: x.h, hPlan: x.hPlan, dims: x.dims, cells: x.cells, size: [x.length, x.top - x.y0, x.width], sor: x.sor, lag: x.lag, lagMax: x.lagMax, weight: x.weight, tubePeak: x.tubePeak, tubeLinesPeak: x.tubeLinesPeak, overPeak: x.overPeak, residual: x.residual, residualMean: x.residualMean, dSpray: x.dSpray, dFoam: x.dFoam, dBubble: x.dBubble, dPeak: x.dPeak, spray: x.spray })) : "fallback " + __flip.reason))) : ""));
     if (flip) console.log(`fps on rep ${r} stats ` + JSON.stringify(await pg.p.evaluate(() => (__flip.on ? __flip.stats() : null))));
     await pg.p.screenshot({ path: `${out}/fps-${flip ? "on" : "off"}-${r}.png` });
     report(pg, `fps ${flip ? "on" : "off"} rep ${r}`);
@@ -345,7 +352,12 @@ if (mode === "shots") {
   await holdAt(pg, until);
   await p.screenshot({ path: `${out}/watch.png` });
   console.log("__flip: " + await p.evaluate(() => (typeof globalThis.__flip === "undefined" ? "undefined" : JSON.stringify(__flip.on ? { stats: __flip.stats(), boxes: __flip.boxes().map((x) => ({ id: x.id, phase: x.phase, dims: x.dims, particles: x.particles, drift: x.drift })), past: __flip.past() } : { on: false, reason: __flip.reason }))));
+  // (step 4) once more over every program now, after the boxes module has set its atlas unit; every line that names uFlipH is printed whole
+  await p.evaluate(() => { if (globalThis.__samplerCheckScan) globalThis.__samplerCheckScan(); }); await p.waitForTimeout(300);
   console.log("sampler lines: " + pg.log.sampler.length); for (const s of pg.log.sampler.slice(0, 40)) console.log("  " + s.slice(0, 300));
+  const fl = pg.log.sampler.filter((s) => s.includes("uFlipH"));
+  console.log("uFlipH lines: " + fl.length + " units " + JSON.stringify(fl.map((s) => (/uFlipH@(\d+)/.exec(s) || [])[1])));
+  if (fl.length) console.log("  last: " + fl[fl.length - 1]);
   report(pg, "watch");
   await p.close();
 }

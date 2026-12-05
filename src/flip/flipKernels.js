@@ -7,6 +7,9 @@
 // u at (i, j+½, k+½), v at (i+½, j, k+½), w at (i+½, j+½, k); φ, p at the cell centre.
 
 export const PARTICLE_BYTES = 32;
+// (step 4) diffuse particles of a live box (spray, foam, bubbles; Ihmsen et al. 2012): a ring of DCAP, two vec4 each:
+// (position in the track frame, life s; velocity, kind: 1 spray, 2 foam, 3 bubble). life <= 0: free.
+export const DCAP = 65536;
 export const ACC = 8; // i32 per node: Σw·u, Σw·v, Σw·w, Σw (u), Σw (v), Σw (w), φp min, particle count
 
 // particle radius for the particle level set, in h (?fliprp=); set before any kernel source is built
@@ -26,6 +29,8 @@ struct Params {
   vc: vec4<f32>,     // volume control: divergence target (1/s); stats margin (cells off the x/z walls); 1 = free-slip side walls; 0
   nb: vec4<f32>,     // live box, its neighbours along the crest (tiles of one stretch): this cell row k is row k + nb.x of the
                      // low-z neighbour, k + nb.y of the high-z one; nb.z, nb.w: 1 when there is one
+  df: vec4<f32>,     // live box (step 4): diffuse emission gain (0: none); end taper zone, cells; its rate at the wall, 1/s;
+                     // the wave-crest potential's speed threshold, in wave speeds
 };
 @group(0) @binding(0) var<uniform> P: Params;
 struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bits 8-15 age
@@ -96,6 +101,17 @@ fn nbNode(c: vec3<i32>, off: f32, len: u32) -> u32 {
   let n = NN();
   let k = max(c.z + i32(off), 0);
   return min(u32(c.x + (n.x + 1) * (c.y + (n.y + 1) * k)), len - 1u);
+}
+// (step 4) the end zones along the crest (the last df.y cells before a side wall with no neighbour): the velocity is
+// drawn to the ocean's at a rate that falls from df.z at the wall to 0 at the zone's inner end, so the wave there
+// loses its overturning and the lip's height ramps down toward the box's ends. → the weight for one pass.
+fn taperW(k: i32) -> f32 {
+  if (P.df.y <= 0.0) { return 0.0; }
+  var d = 1.0e9;
+  if (P.nb.z < 0.5) { d = min(d, f32(k)); }
+  if (P.nb.w < 0.5) { d = min(d, f32(NN().z - 1 - k)); }
+  let s = clamp(1.0 - d / P.df.y, 0.0, 1.0);
+  return clamp(P.df.z * P.tm.x * s * s, 0.0, 1.0);
 }
 struct Tgt { eta: f32, etat: f32, ok: bool };
 fn tgtAt(i: i32, k: i32) -> Tgt {
@@ -203,7 +219,7 @@ export function flipKernels(bedWgsl, { box = false } = {}) {
 ${BOX ? `    // (step 3) a fast drop: water under two cells away on every side is air. It flies free as spray from here (p2g
     // leaves spray out, so it is off the mesh) and is foam again where it lands. The old test above (1.5 h outside
     // the level set) never fired in a live box: 0 spray particles in every run of steps 2b and 3.
-    if (ph > -1.2 * h && length(p.vel) > 0.6 * P.ph.x) {
+    if (ph > -1.2 * h && length(p.vel) > 0.25 * P.ph.x) {   // (step 4: 0.25 c, was 0.6: the small blobs the mesh leaves out are spray too)
       if (phi_phi(g + vec3<f32>(0.0, 2.0, 0.0)) > 0.0 && phi_phi(g - vec3<f32>(0.0, 2.0, 0.0)) > 0.0 && phi_phi(g + vec3<f32>(2.0, 0.0, 0.0)) > 0.0 &&
           phi_phi(g - vec3<f32>(2.0, 0.0, 0.0)) > 0.0 && phi_phi(g + vec3<f32>(0.0, 0.0, 2.0)) > 0.0 && phi_phi(g - vec3<f32>(0.0, 0.0, 2.0)) > 0.0) {
         spray = true; foam = false; p.age = 0.0;
@@ -559,7 +575,8 @@ override LAST: u32 = 0u;
 }`);
 
   // 10. G2P: u_p ← α(u_p + u − u_old) + (1 − α)u. Foam flag: near the surface and fast against the grid.
-  def("g2p", "part", [["parts", PART, "rw"], ["vel", VEC4, "r"], ["velOld", VEC4, "r"], ["phi", F32, "r"], ["cnt", U32, "r"], ["stats", AU32, "rw"]],
+  def("g2p", "part", [["parts", PART, "rw"], ["vel", VEC4, "r"], ["velOld", VEC4, "r"], ["phi", F32, "r"], ["cnt", U32, "r"], ["stats", AU32, "rw"],
+    ...(BOX ? [["dparts", VEC4, "rw"], ["dcnt", AU32, "rw"]] : [])],
     SAMPLE_VEL("vel") + SAMPLE_VEL("velOld") + SAMPLE_PHI("phi") + PART_MAIN + /* wgsl */`
   var p = parts[i];
   if ((p.flags & 4u) != 0u) { return; }
@@ -574,7 +591,35 @@ override LAST: u32 = 0u;
       let al = P.tm.z;
       p.vel = al * (p.vel + un - uo) + (1.0 - al) * un;
       if (abs(ph) < HH() && rel > 0.3 * P.ph.x && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
-      parts[i] = p;
+${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the water near the surface. Potentials: trapped air
+      // (the particle's speed against the grid's: what FLIP keeps of the turbulence), wave crest (fast water moving
+      // out along the surface normal: the lip's edge), both scaled by the kinetic energy. A crest particle is also
+      // marked as foam: the mesh's aeration is counted from the foam particles (flipSurface.js pick).
+      if (P.df.x > 0.0 && ph > -1.5 * HH()) {
+        let c0 = max(P.ph.x, 0.5);
+        let sp = length(p.vel);
+        let ek = clamp((sp * sp - 0.36 * c0 * c0) / (1.2 * c0 * c0), 0.0, 1.0);
+        let ita = clamp((rel - 0.12 * c0) / (0.5 * c0), 0.0, 1.0);
+        let gn = vec3<f32>(phi_phi(g + vec3<f32>(1.0, 0.0, 0.0)) - phi_phi(g - vec3<f32>(1.0, 0.0, 0.0)),
+                           phi_phi(g + vec3<f32>(0.0, 1.0, 0.0)) - phi_phi(g - vec3<f32>(0.0, 1.0, 0.0)),
+                           phi_phi(g + vec3<f32>(0.0, 0.0, 1.0)) - phi_phi(g - vec3<f32>(0.0, 0.0, 1.0)));
+        let gl = length(gn);
+        var iwc = 0.0;
+        if (gl > 1.0e-6 && sp > 1.0e-3) { iwc = smoothstep(0.5, 0.9, dot(p.vel, gn) / (sp * gl)) * smoothstep(0.85 * P.df.w, 1.15 * P.df.w, sp / c0); }
+        if (iwc > 0.5 && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }
+        let rate = P.df.x * ek * (1.5 * ita + 1.0 * iwc);
+        var s = pcg(i ^ pcg(P.it.x * 9781u + 77u));
+        if (f32(s >> 8u) / 16777216.0 < rate * P.tm.x) {
+          s = pcg(s); let r1 = f32(s >> 8u) / 16777216.0;
+          s = pcg(s); let r2 = f32(s >> 8u) / 16777216.0;
+          s = pcg(s); let r3 = f32(s >> 8u) / 16777216.0;
+          let jit = vec3<f32>(r1, r2, r3) - 0.5;
+          let j = atomicAdd(&dcnt[0], 1u) % ${DCAP}u;
+          dparts[j * 2u] = vec4<f32>(p.pos + jit * HH(), 1.2 + 1.6 * r1);
+          dparts[j * 2u + 1u] = vec4<f32>(p.vel + 0.3 * sp * jit + vec3<f32>(0.0, 0.1 * sp * r2, 0.0), 0.0);
+        }
+      }
+` : ""}      parts[i] = p;
     }
   }
   let sp = length(p.vel);
@@ -753,6 +798,13 @@ override PASS: u32 = 0u;
       let w = zoneW(c.x, c.z);
       if (w > 0.0) { ph = mix(ph, clamp(x.y + 0.5 * h - T.eta, -PHI_MAX * h, PHI_MAX * h), w); }
     }
+    // (step 4) the end zones along the crest: the velocity toward the ocean's, half the step's weight in each pass
+    let tw = 0.5 * max(taperW(min(c.z, nn.z - 1)), taperW(max(c.z - 1, 0)));
+    if (tw > 0.0) {
+      if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, tw); }
+      if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) { u.y = mix(u.y, tgtVel(T, x.x + 0.5 * h, x.z + 0.5 * h, x.y).y, tw); }
+      if (c.x < nn.x && c.y < nn.y && fr.z > 0.0) { u.z = mix(u.z, 0.0, tw); }
+    }
   }
   vel[n] = u;
   if (PASS != 1u && inCell(c)) { phi[n] = ph; }
@@ -775,11 +827,12 @@ override PASS: u32 = 0u;
     p.vel = mix(p.vel, nv.xyz, wn);
   }
   let w = zoneW(ci.x, ci.z);
-  if (w > 0.0) {
+  let tw = taperW(clamp(ci.z, 0, NN().z - 1));
+  if (w > 0.0 || tw > 0.0) {
     let T = tgtAt(ci.x, ci.z);
     if (T.ok) {
       if (w >= 0.75 && p.pos.y - T.eta > -(RP - 0.37) * HH()) { p.flags = p.flags | 4u; parts[i] = p; return; }
-      p.vel = mix(p.vel, tgtVel(T, p.pos.x, p.pos.z, p.pos.y), w);
+      p.vel = mix(p.vel, tgtVel(T, p.pos.x, p.pos.z, p.pos.y), max(w, tw));
     }
   }
   parts[i] = p;
@@ -838,6 +891,49 @@ override PASS: u32 = 0u;
   }
   let qi = i32(round(q * k));
   if (qi != 0) { atomicAdd(&bud[0], qi); }
+}`);
+
+  // (step 4) The diffuse particles, a substep (Ihmsen et al. 2012): classified by the water round them (the level set
+  // stands in for the neighbour count): spray in the air (ballistic, air drag), foam at the surface (carried by the
+  // grid's velocity, ageing), bubbles under it (buoyancy and drag toward the water's velocity; they do not age much).
+  // Spray dies on the sand; all die at the box's walls. Alive counts by kind into stats[10..12].
+  def("diffuse", "part", [["dparts", VEC4, "rw"], ["vel", VEC4, "r"], ["phi", F32, "r"], ["stats", AU32, "rw"]],
+    SAMPLE_VEL("vel") + SAMPLE_PHI("phi") + /* wgsl */`
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= ${DCAP}u) { return; }
+  let a = dparts[i * 2u];
+  if (a.w <= 0.0) { return; }
+  let b = dparts[i * 2u + 1u];
+  let h = HH(); let dt = P.tm.x; let grav = P.tm.w;
+  var pos = a.xyz; var v = b.xyz; var life = a.w; var kind = 2.0;
+  let g = toGrid(pos);
+  let nn = vec3<f32>(NN());
+  if (any(g < vec3<f32>(0.5)) || any(g > nn - 0.5) || any(pos != pos) || any(v != v)) { dparts[i * 2u] = vec4<f32>(0.0); return; }
+  let ph = phi_phi(g);
+  if (ph > 0.75 * h) {
+    kind = 1.0;
+    let sp = length(v);
+    v += dt * (vec3<f32>(0.0, -grav, 0.0) - 0.05 * sp * v);
+    pos += dt * v;
+    life -= 0.35 * dt;
+  } else if (ph < -1.0 * h) {
+    kind = 3.0;
+    let u = vel_vel(g);
+    v += 0.5 * (u - v);
+    v.y += 2.0 * grav * dt;
+    pos += dt * v;
+    life -= 0.25 * dt;
+  } else {
+    v = vel_vel(g);
+    pos += dt * v;
+    life -= dt;
+  }
+  let yb = bedY(pos.x, pos.z) + 0.02 * h;
+  if (pos.y < yb) { if (kind < 1.5) { life = 0.0; } pos.y = yb; v.y = max(v.y, 0.0); }
+  dparts[i * 2u] = vec4<f32>(pos, life);
+  dparts[i * 2u + 1u] = vec4<f32>(v, kind);
+  if (life > 0.0) { atomicAdd(&stats[9u + u32(kind)], 1u); }
 }`);
 
   // Cut-cell fractions from the bed texture (flipSolver.js bedFractions, on the GPU: the grid moves, so they are
