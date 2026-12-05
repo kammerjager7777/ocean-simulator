@@ -65,8 +65,8 @@ const BORE_T = 2.5, FADE_T = 1.5;                  // s after the lip has landed
 // breaker heights along the heading (was 4 + 10), lid at 1.4 (was 1.6). ?flipbehind= ?flipahead= ?fliptop=
 const QS_ = new URLSearchParams(globalThis.location ? globalThis.location.search : "");
 const qn_ = (k, d, lo, hi) => { const v = parseFloat(QS_.get(k)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
-const BEHIND = qn_("flipbehind", 4, 2, 6), AHEAD = qn_("flipahead", 10, 3, 12);   // (step 4: part 1's 4 + 10 again)   // box length, in breaker heights behind and in front of the crest
-const TOP = qn_("fliptop", 1.6, 1.1, 2);           // and its lid, breaker heights above still water
+const BEHIND = qn_("flipbehind", 3, 2, 6), AHEAD = qn_("flipahead", 5, 3, 12);   // (step 5: 3 + 5 now that the grid follows the box's crest; step 4: 4 + 10)   // box length, in breaker heights behind and in front of the crest
+const TOP = qn_("fliptop", 1.4, 1.1, 2);           // and its lid, breaker heights above still water
 const PER_COL = 42;                                // particles a column at the peak (live: 21 seeded, 27 once the band has filled, over 31 in the bore)
 const FLOOR_DEF = 1.15;                                // the box's floor, break depths under still water, where the bed is deeper
 const LAG_DEF = 1.0;                               // s a stretch may trail the sea before it is faded out early
@@ -169,7 +169,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const KV = Math.max(0, num("flipkv", 0)), SOR = Math.round(clamp(num("flipsor", 120), 10, 400));
   const LEAD = clamp(num("fliplead", LEAD_DEF), 0.3, 4), LOD = q.get("fliplod") === "1", RECENTRE = q.get("fliprecentre") !== "0", FREE_SIDES = q.get("flipsides") === "free", AMP = q.get("flipamp") !== "0";   // (step 4: on by default, by ?flipampk=)
   // step 3: the frame's GPU budget for all boxes, and what a substep costs (ms a cell and SOR sweep: measured)
-  const BUDGET_MS = clamp(num("flipms", 14), 1, 5000), FRAME_DT = clamp(num("flipframe", 0), 0, 0.05), CFL = clamp(num("flipcfl", 1.3), 0.3, 2), MARGIN = clamp(num("flipmargin", 3), 0.5, 8), LAG_MAX = clamp(num("fliplag", 1e6), 0.2, 1e6);   // (step 4: no box is given up for lag unless ?fliplag= asks)
+  const BUDGET_MS = clamp(num("flipms", 14), 1, 5000), FRAME_DT = clamp(num("flipframe", 0), 0, 0.05), CFL = clamp(num("flipcfl", 1.6), 0.3, 2), MARGIN = clamp(num("flipmargin", 3), 0.5, 8), LAG_MAX = clamp(num("fliplag", 1e6), 0.2, 1e6);   // (step 4: no box is given up for lag unless ?fliplag= asks)
   // owner guidance (NOTES-3 30): one live box at a time, on the largest breaker; 20 to 30 m of the crest (?flipwide=,
   // nearest the camera; down to ?flipwidemin= when the budget asks); cells no coarser than Hb / ?fliphb= (10), and
   // Hb / ?fliphblast= (8) only when the narrowest box still does not fit; ?flipone=0 gives the stretches their boxes back
@@ -202,7 +202,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     omega: clamp(num("flipmgw", 1.3), 0.8, 1.7), omegaC: 1.5, alpha: clamp(num("flipmga", 1.6), 1, 2), gamma: Math.round(clamp(num("flipmgg", 2), 1, 2)) };
   const floorOf = (bed, y0) => (TALL ? bed : Math.max(bed, y0));   // the bed a column's water stands on (step 4: the box's false floor where the bed is deeper)
   const ITS_FIX = Math.round(clamp(num("flipits", 0), 0, 400)), ITS_MIN = Math.round(clamp(num("flipitsmin", 24), 8, 400)), BIG = clamp(num("flipbig", 0.8), 0, 1);
-  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.08), 0.05, 0.3);   // (main.js: the sea's longest step, for a look at slow frames)
+  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.14), 0.05, 0.3);   // (step 5: 0.14 s, fewer sea frames to draw beside the box; lag stays under 0.2 s)   // (main.js: the sea's longest step, for a look at slow frames)
   let hSeen = 0;   // the largest breaker a plan was asked for lately (fades over 30 s)
   // the sea time of a frame once the boxes run too (the frames get longer by about what the boxes cost): what a plan pays for
   const planFrame = () => FRAME_DT || Math.min(0.05, 1.1 * frameDt + 1.5e-3 * BUDGET_MS);
