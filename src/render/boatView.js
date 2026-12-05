@@ -125,6 +125,10 @@ uniform float uClarK;
 uniform float uTwoSide;
 in vec2 vMat;
 uniform float uLit; uniform vec3 uEye; uniform vec3 uSkyHor; uniform vec3 uSkyZen; uniform vec3 uSunC;
+// #145 the day and night on the boat (sky.js boatLight): uAmbK the sky's light, uSunK the direct light (the sun by day,
+// the moon x phase by night), both relative to 11:00; uSunUp the true sun's elevation 0..1, for the water's bounce.
+// The speculars and glints take uSunC, which draw() sets to the same direct light. ?boatlight=old: 1, 1, 1.
+uniform vec3 uAmbK; uniform vec3 uSunK; uniform float uSunUp;
 uniform float uClipY; // #108 the underwater window's cube draws only what is above the water (-1e9 otherwise)
 ${UW_GLSL}
 ${uwShaftGlsl()}
@@ -132,7 +136,7 @@ out vec4 o;
 // #60 the sky the boat reflects: the sky keys (sky.js __oceanSky, linear) from horizon to zenith, the sea below
 vec3 envAt(vec3 r) {
   if (r.y >= 0.0) return mix(uSkyHor, uSkyZen, sqrt(clamp(r.y, 0.0, 1.0)));
-  return mix(uSkyHor * 0.35, vec3(0.012, 0.045, 0.06), clamp(-r.y * 4.0, 0.0, 1.0));
+  return mix(uSkyHor * 0.35, vec3(0.012, 0.045, 0.06) * uAmbK, clamp(-r.y * 4.0, 0.0, 1.0)); // #145 the sea dims with the sky
 }
 void main() {
   if (vW.y < uClipY) discard;
@@ -141,7 +145,7 @@ void main() {
   vec3 Ld = normalize(lightDir);
   float d = max(dot(n, Ld), 0.0);
   float sky = 0.5 + 0.5 * n.y;
-  vec3 c = vC * (0.32 * sky + 0.78 * d);
+  vec3 c = vC * (0.32 * sky * uAmbK + 0.78 * d * uSunK);
   vec3 add = vec3(0.0);
   if (uLit > 0.5) {
     // #60 per material: wood/paint a soft sheen, cloth matte (wrapped, a little light through), metal a tight
@@ -150,10 +154,10 @@ void main() {
     float cls = vMat.x, ao = vMat.y;
     vec3 V = normalize(uEye - vW), H = normalize(Ld + V), R = reflect(-V, n);
     float ndv = max(dot(n, V), 0.0), nh = max(dot(n, H), 0.0), fr = pow(1.0 - ndv, 5.0);
-    float day = clamp(Ld.y * 4.0 + 0.2, 0.0, 1.0);
+    float day = clamp(Ld.y * 4.0 + 0.2, 0.0, 1.0) * uSunUp; // #145 the sun on the water, not the moon
     float cloth = cls > 0.5 && cls < 1.5 ? 1.0 : 0.0, metal = cls > 1.5 && cls < 2.5 ? 1.0 : 0.0, glass = cls > 2.5 ? 1.0 : 0.0;
     float dif = mix(d, max(dot(n, Ld) * 0.55 + 0.45, 0.0) * 0.8 + 0.2 * max(-dot(n, Ld), 0.0), cloth);
-    c = vC * (0.32 * sky * mix(1.0, ao, 0.85) + 0.78 * dif * mix(1.0, ao, 0.25));
+    c = vC * (0.32 * sky * mix(1.0, ao, 0.85) * uAmbK + 0.78 * dif * mix(1.0, ao, 0.25) * uSunK);
     vec3 bounceC = mix(vec3(0.55, 1.0, 0.95), uSkyHor * 1.2, 0.4);                        // the sea's blue-green, with the sky in it
     add += vC * bounceC * 0.30 * max(-n.y, 0.0) * day * ao;                               // water bounce
     add += (1.0 - cloth) * bounceC * 0.011 * max(-n.y, 0.0) * day * ao;                   // the same on near-black paint
@@ -758,6 +762,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const U = { clipY: gl.getUniformLocation(prog, "uClipY"), twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
+    ambK: gl.getUniformLocation(prog, "uAmbK"), sunK: gl.getUniformLocation(prog, "uSunK"), sunUp: gl.getUniformLocation(prog, "uSunUp"),
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
   const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB"), tx: gl.getAttribLocation(prog, "tx") };
   Object.assign(U, { shipA: gl.getUniformLocation(prog, "uShipA"), shipS: gl.getUniformLocation(prog, "uShipS"), texOn: gl.getUniformLocation(prog, "uTexOn") });
@@ -843,7 +848,8 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     if (U.clipY) gl.uniform1f(U.clipY, clipY);
     if (U.lit) gl.uniform1f(U.lit, m.lit ? 1 : 0);
     if (m.lit) {
-      const sk = globalThis.__oceanSky, hor = sk && sk.hor || [0.578, 0.723, 0.831], zen = sk && sk.zen || [0.054, 0.188, 0.462], sc = sk && sk.sunC || [1, 1, 1];
+      const sk = globalThis.__oceanSky, hor = sk && sk.hor || [0.578, 0.723, 0.831], zen = sk && sk.zen || [0.054, 0.188, 0.462];
+      const sc = sk && sk.boat ? sk.boat.lightC : sk && sk.sunC || [1, 1, 1]; // #145 the speculars by the direct light
       gl.uniform3fv(U.skyHor, hor); gl.uniform3fv(U.skyZen, zen); gl.uniform3fv(U.sunC, sc);
       if (eye) gl.uniform3f(U.eye, eye[0], eye[1], eye[2]);
       if (m.anchorP && U.anchorP) anchorStep(boat, fx && fx.t);
@@ -854,6 +860,10 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       if (U.flap) gl.uniform1f(U.flap, reduce ? 0 : 1);
     }
     lastPose = pose;
+    { const bl = globalThis.__oceanSky && globalThis.__oceanSky.boat; // #145 (null: ?boatlight=old, the fixed light)
+      if (U.ambK) gl.uniform3fv(U.ambK, bl ? bl.amb : [1, 1, 1]);
+      if (U.sunK) gl.uniform3fv(U.sunK, bl ? bl.lightC : [1, 1, 1]);
+      if (U.sunUp) gl.uniform1f(U.sunUp, bl ? bl.sunUp : 1); }
     gl.uniformMatrix4fv(U.vp, false, vp); gl.uniformMatrix4fv(U.model, false, boat.matrix()); gl.uniform3f(U.lightDir, sun[0], sun[1], sun[2]);
     const light = globalThis.__lightMaps;
     if (light && U.light) {

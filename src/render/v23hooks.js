@@ -6,6 +6,8 @@ const SKY_VS = `#version 300 es
 out vec2 vNdc;
 uniform vec3 uZ; // v33: (quad depth, near ndc z, far ndc z): standard (0.9999, -1, 1), reversed-Z (0.0001, 1, 0)
 void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, uZ.x, 1.0); }`;
+// #145 the night cloud: lit toward half the old sky tint (?night=old: the 0.13.1 tint)
+const NIGHT_CLOUD = typeof location !== "undefined" && new URLSearchParams(location.search).get("night") === "old" ? "1.0" : "0.5";
 const SKY_FS = `#version 300 es
 precision highp float;
 in vec2 vNdc; out vec4 o;
@@ -63,7 +65,7 @@ void main() {
     vec3 base = mix(uHor * 1.08 + 0.05 * (1.0 - uStk), vec3(0.92, 0.94, 0.97), 0.35 * (1.0 - night) * (1.0 - uStk));
     vec3 cc = mix(base * mix(0.8, 0.5, uCov * thick) * (1.0 - 0.3 * uStk), base * mix(1.12, 1.0, uStk), litE * (1.0 - 0.6 * thick));
     cc += uDisc * uSunOn * (0.25 + 0.75 * litE) * (1.0 - thick) * 0.7 * pow(max(cs, 0.0), 8.0);
-    cc = mix(cc, uHor * 0.6 + uZen * 0.3, night * 0.7);
+    cc = mix(cc, (uHor * 0.6 + uZen * 0.3) * ${NIGHT_CLOUD}, night * 0.7);
     float hz = smoothstep(0.0, 0.12, ay);
     float al = cov * mix(0.5, 0.95, uCov) * mix(0.55, 1.0, hz) * (0.55 + 0.45 * smoothstep(-0.9, -0.2, y));
     c = mix(c, cc, al);
@@ -74,7 +76,7 @@ void main() {
     float cov = smoothstep(0.52, 0.8, n) * (0.55 + 0.45 * smoothstep(-0.9, -0.2, y));
     vec3 lit = mix(uHor * 1.08 + 0.05, vec3(0.92, 0.94, 0.97), 0.35 * (1.0 - night));
     lit = mix(lit, uDisc * 1.1, uSunOn * 0.55 * pow(max(cs, 0.0), 6.0));
-    vec3 cc = mix(lit, uHor * 0.6 + uZen * 0.3, night * 0.7);
+    vec3 cc = mix(lit, (uHor * 0.6 + uZen * 0.3) * ${NIGHT_CLOUD}, night * 0.7);
     c = mix(c, cc, cov * mix(0.32, 0.5, night));
     sunCov = cov * smoothstep(0.9990, 0.9997, cs);
   }

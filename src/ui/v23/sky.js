@@ -30,6 +30,16 @@ const K = {
 // #89 the moon path: bright silver-white (it was 0.08 of the noon glitter, a faint grey trace). ?glint=old keeps the old keys.
 const GLINT_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("glint") === "old";
 if (!GLINT_OLD) Object.assign(K.night, { glit: "#E8EEF8", gi: 0.7 });
+// #145 night: ?night=old is the 0.13.1 night (these keys, the cloud tint, the glitter, the boat's fixed light and the
+// full moon); ?boatlight=old keeps only the boat's old light. ?moonphase=0..1 (0 new moon, 1 full, the default) dims the
+// moon's light on the boat and its glitter, and hides the disc at 0.
+const NQ = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+export const NIGHT_OLD = NQ.get("night") === "old";
+export const BOATLIGHT_OLD = NIGHT_OLD || NQ.get("boatlight") === "old";
+export const MOON_PHASE = NIGHT_OLD || NQ.get("moonphase") === null || !Number.isFinite(Number(NQ.get("moonphase"))) ? 1 : Math.min(1, Math.max(0, Number(NQ.get("moonphase"))));
+// a darker blue-black night: horizon #1A2740 -> #0B1220, zenith #060B18 -> #03060E; the moon path 0.7 -> 0.25 of the noon
+// glitter at full moon (times the phase below)
+if (!NIGHT_OLD) Object.assign(K.night, { zen: "#03060E", hor: "#0B1220", gi: GLINT_OLD ? K.night.gi : 0.25 });
 for (const k of Object.values(K)) for (const c of ["zen", "hor", "disc", "glit"]) k[c] = lin(hex(k[c]));
 // #11 the storm sky (?sky=storm at load; the Storm preset switches it at run time through setStormSky): overcast,
 // no sun disc, no moon, no stars, no glitter, no warm low-sun tint. The colours are view.js's storm sky
@@ -71,6 +81,8 @@ export function setWeather(o) {
 const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 // v30.22b sea tint, kept (approved): identity at or above the 11:00 elevation
+// #145 the floor 0.55 -> 0.40 once the boat and the sky went darker (?night=old: 0.55)
+const SEA_NIGHT = NIGHT_OLD ? 0.55 : 0.40;
 function dayTint(m) {
   const e = elevAt(m) / D2R, e0 = elevAt(660) / D2R;
   if (Math.abs(m - 660) < 0.5 || e >= e0) return null;
@@ -79,7 +91,7 @@ function dayTint(m) {
   // on the already-tonemapped sea while the sky dome is left at full orange.
   const legacy = () => {
     const b0 = 0.1 + 0.9 * (0.5 * sm(-8, 4, e) + 0.5 * sm(2, e0, e));
-    const b = Math.max(b0, 0.55 * (1 - sm(-12, -3, e)));
+    const b = Math.max(b0, SEA_NIGHT * (1 - sm(-12, -3, e)));
     const n = 1 - sm(-7, 6, e);
     return [b * (1 - 0.08 * n), b * (1 - 0.03 * n), b * (1 + 0.06 * n)];
   };
@@ -95,6 +107,25 @@ function dayTint(m) {
   const t = sm(-10, -6, e);
   return legacy().map((v, i) => v + (lifted[i] - v) * t);
 }
+// #145 the light on the boat (boatView), relative to 11:00 (1 there), from the clear-sky keys (the weather does not
+// change it): amb, the sky's light (the horizon and zenith keys over noon's, half desaturated, plus the moonlit and
+// starlit sky at night); lightC, the direct light's colour x intensity (the sun's colour and a fade over its last
+// degrees by day, the moon's x phase by night; it lights from __oceanSun, which is the moon then); sunUp, the true
+// sun's elevation 0..1 (the water's bounce). null with ?boatlight=old: the boat keeps its fixed light.
+const MOON_C = [0.75, 0.82, 1.0], MOON_I = 0.035;
+function boatLight(m, e, key, ident) {
+  if (BOATLIGHT_OLD) return null;
+  if (ident) return { amb: [1, 1, 1], lightC: [1, 1, 1], sunUp: 1 };
+  const noon = K.noon, Y = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const r = key.hor.map((v, i) => 0.4 * v / noon.hor[i] + 0.6 * key.zen[i] / noon.zen[i]), y = Y(r);
+  const nw = 1 - sm(-12, -4, e); // how much of the night sky there is
+  const amb = r.map((v, i) => Math.min(1.25, 0.5 * (v + y) + nw * (AMB_MOON[i] * MOON_PHASE + AMB_STAR[i])));
+  const sunI = sm(-0.5, 8, e), sc = key.disc.map((v, i) => Math.min(1.6, v / noon.disc[i]));
+  const moonI = MOON_I * MOON_PHASE * (1 - sm(-6, 0, e));
+  const lightC = sc.map((v, i) => v * sunI + MOON_C[i] * moonI);
+  return { amb, lightC, sunUp: sm(-2, 4, e) };
+}
+const AMB_MOON = [0.008, 0.010, 0.016], AMB_STAR = [0.002, 0.0025, 0.004];
 export function skyAt(m) {
   const e = elevAt(m) / D2R, morning = m < 720;
   const tw = morning ? K.dawn : K.dusk;
@@ -175,6 +206,8 @@ export function publish(m, enabled = true, VI = null) {
     L = [Math.cos(el) * Math.cos(a) * l, Math.sin(el) * l, Math.cos(el) * Math.sin(a) * l];
   }
   globalThis.__oceanSun = L;
+  const boat = boatLight(m, e, key, ident);
+  if (Ldir && MOON_PHASE <= 0) Ldir.moonOn = 0; // #145 no moon disc at new moon
   if (stormSky && WX_OLD) {
     // Overcast: the storm grey, dimmed with the clock by the clear sky's own horizon brightness (1 by day, dark at
     // night). Reflection keys: the storm sky over the reflection's own clear colours (REFL_HORIZON #A9CBE0,
@@ -185,7 +218,7 @@ export function publish(m, enabled = true, VI = null) {
     globalThis.__oceanSky = {
       t: m, e, night, storm: 1, zen: STORM_SKY.zen.map((v) => v * b), hor: STORM_SKY.hor.map((v) => v * b), disc: STORM_SKY.hor, dirs: Ldir, stars: 0, moonDisc: STORM_SKY.hor,
       reflHor: STORM_SKY.disp.hor.map((v, i) => (v / RH[i]) * b / t3[i]), reflZen: STORM_SKY.disp.zen.map((v, i) => (v / RZ[i]) * b / t3[i]), glit: [0, 0, 0],
-      sunC: [1, 1, 1], warm: [1, 1, 1, 0], arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" },
+      sunC: [1, 1, 1], warm: [1, 1, 1, 0], arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" }, boat,
     };
     return e;
   }
@@ -197,8 +230,9 @@ export function publish(m, enabled = true, VI = null) {
     // warm: the horizon sky colour relative to noon and its weight, which the sea mixes into its body and reflection.
     sunC: ident ? [1, 1, 1] : night ? [0.75, 0.82, 1.0] : key.disc.map((v, i) => Math.min(1.6, v / noon.disc[i])),
     warm: [...key.hor.map((v, i) => Math.min(3, v / noon.hor[i])), warmW(e)],
-    arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" },
+    arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" }, boat,
   };
+  if (night && !NIGHT_OLD) S.glit = S.glit.map((v) => v * MOON_PHASE); // #145 the moon path by phase
   if (WX_OLD) { globalThis.__oceanSky = S; return e; }
   // #105 blend toward the storm sky by the storm weight k (the storm ends as the 0.10 storm sky above); the clouds by okta
   const w = weatherNow(), k = w.storm;
