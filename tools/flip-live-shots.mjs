@@ -125,7 +125,7 @@ const DEFCAM = (Hb, Wd, Ws = Wd) => ({
   barrel: { eye: [2.5 * Hb, 1.0 * Hb, -(0.5 * Wd + 5)], tgt: [1.0 * Hb, 0.6 * Hb, 0.1 * Wd], fov: 50, deg: true },
 });
 const CAMQ = {};
-for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: Number(f || 45), deg: /d$/.test(f || "") }; }
+for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: parseFloat(f || "45"), deg: /d$/.test(f || "") }; }
 function pose(C, ex, cam) {
   const ez = [-ex[1], ex[0]];
   const at = (o) => [C[0] + o[0] * ex[0] + o[2] * ez[0], o[1], C[1] + o[0] * ex[1] + o[2] * ez[1]];

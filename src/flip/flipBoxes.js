@@ -191,6 +191,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // step 4: SOR iterations a substep (?flipits=) and its relaxation factor (?flipomega=); the end zones along the crest (?fliptaper= m,
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
   // threshold in wave speeds (?flipcrest=); blobs under ?flipblob= cells are not meshed; ?flipqueue= frames of box work the sea may run ahead
+  const JET = clamp(num("flipjet", 0), 0, 2);   // (step 9) see vOf
   const AMP_K = clamp(num("flipampk", 1), 0, 1);   // (step 6b: 1, the owner's call for a bigger throw; 0.7 by URL for comparison (step 6 rounds 1 to 8)) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
   const ITS = Math.round(clamp(num("flipits", 24), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
   const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
@@ -670,7 +671,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     const col = (i, k) => clamp(k, 0, nz - 1) * nx + clamp(i, 0, nx - 1);
     // a column's velocity: u = c η / (h_d + η) along the heading, v = ∂η/∂t (y − bed) / (h_d + η); none in the swash
     const uOf = (m, bed) => { const hd = Math.max(-floorOf(bed, y0), 0), col = Math.max(hd + eta[m], 0.3); return Math.sqrt(9.81 * col) * eta[m] / col * sstep(0.1, 0.5, hd); };
-    const vOf = (m, bed0, y) => { const bed = floorOf(bed0, y0), hd = Math.max(-bed, 0); return etaT[m] * clamp((y - bed) / Math.max(hd + eta[m], 0.3), 0, 1.2) * sstep(0.1, 0.5, hd); };
+    // (step 9) ?flipjet=k: the rising front face's upward speed, above still water, times 1 + k (fading in over 0.5 Hb):
+    // the crest still rises at break (Galvin 1969), which the linear seed under-gives. 0 = step 8's seed.
+    const vOf = (m, bed0, y) => { const bed = floorOf(bed0, y0), hd = Math.max(-bed, 0); const v = etaT[m] * clamp((y - bed) / Math.max(hd + eta[m], 0.3), 0, 1.2) * sstep(0.1, 0.5, hd); return JET > 0 && v > 0 && y > 0 ? v * (1 + JET * sstep(0, 0.5 * b.Hb, y)) : v; };
     const phi0 = new Float32Array(nodes), vel0 = new Float32Array(nodes * 4);
     for (let k = 0; k <= nz; k += 1) for (let i = 0; i <= nx; i += 1) {
       const m = col(i, k), mu = col(Math.min(i, nx - 1), k);
