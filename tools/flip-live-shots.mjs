@@ -31,7 +31,16 @@ const VIEWS = opt("views", "side,three,top").split(",");
 const FIXDT = Number(opt("fixdt", String(1 / 60)));   // --fixdt 0: the page's own clock (frame rates in real time)
 mkdirSync(out, { recursive: true });
 
-const b = await chromium.launch({ args: ["--enable-unsafe-webgpu", "--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=metal"] });
+// (step 8 follow-up) the browser is relaunched when it has closed under us (a crash or a kill while a rep waited out contention)
+const launch = () => chromium.launch({ args: ["--enable-unsafe-webgpu", "--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=metal"] });
+let b = await launch(), relaunches = 0;
+async function liveBrowser() {
+  if (b.isConnected()) return b;
+  relaunches += 1; console.log(`browser closed: relaunched (${relaunches})`);
+  try { await b.close(); } catch { /* already gone */ }
+  b = await launch(); return b;
+}
+const closedErr = (e) => /closed|crashed|disconnected|Target page/i.test(String(e && e.message || e));
 
 // the page held at a sim time: the clock's text is watched and Pause is set on the first frame at or past __holdAt
 const INIT = () => {
@@ -49,7 +58,7 @@ const INIT = () => {
   arm();
 };
 async function open(flip, extra = "") {
-  const p = await b.newPage({ viewport: { width: W, height: H } });
+  const p = await (await liveBrowser()).newPage({ viewport: { width: W, height: H } });
   const log = { errs: [], flip: [], sampler: [] };
   p.on("console", (m) => {
     const t = m.text();
@@ -398,14 +407,19 @@ if (mode === "shots") {
   const { execSync } = await import("node:child_process"), { userInfo } = await import("node:os");
   const me = userInfo().username, BUSY = Number(opt("busy", "15"));
   let retries = Number(opt("retry", "0"));
+  // (step 8 follow-up, Michael's rule) waiting on contention is capped at --waitcap 1800 s in all; past it a contended rep is
+  // no longer run again: its numbers stand, labelled CONTENDED in the summary. A rep whose browser closed is run again
+  // (at most --crashretry 3 times in all) in a relaunched browser.
+  const WAITCAP = Number(opt("waitcap", "1800")); let waited = 0, crashes = Number(opt("crashretry", "3"));
+  const summary = [];
   const busyNow = () => { try { return Math.round(execSync("ps -axo pcpu,user,command", { encoding: "utf8" }).split("\n").filter((l) => /chrome|chromium|headless_shell/i.test(l) && !l.includes(" " + me + " ")).reduce((a, l) => a + (parseFloat(l) || 0), 0)); } catch { return -1; } };
-  for (let r = 0; r < reps; r += 1) for (const flip of (opt("off", "1") === "0" ? [true] : [true, false])) {
+  const oneRep = async (r, flip) => {
     const pg = await open(flip);
     const s0 = await start(pg);
-    if (!s0) { await pg.p.close(); continue; }
+    if (!s0) { await pg.p.close(); return null; }
     if (flip) {
       const box = await firstBox(pg, s0.t);
-      if (!box) { report(pg, "fps on"); await pg.p.close(); continue; }
+      if (!box) { report(pg, "fps on"); await pg.p.close(); return null; }
       if (Ts === null) {
         Ts = await pg.p.evaluate(() => window.__heldAt);
         const xC = 4 * box.Hb + Math.min(box.travelMax, box.c * (box.tBreak - box.tSpawn));
@@ -414,7 +428,7 @@ if (mode === "shots") {
         console.log("fps box " + JSON.stringify({ id: box.id, dims: box.dims, cells: box.cells, particles: box.particles, h: box.h, Hb: box.Hb, tSpawn: box.tSpawn, tBreak: box.tBreak, tFree: box.tFree }));
       } else await holdAt(pg, Ts);
     } else {
-      if (Ts === null) { console.log("fps: no flip-on time to match"); await pg.p.close(); continue; }
+      if (Ts === null) { console.log("fps: no flip-on time to match"); await pg.p.close(); return null; }
       await holdAt(pg, Ts);
     }
     await setCam(pg.p, ps);
@@ -431,13 +445,29 @@ if (mode === "shots") {
     await pg.p.screenshot({ path: `${out}/fps-${flip ? "on" : "off"}-${r}.png` });
     report(pg, `fps ${flip ? "on" : "off"} rep ${r}`);
     await pg.p.close();
-    if (m.contended && retries > 0) {
-      retries -= 1;
-      let w = 0; while (busyNow() > BUSY && w < 600) { await new Promise((res) => setTimeout(res, 10000)); w += 10; }
-      console.log(`fps rep ${r} CONTENDED (other browsers up to ${busyMax} %): run again after ${w} s of waiting (the later line of this rep is the one to read)`);
+    return m;
+  };
+  for (let r = 0; r < reps; r += 1) for (const flip of (opt("off", "1") === "0" ? [true] : [true, false])) {
+    let m;
+    try { m = await oneRep(r, flip); } catch (e) {
+      if (!closedErr(e) || crashes <= 0) throw e;
+      crashes -= 1; console.log(`fps ${flip ? "on " : "off"} rep ${r} BROWSER CLOSED (${String(e.message).split("\n")[0]}): relaunching and running the rep again`);
+      await liveBrowser(); r -= 1; break;
+    }
+    if (!m) continue;
+    const row = { rep: r, flip, fps: +m.fps.toFixed(2), fpsMin: +m.fpsMin.toFixed(2), simRate: +m.simRate.toFixed(3), simRateMin: +m.simRateMin.toFixed(3), tube: m.tubePeak, tubeLines12: m.tubeLines12, otherCpuMax: m.otherCpuMax, contended: m.contended };
+    if (m.contended && retries > 0 && waited < WAITCAP) {
+      retries -= 1; row.final = false; summary.push(row);
+      let w = 0; while (busyNow() > BUSY && w < 600 && waited < WAITCAP) { await new Promise((res) => setTimeout(res, 10000)); w += 10; waited += 10; }
+      console.log(`fps rep ${r} CONTENDED (other browsers up to ${m.otherCpuMax} %): run again after ${w} s of waiting, ${waited} s of ${WAITCAP} in all (the later line of this rep is the one to read)`);
       r -= 1; break;
     }
+    row.final = true;
+    if (m.contended) row.why = waited >= WAITCAP ? `CONTENDED, kept: the ${WAITCAP} s wait cap was used` : retries <= 0 ? "CONTENDED, kept: no retries left" : "CONTENDED, kept";
+    summary.push(row);
   }
+  console.log(`fps summary (waited ${waited} s of ${WAITCAP}, browser relaunches ${relaunches}):`);
+  for (const x of summary) console.log(`fps summary ${x.final ? "FINAL " : "redone"} rep ${x.rep} ${x.flip ? "on " : "off"} ${x.contended ? "CONTENDED" : "quiet    "} ` + JSON.stringify(x));
 } else if (mode === "levels") {
   // (step 4 addendum, point 8) The sea's level along three cross-shore lines through the first box (its middle and the middle of
   // both end zones) and one reference line 100 m along the coast, every 0.5 m from 40 m behind the crest to 45 m in front,
