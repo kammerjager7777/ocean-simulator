@@ -16,6 +16,26 @@ const SHIP_Q = typeof location === "undefined" ? new URLSearchParams() : new URL
 export const SHIP_OLD = ASSETS_OLD || SHIP_Q.get("ship") === "old";
 const GALLEON_SAILS = SHIP_Q.get("galleonsails") === "furled" ? "furled" : "set";
 const GALLEON_NRM = Number(SHIP_Q.get("galnrm") ?? 1); // tuning: the normal maps' strength
+// #146 ?boat=sloop draws the Grab3D Pirate Sloop (assets/sloop.glb, tools/build-sloop.mjs) with the galleon's textured
+// shading, on the sloop's physics hull (physics/boat.js unchanged); ?sloop=old (or ?assets=old) the v31.8 procedural
+// sloop, unchanged. ?sloopscale=n: its size against the model's own (1: the 12 m hull, 16.6 m over the bowsprit).
+export const SLOOP_OLD = ASSETS_OLD || SHIP_Q.get("sloop") === "old";
+export const SLOOP_NEW = BOAT_OLD && !SLOOP_OLD;
+export const SLOOP_S = Math.min(3, Math.max(0.3, Number(SHIP_Q.get("sloopscale")) || 1));
+// the physics' still waterline in the sloop's body frame: its float points at y -0.8 sink 0.363 m (6500 kg over
+// 12 x 1.456 m2 of waterplane, boat.js K); measured -0.437 in a calm (-0.40 .. -0.44 in wind 8). The model's painted
+// waterline (the boot stripe's foot, the glb's y 0) goes there.
+export const SLOOP_WL = -0.437;
+// its sails are the model's own sheets (irregular facets, a 0.5 m belly): with the sun in (or near) their plane the boat
+// map shadowed them in big polygonal patches, the rippled sheet over itself. Real canvas lets that light through: on its
+// cloth the map's shadow fades in from the sun's plane over this cosine (?sloopsailsh=0: off, the galleon's rule)
+const SLOOP_SAIL_SH = Number(SHIP_Q.get("sloopsailsh") ?? 0.3);
+// the model's measures at scale 1 (tools/build-sloop.mjs dims, from its painted waterline): the waterline 10.9 m long and
+// 3.24 m wide, the keel 1.0 m under it, the deck 1.07 m (midships) to 1.19 m (aft) over it, the truck 11.6 m
+const SLOOP_M = { wlHalf: 5.46, wlHalfBeam: 1.62, keel: 1.0, deckAft: 1.19, truck: 11.6, stern: -6.31, bow: 10.29 };
+// body frame (y from the physics' origin) at the chosen scale, for the cameras, the sea's shade and the underwater hull
+export const SLOOP_DIM = SLOOP_NEW ? { s: SLOOP_S, half: SLOOP_M.wlHalf * SLOOP_S, halfBeam: SLOOP_M.wlHalfBeam * SLOOP_S, draft: SLOOP_M.keel * SLOOP_S,
+  deckAft: SLOOP_WL + SLOOP_M.deckAft * SLOOP_S, truck: SLOOP_WL + SLOOP_M.truck * SLOOP_S, stern: SLOOP_M.stern * SLOOP_S, bow: SLOOP_M.bow * SLOOP_S } : null;
 // the deck camera's helm position, body frame [x, deck y]: v011's poop deck, or the galleon's quarterdeck (5.68 m at x -7, measured on galleon.glb)
 export const SHIP_HELM = SHIP_OLD ? [-10.1, 6.44 - SHIP_DRAFT] : [-7.0, 5.68];
 // #68 the cloth and anchor motion, shared by the boat's draw (VS) and its shadow pass (SHADOW_VS), so the
@@ -57,6 +77,19 @@ void deform(inout vec3 p, inout vec3 n) {
       vec2 d = ws > 0.3 ? normalize(vec2(uWind2.x, uWind2.y)) : vec2(0.0, 1.0); // body (x, z) the fly points along
       p = uFlagP + vec3(side * d.y + f * d.x, y, -side * d.x + f * d.y);
       n = normalize(vec3(n.x * d.y + n.z * d.x, n.y, -n.x * d.x + n.z * d.y));
+    } else if (kind > 3.5) {
+      // #146 the sloop's fore-and-aft rig (its gaff mainsail and jib, the boom, the gaff and their lines): modelled swung
+      // out to port, mirrored to starboard while the apparent wind blows that way (a gybe is a flip), the normal turned
+      // with the winding; the sails then take kind 1's belly to leeward and flutter, with v folded (1 - |2t - 1|, the
+      // build tool) so the belly is pinned at the mast, the gaff, the boom and the leech
+      float sgn = uWind2.y > 0.0 ? -1.0 : 1.0;
+      float u = clB.x, v = clB.y, h = max(clB.z, 0.5), sd = clB.w;
+      p.z *= sgn; n = vec3(-sgn * n.x, -sgn * n.y, n.z);
+      float belly = sin(3.14159265 * u) * sin(1.5707963 * v);
+      float w = (1.3 + 0.2 * ws) * inversesqrt(h / 4.0);
+      float flap = uFlap * h * (0.25 + wk) * (0.010 * v * v * (0.6 + 0.4 * sin(3.14159265 * u)) * sin(w * t + 5.0 * u + 2.0 * v + sd)
+        + 0.004 * v * sin(1.7 * w * t - 7.0 * u + 1.3 * sd));
+      p.z -= sgn * (abs(wdir.z) * 0.03 * h * wk * belly + flap);
     } else {
       // #59 the anchor, a pendulum from its ring (CPU, boatView.anchorStep): swung about the body's x then z axes
       mat3 R = rotZ(uAnchorA.y) * rotX(uAnchorA.x);
@@ -128,6 +161,7 @@ const SPLIT = !BOAT_SUN_ART;
 const BOAT_SH_GLSL = BOAT_SHMAP ? `
 uniform highp sampler2DShadow uBoatSh; uniform mat4 uBoatShVP;
 uniform vec3 uBoatShK; // on, metres per texel, metres per unit of depth
+uniform float uBoatShC; // #146 the Grab3D sloop's sails: the boat map's shadow on cloth fades out as the sun nears the sail's plane (0: off)
 float boatShadow(vec3 w, float cosL) {
   if (uCausDay < 0.01) return 1.0;
   vec3 p = (uBoatShVP * vec4(w, 1.0)).xyz * 0.5 + 0.5;
@@ -221,7 +255,8 @@ void main() {
     // #144 B: 1.5 texels along the normal, the slope-scaled depth bias in boatShadow (the caster has a polygon offset too)
     ? boatShadow(vW + ${SPLIT ? "nL" : "n"} * max(uBoatShK.y * 1.5, 0.03), ${SPLIT ? "dL" : "d"})
     : ` : "("}shadowFactorFast(vW + n * ${BOAT_SELF ? "mix(0.35, 0.1, d * d * d) + Ld * 0.15" : "0.35"})) : 1.0;
-${SPLIT ? `  c += cD * mix(sh, mix(0.375, 1.0, sh), clothK); add += addS * sh;
+${SPLIT ? `  ${BOAT_SHMAP ? "float shC = uBoatShC > 0.0 ? mix(1.0, sh, smoothstep(0.0, uBoatShC, dL)) : sh;" : "float shC = sh;"}
+  c += cD * mix(sh, mix(0.375, 1.0, shC), clothK); add += addS * sh;
   if (vW.y < -0.05 && uCausDay > 0.01) {
     float col = max(0.05, -vW.y);
     vec2 uv = (vW.xz - uCaustO) / max(uCaustTile, 1.0);
@@ -331,7 +366,10 @@ const FS_TEX = FS.replace(/\bvC\b/g, "bC")
 `)
   .replace("float cls = vMat.x, ao = vMat.y;", "float cls = vMat.x, ao = vMat.y * tAO;")
   .replace("glass = cls > 2.5 ? 1.0 : 0.0;", "glass = cls > 2.5 ? 1.0 : 0.0;\n    metal = max(metal, tMetal * (1.0 - cloth - glass));")
-  .replace("wood * (0.05 + 0.35 * wet)", "wood * (0.05 * gloss + 0.35 * wet)");
+  .replace("wood * (0.05 + 0.35 * wet)", "wood * (0.05 * gloss + 0.35 * wet)")
+  // #146 class 4 glows (the sloop's stern lantern): its colour x its strength (the AO slot) x uEmisK (stronger at night)
+  .replace("uniform float uLit; uniform vec3 uEye;", "uniform float uEmisK;\nuniform float uLit; uniform vec3 uEye;")
+  .replace("  o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);\n}", "  if (vMat.x > 3.5) c = vC * vMat.y * uEmisK;\n  o = vec4(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0);\n}");
 // #144 B: the boat map's caster writes depth only
 const BOAT_SH_FS = `#version 300 es
 precision mediump float;
@@ -584,14 +622,36 @@ export function galleonFromPrims(prims) {
       M[o * 2] = cls; M[o * 2 + 1] = p.ao ? p.ao[i] : 1;
       if (!kind) continue;
       A[o * 4 + 3] = kind;
-      if (kind === 1) { A[o * 4] = ex.axis[0]; A[o * 4 + 1] = ex.axis[1]; A[o * 4 + 2] = ex.axis[2]; }
-      if (kind <= 2 && p.uv1) { B[o * 4] = p.uv1[i * 2]; B[o * 4 + 1] = p.uv1[i * 2 + 1]; B[o * 4 + 2] = kind === 1 ? ex.height : ex.length; B[o * 4 + 3] = ex.seed || 0; }
+      if (kind === 1 || kind === 4) { A[o * 4] = ex.axis[0]; A[o * 4 + 1] = ex.axis[1]; A[o * 4 + 2] = ex.axis[2]; }
+      if ((kind <= 2 || kind === 4) && p.uv1) { B[o * 4] = p.uv1[i * 2]; B[o * 4 + 1] = p.uv1[i * 2 + 1]; B[o * 4 + 2] = kind === 1 ? ex.height : ex.length; B[o * 4 + 3] = ex.seed || 0; }
     }
   }
   const hullW = (p, i) => [p.pos[i * 3], p.pos[i * 3 + 1] + SHIP_DRAFT, p.pos[i * 3 + 2]];
   const layers = prims.extras && prims.extras.layers || [];
-  return { P, N, C, T, M, A, B, count: n, oneSided: 0, mask: shipMask(prims, GALLEON_HULL, hullW), lit: true, flagP, anchorP, anchorSide, anchorL, layers };
+  return { P, N, C, T, M, A, B, count: n, oneSided: 0, mask: shipMask(prims, GALLEON_HULL, hullW), lit: true, flagP, anchorP, anchorSide, anchorL, layers, texSize: prims.extras && prims.extras.texSize || 2048 };
 }
+// #146 the Grab3D sloop: the galleon's mesh layout (galleonFromPrims: per-material layer, class, AO, cloth), then scaled
+// by ?sloopscale about its painted waterline's midpoint and set on the physics' still waterline (SLOOP_WL). No dry-hull
+// mask (its names are the galleon's; the old sloop had none either).
+const SLOOP_URL = "assets/sloop.glb?v=0.13.1";
+let sloopMesh = null, sloopLoad = null;
+export function sloopFromPrims(prims) {
+  const m = galleonFromPrims(prims), s = SLOOP_S;
+  for (let i = 0; i < m.P.length; i += 3) { m.P[i] *= s; m.P[i + 1] = m.P[i + 1] * s + SLOOP_WL; m.P[i + 2] *= s; }
+  for (let i = 0; i < m.count; i++) if (m.A[i * 4 + 3] > 0.5) m.B[i * 4 + 2] *= s; // the cloth's height / the flag's length
+  if (m.flagP) m.flagP = [m.flagP[0] * s, m.flagP[1] * s + SLOOP_WL, m.flagP[2] * s];
+  m.mask = null;
+  // the underwater hull (underwater.js: half length, half beam, draft under the water) and the buoy's clearance (buoy.js)
+  globalThis.__oceanSloop = { tris: m.count / 3, scale: s, wl: SLOOP_WL, half: SLOOP_DIM.half, halfBeam: SLOOP_DIM.halfBeam, draft: SLOOP_DIM.draft, reach: SLOOP_M.bow * s };
+  return m;
+}
+function loadSloop() {
+  if (sloopLoad || typeof fetch !== "function") return;
+  sloopLoad = fetch(SLOOP_URL).then((r) => { if (!r.ok) throw new Error("sloop.glb " + r.status); return r.arrayBuffer(); })
+    .then((buf) => { sloopMesh = sloopFromPrims(parseGLB(buf)); globalThis.__oceanSloop.glbBytes = buf.byteLength; })
+    .catch((e) => { console.warn("sloop not loaded:", e && e.message); });
+}
+const buildSloop = () => { loadSloop(); return sloopMesh; };
 export function shipFromPrims(prims) {
   const order = prims.filter((p) => !p.doubleSided).concat(prims.filter((p) => p.doubleSided));
   let n = 0; for (const p of order) n += p.idx.length;
@@ -767,9 +827,9 @@ const buildShip = () => { loadShip(); return shipMesh; };
 // #68 ?boatshadow=old: the boat's shadow from its rest pose (light.js's shared caster), as before #68
 const BOAT_SHADOW_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("boatshadow") === "old";
 export function createBuoyView(gl) { return createBoatView(gl, buildBuoyMesh); }
-export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
+export function createBoatView(gl, build = BOAT_OLD ? (SLOOP_OLD ? buildMesh : buildSloop) : buildShip) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("boat shader: " + gl.getShaderInfoLog(o)); return o; };
-  const texd = build === buildShip && !SHIP_OLD; // #118 the galleon's textured shaders; the sloop, the buoy and ?ship=old keep v011's
+  const texd = (build === buildShip && !SHIP_OLD) || build === buildSloop; // #118 the galleon's textured shaders (#146 and the Grab3D sloop's); ?sloop=old, the buoy and ?ship=old keep v011's
   const vsSrc = texd ? VS_TEX : VS, fsSrc = texd ? FS_TEX : FS;
   const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vsSrc)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fsSrc)); gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "boat link failed");
@@ -819,7 +879,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, k, gl.FLOAT, false, 0, 0);
     }
     gl.bindVertexArray(null);
-    if (texd && m.layers && m.layers.length) shipTex = loadShipTex(gl, m.layers);
+    if (texd && m.layers && m.layers.length) shipTex = loadShipTex(gl, m.layers, m.texSize, build === buildSloop ? "__sloopTex" : "__galleonTex");
     return true;
   };
   let shipTex = null;
@@ -834,8 +894,8 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const U = { clipY: gl.getUniformLocation(prog, "uClipY"), twoSide: gl.getUniformLocation(prog, "uTwoSide"), vp: gl.getUniformLocation(prog, "vp"), model: gl.getUniformLocation(prog, "model"), lightDir: gl.getUniformLocation(prog, "lightDir"), sail: gl.getUniformLocation(prog, "uSail"), sailT: gl.getUniformLocation(prog, "uSailT"), flap: gl.getUniformLocation(prog, "uFlap"), light: gl.getUniformLocation(prog, "uLight"), shVP: gl.getUniformLocation(prog, "uShVP"), day: gl.getUniformLocation(prog, "uCausDay"), seaL: gl.getUniformLocation(prog, "uSeaL"), caustO: gl.getUniformLocation(prog, "uCaustO"), caustTile: gl.getUniformLocation(prog, "uCaustTile"), clar: gl.getUniformLocation(prog, "uClarK") };
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
-    ambK: gl.getUniformLocation(prog, "uAmbK"), sunK: gl.getUniformLocation(prog, "uSunK"), sunUp: gl.getUniformLocation(prog, "uSunUp"),
-    boatSh: gl.getUniformLocation(prog, "uBoatSh"), boatShVP: gl.getUniformLocation(prog, "uBoatShVP"), boatShK: gl.getUniformLocation(prog, "uBoatShK"),
+    emisK: gl.getUniformLocation(prog, "uEmisK"), ambK: gl.getUniformLocation(prog, "uAmbK"), sunK: gl.getUniformLocation(prog, "uSunK"), sunUp: gl.getUniformLocation(prog, "uSunUp"),
+    boatShC: gl.getUniformLocation(prog, "uBoatShC"), boatSh: gl.getUniformLocation(prog, "uBoatSh"), boatShVP: gl.getUniformLocation(prog, "uBoatShVP"), boatShK: gl.getUniformLocation(prog, "uBoatShK"),
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
   const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB"), tx: gl.getAttribLocation(prog, "tx") };
   Object.assign(U, { shipA: gl.getUniformLocation(prog, "uShipA"), shipS: gl.getUniformLocation(prog, "uShipS"), texOn: gl.getUniformLocation(prog, "uTexOn") });
@@ -937,7 +997,8 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     { const bl = globalThis.__oceanSky && globalThis.__oceanSky.boat; // #145 (null: ?boatlight=old, the fixed light)
       if (U.ambK) gl.uniform3fv(U.ambK, bl ? bl.amb : [1, 1, 1]);
       if (U.sunK) gl.uniform3fv(U.sunK, bl ? bl.lightC : [1, 1, 1]);
-      if (U.sunUp) gl.uniform1f(U.sunUp, bl ? bl.sunUp : 1); }
+      if (U.sunUp) gl.uniform1f(U.sunUp, bl ? bl.sunUp : 1);
+      if (U.emisK) gl.uniform1f(U.emisK, 0.25 + 0.75 * (1 - (bl ? bl.sunUp : 1))); } // #146 the lantern: dim by day
     const light = globalThis.__lightMaps;
     // #144 A: by day the clock sun the shadow map was drawn along; the moon (art direction) by night
     const cs = !BOAT_SUN_ART && light && light.info && light.info.sun, Lw = cs && cs[1] > 0 ? cs : sun;
@@ -946,6 +1007,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       const b = bshTex(build === buildBuoyMesh ? 1 : BOAT_SH);
       gl.activeTexture(gl.TEXTURE0 + BOAT_SH_UNIT); gl.bindTexture(gl.TEXTURE_2D, b.tex); gl.activeTexture(gl.TEXTURE0);
       gl.uniformMatrix4fv(U.boatShVP, false, b.vp); gl.uniform3f(U.boatShK, b.on ? 1 : 0, b.texM, b.zM);
+      if (U.boatShC) gl.uniform1f(U.boatShC, build === buildSloop ? SLOOP_SAIL_SH : 0);
     }
     if (light && U.light) {
       gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, light.tex);
@@ -1046,8 +1108,8 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
 // #118 the galleon's texture arrays: the albedo layers (sRGB, AO in alpha) and the surface layers (linear data), from
 // galleon.glb's extras.layers ("galleon/<mat>-a.webp", "-s.webp" by material), decoded without colour conversion or
 // premultiplication, mipmapped, anisotropic. ready once every layer is in.
-function loadShipTex(gl, layers) {
-  const A = layers.filter((f) => /-a\.webp$/.test(f)), S = layers.filter((f) => /-s\.webp$/.test(f)), SZ = 2048, LV = 12;
+function loadShipTex(gl, layers, SZ = 2048, key = "__galleonTex") { // #146 the sloop's are 1024²
+  const A = layers.filter((f) => /-a\.webp$/.test(f)), S = layers.filter((f) => /-s\.webp$/.test(f)), LV = Math.log2(SZ) + 1;
   const mk = (fmt, n) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.texStorage3D(gl.TEXTURE_2D_ARRAY, LV, fmt, SZ, SZ, n); return t; };
   gl.activeTexture(gl.TEXTURE27);
   const st = { a: mk(gl.SRGB8_ALPHA8, A.length), s: mk(gl.RGBA8, S.length), ready: false, left: A.length + S.length, bytes: 0 };
@@ -1061,7 +1123,7 @@ function loadShipTex(gl, layers) {
       if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
     }
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, null); gl.activeTexture(gl.TEXTURE0);
-    st.ready = true; globalThis.__galleonTex = { ready: true, bytes: st.bytes };
+    st.ready = true; globalThis[key] = { ready: true, bytes: st.bytes };
   };
   const put = (tex, layer, url) => fetch(url).then((r) => { if (!r.ok) throw new Error(url + " " + r.status); return r.blob(); })
     .then((b) => { st.bytes += b.size; return createImageBitmap(b, { premultiplyAlpha: "none", colorSpaceConversion: "none" }); })

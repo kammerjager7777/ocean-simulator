@@ -1,7 +1,8 @@
 # Asset credits
 
 All third-party assets here are CC0 1.0 (public domain dedication, redistribution allowed), from Poly Haven, except
-the night sky (`assets/sky/`), which is public domain from NASA and the Yale Bright Star Catalogue (below).
+the sloop (`assets/sloop.glb`, `assets/sloop/`: CC0 1.0 from Grab3D) and the night sky (`assets/sky/`), which is public
+domain from NASA and the Yale Bright Star Catalogue (below).
 
 ## Sand and rock detail (`assets/sand/`, #116)
 
@@ -31,6 +32,26 @@ re-packed as WebP layers:
 | `galleon/{hull,rigging,sails}-s.webp` | OpenGL normal x, y + roughness + metalness |
 
 `assets/ship.glb` (the v011 pirate ship) is unchanged and is still loaded with `?ship=old` or `?assets=old`.
+
+## Sloop (`assets/sloop.glb`, `assets/sloop/`, #146)
+
+Pirate Sloop, Grab3D (grab3d.com), from its "Cozy Pirate & Treasure Kit", the light variant (`pirate-sloop-light.glb`).
+Licence: CC0 1.0. Grab3D's disclosure: built procedurally with Blender scripts that were written with an AI coding
+assistant (AI-assisted generator code); no generative AI model produced the geometry or the textures.
+
+Built by `tools/build-sloop.mjs` from the light glb. The model is placed in the sloop's body frame at its real size (hull
+12 m, 16.6 m over the bowsprit): bow +x, starboard +z, the origin at its painted waterline's midpoint (the cream boot
+stripe's foot). `boatView.js` scales it with `?sloopscale` (1 by default) and sets it on the physics' still waterline.
+The build splits the gaff mainsail, the jib and the spars and lines that swing with them out of the body mesh as cloth
+(the shader mirrors them to leeward and bellies the sails), makes the stern lantern's flame and glass glow, adds a
+pennant at the masthead and bakes per-vertex AO. The textures are re-packed as WebP layers, 1024²:
+
+| File | Contents |
+|---|---|
+| `sloop/body-a.webp` | base colour (sRGB) + the metallic-roughness map's occlusion in alpha |
+| `sloop/body-s.webp` | flat normal (0.5, 0.5: the light model has no normal map) + roughness + metalness |
+
+The v31.8 procedural sloop is unchanged and is still drawn with `?sloop=old` or `?assets=old`.
 
 ## Night sky (`assets/sky/`, #147)
 

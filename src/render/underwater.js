@@ -514,7 +514,7 @@ export function setUwUniforms(gl, program, cache, u) {
   if (L.uUWC) gl.uniform3fv(L.uUWC, p.C || p.Kd.map((k) => k * UW_KNOBS.c));
   if (L.uUWHull2) { // #99 pass 2 the hull for the mirror (u.boat: x, z, yaw, length, sloop)
     const b = u.boat;
-    if (b && UW_KNOBS.v011) { gl.uniform4f(L.uUWHull, b.x, b.z, Math.cos(b.yaw || 0), Math.sin(b.yaw || 0)); gl.uniform4f(L.uUWHull2, b.isSloop ? 4 : 10.25, b.isSloop ? 1.4 : 3.6, b.isSloop ? 1.1 : 2.3, 1); }
+    if (b && UW_KNOBS.v011) { gl.uniform4f(L.uUWHull, b.x, b.z, Math.cos(b.yaw || 0), Math.sin(b.yaw || 0)); const sd = b.isSloop && globalThis.__oceanSloop; gl.uniform4f(L.uUWHull2, sd ? sd.half : b.isSloop ? 4 : 10.25, sd ? sd.halfBeam : b.isSloop ? 1.4 : 3.6, sd ? sd.draft : b.isSloop ? 1.1 : 2.3, 1); } // #146 the Grab3D sloop: its own waterline and draft
     else gl.uniform4f(L.uUWHull2, 1, 1, 1, 0);
   }
   if (L.uUWCld) { // the dome's drift (v23hooks.js drawSkyDome) and cover (#105 Weather, 0 when it is not there)

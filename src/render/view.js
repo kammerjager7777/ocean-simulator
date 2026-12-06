@@ -7,14 +7,15 @@ const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
 const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
-import { createBoatView, createBuoyView, SHIP_HELM } from "./boatView.js";
+import { createBoatView, createBuoyView, SHIP_HELM, SLOOP_DIM } from "./boatView.js";
 import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
 import { buildCoralMeshes, packMesh, VARIANTS as CORAL_VARIANTS } from "./coralMesh.js";
 import { ASSETS_OLD, SAND_UNIT, SAND_TEX_GLSL, CLUSTER_DECL_GLSL, CLUSTER_READ, createSandArray } from "./sandTex.js";
 // #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
 // that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
 // #58 the ship rides SHIP_RISE (1.2 m) higher than 34.26, its shading body with it.
-const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 + SHIP_RISE };
+// #146 the Grab3D sloop's shade follows its waterline (10.9 x 3.2 m at scale 1, against the old sloop's 8 x 2.8 m)
+const SHADE = BOAT_OLD ? (SLOOP_DIM ? { len: (5.2 * SLOOP_DIM.half / 4).toFixed(2), wid: (2.3 * SLOOP_DIM.halfBeam / 1.4).toFixed(2), up: 1.2 * SLOOP_DIM.s } : { len: "5.2", wid: "2.3", up: 1.2 }) : { len: "11.0", wid: "5.5", up: 2.6 + SHIP_RISE };
 import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
 import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
@@ -5455,7 +5456,7 @@ export function createView(canvas) {
   // probes the drawn surface there, slot 12 of the boat's probe), so a 13 m sea never swallows it. The
   // orbit, zoom and pitch stay the user's; a pan, a click-to-look, Reset or Fit hands the camera back.
   // #57 the 35 m ship (masts ~29 m): farther back, the target ~9 m up the rig, the eye 3 m over the sea.
-  const BOAT_CAM = BOAT_OLD ? { dist: 55, pitch: 0.06, clear: 2.5, lift: 1.4 } : { dist: 92, pitch: 0.06, clear: 3, lift: 9 + SHIP_RISE };
+  const BOAT_CAM = BOAT_OLD ? { dist: 55, pitch: 0.06, clear: 2.5, lift: SLOOP_DIM ? 3 * SLOOP_DIM.s : 1.4 } : { dist: 92, pitch: 0.06, clear: 3, lift: 9 + SHIP_RISE };
   let boatCam = null;
   const boatCamOn = (on, o = {}) => {
     if (!on) { if (boatCam) camTarget[1] = homeTarget[1]; boatCam = null; globalThis.__oceanBoatCam = null; globalThis.__oceanEyeXZ = null; return; }
@@ -5552,16 +5553,18 @@ export function createView(canvas) {
   const EYE_HUMAN = 1.68, HELM_DECK = SHIP_HELM[1], SLOOP_DECK = 0.63; // #118 the galleon's helm (v011: 6.44 - SHIP_DRAFT at x -10.1)
   const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [SHIP_HELM[0], HELM_DECK + EYE_HUMAN, 0.0] };
   let fovyNow = Math.PI / 4; const HUMAN_FOVY = 62 * Math.PI / 180;
-  const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false, free: null, prev: null, fov: Math.PI / 4 };
+  // #146 the Grab3D sloop (16.6 m over the bowsprit, its truck 11.2 m up): the chase 1.35x farther back (x ?sloopscale), aimed 2.4 m up
+  const SLOOP_K = SLOOP_DIM ? 1.35 * SLOOP_DIM.s : 1;
+  const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) * SLOOP_K : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false, free: null, prev: null, fov: Math.PI / 4 };
   // #75 photo mode's free camera: WASD fly in the look frame, Q / E straight down / up, Shift slow, a drag aims
   // (full pitch, the right vector from the yaw alone so the zenith and the nadir have a defined up), the wheel
   // sets the field of view (R puts back the default), and no water floor: the eye may go under the sea. It
   // stops 0.3 m over the drawn seabed / island ground inside the slice.
   const FREE_EDGE_IN = 1, FREE_EDGE_SOFT = 6; // #79: the free camera's soft stop (m inside the edge, m to ease over)
   const FREE_SPEED = 5, FREE_SLOW = 0.8, FREE_FOV0 = Math.PI / 4, FREE_FOV_MIN = 20 * Math.PI / 180, FREE_FOV_MAX = 90 * Math.PI / 180;
-  const DECK_EYE = BOAT_OLD ? [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0] : SHIP_CAM.deck; // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
+  const DECK_EYE = BOAT_OLD ? (SLOOP_DIM ? [-3.6 * SLOOP_DIM.s, SLOOP_DIM.deckAft + EYE_HUMAN, 0.9 * SLOOP_DIM.s] : [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0]) : SHIP_CAM.deck; // #146 the Grab3D sloop: its after deck, forward of the tiller // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
   const CHASE_UP = Math.atan2(6, 22), EYE_H = 1.6, LAND_MIN = 0.15;
-  const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? 1.2 : SHIP_CAM.lookUp;
+  const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? (SLOOP_DIM ? 2.4 * SLOOP_DIM.s : 1.2) : SHIP_CAM.lookUp;
   const camModeUrl = fftParams.get("cam");
   // the boat's body frame (boat.js world()): roll about x, pitch about z, then yaw about y
   const bodyToWorld = (p, yaw, pitch, roll, o) => {

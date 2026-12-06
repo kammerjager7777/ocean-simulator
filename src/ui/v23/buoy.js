@@ -38,11 +38,11 @@ const q = (s) => pop.querySelector(s);
 // v30.24 (Michael item 5): kept on the block AND clear of the boat (the boat's swing radius + the buoy hull + 3 m).
 // #58 the swing radius is the boat's: 4.2 m for the sloop, 22 m for the pirate ship. clampPos runs every frame
 // against the live boat, so a saved or default buoy that a new home overlaps slides out (its saved point is kept).
-const BOAT_CLEAR = BOAT_REACH + 3;
+const BOAT_CLEAR = BOAT_REACH + 3; // #146 the Grab3D sloop: its bowsprit (globalThis.__oceanSloop.reach) when it is on
 function clampPos(p) {
   const S = ui.S(), m = S / 2 - (HULL_R * b.s + 2); let x = Math.max(-m, Math.min(m, p[0])), z = Math.max(-m, Math.min(m, p[1]));
   const bt = globalThis.__oceanState && globalThis.__oceanState.boat;
-  if (bt) { const R = BOAT_CLEAR + HULL_R * b.s, dx = x - bt.x, dz = z - bt.z, d = Math.hypot(dx, dz); if (d < R) { const ux = d > 1e-3 ? dx / d : 0.6, uz = d > 1e-3 ? dz / d : -0.8; x = bt.x + ux * R; z = bt.z + uz * R; x = Math.max(-m, Math.min(m, x)); z = Math.max(-m, Math.min(m, z)); } }
+  if (bt) { const sl = bt.isSloop && globalThis.__oceanSloop, R = (sl ? sl.reach + 3 : BOAT_CLEAR) + HULL_R * b.s, dx = x - bt.x, dz = z - bt.z, d = Math.hypot(dx, dz); if (d < R) { const ux = d > 1e-3 ? dx / d : 0.6, uz = d > 1e-3 ? dz / d : -0.8; x = bt.x + ux * R; z = bt.z + uz * R; x = Math.max(-m, Math.min(m, x)); z = Math.max(-m, Math.min(m, z)); } }
   // Draft about a metre: on land, or in water shallower than that, slide out
   // to the nearest contour that can float the hull.
   if (ui.P.get("island") === "1") {
