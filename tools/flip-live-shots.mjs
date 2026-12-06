@@ -274,6 +274,13 @@ if (mode === "shots") {
             await on.p.evaluate(() => __flip.cut(0));
             shots.push({ name: `side-${w}`, ps });
           }
+        } else if (v === "flipcam") {
+          // (brief 14) the page's own ?flipcam=barrel view: fixed for the middle box, the pose flipBoxes.js gives it
+          if (!camX.flipcam) camX.flipcam = await on.p.evaluate((id) => (globalThis.__flip.flipcamPose ? __flip.flipcamPose(id) : null), S.boxes[N >> 1].id);
+          if (!camX.flipcam) continue;
+          const ps = camX.flipcam;
+          await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-${v}-${tag}.png` });
+          shots.push({ name: v, ps });
         } else {
           // on the middle box's place (live or not yet), at the stretch's crest
           const bx = S.boxes[N >> 1], cams = { ...DEFCAM(S.Hb, bx.width, S.width), ...CAMQ }, ps = pose(at(bx, camX.mid ?? S.xCrest), S.ex, cams[v]);

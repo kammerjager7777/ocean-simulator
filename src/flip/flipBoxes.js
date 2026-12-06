@@ -782,6 +782,15 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     if (!r[0] || r[1].t - r[0].t < 1e-4) return r[1].v;
     return Math.max(0, r[1].v + (r[1].v - r[0].v) / (r[1].t - r[0].t) * clamp(t - r[1].t, -0.1, 0.1));
   };
+  // ?flipcam=barrel's pose for a box: fixed, 12.3 Hb shoreward of where its crest is due at the break and 1.4 Hb up, onto the
+  // landing (brief 14: also __flip.flipcamPose(id), so the shot tool takes the very same view, on and off)
+  function flipcamPose(b) {
+    const Hc = b.Hb, xC = BEHIND * Hc + Math.min(b.maxShift * b.h, b.c * Math.max(0, b.tBreak - b.tSpawn));
+    const at = (X, Y, Z) => { const w = toWorld(b, xC + X, 0.5 * b.W + Z); return [w[0], Y, w[1]]; };
+    const eye = at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = at(2.2 * Hc, 0.67 * Hc, 0);
+    let d = [tg[0] - eye[0], tg[1] - eye[1], tg[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
+    return { eye, at: tg, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: 50 * Math.PI / 180 };
+  }
   // ---- a box's life ----
   const phaseOf = (b, t) => (t < b.tBreak ? "build" : t < b.tLand ? "break" : t < b.tFade ? "bore" : t < b.tFree ? "fade" : "done");
   const row = (b) => {
@@ -1424,10 +1433,20 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         hdC: +hdC.toFixed(2), cTh: +Math.sqrt(9.81 * Math.max(hdC + cb.y, 0)).toFixed(2), trk03: sn ? +(sx2 / sn).toFixed(2) : null,
         stC: sn ? +(sC / sn).toFixed(2) : null, stHb: sn ? +(sHb / sn).toFixed(2) : null, stH: sn ? +(sH / sn).toFixed(2) : null,
         stTh: sn ? +Math.sqrt(9.81 * (sHb + sH) / sn).toFixed(2) : null, stList, y0: +y0.toFixed(2), amp: +b.amp.toFixed(2), seed: b.seed };
+      // (brief 14, #159) the shape: the lid and the highest particle of the slice; the top behind the crest (how much of it
+      // stands within 0.15 m of the crest's height: a flat top), its mean height over the sea's target there; the slice's water
+      // under and over still water (m^2) and its particles in the air (spray-flagged or over the top surface)
+      let pyMax = -1e9, airN = 0;
+      for (let q = 0; q < np; q += 1) { const o = q * 8; if (Math.abs(pf[o + 2] - zm) > h) continue; const y = pf[o + 1]; pyMax = Math.max(pyMax, y); const ii = clamp(Math.floor(pf[o] / h - b.shift), 0, nx - 1); if ((pu[o + 3] & 1) || y > top[ii] + h) airN += 1; }
+      let flatN = 0, backN = 0, backD = 0, under = 0, over2 = 0;
+      for (let i = ZW; i <= cb.i; i += 1) { backN += 1; if (top[i] >= cb.y - 0.15) flatN += 1; backD += top[i] - tg(i); }
+      for (let i = ZW; i < nx - ZW; i += 1) for (let j = 0; j < ny; j += 1) { const yc = y0 + (j + 0.5) * h; if (yc + h < bedI(i)) continue; if (phi[i + sx * j] < 0) { if (yc < 0) under += h * h; else over2 += h * h; } }
+      const shape = { lid: +(y0 + ny * h).toFixed(2), pyMax: +pyMax.toFixed(2), crestY: +cb.y.toFixed(2), flat: backN ? +(flatN / backN).toFixed(2) : null, flatM: +(flatN * h).toFixed(2),
+        backOverSea: backN ? +(backD / backN).toFixed(2) : null, under: +under.toFixed(2), over: +over2.toFixed(2), airN };
       const out = { id: b.id, tile: b.idx, tiles: grp.tiles.length, t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, shift: b.shift, backX: +x0.toFixed(2),
         boxCrest: +cb.x.toFixed(2), boxCrestY: +cb.y.toFixed(2), oceanCrest: +co.x.toFixed(2), oceanCrestY: +co.y.toFixed(2),
         trackerCrest: tn ? +(tx / tn).toFixed(2) : null, tau: tn ? +(tau / tn).toFixed(2) : null, want: +(BEHIND * b.Hb).toFixed(2),
-        boxCrestTrack: +(x0 + cb.x).toFixed(2), uCrest: +uc.toFixed(2), c: +b.c.toFixed(2), speed, overturned: over, meshDiff: +meshDiff.toFixed(3), meshCols: meshN, maxSpeed: +st.maxSpeed.toFixed(2) };
+        boxCrestTrack: +(x0 + cb.x).toFixed(2), uCrest: +uc.toFixed(2), c: +b.c.toFixed(2), speed, shape, overturned: over, meshDiff: +meshDiff.toFixed(3), meshCols: meshN, maxSpeed: +st.maxSpeed.toFixed(2) };
       // the picture
       const S = 8, cv = document.createElement("canvas"); cv.width = nx * S; cv.height = ny * S + 22;
       const g = cv.getContext("2d"), small = document.createElement("canvas"); small.width = nx; small.height = ny;
@@ -1648,12 +1667,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             relink(g);
             if (FLIPCAM === "barrel" && !g.camSet && globalThis.__oceanViewCmd && globalThis.__oceanViewCmd.free) {
               g.camSet = true;
-              const Hc = b.Hb, xC = BEHIND * Hc + Math.min(b.maxShift * b.h, b.c * Math.max(0, b.tBreak - b.tSpawn));
-              const at = (X, Y, Z) => { const w = toWorld(b, xC + X, 0.5 * b.W + Z); return [w[0], Y, w[1]]; };
-              const eye = at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = at(2.2 * Hc, 0.67 * Hc, 0);
-              let d = [tg[0] - eye[0], tg[1] - eye[1], tg[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
-              globalThis.__oceanViewCmd.free(true, { eye, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: 50 * Math.PI / 180 });
-              console.info(`[flip] flipcam barrel ${JSON.stringify({ box: b.id, eye: eye.map((v) => +v.toFixed(1)), at: tg.map((v) => +v.toFixed(1)) })}`);
+              const ps = flipcamPose(b);
+              globalThis.__oceanViewCmd.free(true, ps);
+              console.info(`[flip] flipcam barrel ${JSON.stringify({ box: b.id, eye: ps.eye.map((v) => +v.toFixed(1)), at: ps.at.map((v) => +v.toFixed(1)) })}`);
             }
             console.info(`[flip] box spawn ${JSON.stringify({ id: b.id, stretch: g.id, tile: b.idx, of: g.tiles.length, t: +b.tSpawn.toFixed(2), joined: +f.simTime.toFixed(2), tau: +b.tau0.toFixed(2), tauFirst: +b.tauMax.toFixed(2), stations: b.stations, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null,
               cells: b.cells, h: +b.h.toFixed(3), sor: b.its, particles: b.seedCount, shift: b.shift, tBreak: +b.tBreak.toFixed(2), tFree: +b.tFree.toFixed(2), seed: b.seed, gpuMB: Math.round(slots.reduce((a, x) => a + x.solver.pool.bytes, 0) / 1048576) })}`);
@@ -1840,6 +1856,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     get on() { return !dead; }, get reason() { return reason; },
   };
   globalThis.__flip = {
+    flipcamPose: (id) => { const b = boxes.find((x) => x.id === id); return b && b.tBreak > 0 ? flipcamPose(b) : null; },
     get on() { return !dead; }, get reason() { return reason; },
     boxes: () => boxes.map(info),
     stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped,
