@@ -260,6 +260,7 @@ out vec3 vFlipL;   // (step 7) a mesh pixel over the barrel's cavity: (cavity 0.
 out vec3 vFlipS;   // (step 8) (the sun past the box's lip 0..1, the reflection caught by the lip 0..1, the stretch's weight)
 uniform vec3 uFlipSun;   // (step 8) the way to the sun
 int gFlipSlot = -1;
+float gFlipFirstAt = -1e4;
 bool gFlipAux = false;
 float gFlipCell = 0.0;
 vec2 gFlipUV = vec2(-1.0);   // (step 6) the atlas place of the last flipAt's chosen stretch (flipZ reads it)
@@ -296,7 +297,21 @@ vec4 flipAuxAt(vec2 q) {
   if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) return vec4(0.0, -1e4, -1e4, 0.0);
   ivec2 sz = textureSize(uFlipH, 0);
   ivec2 t = ivec2(floor((C.xy + s * C.zw) * vec2(sz)));
+  gFlipFirstAt = texelFetch(uFlipH, t, 0).x;   // (the first field's first surface there)
   return texelFetch(uFlipH, t + ivec2(sz.x / 2, 0), 0);
+}
+// (step 8, the box edge) the cavity along the view, not straight down: from a mesh point, along the refracted view ray in
+// 0.1 m steps (2 m at most), the path to where the ray first stands in a column's cavity air (over its first surface,
+// under the lip's underside). -1: the ray goes down into the water under it first, or meets no cavity.
+float flipCavRay(vec3 o, vec3 d) {
+  for (int j = 0; j < 20; j += 1) {
+    float t = 0.05 + 0.1 * float(j);
+    vec3 q = o + d * t;
+    vec4 X = flipAuxAt(q.xz);
+    if (X.x > 0.3 && q.y > gFlipFirstAt && q.y < X.y) return t;
+    if (q.y < gFlipFirstAt) break;
+  }
+  return -1.0;
 }
 // (step 8) how much of the box's own lip a ray from o along d (unit) crosses: 10 steps of 0.3 m from 0.15 m on; the lip
 // is where a column's underside < y < its top (its cavity weight). -> 0..1
@@ -328,7 +343,11 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFli
     vec4 T = flipAt(p);
     vec4 zF = flipZ();
     vFlipL = vec3(zF.z, zF.w, zF.y) * T.y;
-${FLIP_S8.edge && FLIP_S8.thick ? `    { vec4 X = flipAux(); if (gFlipAux) vFlipL.xy = X.xw * T.y; }   // (step 8) the soft cavity
+${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux) {   // (step 8) the cavity along the refracted view ray (flipCavRay), not the column straight down
+      vec3 Vv = normalize(eye - vWorld), nn = dot(vNormal, Vv) < 0.0 ? -vNormal : vNormal;
+      float cL = flipCavRay(vWorld, refract(-Vv, nn, 1.0 / 1.33));
+      vFlipL.xy = cL >= 0.0 ? vec2(1.0, cL) * T.y : vec2(0.0);
+    }
 ` : ""}
     float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
     float mz = meta.z - 8.0 * qR;

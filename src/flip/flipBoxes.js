@@ -215,7 +215,7 @@ const TH_ON = num("flipthick", 1) > 0, TH_GAP = clamp(num("flipthgap", 1.5), 0.5
 // the first (texels AUXX on of each slot, no new sampler): (soft cavity weight, the lip's underside y, its top y (both
 // -1e4 where there is no cavity), soft cavity x the lip's thickness)
 const SW_SHADOW = num("flipshadow", 1) > 0, SW_MOUTH = num("flipmouth", 1) > 0, SW_EDGE = num("flipedge", 1) > 0;
-const AUX_ON = TH_ON && (SW_SHADOW || SW_MOUTH || SW_EDGE), EDGE_R = Math.round(clamp(num("flipedger", 2), 0, 6));
+const AUX_ON = TH_ON && (SW_SHADOW || SW_MOUTH || SW_EDGE), EDGE_R = Math.round(clamp(num("flipedger", 0), 0, 6));   // (round 2: 0; the +-2 average thinned the lip, which is ~4 columns thick)
 const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
   // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
@@ -924,8 +924,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     }
     { let n = 0, sL = 0; for (let m = 0; m < cols; m += 1) if (Lq[m]) { n += 1; sL += Lq[m]; } b.thickCols = n; b.thickMean = n ? +(sL / n * TH_STEP).toFixed(3) : 0; }
     // (step 8) the second field. The cavity weight eases in with the gap under the top layer (0.5 to 1.5 x flipthgap
-    // cells) instead of step 7's yes / no at flipthgap, and with ?flipedge on it is averaged over +-EDGE_R columns
-    // (across and along the crest), the thickness with it (weighted by the cavity): the cavity's edge is not the column grid
+    // cells) instead of step 7's yes / no at flipthgap (?flipedger=N averages it over +-N columns, 0 by default). With
+    // ?flipedge on, a mesh pixel finds its cavity along its own refracted view ray through these columns (fftView.js
+    // flipCavRay), not in its column straight down: the jet's landed front wall has the cavity behind it, not under it
     let Ux = null;
     if (AUX_ON) {
       const c0 = grow(slot, "cA", Float32Array, cols), l0 = grow(slot, "cL", Float32Array, cols), c1 = grow(slot, "cB", Float32Array, cols), l1 = grow(slot, "cLB", Float32Array, cols);
