@@ -1552,7 +1552,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             offLp: Number.isFinite(al.off[n]) ? +al.off[n].toFixed(2) : null, tau: a[3] ? +tau.toFixed(2) : null, H: a[3] ? +(a[2] / m).toFixed(2) : null, lead: Number.isFinite(al.lead[n]) ? +al.lead[n].toFixed(2) : null };
         });
         { const ls = al.lead.filter(Number.isFinite).sort((x, y) => x - y), want = ls.length ? ls[ls.length >> 1] : 0; al.leadNow += ka * (want - al.leadNow); }
-        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), dbg: b.crestDbg || null, back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), holdA: +(b.holdA || 1).toFixed(2), hold: +(b.slot.solver.live.hold || 0), rows })}`); }
+        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), ...(DIAG ? { dbg: b.crestDbg } : {}), back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), holdA: +(b.holdA || 1).toFixed(2), hold: +(b.slot.solver.live.hold || 0), rows })}`); }
       }
       // the stretches' fields for the sea, and the freed stretches' foam masks while they last
       for (const g of groups) compose(g, f.simTime, dtFrame);
