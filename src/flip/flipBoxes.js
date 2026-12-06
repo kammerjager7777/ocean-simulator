@@ -104,11 +104,13 @@ void main() {
   float sz = fly ? uLipSz : 1.0;
   vec3 p = aPos + aVel * tau - vec3(0.0, 4.905 * tau * tau, 0.0);
   gl_Position = viewProj * vec4(p, 1.0);
-  float px = sz * 0.16 / max(gl_Position.w * uPx, 1e-5);
-  gl_PointSize = clamp(px, 1.5 * sz, 12.0 * sz);
+  // (#157, round 11f) grown only up to the landed spray's 12 px: far spray turns to mist, near spray stays drops
+  // (round 11e: 4 x near the barrel camera drew out-of-focus blobs); the weight falls by the size actually gained
+  float px0 = 0.16 / max(gl_Position.w * uPx, 1e-5), px = sz * px0, grow = clamp(px, 1.5, 12.0) / clamp(px0, 1.5, 12.0);
+  gl_PointSize = clamp(px, 1.5, 12.0);
   float age = aAge + tau;
   vAl = uK * 0.55 * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(-0.35, -0.05, p.y) * (1.0 - smoothstep(1.6, 2.6, age));
-  if (fly) vAl *= uLip / sz;   // no white over a lip that has not landed yet (but its spray in flight, #157)
+  if (fly) vAl *= uLip / grow;   // no white over a lip that has not landed yet (but its spray in flight, #157)
   if (vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const SPRAY_FS = `#version 300 es
@@ -141,11 +143,11 @@ void main() {
   gl_Position = viewProj * vec4(w, 1.0);
   bool fly = aPos.z < uLand.x || aPos.z > uLand.y;
   float sz = fly && spray ? uLipSz : 1.0;
-  float px = sz * (spray ? 0.14 : 0.22) / max(gl_Position.w * uPx, 1e-5);
-  gl_PointSize = clamp(px, 1.5 * sz, 14.0 * sz);
+  float px0 = (spray ? 0.14 : 0.22) / max(gl_Position.w * uPx, 1e-5), px = sz * px0, grow = clamp(px, 1.5, 14.0) / clamp(px0, 1.5, 14.0);   // (#157: as SPRAY_VS)
+  gl_PointSize = clamp(px, 1.5, 14.0);
   float life = aPos.w - (spray ? 0.35 : 1.0) * tau;
   vAl = uK * (spray ? 0.6 : 0.45) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.3, life);
-  if (fly) vAl *= spray ? uLip / sz : 0.0;   // (round 9: foam too; the solver's diffuse foam rides the forming lip. #157: spray with ?fliplipspray)
+  if (fly) vAl *= spray ? uLip / grow : 0.0;   // (round 9: foam too; the solver's diffuse foam rides the forming lip. #157: spray with ?fliplipspray)
   vAl *= spray ? uKinds.x : uKinds.y;
   if (aPos.w <= 0.0 || kind < 0.5 || kind > 2.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
