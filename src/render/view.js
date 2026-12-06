@@ -2326,7 +2326,10 @@ const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0
 const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
 const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
-const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
+const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
+// (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)
+// before the whitening ramps; 0 = step 9
+const FLIP_WW = (() => { const v = Number(FLIP_Q.get("flipww") ?? 0); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 0; })();   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
 // (step 6, debug round) ?flipmeshdbg=1: the box's mesh in flat colour, opaque, no rim fade or discard: magenta where the eye
 // sees its outside (lit by its normal's height), yellow where it sees its inside (a back face); 2: the same without the depth test
 const FLIP_MESHDBG = Number(FLIP_Q.get("flipmeshdbg") || 0);
@@ -2746,7 +2749,9 @@ function flipSeaFs(src) {
   // (step 4) whitewater from the box: a mesh pixel's aeration (vFlip.y - 1) and the sheet's column aeration (vFlip.x) are
   // foam cover, drawn with the sea's own fresh-foam look (opaque, lit white). No sampler.
   const fc = "    color = mix(waterB, foamCol, fa);";
-  if (src.split(fc).length === 2) src = src.replace(fc, "    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, vFlip.y - 1.0) : smoothstep(0.05, 0.6, vFlip.x);\n      if (fwF > 0.0) { foamCol = mix(foamCol, foamWhiteG, 0.85 * fwF); fa = max(fa, fwF); } }\n" + fc);
+  if (src.split(fc).length === 2) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
+      if (fwF > 0.0) { foamCol = mix(foamCol, foamWhiteG, 0.85 * fwF); fa = max(fa, fwF); } }
+` + fc);
   else console.info("[flip] sea shader: the foam hook was not found (whitewater from the box is off)");
   return src + `
 void main() {

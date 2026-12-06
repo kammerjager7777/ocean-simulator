@@ -123,6 +123,8 @@ const DEFCAM = (Hb, Wd, Ws = Wd) => ({
   // box, 12 Hb out and 1.4 Hb up, onto the landing (round 4; eyes inside the box's width or beyond its end failed) (the same pose as the live ?flipcam=barrel, flipBoxes.js).
   q3z: { eye: [11 * Hb, 2.8 * Hb, -0.44 * Wd], tgt: [2.2 * Hb, 0.55 * Hb, 0.06 * Wd], fov: 50, deg: true },   // (round 4: cK)
   barrel: { eye: [12.3 * Hb, 1.4 * Hb, -0.125 * Wd], tgt: [2.2 * Hb, 0.67 * Hb, 0], fov: 50, deg: true },   // (round 4: cJ)
+  // (brief 10) barrelw: the barrel pose at 80 degrees, both ends of a 32 m box in frame (foam past the ends, #155)
+  barrelw: { eye: [12.3 * Hb, 1.4 * Hb, -0.125 * Wd], tgt: [2.2 * Hb, 0.67 * Hb, 0], fov: 80, deg: true },
 });
 const CAMQ = {};
 for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: parseFloat(f || "45"), deg: /d$/.test(f || "") }; }

@@ -237,6 +237,10 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
+  // (brief 10, #155) ?flipfoamout= m: each of the box's foam emitters (layFoam) also lays a copy past the box's nearer end
+  // along the crest, at the same place across it, d in [0, m] beyond the end, its strength x (1 - d / m): the box's own
+  // whitewater carried into the sea's foam cover, which fades it as its own. 0 = step 9 (the foam stops at the box).
+  const FOAM_OUT = clamp(num("flipfoamout", 0), 0, 30);
   const LIPFOAM = clamp(Math.round(num("fliplipfoam", 2)), 0, 2), IMP_G = clamp(num("flipimpg", 8), 2, 60);
   const DEEP = clamp(num("flipdeep", 0.6), 0, 4), TALL = DEEP > 0;
   const MGN = (q.get("flipmgn") || "").split(",").map((v) => (v === "" ? NaN : Number(v)));
@@ -785,6 +789,11 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       const w = toWorld(b, x0 + (i + frnd()) * b.h, (kz + frnd()) * b.h);
       const f = Math.min(0.9, 0.3 + 0.08 * cnt) * k;
       pushFoam(w[0], w[1], 0.7 + 0.9 * frnd() + (last ? 0.4 : 0), f, Math.min(0.9, last ? 0.85 * f + 0.2 : 0.7 * f));
+      if (FOAM_OUT > 0) {
+        const d = FOAM_OUT * frnd(), Zl = (kz + 0.5) * b.h, fo = f * (1 - d / FOAM_OUT);
+        const wo = toWorld(b, x0 + (i + frnd()) * b.h, Zl < 0.5 * b.W ? -d : b.W + d);
+        if (fo > 0.03) pushFoam(wo[0], wo[1], 0.7 + 0.9 * frnd() + (last ? 0.4 : 0), fo, Math.min(0.9, last ? 0.85 * fo + 0.2 : 0.7 * fo));
+      }
     }
   }
   globalThis.__oceanFlipFoamK = () => (dead || !foamQ.length ? [] : foamQ.splice(0, foamQ.length));
