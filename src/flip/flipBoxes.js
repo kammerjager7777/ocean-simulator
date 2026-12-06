@@ -1412,15 +1412,18 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       for (let i = cb.i + 1; i < nx - ZW; i += 1) if (top[i] < 0.5 * cb.y) { const a = top[i - 1], c2 = top[i]; frontX = x0 + (i - 0.5 + (a - 0.5 * cb.y) / Math.max(a - c2, 1e-4)) * h; break; }
       const hdC = Math.max(0, -bedI(cb.i));
       let sx2 = 0, sn = 0, sC = 0, sHb = 0, sH = 0;
+      const stList = [];
       if (lastLip) for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
-        const sq = stOf(lastLip.data, qi); if (!(sq.H > 0.3)) continue;
-        const [X, Z] = toLocal(b, sq.x + sq.hx * sq.d, sq.z + sq.hz * sq.d);
+        const sq = stOf(lastLip.data, qi); if (!(sq.H > 0)) continue;
+        const [X, Z] = toLocal(b, sq.x + sq.hx * sq.d, sq.z + sq.hz * sq.d), [Xs, Zs] = toLocal(b, sq.x, sq.z);
+        if (Math.abs(Z - zm) < 3) stList.push([qi, +X.toFixed(2), +Z.toFixed(2), +Xs.toFixed(2), +sq.d.toFixed(2), +sq.H.toFixed(2), +sq.tau.toFixed(2)]);
+        if (!(sq.H > 0.3)) continue;
         if (Math.abs(Z - zm) < 2 && X > x0 - 12 && X < x0 + nx * h + 12) { sx2 += X; sC += sq.c; sHb += sq.hb; sH += sq.H; sn += 1; }
       }
       const speed = { frontX: +frontX.toFixed(2), bodyU: bodyN ? +(bodyU / bodyN).toFixed(2) : null, lipU: lipU > -1e8 ? +lipU.toFixed(2) : null, colU: colN ? +(colU / colN).toFixed(2) : null,
         hdC: +hdC.toFixed(2), cTh: +Math.sqrt(9.81 * Math.max(hdC + cb.y, 0)).toFixed(2), trk03: sn ? +(sx2 / sn).toFixed(2) : null,
         stC: sn ? +(sC / sn).toFixed(2) : null, stHb: sn ? +(sHb / sn).toFixed(2) : null, stH: sn ? +(sH / sn).toFixed(2) : null,
-        stTh: sn ? +Math.sqrt(9.81 * (sHb + sH) / sn).toFixed(2) : null, y0: +y0.toFixed(2), amp: +b.amp.toFixed(2), seed: b.seed };
+        stTh: sn ? +Math.sqrt(9.81 * (sHb + sH) / sn).toFixed(2) : null, stList, y0: +y0.toFixed(2), amp: +b.amp.toFixed(2), seed: b.seed };
       const out = { id: b.id, tile: b.idx, tiles: grp.tiles.length, t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, shift: b.shift, backX: +x0.toFixed(2),
         boxCrest: +cb.x.toFixed(2), boxCrestY: +cb.y.toFixed(2), oceanCrest: +co.x.toFixed(2), oceanCrestY: +co.y.toFixed(2),
         trackerCrest: tn ? +(tx / tn).toFixed(2) : null, tau: tn ? +(tau / tn).toFixed(2) : null, want: +(BEHIND * b.Hb).toFixed(2),
@@ -1532,12 +1535,13 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         if (!b.live || !b.crestRows || b.crestT === b.alignT) continue;
         const d = lip.data, acc = b.crestRows.map(() => [0, 0, 0, 0]), dtA = Math.max(0, b.crestT - (b.alignT ?? b.crestT));
         b.alignT = b.crestT;
+        b.crestDbg = DIAG ? [] : null;   // (brief 13) the middle row's stations, for the diag
         for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
           const sq = stOf(d, qi);
           if (!(sq.H > 0.3)) continue;
           const [X, Z] = toLocal(b, sq.x + sq.hx * sq.d, sq.z + sq.hz * sq.d);
           if (X < b.shift * b.h - 12 || X > (b.shift + b.nx) * b.h + 12) continue;
-          b.crestRows.forEach((r, n) => { if (Math.abs(Z - r.z) < 1) { acc[n][0] += X - sq.c * (f.simTime - b.crestT); acc[n][1] += sq.tau - (f.simTime - b.crestT); acc[n][2] += sq.H; acc[n][3] += 1; } });
+          b.crestRows.forEach((r, n) => { if (Math.abs(Z - r.z) < 1) { if (n === 2 && DIAG) (b.crestDbg || (b.crestDbg = [])).push([qi, +X.toFixed(2), +Z.toFixed(2), +sq.H.toFixed(2)]); acc[n][0] += X - sq.c * (f.simTime - b.crestT); acc[n][1] += sq.tau - (f.simTime - b.crestT); acc[n][2] += sq.H; acc[n][3] += 1; } });
         }
         const al = b.align || (b.align = { off: b.crestRows.map(() => NaN), lead: b.crestRows.map(() => NaN), leadNow: 0, z: b.crestRows.map((r) => r.z) }), ka = 1 - Math.exp(-dtA / 0.3);
         const rows = b.crestRows.map((r, n) => {
@@ -1548,7 +1552,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             offLp: Number.isFinite(al.off[n]) ? +al.off[n].toFixed(2) : null, tau: a[3] ? +tau.toFixed(2) : null, H: a[3] ? +(a[2] / m).toFixed(2) : null, lead: Number.isFinite(al.lead[n]) ? +al.lead[n].toFixed(2) : null };
         });
         { const ls = al.lead.filter(Number.isFinite).sort((x, y) => x - y), want = ls.length ? ls[ls.length >> 1] : 0; al.leadNow += ka * (want - al.leadNow); }
-        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), holdA: +(b.holdA || 1).toFixed(2), hold: +(b.slot.solver.live.hold || 0), rows })}`); }
+        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), dbg: b.crestDbg || null, back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), holdA: +(b.holdA || 1).toFixed(2), hold: +(b.slot.solver.live.hold || 0), rows })}`); }
       }
       // the stretches' fields for the sea, and the freed stretches' foam masks while they last
       for (const g of groups) compose(g, f.simTime, dtFrame);
