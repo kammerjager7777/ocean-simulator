@@ -1441,7 +1441,21 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       let flatN = 0, backN = 0, backD = 0, under = 0, over2 = 0;
       for (let i = ZW; i <= cb.i; i += 1) { backN += 1; if (top[i] >= cb.y - 0.15) flatN += 1; backD += top[i] - tg(i); }
       for (let i = ZW; i < nx - ZW; i += 1) for (let j = 0; j < ny; j += 1) { const yc = y0 + (j + 0.5) * h; if (yc + h < bedI(i)) continue; if (phi[i + sx * j] < 0) { if (yc < 0) under += h * h; else over2 += h * h; } }
-      const shape = { lid: +(y0 + ny * h).toFixed(2), pyMax: +pyMax.toFixed(2), crestY: +cb.y.toFixed(2), flat: backN ? +(flatN / backN).toFixed(2) : null, flatM: +(flatN * h).toFixed(2),
+      // (brief 14 round 2) where the water goes: the flux through the inner faces of the back and the front zones (m^2/s, + is
+      // shoreward); per column, the water joined to the bed (body: from the bed up to the first air) and the water above an
+      // air gap (detached: the lip, the splash-up's arcs); the sea's target over still water across the same columns
+      let qBack = 0, qFront = 0, bodyA = 0, detA = 0, tgtOver = 0, detN = 0;
+      for (let j = 0; j < ny; j += 1) { const nb = ZW + sx * j, nf = nx - ZW - 1 + sx * j; if (phi[nb] < 0) qBack += vel[nb * 4] * h; if (phi[nf] < 0) qFront += vel[nf * 4] * h; }
+      const bodyTop = new Float32Array(nx);
+      for (let i = ZW; i < nx - ZW; i += 1) {
+        const bed = bedI(i); let inBody = true; bodyTop[i] = bed;
+        for (let j = 0; j < ny; j += 1) { const yc = y0 + (j + 0.5) * h; if (yc + 0.5 * h < bed) continue; const wet = phi[i + sx * j] < 0;
+          if (inBody && !wet && yc > bed + h) inBody = false; if (!wet) continue; const a = h * clamp(yc + 0.5 * h - Math.max(bed, yc - 0.5 * h), 0, h);
+          if (inBody) { bodyA += a; bodyTop[i] = yc + 0.5 * h; } else detA += a; }
+        tgtOver += Math.max(0, tg(i)) * h;
+      }
+      for (let q = 0; q < np; q += 1) { const o = q * 8; if (Math.abs(pf[o + 2] - zm) > h) continue; const ii = Math.floor(pf[o] / h - b.shift); if (ii >= ZW && ii < nx - ZW && pf[o + 1] > bodyTop[ii] + h) detN += 1; }
+      const shape = { qBack: +qBack.toFixed(2), qFront: +qFront.toFixed(2), bodyA: +bodyA.toFixed(2), detA: +detA.toFixed(2), detN, tgtOver: +tgtOver.toFixed(2), lid: +(y0 + ny * h).toFixed(2), pyMax: +pyMax.toFixed(2), crestY: +cb.y.toFixed(2), flat: backN ? +(flatN / backN).toFixed(2) : null, flatM: +(flatN * h).toFixed(2),
         backOverSea: backN ? +(backD / backN).toFixed(2) : null, under: +under.toFixed(2), over: +over2.toFixed(2), airN };
       const out = { id: b.id, tile: b.idx, tiles: grp.tiles.length, t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, shift: b.shift, backX: +x0.toFixed(2),
         boxCrest: +cb.x.toFixed(2), boxCrestY: +cb.y.toFixed(2), oceanCrest: +co.x.toFixed(2), oceanCrestY: +co.y.toFixed(2),
