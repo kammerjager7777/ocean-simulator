@@ -188,7 +188,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const AMP_K = clamp(num("flipampk", 1), 0, 1);   // (step 6b: 1, the owner's call for a bigger throw; 0.7 by URL for comparison (step 6 rounds 1 to 8)) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
   const ITS = Math.round(clamp(num("flipits", 24), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
   const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
-  const BLOB = Math.round(clamp(num("flipblob", 8), 0, 40)), QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
+  const BLOB = Math.round(clamp(num("flipblob", 24), 0, 40))   /* (step 6b: 24, was 8: smaller detached pieces drew as grey flecks along the thrown lip; they are spray now) */, QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
   // step 5: ?flipshift=frame the grid moves at most two cells a frame (step 4; default: with the substeps, as far as the crest has gone)
   // ?fliptgt=lin each target column on its own straight line in time between reads (step 4; default: the read's wave carried on at the wave speed)
   // ?fliplipfoam= 2 foam only from impacts of ?flipimpg= g and no thin-sheet white (default), 1 step 4's flags, 0 step 4 without the crest flag

@@ -4,7 +4,7 @@
 //   shots: flip on, then (unless --off 0) the same sim times and cameras with flip off (the mesh lip).
 //     [--rel -2,-1,0,0.5,1,...]  s after the box's break   [--views side,three,top]   [--flipq "flipview=particles"]
 //     [--cam side=ex,ey,ez:tx,ty,tz:fov]  eye and target, metres from the crest's middle (along heading, up, along crest)
-//   fps: flip on and off turn about (--reps 2), each --secs 10 of wall time from the first box's spawn, one camera.
+//   fps: flip on and off turn about (--reps 2; [--retry N] [--busy 15]: a rep run while other browsers used over 15 % CPU is run again), each --secs 10 of wall time from the first box's spawn, one camera.
 //   diag: the box's own middle slice every --step 0.25 s of its life, with its numbers. [--page three,side,top] adds page
 //     frames from cameras that follow the box's crest (on-<view>-tNN.NN.png); [--off 1] the same times and cameras with flip off.
 //     A tiled stretch: [--boxes mid,edge] (default) the middle box and the low-z end box of the first stretch, a slice each
@@ -393,6 +393,12 @@ if (mode === "shots") {
     };
     requestAnimationFrame(f);
   }), [ms, simSecs]);
+  // (step 6b) other browsers' CPU, sampled every 2 s during each measured rep (the relay's guard judges a whole run): a rep
+  // over --busy 15 % at any sample is reported CONTENDED and, with --retry N, run again (at most N more times in all)
+  const { execSync } = await import("node:child_process"), { userInfo } = await import("node:os");
+  const me = userInfo().username, BUSY = Number(opt("busy", "15"));
+  let retries = Number(opt("retry", "0"));
+  const busyNow = () => { try { return Math.round(execSync("ps -axo pcpu,user,command", { encoding: "utf8" }).split("\n").filter((l) => /chrome|chromium|headless_shell/i.test(l) && !l.includes(" " + me + " ")).reduce((a, l) => a + (parseFloat(l) || 0), 0)); } catch { return -1; } };
   for (let r = 0; r < reps; r += 1) for (const flip of (opt("off", "1") === "0" ? [true] : [true, false])) {
     const pg = await open(flip);
     const s0 = await start(pg);
@@ -413,7 +419,10 @@ if (mode === "shots") {
     }
     await setCam(pg.p, ps);
     await pg.p.evaluate(() => { window.__holdAt = Infinity; window.__heldAt = -1; document.querySelector("#pause").checked = false; });
+    let busyMax = 0; const busyT = setInterval(() => { busyMax = Math.max(busyMax, busyNow()); }, 2000); busyMax = Math.max(busyMax, busyNow());
     const m = await measure(pg.p, secs * 1000);
+    clearInterval(busyT); busyMax = Math.max(busyMax, busyNow());
+    m.otherCpuMax = busyMax; m.contended = busyMax > BUSY;
     m.simRate = m.simAdvance / m.wall;   // sim seconds a wall second: 1 is real time
     const secsLog = m.secs; delete m.secs;
     for (const x of secsLog || []) console.log(`fps ${flip ? "on " : "off"} rep ${r} sec ` + JSON.stringify(x));
@@ -422,6 +431,12 @@ if (mode === "shots") {
     await pg.p.screenshot({ path: `${out}/fps-${flip ? "on" : "off"}-${r}.png` });
     report(pg, `fps ${flip ? "on" : "off"} rep ${r}`);
     await pg.p.close();
+    if (m.contended && retries > 0) {
+      retries -= 1;
+      let w = 0; while (busyNow() > BUSY && w < 600) { await new Promise((res) => setTimeout(res, 10000)); w += 10; }
+      console.log(`fps rep ${r} CONTENDED (other browsers up to ${busyMax} %): run again after ${w} s of waiting (the later line of this rep is the one to read)`);
+      r -= 1; break;
+    }
   }
 } else if (mode === "levels") {
   // (step 4 addendum, point 8) The sea's level along three cross-shore lines through the first box (its middle and the middle of
