@@ -248,9 +248,11 @@ const FLIP_THSTEP = (() => { const v = typeof location !== "undefined" ? Number(
 const FLIP_Q8 = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams("");
 const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get("flipmouth") !== "0", edge: FLIP_Q8.get("flipedge") !== "0", thick: FLIP_Q8.get("flipthick") !== "0" };
 // (step 9, Part B) ?flipsmooth: the sheet at the box's height step between a cavity column (the sheet is the face inside
-// the tube) and its neighbour with none (a landed curtain's top): 1 (default) the steep sheet triangles across that step
-// are torn out (the fragment stage discards them; the mesh draws the water there), 2 each side keeps its own normal
-// (no sky-white walls, the geometry as step 8), 0 = step 8. ?flipsheetcav (default 1): a sheet pixel over a cavity
+// the tube) and its neighbour with none (a landed curtain's top), which the sheet's own grid, oblique to the box's, draws
+// as a sawtooth: 1 (default) a sheet vertex within 2 cells of such a step slides along the field's slope onto the step's
+// mid-height line (just on its own side), so the step is one straight wall, and each side keeps its own normal; 2 the
+// normals only (the geometry as step 8); 0 = step 8. (Round B1 tore the steep triangles out instead: no mesh draws
+// there, the holes showed: dropped.) ?flipsheetcav (default 1): a sheet pixel over a cavity
 // column (the tube's back wall, seen through the mouth) takes the cavity colour, as a mesh pixel over it does (step 7/8).
 const FLIP_SMOOTH = (() => { const v = Number(FLIP_Q8.get("flipsmooth") ?? 1); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(2, v))) : 1; })();
 const FLIP_SHEETCAV = FLIP_Q8.get("flipsheetcav") !== "0";
@@ -266,7 +268,6 @@ out vec4 vFlip;
 out vec3 vFlipL;   // (step 7) a mesh pixel over the barrel's cavity: (cavity 0..1, cavity x the jet's thickness m, the column's shade)
 out vec3 vFlipS;   // (step 8) (the sun past the box's lip 0..1, the reflection caught by the lip 0..1, the stretch's weight)
 uniform vec3 uFlipSun;   // (step 8) the way to the sun
-out float vFlipW;   // (step 9) a sheet vertex over a cavity column 0..1 (?flipsmooth=1: steep triangles across 0 / 1 are torn)
 int gFlipSlot = -1;
 float gFlipFirstAt = -1e4;
 bool gFlipAux = false;
@@ -340,7 +341,7 @@ vec4 flipZ() {
   return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
 }
 ` : "";
-const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0); vFlipW = 0.0;
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0);
   if (uFlipM.x > 0.5) {
     // a box's mesh: the sea's fields at its x, z, its own place and normal
     // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
@@ -388,7 +389,28 @@ ${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFli
       vec4 c2 = flipAt(vWorld.xz - vec2(0.0, e)), d2 = flipAt(vWorld.xz + vec2(0.0, e));
       gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0;   // (step 9) the vertex's own column again for flipAux
       float hL = a.y > 0.0 ? a.x : T.x, hR = b.y > 0.0 ? b.x : T.x, hB = c2.y > 0.0 ? c2.x : T.x, hF = d2.y > 0.0 ? d2.x : T.x;
-${FLIP_SMOOTH === 2 ? "      { float J = 0.5 + 1.5 * e; hL = clamp(hL, T.x - J, T.x + J); hR = clamp(hR, T.x - J, T.x + J); hB = clamp(hB, T.x - J, T.x + J); hF = clamp(hF, T.x - J, T.x + J); }   // (step 9) each side of a step keeps its own normal\n" : ""}${FLIP_SMOOTH === 1 || FLIP_SHEETCAV ? "      float cavW = gFlipAux ? smoothstep(0.3, 0.6, flipAux().x) : 0.0;\n" : ""}${FLIP_SMOOTH === 1 ? "      vFlipW = cavW * T.y;\n" : ""}
+${FLIP_SMOOTH === 1 ? `      {   // (step 9) onto the step's mid-height line along the slope (uphill = +), in e / 2 steps, at most 2 e
+        float hMn = min(min(min(hL, hR), min(hB, hF)), T.x), hMx = max(max(max(hL, hR), max(hB, hF)), T.x);
+        vec2 gD = vec2(hR - hL, hF - hB);
+        if (hMx - hMn > 0.5 + 1.5 * e && dot(gD, gD) > 1e-8) {
+          gD = normalize(gD); float hM = 0.5 * (hMn + hMx); bool hi = T.x > hM;
+          float sP = 0.0, hP = T.x, sH = 1e4;
+          for (int k = 1; k <= 4; k += 1) {
+            float sq = (hi ? -0.5 : 0.5) * e * float(k);
+            vec4 Q = flipAt(vWorld.xz + gD * sq);
+            float hq = Q.y > 0.0 ? Q.x : T.x;
+            if ((hq - hM) * (hP - hM) <= 0.0) { sH = mix(sP, sq, clamp((hM - hP) / (hq - hP + (hq >= hP ? 1e-6 : -1e-6)), 0.0, 1.0)); break; }
+            sP = sq; hP = hq;
+          }
+          gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0;
+          if (sH < 1e3) {
+            float s2 = sH + (hi ? 0.02 : -0.02);
+            vec4 Q = flipAt(vWorld.xz + gD * s2);
+            if (Q.y > 0.0) { vWorld.xz += gD * s2; T = Q; } else { gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0; }
+          }
+        }
+      }
+` : ""}${FLIP_SMOOTH >= 1 ? "      { float J = 0.5 + 1.5 * e; hL = clamp(hL, T.x - J, T.x + J); hR = clamp(hR, T.x - J, T.x + J); hB = clamp(hB, T.x - J, T.x + J); hF = clamp(hF, T.x - J, T.x + J); }   // (step 9) each side of a step keeps its own normal\n" : ""}${FLIP_SHEETCAV ? "      float cavW = gFlipAux ? smoothstep(0.3, 0.6, flipAux().x) : 0.0;\n" : ""}
       vec3 nB = normalize(vec3(hL - hR, 2.0 * e, hB - hF));
       vWorld.y = mix(vWorld.y, T.x, T.y);
       vNormal = normalize(mix(vNormal, nB, T.y));

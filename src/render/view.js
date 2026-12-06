@@ -2718,7 +2718,7 @@ function flipSeaFs(src) {
   const i = src.indexOf(decl), m = src.lastIndexOf(head);
   if (i < 0 || m < 0 || src.indexOf(decl, i + 1) >= 0) throw new Error("flip: the sea shader changed under it");
   src = src.slice(0, m) + "void seaMainF() {" + src.slice(m + head.length);
-  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nin vec3 vFlipL;\nin vec3 vFlipS;\nin float vFlipW;\nvec3 vNormal;");
+  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nin vec3 vFlipL;\nin vec3 vFlipS;\nvec3 vNormal;");
   // (step 8) the lip's shadow (vFlipS.x: the sun past the box's own lip, fftView.js flipLipHit) on the bed under it and on
   // the face's own sunlit body; the mouth (vFlipS.y): the face under the lip mirrors the lip's water, not the sky
   for (const [a, b] of [["    float shB = shadowVis(vWorld + dr * tb);", "\n    shB *= clamp(vFlipS.x, 0.0, 1.0);"], ["    body *= mix(0.42, 1.0, shSurf);", ""], ["    float seen = smoothstep(-0.02, 0.06, Rr.y);", "\n    seen *= 1.0 - clamp(vFlipS.y, 0.0, 1.0);"]]) {
@@ -2754,11 +2754,6 @@ void main() {
   if (vFlip.y > 0.5) {
     if (vFlip.x < 0.004${FLIP_MESHDBG ? " && false" : ""}) discard;
     if (dot(vNormalF, eye - vWorld) < 0.0) vNormal = -vNormalF;
-  } else if (vFlipW > 0.02 && vFlipW < 0.98) {
-    // (step 9, ?flipsmooth=1) a sheet triangle across the step between a cavity column and one without: torn out where
-    // it stands steep (the sawtooth of the sheet's grid along the lip); the mesh draws the water there
-    vec3 gN = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
-    if (abs(gN.y) < 0.6) discard;
   }
   seaMainF();
   if (vFlip.y > 0.5) fragColor.a *= clamp(vFlip.x, 0.0, 1.0);${FLIP_SH > 0 ? `
