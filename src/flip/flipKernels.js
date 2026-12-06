@@ -857,9 +857,11 @@ override PASS: u32 = 0u;
     // (brief 11, #156) ?fliphold=k: in the wave's body (more than 2.5 to 5 cells under the box's own surface, so the lip,
     // the jet and the overturn are left alone) the along-heading velocity is nudged toward the sea's at k per second, half
     // in each pass: the box's crest is held to the sea's (it outran it by 8 to 12 m by the break)
+    // (packed: rate x 100 in the low 12 bits, ?flipholdamp's scale on the sea's velocity x 1000 above them)
     if (P.vc.w > 0.0 && c.y < nn.y && c.z < nn.z && fr.x > 0.0) {
-      let hw = 0.5 * clamp(P.vc.w * P.tm.x, 0.0, 1.0) * (1.0 - smoothstep(-5.0 * h, -2.5 * h, ph));
-      if (hw > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, hw); }
+      let hq = u32(P.vc.w + 0.5); let hk = f32(hq & 4095u) / 100.0; let hA = max(f32(hq >> 12u) / 1000.0, 1.0);
+      let hw = 0.5 * clamp(hk * P.tm.x, 0.0, 1.0) * (1.0 - smoothstep(-5.0 * h, -2.5 * h, ph));
+      if (hw > 0.0) { u.x = mix(u.x, hA * tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, hw); }
     }
   }
   vel[n] = u;

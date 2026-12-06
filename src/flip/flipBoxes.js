@@ -247,6 +247,10 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   // ?flipholdrel= 1: the hold lets go (over 0.3 s) once the box's middle line has overturned, 2: once any line has; 0: never
   // (round 11a: held all through, the box lines up but its tube is a third of off's)
   const HOLD_REL = Math.round(clamp(num("flipholdrel", 0), 0, 2));
+  // ?flipholdamp=1: the sea's velocity the body is nudged toward is scaled by the box's crest height over the sea's (middle
+  // line, 1 to 2, low-passed), so the hold moves the wave back without draining it to the sea's breaking-limited height
+  // (round 11a/b: the tube went to a third of off's)
+  const HOLD_AMP = num("flipholdamp", 0) > 0;
   const holdOf = (b, t) => {
     if (!(HOLD > 0) || !HOLD_REL || !b.tOver) return HOLD;
     let t0 = -1;
@@ -740,7 +744,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     b.oceanVolume = vol * h * h;
     return { nx, ny, nz, h, origin: [S * h, y0, 0], shift: S, waveSpeed: c, maxSpeed0: Math.max(c, 2), t0: t1, phi0, vel0, particles: parts, count,
       seed: 131 + b.id, sorIters: b.its, cfl: CFL, dtMax: 1 / 30, omega: OMEGA, spray: SPRAY_GAIN, taper: b.grp.tiles.length === 1 ? TAPER_M / h : 0, taperK: TAPER_K, crest: LIPFOAM === 1 ? CREST : -CREST,
-      tgtAdv: TGT_ADV, hold: HOLD, foamG: LIPFOAM === 2 ? IMP_G : 0, tall: TALL, mg: MG_OPT, prof: PROF, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
+      tgtAdv: TGT_ADV, hold: 0, foamG: LIPFOAM === 2 ? IMP_G : 0, tall: TALL, mg: MG_OPT, prof: PROF, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
   }
 
   // the ocean's reference volume at the box's own time: through the last two reads (the box moves into shallower
@@ -956,6 +960,11 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       const und = r.hf[o + 3], L = r.hf[o + 1] - und;
       if (und - r.hf[o] > TH_GAP * h && L > 0) Lq[m] = clamp(Math.round(L / TH_STEP), 1, 7);
     }
+    if (HOLD_AMP) { // (#156) the box's crest over the sea's, the middle line (still water at y 0)
+      const k = nz >> 1; let bm = 0, tm = 0;
+      for (let i = 0; i < nx; i += 1) { bm = Math.max(bm, r.hf[(i + nx * k) * 4 + 1]); const o = (k * b.nxT + Math.min(shift + i, b.nxT - 1)) * 4; if (b.tgt[o + 3] > 0.5) tm = Math.max(tm, b.tgt[o]); }
+      if (tm > 0.2) { const A = clamp(bm / tm, 1, 2); b.holdA = b.holdA ? b.holdA + 0.3 * (A - b.holdA) : A; }
+    }
     { let n = 0, sL = 0; for (let m = 0; m < cols; m += 1) if (Lq[m]) { n += 1; sL += Lq[m]; } b.thickCols = n; b.thickMean = n ? +(sL / n * TH_STEP).toFixed(3) : 0; }
     // (step 8) the second field. The cavity weight eases in with the gap under the top layer (0.5 to 1.5 x flipthgap
     // cells) instead of step 7's yes / no at flipthgap (?flipedger=N averages it over +-N columns, 0 by default). With
@@ -1155,7 +1164,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       const solver = b.slot.solver, fd = clamp((g.t - b.tFade) / FADE_T, 0, 1);
       solver.live.volRef = refAt(b, f.simTime); solver.live.landLo = b.landLo ?? (FALL === 0 ? 0 : 1022); solver.live.landHi = b.landHi ?? (FALL === 0 ? 510 : 0);
       solver.live.fade = fd > 0 ? Math.min(1, 0.05 * fd / (1.02 - fd)) : 0;
-      solver.live.hold = holdOf(b, g.t);
+      { const k = holdOf(b, g.t), A = HOLD_AMP ? (b.holdA || 1) : 1; solver.live.hold = k > 0 ? Math.round(clamp(k, 0, 20) * 100) + 4096 * Math.round(clamp(A, 1, 2) * 1000) : 0; }   // (packed: k x 100, A x 1000 above bit 12)
       dt = Math.min(dt, solver.cflDt()); cost += subMs(b.cells, b.its);
     }
     const behind = f.simTime - g.t;
@@ -1484,7 +1493,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             offLp: Number.isFinite(al.off[n]) ? +al.off[n].toFixed(2) : null, tau: a[3] ? +tau.toFixed(2) : null, H: a[3] ? +(a[2] / m).toFixed(2) : null, lead: Number.isFinite(al.lead[n]) ? +al.lead[n].toFixed(2) : null };
         });
         { const ls = al.lead.filter(Number.isFinite).sort((x, y) => x - y), want = ls.length ? ls[ls.length >> 1] : 0; al.leadNow += ka * (want - al.leadNow); }
-        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), rows })}`); }
+        if (b.crestT - (b.crestLog ?? -1) >= 0.25 - 1e-6) { b.crestLog = b.crestT; console.info(`[flip] crest ${JSON.stringify({ id: b.id, t: +b.crestT.toFixed(2), sea: +f.simTime.toFixed(2), back: +(b.shift * b.h).toFixed(2), align: ALIGN, lead: +al.leadNow.toFixed(2), holdA: +(b.holdA || 1).toFixed(2), hold: +(b.slot.solver.live.hold || 0), rows })}`); }
       }
       // the stretches' fields for the sea, and the freed stretches' foam masks while they last
       for (const g of groups) compose(g, f.simTime, dtFrame);
