@@ -1044,7 +1044,7 @@ function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
 function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
 function norm(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
-function lookAt(eye, at, up) {
+export function lookAt(eye, at, up) {
   const z = norm(sub(eye, at));
   const x = norm(cross(up, z));
   const y = cross(z, x);
@@ -1058,7 +1058,7 @@ function lookAt(eye, at, up) {
     -dot(x, eye), -dot(y, eye), -dot(z, eye), 1,
   ]);
 }
-function ortho(l, r, b, t, n, f) {
+export function ortho(l, r, b, t, n, f) {
   return new Float32Array([
     2 / (r - l), 0, 0, 0,
     0, 2 / (t - b), 0, 0,
@@ -1066,7 +1066,7 @@ function ortho(l, r, b, t, n, f) {
     -(r + l) / (r - l), -(t + b) / (t - b), -(f + n) / (f - n), 1,
   ]);
 }
-function mul(a, b) {
+export function mul(a, b) {
   const o = new Float32Array(16);
   for (let c = 0; c < 4; c += 1) for (let r = 0; r < 4; r += 1) {
     o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
@@ -1961,6 +1961,8 @@ void main() {
         }
         gl.bindVertexArray(null);
       }
+      // #144 B: the boat's own fitted map, last: it binds its own target, viewport and scissor (restored below)
+      if (boatView && boat && boat.matrix && boatView.fitShadow) boatView.fitShadow(lit.dir, boat);
     }
     const t2 = performance.now();
     if (!(info.causGpu > 0)) info.causMs = t1 - t0;

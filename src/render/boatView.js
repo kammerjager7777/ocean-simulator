@@ -2,7 +2,7 @@
 // The hull, cabin, mast and rigging are rigid. Only sail vertices (sail.x > 0) move, in
 // the vertex shader, from the apparent wind. The buoy mesh does not set that attribute.
 // Float, drift and yaw stay in physics/boat.js.
-import { lightSampleGlsl, shadowGlsl, SH_FS } from "./light.js";
+import { lightSampleGlsl, shadowGlsl, SH_FS, lookAt, ortho, mul } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
 import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
@@ -108,6 +108,39 @@ void main() { vec3 p = pos; vec3 n = nrm; deform(p, n); gl_Position = uMVP * vec
 // not only below 0.4 m, and the offset is sized for the 0.18 m texel of the 2048² map (it was 0.35 m along the
 // normal for the old 0.7 m texel). ?boatself=0 restores the old receive exactly (0.35 m offset, the vW.y < 0.4 gate).
 const BOAT_SELF = typeof location === "undefined" || new URLSearchParams(location.search).get("boatself") !== "0";
+// #144 A: by day the boat is lit by the clock sun the shadow map is drawn along (light.js sunLit; it was the art-directed
+// __oceanSun, 7 degrees against the shadow's 21 at 16:30), and a shadow takes away only the light it blocks: the direct
+// term and the sun's speculars and glints, not the sky's ambient or the water's bounce (it multiplied the whole colour
+// by 0.5-0.72). Sails let 37.5% of the direct light through (thin canvas, lit from behind). ?boatsun=art restores both.
+// B: the boat's own shadow map (BOAT_SH texels a side over its bounding sphere, ~2 cm a texel on the galleon; hardware
+// PCF on a sampler2DShadow, unit 29), drawn after the atlas' cast; the sea and the seabed keep reading the atlas.
+// ?boatshmap=0 receives from the atlas as before (no fourth sampler).
+const BQ = typeof location === "undefined" ? new URLSearchParams() : new URLSearchParams(location.search);
+const BOAT_SUN_ART = BQ.get("boatsun") === "art";
+const BOAT_SHMAP = BQ.get("boatshmap") !== "0";
+const BOAT_SH = 2048, BOAT_SH_UNIT = 29;
+const SPLIT = !BOAT_SUN_ART;
+// 8 Poisson taps of the hardware 2x2 PCF, 1.25 texels (and at least 3 cm) out: a ~9 cm soft edge, about the sun's own
+// penumbra a few metres below a spar; a stay reads as a faint line. The depth bias
+// follows the slope: across the taps' reach (~1.75 texels) a face at angle a to the sun changes depth by 1.75 tan(a)
+// texels, so the bias is (0.5 + 2 tan a) texels (tan capped at 6), plus a 1.5 texel push along the normal; at least
+// 1.5 cm and 3 cm, so the small sloop's fine texels do not bring the offsets down to its modelling tolerance.
+const BOAT_SH_GLSL = BOAT_SHMAP ? `
+uniform highp sampler2DShadow uBoatSh; uniform mat4 uBoatShVP;
+uniform vec3 uBoatShK; // on, metres per texel, metres per unit of depth
+float boatShadow(vec3 w, float cosL) {
+  if (uCausDay < 0.01) return 1.0;
+  vec3 p = (uBoatShVP * vec4(w, 1.0)).xyz * 0.5 + 0.5;
+  if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0 || p.z >= 1.0) return 1.0;
+  float tanL = min(sqrt(max(1.0 - cosL * cosL, 0.0)) / max(cosL, 1e-3), 6.0);
+  float r = max(1.25 / ${BOAT_SH}.0, 0.03 / (uBoatShK.y * ${BOAT_SH}.0)), z = p.z - (uBoatShK.y * 2.0 * tanL + max(0.5 * uBoatShK.y, 0.015)) / uBoatShK.z;
+  float s = textureLod(uBoatSh, vec3(p.xy + vec2(-0.613, 0.617) * r, z), 0.0) + textureLod(uBoatSh, vec3(p.xy + vec2(0.170, -0.040) * r, z), 0.0)
+    + textureLod(uBoatSh, vec3(p.xy + vec2(-0.299, -0.791) * r, z), 0.0) + textureLod(uBoatSh, vec3(p.xy + vec2(0.645, 0.493) * r, z), 0.0)
+    + textureLod(uBoatSh, vec3(p.xy + vec2(-0.651, -0.149) * r, z), 0.0) + textureLod(uBoatSh, vec3(p.xy + vec2(0.421, -0.668) * r, z), 0.0)
+    + textureLod(uBoatSh, vec3(p.xy + vec2(-0.039, 0.912) * r, z), 0.0) + textureLod(uBoatSh, vec3(p.xy + vec2(0.913, -0.090) * r, z), 0.0);
+  return s * 0.125; // textureLod: the call sits in non-uniform flow, where texture()'s implicit derivatives are undefined
+}
+` : "";
 const FS = `#version 300 es
 precision highp float;
 in vec3 vN; in vec3 vC; in vec3 vW;
@@ -117,6 +150,7 @@ ${godRaysDeclGlsl()}${godRaysGlsl()}
 uniform mat4 uShVP;
 uniform float uCausDay;
 ${shadowGlsl()}
+${BOAT_SH_GLSL}
 uniform float uCausDeep;
 uniform float uSeaL;
 uniform vec2 uCaustO;
@@ -146,7 +180,10 @@ void main() {
   float d = max(dot(n, Ld), 0.0);
   float sky = 0.5 + 0.5 * n.y;
   vec3 c = vC * (0.32 * sky * uAmbK + 0.78 * d * uSunK);
-  vec3 add = vec3(0.0);
+  vec3 add = vec3(0.0);${SPLIT ? `
+  // #144 the direct light (cD) and the sun's speculars (addS) apart, for the shadow
+  vec3 cD = vC * 0.78 * d * uSunK, addS = vec3(0.0); float clothK = 0.0;
+  c = vC * 0.32 * sky * uAmbK;` : ""}
   if (uLit > 0.5) {
     // #60 per material: wood/paint a soft sheen, cloth matte (wrapped, a little light through), metal a tight
     // tinted highlight, glass a Fresnel mirror of the sky with a sun glint. Ambient carries the baked AO; faces
@@ -157,26 +194,43 @@ void main() {
     float day = clamp(Ld.y * 4.0 + 0.2, 0.0, 1.0) * uSunUp; // #145 the sun on the water, not the moon
     float cloth = cls > 0.5 && cls < 1.5 ? 1.0 : 0.0, metal = cls > 1.5 && cls < 2.5 ? 1.0 : 0.0, glass = cls > 2.5 ? 1.0 : 0.0;
     float dif = mix(d, max(dot(n, Ld) * 0.55 + 0.45, 0.0) * 0.8 + 0.2 * max(-dot(n, Ld), 0.0), cloth);
-    c = vC * (0.32 * sky * mix(1.0, ao, 0.85) * uAmbK + 0.78 * dif * mix(1.0, ao, 0.25) * uSunK);
+    ${SPLIT ? "c = vC * 0.32 * sky * mix(1.0, ao, 0.85) * uAmbK; cD = vC * 0.78 * dif * mix(1.0, ao, 0.25) * uSunK; clothK = cloth;"
+      : "c = vC * (0.32 * sky * mix(1.0, ao, 0.85) * uAmbK + 0.78 * dif * mix(1.0, ao, 0.25) * uSunK);"}
     vec3 bounceC = mix(vec3(0.55, 1.0, 0.95), uSkyHor * 1.2, 0.4);                        // the sea's blue-green, with the sky in it
     add += vC * bounceC * 0.30 * max(-n.y, 0.0) * day * ao;                               // water bounce
     add += (1.0 - cloth) * bounceC * 0.011 * max(-n.y, 0.0) * day * ao;                   // the same on near-black paint
     float lit = d > 0.0 ? 1.0 : 0.0;
     float wood = 1.0 - cloth - metal - glass;
     float wet = wood * (1.0 - smoothstep(0.2, 1.1, vW.y)) * step(-0.25, vW.y);
-    add += uSunC * lit * (wood * (0.05 + 0.35 * wet) * pow(nh, mix(24.0, 160.0, wet)) + metal * 0.9 * pow(nh, 90.0) * mix(vec3(1.0), clamp(vC * 6.0, 0.0, 1.0), 0.5));
+    ${SPLIT ? "addS" : "add"} += uSunC * lit * (wood * (0.05 + 0.35 * wet) * pow(nh, mix(24.0, 160.0, wet)) + metal * 0.9 * pow(nh, 90.0) * mix(vec3(1.0), clamp(vC * 6.0, 0.0, 1.0), 0.5));
     float F = mix(0.03, 0.08, glass) + (1.0 - mix(0.03, 0.08, glass)) * fr;
     vec3 env = envAt(R);
     float glint = pow(max(dot(R, Ld), 0.0), 500.0) * 5.0 * lit;
-    add += (glass * F + wet * 0.6 * F + metal * 0.12 * F) * (env + uSunC * glint) * mix(1.0, ao, 0.5);
-    c *= 1.0 - glass * F;
+    ${SPLIT ? `float kF = (glass * F + wet * 0.6 * F + metal * 0.12 * F) * mix(1.0, ao, 0.5);
+    add += kF * env; addS += kF * uSunC * glint;
+    c *= 1.0 - glass * F; cD *= 1.0 - glass * F;` : `add += (glass * F + wet * 0.6 * F + metal * 0.12 * F) * (env + uSunC * glint) * mix(1.0, ao, 0.5);
+    c *= 1.0 - glass * F;`}
   }
   // Offset along the normal so a hull face is not shadowed by its own shadow texel. #92: slope-scaled for the
   // 0.18 m texel, 0.1 m on a face toward the sun (the deck: no peter-panning) up to the old 0.35 m at grazing, plus
   // 0.15 m toward the sun (no sideways shift): without it the thin sails showed a cross-hatch of acne. Faces
   // turned from the sun are already dark.
-  float sh = d > 0.0 ? shadowFactorFast(vW + n * ${BOAT_SELF ? "mix(0.35, 0.1, d * d * d) + Ld * 0.15" : "0.35"}) : 1.0;
+  ${SPLIT ? `// #144 a sail lit from behind takes its shadow on the side toward the sun
+  vec3 nL = clothK > 0.5 && dot(n, Ld) < 0.0 ? -n : n; float dL = dot(nL, Ld);
+  float sh = dL > 0.0 ? ` : "float sh = d > 0.0 ? "}${BOAT_SHMAP ? `(uBoatShK.x > 0.5
+    // #144 B: 1.5 texels along the normal, the slope-scaled depth bias in boatShadow (the caster has a polygon offset too)
+    ? boatShadow(vW + ${SPLIT ? "nL" : "n"} * max(uBoatShK.y * 1.5, 0.03), ${SPLIT ? "dL" : "d"})
+    : ` : "("}shadowFactorFast(vW + n * ${BOAT_SELF ? "mix(0.35, 0.1, d * d * d) + Ld * 0.15" : "0.35"})) : 1.0;
+${SPLIT ? `  c += cD * mix(sh, mix(0.375, 1.0, sh), clothK); add += addS * sh;
   if (vW.y < -0.05 && uCausDay > 0.01) {
+    float col = max(0.05, -vW.y);
+    vec2 uv = (vW.xz - uCaustO) / max(uCaustTile, 1.0);
+    float cau = lightCau(uv) * cauEdge(uv);
+    float k = exp(-col * max(uClarK, 0.35) / 5.0) * uCausDay * cau * sh;
+    c += c * vec3(1.02, 0.94, 0.78) * k * 0.8;
+  }
+  c += add;
+` : `  if (vW.y < -0.05 && uCausDay > 0.01) {
     float col = max(0.05, -vW.y);
     vec2 uv = (vW.xz - uCaustO) / max(uCaustTile, 1.0);
     float cau = lightCau(uv) * cauEdge(uv);
@@ -190,7 +244,7 @@ void main() {
     c *= mix(${BOAT_SELF ? "mix(0.72, 0.5, smoothstep(0.3, 0.9, vW.y))" : "0.72"}, 1.0, sh);
   }
   c += add * (uLit > 0.5 ? mix(0.45, 1.0, sh) : 1.0);
-  // #76 seen from under the water (the free camera): the water between the hull and the eye
+`}  // #76 seen from under the water (the free camera): the water between the hull and the eye
   // 34.32 polish: the water's own light on the hull (what reaches it from where the face points: dim on the flat
   // bottom, brighter up the sides) and a faint lit rim on edges that turn up toward the light, then the fog.
   if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) {
@@ -278,6 +332,10 @@ const FS_TEX = FS.replace(/\bvC\b/g, "bC")
   .replace("float cls = vMat.x, ao = vMat.y;", "float cls = vMat.x, ao = vMat.y * tAO;")
   .replace("glass = cls > 2.5 ? 1.0 : 0.0;", "glass = cls > 2.5 ? 1.0 : 0.0;\n    metal = max(metal, tMetal * (1.0 - cloth - glass));")
   .replace("wood * (0.05 + 0.35 * wet)", "wood * (0.05 * gloss + 0.35 * wet)");
+// #144 B: the boat map's caster writes depth only
+const BOAT_SH_FS = `#version 300 es
+precision mediump float;
+void main() {}`;
 // #58 the dry-hull mask's shaders: position only, a near-black hold (no samplers).
 const MASK_VS = `#version 300 es
 layout(location=0) in vec3 pos;
@@ -728,6 +786,20 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     const u = (n) => gl.getUniformLocation(p2, n);
     shP = { prog: p2, mvp: u("uMVP"), sail: u("uSail"), sailT: u("uSailT"), flap: u("uFlap"), wind2: u("uWind2"), flagP: u("uFlagP"), anchorP: u("uAnchorP"), anchorA: u("uAnchorA") };
   }
+  // #144 B: the boat's own shadow map, a depth texture compared in the sampler (hardware PCF). Only the main boat draws
+  // one (fitShadow); the buoy's program gets a 1x1 stand-in so its sampler2DShadow always sees a compare-mode depth texture.
+  let bsh = null;
+  const bshTex = (size) => {
+    if (bsh) return bsh;
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + BOAT_SH_UNIT); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+    gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE0);
+    bsh = { tex: t, size, fb: null, on: false, vp: new Float32Array(16), texM: 0.02, zM: 100, prog: null, gpuMs: 0, cpuMs: 0, q: null };
+    return bsh;
+  };
   // The ship's mesh arrives with the fetch: until then draw and castShadow skip it.
   let m = null, vao = null;
   const ready = () => {
@@ -763,6 +835,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
     ambK: gl.getUniformLocation(prog, "uAmbK"), sunK: gl.getUniformLocation(prog, "uSunK"), sunUp: gl.getUniformLocation(prog, "uSunUp"),
+    boatSh: gl.getUniformLocation(prog, "uBoatSh"), boatShVP: gl.getUniformLocation(prog, "uBoatShVP"), boatShK: gl.getUniformLocation(prog, "uBoatShK"),
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
   const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB"), tx: gl.getAttribLocation(prog, "tx") };
   Object.assign(U, { shipA: gl.getUniformLocation(prog, "uShipA"), shipS: gl.getUniformLocation(prog, "uShipS"), texOn: gl.getUniformLocation(prog, "uTexOn") });
@@ -775,6 +848,7 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     if (U.shipS) gl.uniform1i(U.shipS, 28);
     gl.useProgram(was);
   }
+  if (U.boatSh) { const was = gl.getParameter(gl.CURRENT_PROGRAM); gl.useProgram(prog); gl.uniform1i(U.boatSh, BOAT_SH_UNIT); gl.useProgram(was); } // #144 unit 29
   // A disabled attribute reads the generic value, which is global state: set it for meshes without the array.
   const attribGen = () => {
     if (AL.mat >= 0 && !m.M) gl.vertexAttrib2f(AL.mat, 0, 1);
@@ -864,8 +938,15 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
       if (U.ambK) gl.uniform3fv(U.ambK, bl ? bl.amb : [1, 1, 1]);
       if (U.sunK) gl.uniform3fv(U.sunK, bl ? bl.lightC : [1, 1, 1]);
       if (U.sunUp) gl.uniform1f(U.sunUp, bl ? bl.sunUp : 1); }
-    gl.uniformMatrix4fv(U.vp, false, vp); gl.uniformMatrix4fv(U.model, false, boat.matrix()); gl.uniform3f(U.lightDir, sun[0], sun[1], sun[2]);
     const light = globalThis.__lightMaps;
+    // #144 A: by day the clock sun the shadow map was drawn along; the moon (art direction) by night
+    const cs = !BOAT_SUN_ART && light && light.info && light.info.sun, Lw = cs && cs[1] > 0 ? cs : sun;
+    gl.uniformMatrix4fv(U.vp, false, vp); gl.uniformMatrix4fv(U.model, false, boat.matrix()); gl.uniform3f(U.lightDir, Lw[0], Lw[1], Lw[2]);
+    if (U.boatSh) { // #144 B
+      const b = bshTex(build === buildBuoyMesh ? 1 : BOAT_SH);
+      gl.activeTexture(gl.TEXTURE0 + BOAT_SH_UNIT); gl.bindTexture(gl.TEXTURE_2D, b.tex); gl.activeTexture(gl.TEXTURE0);
+      gl.uniformMatrix4fv(U.boatShVP, false, b.vp); gl.uniform3f(U.boatShK, b.on ? 1 : 0, b.texM, b.zM);
+    }
     if (light && U.light) {
       gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, light.tex);
       gl.uniform1i(U.light, 20);
@@ -888,6 +969,59 @@ export function createBoatView(gl, build = BOAT_OLD ? buildMesh : buildShip) {
     if (globalThis.__oceanUWFull && globalThis.__oceanRaysBind) globalThis.__oceanRaysBind(prog); // 34.33: the shafts on the hull
     tris(); gl.bindVertexArray(null);
     if (m.S && boat && Number.isFinite(boat.yaw)) globalThis.__oceanSail = { ...pose, yaw: boat.yaw, flap: reduce ? 0 : 1 };
+  },
+  // #144 B: the boat's fitted shadow map. An ortho box on the mesh's bounding sphere (rest pose + 1 m for the cloth and
+  // the anchor) along the clock sun, its own 2048² depth target, the posed caster (the last draw's sails, flag, anchor)
+  // with a slope-scaled polygon offset. Called from light.js inside its shadow pass (standard depth, the clock sun up).
+  fitShadow(dir, boat) {
+    if (!BOAT_SHMAP || !U.boatSh || !shP || !lastPose || !ready()) return;
+    const b = bshTex(BOAT_SH); if (b.size !== BOAT_SH) return;
+    if (!b.fb) {
+      b.fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, b.fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, b.tex, 0);
+      gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE);
+      b.fbOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      const p3 = gl.createProgram(); gl.attachShader(p3, sh(gl.VERTEX_SHADER, SHADOW_VS)); gl.attachShader(p3, sh(gl.FRAGMENT_SHADER, BOAT_SH_FS));
+      for (const a of ["pos", "nrm", "sail", "clA", "clB"]) { const l = gl.getAttribLocation(prog, a); if (l >= 0) gl.bindAttribLocation(p3, l, a); }
+      gl.linkProgram(p3);
+      if (!gl.getProgramParameter(p3, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p3) || "boat shadow map link failed");
+      assertFragmentSamplers(gl, p3, BOAT_SH_FS, "boat shadow map");
+      const u = (n) => gl.getUniformLocation(p3, n);
+      b.prog = { prog: p3, mvp: u("uMVP"), sail: u("uSail"), sailT: u("uSailT"), flap: u("uFlap"), wind2: u("uWind2"), flagP: u("uFlagP"), anchorP: u("uAnchorP"), anchorA: u("uAnchorA") };
+      let lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+      for (let i = 0; i < m.P.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], m.P[i + k]); hi[k] = Math.max(hi[k], m.P[i + k]); }
+      const c = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+      let r = 0; for (let i = 0; i < m.P.length; i += 3) r = Math.max(r, Math.hypot(m.P[i] - c[0], m.P[i + 1] - c[1], m.P[i + 2] - c[2]));
+      b.c = c; b.R = Math.max(r + 1, 12); // at least 12 m (~1.2 cm texels on the sloop): finer only aliases its thin stays
+      b.timer = gl.getExtension("EXT_disjoint_timer_query_webgl2");
+    }
+    const t0 = performance.now();
+    if (b.timer && b.q && gl.getQueryParameter(b.q, gl.QUERY_RESULT_AVAILABLE)) {
+      if (!gl.getParameter(b.timer.GPU_DISJOINT_EXT)) b.gpuMs = gl.getQueryParameter(b.q, gl.QUERY_RESULT) / 1e6;
+      gl.deleteQuery(b.q); b.q = null;
+    }
+    const q = b.timer && !b.q ? gl.createQuery() : null; if (q) gl.beginQuery(b.timer.TIME_ELAPSED_EXT, q);
+    const M = boat.matrix(), c = b.c, R = b.R;
+    const w = [0, 1, 2].map((k) => M[k] * c[0] + M[4 + k] * c[1] + M[8 + k] * c[2] + M[12 + k]);
+    const l = Math.hypot(dir[0], dir[1], dir[2]) || 1, s = [dir[0] / l, dir[1] / l, dir[2] / l];
+    const view = lookAt([w[0] + s[0] * 2 * R, w[1] + s[1] * 2 * R, w[2] + s[2] * 2 * R], w, Math.abs(s[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0]);
+    b.vp = mul(ortho(-R, R, -R, R, 0.95 * R, 3.05 * R), view);
+    b.texM = (2 * R) / BOAT_SH; b.zM = 2.1 * R; // ortho depth -1..1 over 2.1 R: one unit of [0, 1] depth is 2.1 R metres
+    const cull = gl.isEnabled(gl.CULL_FACE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b.fb);
+    gl.viewport(0, 0, BOAT_SH, BOAT_SH); gl.scissor(0, 0, BOAT_SH, BOAT_SH);
+    gl.depthMask(true); gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2.0);
+    gl.useProgram(b.prog.prog); gl.bindVertexArray(vao); attribGen();
+    motion(b.prog, lastPose);
+    gl.uniformMatrix4fv(b.prog.mvp, false, mul(b.vp, M));
+    gl.drawArrays(gl.TRIANGLES, 0, m.count);
+    gl.bindVertexArray(null);
+    gl.disable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(0, 0);
+    if (cull) gl.enable(gl.CULL_FACE);
+    if (q) { gl.endQuery(b.timer.TIME_ELAPSED_EXT); b.q = q; }
+    b.on = true; b.cpuMs = performance.now() - t0;
+    globalThis.__boatShCost = { gpuMs: b.gpuMs, cpuMs: b.cpuMs, texM: b.texM, R, size: BOAT_SH, timer: !!b.timer, fbOk: b.fbOk, c: b.c };
   },
   castShadow(prog, mvpLoc, mvp) {
     if (!ready()) return;
