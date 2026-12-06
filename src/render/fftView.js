@@ -392,7 +392,7 @@ ${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFli
     vec4 T = flipAt(vWorld.xz);
     vec4 zF = flipZ();
     vFlip.z = gFlipFoam;
-${FLIP_FOAMOUT > 0 ? "    vFlip.x = 0.7 * gFlipFoamOut;   // (#155) past the box's ends: its whitewater carried on, fading (the sea's own sheet there)\n" : ""}    if (T.y > 0.0) {
+${FLIP_FOAMOUT > 0 ? "    vFlip.x = 0.12 * gFlipFoamOut;   // (#155) past the box's ends: its whitewater carried on, fading (the sea's own sheet there)\n" : ""}    if (T.y > 0.0) {
       float e = max(gFlipCell, 0.5 * spacing);
       vec2 uv0 = gFlipUV; int sl0 = gFlipSlot; bool ax0 = gFlipAux;
       vec4 a = flipAt(vWorld.xz - vec2(e, 0.0)), b = flipAt(vWorld.xz + vec2(e, 0.0));

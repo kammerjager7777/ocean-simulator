@@ -1221,9 +1221,18 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     prev = 0;
     for (let kz = totNz - 1; kz >= 0; kz -= 1) prev = wz[kz] = Math.min(wz[kz], prev + stpZ);
     const cut = cutAt && cutAt.g === g ? cutAt.Z : -1e9, M = g.foamMask;
-    // (#155, ?flipfoamout) the foam mask's strongest value along the crest at each column across it, for the end rows
+    // (#155, ?flipfoamout) for each end, the foam mask's strongest value over the last 6 m of the box at that end, at each
+    // column across, blurred across over +-6 columns (round 10c: the whole box's strongest, unblurred, drew hard white slabs)
     let mRow = null;
-    if (FOAM_OUT > 0 && g.foamAny) { mRow = new Float32Array(cx); for (let a = 0; a < cx; a += 1) { const I = Math.min(S + (cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1))), nxT - 1); let mm = 0; for (let kz = 0; kz < totNz; kz += 1) mm = Math.max(mm, M[I + nxT * kz]); mRow[a] = mm; } }
+    if (FOAM_OUT > 0 && g.foamAny) {
+      mRow = [new Float32Array(cx), new Float32Array(cx)];
+      const E = Math.max(1, Math.round(6 / h)), raw = new Float32Array(cx);
+      for (let e2 = 0; e2 < 2; e2 += 1) {
+        const k0 = e2 ? Math.max(0, totNz - E) : 0, k1 = e2 ? totNz : Math.min(totNz, E);
+        for (let a = 0; a < cx; a += 1) { const I = Math.min(S + (cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1))), nxT - 1); let mm = 0; for (let kz = k0; kz < k1; kz += 1) mm = Math.max(mm, M[I + nxT * kz]); raw[a] = mm; }
+        for (let a = 0; a < cx; a += 1) { let sm = 0, n = 0; for (let d = -6; d <= 6; d += 1) { const j = a + d; if (j >= 0 && j < cx) { sm += raw[j]; n += 1; } } mRow[e2][a] = sm / n; }
+      }
+    }
     for (let cc = 0; cc < cz; cc += 1) {
       const kz = cz === totNz ? cc : Math.round(cc * (totNz - 1) / (cz - 1));
       let b0 = null, b1 = null, w0 = 0, w1 = 0;
@@ -1262,7 +1271,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             if (U) { X[o] = U[mm * 4]; X[o + 1] = U[mm * 4 + 1]; X[o + 2] = U[mm * 4 + 2]; X[o + 3] = U[mm * 4 + 3]; }
           }
         }
-        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * (mRow && (cc === 0 || cc === cz - 1) ? Math.max(M[Math.min(S + i, nxT - 1) + nxT * kz], 0.8 * mRow[a]) : M[Math.min(S + i, nxT - 1) + nxT * kz]);
+        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * (mRow && (cc === 0 || cc === cz - 1) ? mRow[cc === 0 ? 0 : 1][a] : M[Math.min(S + i, nxT - 1) + nxT * kz]);
       }
     }
     g.dirty = true; g.hadField = any;
