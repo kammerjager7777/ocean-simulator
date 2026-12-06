@@ -244,6 +244,16 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   // (brief 11, #156) ?fliphold=k 1/s: the wave's body (not the lip) nudged toward the sea's velocity (flipKernels relax), the
   // box's crest held to the sea's crest; 0 = brief 10 (the box's wave outruns the tracker's by 8 to 12 m by the break)
   const HOLD = clamp(num("fliphold", 0), 0, 20);
+  // ?flipholdrel= 1: the hold lets go (over 0.3 s) once the box's middle line has overturned, 2: once any line has; 0: never
+  // (round 11a: held all through, the box lines up but its tube is a third of off's)
+  const HOLD_REL = Math.round(clamp(num("flipholdrel", 0), 0, 2));
+  const holdOf = (b, t) => {
+    if (!(HOLD > 0) || !HOLD_REL || !b.tOver) return HOLD;
+    let t0 = -1;
+    if (HOLD_REL === 1) t0 = b.tOver[b.tOver.length >> 1];
+    else for (const v of b.tOver) if (v >= 0 && (t0 < 0 || v < t0)) t0 = v;
+    return t0 < 0 ? HOLD : HOLD * (1 - sstep(t0, t0 + 0.3, t));
+  };
   const LIPFOAM = clamp(Math.round(num("fliplipfoam", 2)), 0, 2), IMP_G = clamp(num("flipimpg", 8), 2, 60);
   const DEEP = clamp(num("flipdeep", 0.6), 0, 4), TALL = DEEP > 0;
   const MGN = (q.get("flipmgn") || "").split(",").map((v) => (v === "" ? NaN : Number(v)));
@@ -1145,6 +1155,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       const solver = b.slot.solver, fd = clamp((g.t - b.tFade) / FADE_T, 0, 1);
       solver.live.volRef = refAt(b, f.simTime); solver.live.landLo = b.landLo ?? (FALL === 0 ? 0 : 1022); solver.live.landHi = b.landHi ?? (FALL === 0 ? 510 : 0);
       solver.live.fade = fd > 0 ? Math.min(1, 0.05 * fd / (1.02 - fd)) : 0;
+      solver.live.hold = holdOf(b, g.t);
       dt = Math.min(dt, solver.cflDt()); cost += subMs(b.cells, b.its);
     }
     const behind = f.simTime - g.t;
