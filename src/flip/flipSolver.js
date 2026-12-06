@@ -114,7 +114,7 @@ export async function createFlipSolver(gpu, cfg) {
   let nx = 0, ny = 0, nz = 0, h = 1, origin = [0, 0, 0], nodes = 0, gx = 1, gy = 1, gz = 1, c = 1, frac = null, shiftN = 0;
   const pool = createFlipPool(device);
   const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-  const UNI = 176, STATS = 64, PROF = 5, READ = STATS + 32 + PROF * 16;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
+  const UNI = 192, STATS = 64, PROF = 5, READ = STATS + 32 + PROF * 16;   // a read: the stats, the step's GPU time (16 B), the volume budget (16 B)
 
   const B = {
     uni: pool.buffer("flip.uni", UNI, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
@@ -275,7 +275,7 @@ export async function createFlipSolver(gpu, cfg) {
   // wave-crest potential's speed threshold in wave speeds
   // (step 5) tgtAdv: the target carried on at the wave speed between reads, tgtT: the last read's time; foamG: foam from impacts
   // over this many g (0: step 4's flags); tall: the bottom row of cells reaches down to the bed
-  const live = { fade: 0, ghost: 2, zone: 4, margin: 6, volRef: 0, freeSides: !!cfg.freeSides, spray: 0, taper: 0, taperK: 0, crest: 1, tgtAdv: 0, tgtT: 0, foamG: 0, tall: 0, landLo: 1022, landHi: 0, hold: 0 };
+  const live = { fade: 0, ghost: 2, zone: 4, margin: 6, volRef: 0, freeSides: !!cfg.freeSides, spray: 0, taper: 0, taperK: 0, crest: 1, tgtAdv: 0, tgtT: 0, foamG: 0, tall: 0, landLo: 1022, landHi: 0, hold: 0, mist: 0 };
   let lost = false, seedNow = cfg.seed || 0;
 
   function writeUniforms(dt) {
@@ -290,6 +290,7 @@ export async function createFlipSolver(gpu, cfg) {
     uf[32] = nbLo ? nbLo.dims[2] - nbOv : 0; uf[33] = nbHi ? nbOv - nz : 0; uf[34] = nbLo ? 1 : 0; uf[35] = nbHi ? 1 : 0;
     uf[36] = BOX ? live.spray : 0; uf[37] = BOX ? live.taper : 0; uf[38] = BOX ? live.taperK : 0; uf[39] = live.crest;
     uf[40] = BOX ? live.tgtAdv : 0; uf[41] = live.tgtT; uf[42] = BOX && live.foamG > 0 ? Math.min(63, Math.round(live.foamG)) + 64 * (Math.min(1022, Math.max(0, live.landLo)) >> 1) + 32768 * (Math.min(510, Math.max(0, live.landHi)) >> 1) : 0; uf[43] = BOX ? live.tall : 0;
+    uf[44] = BOX ? live.mist : 0; uf[45] = 0; uf[46] = 0; uf[47] = 0;   // (brief 12) ms
     device.queue.writeBuffer(B.uni, 0, uni);
   }
 
@@ -312,7 +313,7 @@ export async function createFlipSolver(gpu, cfg) {
     Object.assign(st, { t: s.t0 || 0, step: 0, dt: 0, particles: s.count, cells: 0, fluidVolume: 0, volume0: 0, volSmooth: 0, volSmooth0: 0, volCount: 0, volCount0: 0,
       maxSpeed: s.maxSpeed0 ?? c, substeps: 0, residual: 0, spray: 0, foam: 0, gpuMs: null, nan: 0, divTarget: 0, inflow: 0, volBudget: 0, bud0: 0, statStep: 0, sorIters, dSpray: 0, dFoam: 0, dBubble: 0 });
     live.fade = 0; live.volRef = 0; live.spray = s.spray ?? 0; live.taper = s.taper ?? 0; live.taperK = s.taperK ?? 0; live.crest = s.crest ?? 1;
-    live.tgtAdv = s.tgtAdv ? 1 : 0; live.tgtT = s.t0 || 0; live.foamG = s.foamG ?? 0; live.tall = s.tall ? 1 : 0; live.prof = !!s.prof; live.landLo = 1022; live.landHi = 0; live.hold = s.hold ?? 0;
+    live.tgtAdv = s.tgtAdv ? 1 : 0; live.tgtT = s.t0 || 0; live.foamG = s.foamG ?? 0; live.tall = s.tall ? 1 : 0; live.prof = !!s.prof; live.landLo = 1022; live.landHi = 0; live.hold = s.hold ?? 0; live.mist = s.mist ?? 0;
     if (BOX) {
       // the multigrid levels of this grid: halved (rounded up) while every side stays 4 cells or more
       Object.assign(mg, { cycles: 0, n1: 2, n2: 3, nc: 16, omega: 1.3, omegaC: 1.5, alpha: 1.6, gamma: 2 }, s.mg || {});

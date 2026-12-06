@@ -34,6 +34,7 @@ struct Params {
                      // the wave-crest potential's speed threshold, in wave speeds
   ex: vec4<f32>,     // live box (step 5): 1 = the ocean target is carried on at the wave speed between its reads; the time of the last
                      // read; foam only from impacts of this many g (0: step 4's flags); 1 = the bottom row of cells reaches down to the bed
+  ms: vec4<f32>,     // (brief 12, #157) live box: mist from the wave crest, x its spray rate (0: none); 0; 0; 0
 };
 @group(0) @binding(0) var<uniform> P: Params;
 struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bit3 has fallen (step 5), bits 8-15 age
@@ -665,6 +666,23 @@ ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the 
           dparts[j * 2u] = vec4<f32>(p.pos + jit * HH() + (0.4 + 1.2 * r3) * HH() * nrm, 1.2 + 1.6 * r1);
           dparts[j * 2u + 1u] = vec4<f32>(p.vel + 0.3 * sp * jit + (0.15 + 0.45 * r2) * sp * nrm + vec3<f32>(0.0, 0.15 * sp * r3, 0.0), 0.0);
         }
+        // (brief 12, #157) ?flipmist=k: fine mist off the same wave crest, a second roll at k x the crest's spray rate. A mist
+        // particle starts just off the surface with the water's velocity and a small spread along the normal; its kind
+        // carries +10 (the diffuse kernel gives it strong drag and kills it where it meets water; it is drawn small)
+        if (P.ms.x > 0.0 && iwc > 0.0) {
+          var sm = pcg(i ^ pcg(P.it.x * 7919u + 1301u));
+          if (f32(sm >> 8u) / 16777216.0 < P.df.x * ek * cw * iwc * P.ms.x * P.tm.x) {
+            sm = pcg(sm); let m1 = f32(sm >> 8u) / 16777216.0;
+            sm = pcg(sm); let m2 = f32(sm >> 8u) / 16777216.0;
+            sm = pcg(sm); let m3 = f32(sm >> 8u) / 16777216.0;
+            let mj = vec3<f32>(m1, m2, m3) - 0.5;
+            let jm = atomicAdd(&dcnt[0], 1u) % ${DCAP}u;
+            var nm = vec3<f32>(0.0, 1.0, 0.0);
+            if (gl > 1.0e-6) { nm = gn / gl; }
+            dparts[jm * 2u] = vec4<f32>(p.pos + mj * HH() + (0.3 + 0.4 * m3) * HH() * nm, 0.5 + 0.8 * m1);
+            dparts[jm * 2u + 1u] = vec4<f32>(p.vel + 0.15 * sp * mj + (0.05 + 0.2 * m2) * sp * nm, 10.0);
+          }
+        }
       }
 ` : ""}      parts[i] = p;
     }
@@ -965,6 +983,7 @@ override PASS: u32 = 0u;
   let b = dparts[i * 2u + 1u];
   let h = HH(); let dt = P.tm.x; let grav = P.tm.w;
   var pos = a.xyz; var v = b.xyz; var life = a.w; var kind = 2.0;
+  let mist = b.w > 9.5;   // (brief 12, #157) a mist particle: drag 0.4 |v| v in the air, gone where it meets water
   let g = toGrid(pos);
   let nn = vec3<f32>(NN());
   if (any(g < vec3<f32>(0.5)) || any(g > nn - 0.5) || any(pos != pos) || any(v != v)) { dparts[i * 2u] = vec4<f32>(0.0); return; }
@@ -972,7 +991,7 @@ override PASS: u32 = 0u;
   if (ph > 0.75 * h) {
     kind = 1.0;
     let sp = length(v);
-    v += dt * (vec3<f32>(0.0, -grav, 0.0) - 0.05 * sp * v);
+    v += dt * (vec3<f32>(0.0, -grav, 0.0) - select(0.05, 0.4, mist) * sp * v);
     pos += dt * v;
     life -= 0.35 * dt;
   } else if (ph < -1.0 * h) {
@@ -989,8 +1008,9 @@ override PASS: u32 = 0u;
   }
   let yb = bedY(pos.x, pos.z) + 0.02 * h;
   if (pos.y < yb) { if (kind < 1.5) { life = 0.0; } pos.y = yb; v.y = max(v.y, 0.0); }
+  if (mist && kind > 1.5) { life = 0.0; }
   dparts[i * 2u] = vec4<f32>(pos, life);
-  dparts[i * 2u + 1u] = vec4<f32>(v, kind);
+  dparts[i * 2u + 1u] = vec4<f32>(v, kind + select(0.0, 10.0, mist));
   if (life > 0.0) { atomicAdd(&stats[9u + u32(kind)], 1u); }
 }`);
 
