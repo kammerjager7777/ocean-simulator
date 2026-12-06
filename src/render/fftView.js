@@ -244,6 +244,9 @@ const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchP
 export const FLIP_TEX_UNIT = 29;
 // (step 7) the thickness step the box packs (flipBoxes.js ?flipthstep=, the same URL flag)
 const FLIP_THSTEP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipthstep") ?? 0.15) : 0.15; return Number.isFinite(v) ? Math.max(0.03, Math.min(0.5, v)) : 0.15; })();
+// (step 8) the three switches (flipBoxes.js reads the same flags) and the sun for the lip's shadow
+const FLIP_Q8 = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams("");
+const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get("flipmouth") !== "0", edge: FLIP_Q8.get("flipedge") !== "0", thick: FLIP_Q8.get("flipthick") !== "0" };
 const FLIP_SHTOP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipshtop") ?? 0.6) : 0.6; return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.6; })();
 const FLIP_VERT_DECL = FLIP_SEA ? `
 uniform highp sampler2D uFlipH;
@@ -254,6 +257,10 @@ uniform vec4 uFlipM;
 out vec3 vNormalF;
 out vec4 vFlip;
 out vec3 vFlipL;   // (step 7) a mesh pixel over the barrel's cavity: (cavity 0..1, cavity x the jet's thickness m, the column's shade)
+out vec3 vFlipS;   // (step 8) (the sun past the box's lip 0..1, the reflection caught by the lip 0..1, the stretch's weight)
+uniform vec3 uFlipSun;   // (step 8) the way to the sun
+int gFlipSlot = -1;
+bool gFlipAux = false;
 float gFlipCell = 0.0;
 vec2 gFlipUV = vec2(-1.0);   // (step 6) the atlas place of the last flipAt's chosen stretch (flipZ reads it)
 float gFlipFoam = 0.0;   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
@@ -267,7 +274,7 @@ vec4 flipAt(vec2 q) {
     if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
     vec4 T = textureLod(uFlipH, C.xy + s * C.zw, 0.0);
     gFlipFoam = max(gFlipFoam, T.w);
-    if (T.y > best.y) { best = T; gFlipCell = B.w; gFlipUV = C.xy + s * C.zw; }
+    if (T.y > best.y) { best = T; gFlipCell = B.w; gFlipUV = C.xy + s * C.zw; gFlipSlot = i; gFlipAux = B.z > 1.5; }
   }
   return best;
 }
@@ -278,6 +285,30 @@ vec4 flipDec(ivec2 t) {
   float k = floor(texelFetch(uFlipH, t, 0).z + 0.5); float L = floor(k / 256.0); k -= 256.0 * L; float sh = floor(k / 16.0);
   return vec4(vec2(k - 16.0 * sh, sh) / 15.0, step(0.5, L), L * ${FLIP_THSTEP.toFixed(4)});
 }
+// (step 8) the second field (flipBoxes.js AUX: texels 128 on of the slot): filtered at the chosen place -> (soft cavity,
+// underside y, top y, soft cavity x thickness); and nearest at any point of the chosen stretch (0 outside it)
+vec4 flipAux() { return gFlipAux && gFlipUV.x >= 0.0 ? textureLod(uFlipH, gFlipUV + vec2(0.5, 0.0), 0.0) : vec4(0.0, -1e4, -1e4, 0.0); }
+vec4 flipAuxAt(vec2 q) {
+  if (gFlipSlot < 0 || !gFlipAux) return vec4(0.0, -1e4, -1e4, 0.0);
+  vec4 A = uFlipA[gFlipSlot], B = uFlipB[gFlipSlot], C = uFlipC[gFlipSlot];
+  vec2 r = q - A.xy;
+  vec2 s = vec2(dot(r, A.zw), dot(r, vec2(-A.w, A.z))) * B.xy;
+  if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) return vec4(0.0, -1e4, -1e4, 0.0);
+  ivec2 sz = textureSize(uFlipH, 0);
+  ivec2 t = ivec2(floor((C.xy + s * C.zw) * vec2(sz)));
+  return texelFetch(uFlipH, t + ivec2(sz.x / 2, 0), 0);
+}
+// (step 8) how much of the box's own lip a ray from o along d (unit) crosses: 10 steps of 0.3 m from 0.15 m on; the lip
+// is where a column's underside < y < its top (its cavity weight). -> 0..1
+float flipLipHit(vec3 o, vec3 d) {
+  float hit = 0.0;
+  for (int j = 0; j < 10; j += 1) {
+    vec3 q = o + d * (0.15 + 0.3 * float(j));
+    vec4 X = flipAuxAt(q.xz);
+    if (q.y > X.y && q.y < X.z) hit = max(hit, clamp(X.x * 2.0, 0.0, 1.0));
+  }
+  return hit;
+}
 vec4 flipZ() {
   if (gFlipUV.x < 0.0) return vec4(0.0);
   ivec2 sz = textureSize(uFlipH, 0);
@@ -286,7 +317,7 @@ vec4 flipZ() {
   return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
 }
 ` : "";
-const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0);
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0);
   if (uFlipM.x > 0.5) {
     // a box's mesh: the sea's fields at its x, z, its own place and normal
     // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
@@ -297,6 +328,8 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0);
     vec4 T = flipAt(p);
     vec4 zF = flipZ();
     vFlipL = vec3(zF.z, zF.w, zF.y) * T.y;
+${FLIP_S8.edge && FLIP_S8.thick ? `    { vec4 X = flipAux(); if (gFlipAux) vFlipL.xy = X.xw * T.y; }   // (step 8) the soft cavity
+` : ""}
     float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
     float mz = meta.z - 8.0 * qR;
     float sN = mz > 2.0 ? -1.0 : 1.0;
@@ -307,6 +340,8 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0);
     vNormal = normalize(mix(seaN, vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y), T.y) + vec3(0.0, 1e-4, 0.0));
     vSea.w = 0.0;
     vSurfY = yM;
+    vFlipS.z = T.y;
+${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow\n" : ""}
     // (step 6, brief item 2) the barrel's shade on the jet: full on its down-facing underside; its other faces over the
     // cavity take ?flipshtop= of it (0.6, round 3): the sea's colour for a mesh pixel is a column of water from its height
     // down to the sand, but a thin lip over the barrel shows the dark cavity behind it, not the bed
@@ -328,6 +363,10 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0);
       vSea.w *= 1.0 - T.y;
       vFlip.x = zF.x * T.y;   // (step 4) the column's aeration: whitewater on the sheet
       vFlip.w = zF.y * T.y;   // (step 6) the barrel's shade on the face under the box's own lip
+      vFlipS.z = T.y;
+${FLIP_S8.shadow && FLIP_S8.thick ? "      if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow on the cavity's floor and back wall\n" : ""}${FLIP_S8.mouth && FLIP_S8.thick ? `      // (step 8) the mouth: the face under the lip mirrors the lip's underside (water), not the sky
+      if (gFlipAux) { vec3 Rr = reflect(-normalize(eye - vWorld), vNormal); if (Rr.y > 0.02) vFlipS.y = T.y * flipLipHit(vWorld, Rr); }
+` : ""}
     }
   }
   vNormalF = vNormal;

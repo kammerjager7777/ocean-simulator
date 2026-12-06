@@ -71,7 +71,7 @@ const PER_COL = 42;                                // particles a column at the 
 const FLOOR_DEF = 1.15;                                // the box's floor, break depths under still water, where the bed is deeper
 const LAG_DEF = 1.0;                               // s a stretch may trail the sea before it is faded out early
 const U_PLAN = 2.2;                                // the fastest water of a breaking box, in wave speeds (the plan's guess for the step)
-const AW = 256, SLOT_H = 512, SLOTS = 4;           // the sea's atlas of stretch fields: a slot a stretch
+const AW = 256, SLOT_H = 512, SLOTS = 4, AUXX = 128;           // the sea's atlas of stretch fields: a slot a stretch
 const GHOST_T = 8;                                 // s a freed stretch's foam mask is kept for the sea
 const VCAP = 1 << 19, ICAP = 3 << 19;              // mesh vertices and indices a box
 const SUB_MAX = 32;                                // substeps a frame at most (step 4: as many as reach the sea's time; this only stops a runaway)
@@ -209,6 +209,13 @@ export async function createFlipBoxes({ gl, islandGpu }) {
 // ?flipthgap= cells above the first surface) the top layer's thickness, in ?flipthstep= m steps (1..7, 0 = no cavity),
 // packed in the field's third channel over the aeration and the shade (fftView.js flipDec); ?flipthick=0: none
 const TH_ON = num("flipthick", 1) > 0, TH_GAP = clamp(num("flipthgap", 1.5), 0.5, 8), TH_STEP = clamp(num("flipthstep", 0.15), 0.03, 0.5);
+// (step 8) three switches, each on by default: ?flipshadow=0 (the lip's shadow on the cavity's floor and back wall),
+// ?flipmouth=0 (the sheet's reflection under the lip sees the lip, not the sky), ?flipedge=0 (the cavity's soft weight:
+// off = step 7's hard per-column cavity flag). They read a second field a column (AUX), in the same atlas texture beside
+// the first (texels AUXX on of each slot, no new sampler): (soft cavity weight, the lip's underside y, its top y (both
+// -1e4 where there is no cavity), soft cavity x the lip's thickness)
+const SW_SHADOW = num("flipshadow", 1) > 0, SW_MOUTH = num("flipmouth", 1) > 0, SW_EDGE = num("flipedge", 1) > 0;
+const AUX_ON = TH_ON && (SW_SHADOW || SW_MOUTH || SW_EDGE), EDGE_R = Math.round(clamp(num("flipedger", 2), 0, 6));
 const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
   // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
@@ -533,7 +540,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       tSpawn: f.simTime, spreadRaw: G.spreadRaw, headings: hd, capped: G.capped, stations: G.stations, of: G.of, dist: pick.dist, bedAt,
       // step 3: its clock (the time its live boxes are at), its share of the frame's budget, and its field for the sea
       t: f.simTime, lag: 0, lagMax: 0, lagShown: 0, clockLagMax: 0, subMax: 0, credit: 0, cost: G.cost, its: G.its, hPlan: G.hPlan, forceOut: -1, totNz: G.total, slot: -1, cx, cz, dispShift: 0, dirty: false,
-      field: new Float32Array(cx * cz * 4), pz: new Float32Array(G.total), wz: new Float32Array(G.total), foamMask: new Float32Array(nxT * G.total), foamAny: 0 };
+      field: new Float32Array(cx * cz * 4), fieldAux: AUX_ON && cx <= AUXX ? new Float32Array(cx * cz * 4) : null, pz: new Float32Array(G.total), wz: new Float32Array(G.total), foamMask: new Float32Array(nxT * G.total), foamAny: 0 };
     for (let t = 0; t < N; t += 1) {
       const zOff = t * (nz - OV), Ot = [O[0] + ez[0] * zOff * h, O[1] + ez[1] * zOff * h];
       g.tiles.push({ id: 0, grp: g, idx: t, zOff, lo: null, hi: null, q0: pick.qi, run: [pick.run[0], pick.run[pick.run.length - 1]], stations: 0, Hb, hb, c, k, h, nx, ny, nz, nxT, y0, W: nz * h, O: Ot, ex, ez, bed: null, tgt: null,
@@ -916,6 +923,32 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       if (und - r.hf[o] > TH_GAP * h && L > 0) Lq[m] = clamp(Math.round(L / TH_STEP), 1, 7);
     }
     { let n = 0, sL = 0; for (let m = 0; m < cols; m += 1) if (Lq[m]) { n += 1; sL += Lq[m]; } b.thickCols = n; b.thickMean = n ? +(sL / n * TH_STEP).toFixed(3) : 0; }
+    // (step 8) the second field. The cavity weight eases in with the gap under the top layer (0.5 to 1.5 x flipthgap
+    // cells) instead of step 7's yes / no at flipthgap, and with ?flipedge on it is averaged over +-EDGE_R columns
+    // (across and along the crest), the thickness with it (weighted by the cavity): the cavity's edge is not the column grid
+    let Ux = null;
+    if (AUX_ON) {
+      const c0 = grow(slot, "cA", Float32Array, cols), l0 = grow(slot, "cL", Float32Array, cols), c1 = grow(slot, "cB", Float32Array, cols), l1 = grow(slot, "cLB", Float32Array, cols);
+      Ux = new Float32Array(cols * 4);
+      const g0 = 0.5 * TH_GAP * h, g1 = 1.5 * TH_GAP * h;
+      for (let m = 0; m < cols; m += 1) {
+        const o = m * 4, und = r.hf[o + 3], top = r.hf[o + 1], gap = und - r.hf[o], L = top - und;
+        const c = r.hf[o + 2] >= 3 && L > 0 ? (SW_EDGE ? sstep(g0, g1, gap) : (gap > TH_GAP * h ? 1 : 0)) : 0;
+        c0[m] = c; l0[m] = c * L;
+        Ux[o + 1] = c > 0 ? und : -1e4; Ux[o + 2] = c > 0 ? top : -1e4;
+      }
+      const R = SW_EDGE ? EDGE_R : 0;
+      for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+        let a = 0, l = 0, n = 0;
+        for (let d = -R; d <= R; d += 1) { const ii = i + d; if (ii >= 0 && ii < nx) { a += c0[ii + nx * k]; l += l0[ii + nx * k]; n += 1; } }
+        c1[i + nx * k] = a / n; l1[i + nx * k] = l / n;
+      }
+      for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+        let a = 0, l = 0, n = 0;
+        for (let d = -R; d <= R; d += 1) { const kk = k + d; if (kk >= 0 && kk < nz) { a += c1[i + nx * kk]; l += l1[i + nx * kk]; n += 1; } }
+        Ux[(i + nx * k) * 4] = a / n; Ux[(i + nx * k) * 4 + 3] = l / n;
+      }
+    }
     // foam: the columns that hold foam particles (at most 2048 kept), and the stretch's mask of where foam has been
     let foamCols = 0, fn = 0;
     const fl = grow(b, "foamList", Int32Array, 4096), M = g.foamMask, nxT = g.nxT, totNz = g.totNz;
@@ -1027,7 +1060,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       });
       G.sni = kept;
     } else if (!r.mesh) tot.skipped += 1;
-    b.snap = { shift, t, H, A, Sh, Lq, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
+    b.snap = { shift, t, H, A, Sh, Lq, Ux, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
     if (b.tSnap0 < 0) b.tSnap0 = lastT;
     // (?flipview=particles|both: the particles, for a look at them; read on their own, not every frame)
     if (VIEW !== "surface" && !slot.partBusy) {
@@ -1195,6 +1228,14 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         // (step 6) the third channel packs the aeration and the barrel's shade, 4 bits each (an integer 0..255, exact in
         // RGBA16F): the sea's vertex stage reads it unfiltered, four texels by hand (fftView.js flipZ). (step 7) + 256 x the
         // jet's thickness over a cavity (0..7): at most 2047, still exact
+        if (g.fieldAux) {   // (step 8) the second field: the box nearer this column's own (b0), or b1 where its cavity is the stronger
+          const X = g.fieldAux; X[o] = 0; X[o + 1] = -1e4; X[o + 2] = -1e4; X[o + 3] = 0;
+          if (b0 && !sunk) {
+            let U = b0.snap.Ux, mm = clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff);
+            if (b1 && b1.snap.Ux) { const m1 = clamp(S + i - b1.snap.shift, 0, nx - 1) + nx * (kz - b1.zOff); if (!U || b1.snap.Ux[m1 * 4] > U[mm * 4]) { U = b1.snap.Ux; mm = m1; } }
+            if (U) { X[o] = U[mm * 4]; X[o + 1] = U[mm * 4 + 1]; X[o + 2] = U[mm * 4 + 2]; X[o + 3] = U[mm * 4 + 3]; }
+          }
+        }
         F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
       }
     }
@@ -1648,6 +1689,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         const flip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), al = gl.getParameter(gl.UNPACK_ALIGNMENT);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, n * SLOT_H, g.cx, g.cz, gl.RGBA, gl.FLOAT, g.field);
+        if (g.fieldAux) gl.texSubImage2D(gl.TEXTURE_2D, 0, AUXX, n * SLOT_H, g.cx, g.cz, gl.RGBA, gl.FLOAT, g.fieldAux);   // (step 8)
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip); gl.pixelStorei(gl.UNPACK_ALIGNMENT, al);
         g.dirty = false;
         if (g.clear) { slotOwner[n] = null; g.slot = -1; continue; }   // (a stretch that ended without foam: its zeroed field went up once)
@@ -1655,7 +1697,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       if (VIEW === "particles" || (!g.hadField && !g.foamAny)) continue;
       const o = toWorld(g, (g.dispShift + 0.5) * g.h, 0.5 * g.h);
       seaA.set([o[0], o[1], g.ex[0], g.ex[1]], n * 4);
-      seaB.set([1 / ((g.nx - 1) * g.h), 1 / ((g.totNz - 1) * g.h), 1, g.h], n * 4);
+      seaB.set([1 / ((g.nx - 1) * g.h), 1 / ((g.totNz - 1) * g.h), g.fieldAux ? 2 : 1, g.h], n * 4);   // (step 8: z 2 = the second field is up)
       seaC.set([0.5 / AW, (n * SLOT_H + 0.5) / (SLOT_H * SLOTS), (g.cx - 1) / AW, (g.cz - 1) / (SLOT_H * SLOTS)], n * 4);
     }
     gl.uniform4fv(U.uFlipA, seaA); gl.uniform4fv(U.uFlipB, seaB); gl.uniform4fv(U.uFlipC, seaC);
@@ -1704,6 +1746,6 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     },
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
-  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, thick: TH_ON ? [TH_GAP, TH_STEP] : 0, follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
+  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, thick: TH_ON ? [TH_GAP, TH_STEP] : 0, s8: [+SW_SHADOW, +SW_MOUTH, +SW_EDGE, AUX_ON ? EDGE_R : -1], follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
   return api;
 }

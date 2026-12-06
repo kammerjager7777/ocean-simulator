@@ -2325,6 +2325,7 @@ const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(
 const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
 const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
+const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
 const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
 // (step 6, debug round) ?flipmeshdbg=1: the box's mesh in flat colour, opaque, no rim fade or discard: magenta where the eye
 // sees its outside (lit by its normal's height), yellow where it sees its inside (a back face); 2: the same without the depth test
@@ -2717,7 +2718,13 @@ function flipSeaFs(src) {
   const i = src.indexOf(decl), m = src.lastIndexOf(head);
   if (i < 0 || m < 0 || src.indexOf(decl, i + 1) >= 0) throw new Error("flip: the sea shader changed under it");
   src = src.slice(0, m) + "void seaMainF() {" + src.slice(m + head.length);
-  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nin vec3 vFlipL;\nvec3 vNormal;");
+  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nin vec3 vFlipL;\nin vec3 vFlipS;\nvec3 vNormal;");
+  // (step 8) the lip's shadow (vFlipS.x: the sun past the box's own lip, fftView.js flipLipHit) on the bed under it and on
+  // the face's own sunlit body; the mouth (vFlipS.y): the face under the lip mirrors the lip's water, not the sky
+  for (const [a, b] of [["    float shB = shadowVis(vWorld + dr * tb);", "\n    shB *= clamp(vFlipS.x, 0.0, 1.0);"], ["    body *= mix(0.42, 1.0, shSurf);", ""], ["    float seen = smoothstep(-0.02, 0.06, Rr.y);", "\n    seen *= 1.0 - clamp(vFlipS.y, 0.0, 1.0);"]]) {
+    if (src.split(a).length !== 2) { console.info("[flip] sea shader: a step-8 hook was not found: " + a.trim()); continue; }
+    src = b ? src.replace(a, a + b) : src.replace(a, "    shSurf *= clamp(vFlipS.x, 0.0, 1.0);\n" + a);
+  }
   // (step 7, brief: the jet coloured by its real thickness) A box's mesh pixel over the barrel's cavity (vFlipL, from the
   // box's columns: the jet's underside over the first surface, fftView.js flipZ) is not a column of water down to the sand:
   // the view goes through the lip's own water only (its thickness, along the refracted ray, at most 3 x it), then across
@@ -2754,7 +2761,9 @@ void main() {
   // hanging over them (vFlip.w, from the box's columns: fftView.js flipZ), darker and bluer, as the drawn lip's
   // barrel is (its skin and vLipSh)
   fragColor.rgb *= mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlip.w, 0.0, 1.0));` : ""}${FLIP_MESHDBG ? `
-  if (vFlip.y > 0.5) { bool fr = dot(vNormalF, eye - vWorld) > 0.0; float l = 0.45 + 0.55 * clamp(0.5 + 0.5 * (fr ? vNormalF.y : -vNormalF.y), 0.0, 1.0); fragColor = vec4((fr ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 0.9, 0.0)) * l, 1.0); }` : ""}${FLIP_SHDBG ? `
+  if (vFlip.y > 0.5) { bool fr = dot(vNormalF, eye - vWorld) > 0.0; float l = 0.45 + 0.55 * clamp(0.5 + 0.5 * (fr ? vNormalF.y : -vNormalF.y), 0.0, 1.0); fragColor = vec4((fr ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 0.9, 0.0)) * l, 1.0); }` : ""}${FLIP_DBG8 ? `
+  fragColor = vec4(vec3(clamp(vFlipL.x, 0.0, 1.0), clamp(vFlipS.z, 0.0, 1.0), 1.0 - clamp(vFlipS.x, 0.0, 1.0)) + vec3(clamp(vFlipS.y, 0.0, 1.0)) * 0.6, 1.0);
+  if (vFlip.y > 0.5) fragColor.rgb *= 0.5;` : ""}${FLIP_SHDBG ? `
   // ?flipshdbg=1: red = the barrel shade, green = a box mesh pixel (blue where its own normal faces away from the eye)
   fragColor.rgb = mix(fragColor.rgb, vec3(1.0, 0.0, 0.0), clamp(vFlip.w, 0.0, 1.0));
   if (vFlip.y > 0.5) fragColor.rgb = mix(fragColor.rgb, dot(vNormalF, eye - vWorld) < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0), 0.35);` : ""}
@@ -6495,6 +6504,7 @@ export function createView(canvas) {
     gl.uniformMatrix4fv(locs.viewProj, false, vpMat);
     const sunU = globalThis.__oceanSun || sun; // v30.21: time-of-day slider (identity at 11:00)
     gl.uniform3f(locs.lightDir, sunU[0], sunU[1], sunU[2]);
+    if (FLIP_FS) { const fs = gl.getUniformLocation(program, "uFlipSun"); if (fs) gl.uniform3f(fs, sunU[0], sunU[1], sunU[2]); } // (#131 step 8) the lip's shadow
     if (lipView) { const ls = gl.getUniformLocation(program, "uLipSun"); if (ls) gl.uniform3f(ls, sunU[0], sunU[1], sunU[2]); } // #119
     {
       const bu = gl.getUniformLocation(program, "uBoat");
