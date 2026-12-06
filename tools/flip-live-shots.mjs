@@ -116,15 +116,22 @@ const DEFCAM = (Hb, Wd, Ws = Wd) => ({
   top: { eye: [1.5 * Hb, 12 * Hb, 0.01], tgt: [1.5 * Hb, 0, 0], fov: 40 },
   wide: { eye: [14 * Hb, 5 * Hb, -(0.5 * Wd + 14)], tgt: [0, 0, 0], fov: 50 },
   topw: { eye: [1.5 * Hb, 40 * Hb, 0.01], tgt: [1.5 * Hb, 0, 0], fov: 40 },
+  // (step 9) The fov numbers above are passed to view.js free() as radians, which clamps them to 90 degrees: every
+  // camera above has always been a 90-degree view. Kept as it is so q3 and the rest compare with steps 5 to 8.
+  // The cameras below take degrees (deg: true). q3z: from beyond the box's near end (not inside it, which left the
+  // box on the frame's left edge), in front and above, onto the middle of the box. barrel: down the line from the
+  // shoulder, at lip height, looking into the mouth (the same pose as the live ?flipcam=barrel, flipBoxes.js).
+  q3z: { eye: [6 * Hb, 2.5 * Hb, -(0.5 * Wd + 6)], tgt: [1.0 * Hb, 0.5 * Hb, 0], fov: 55, deg: true },
+  barrel: { eye: [2.5 * Hb, 1.0 * Hb, -(0.5 * Wd + 5)], tgt: [1.0 * Hb, 0.6 * Hb, 0.1 * Wd], fov: 50, deg: true },
 });
 const CAMQ = {};
-for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: Number(f || 45) }; }
+for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: Number(f || 45), deg: /d$/.test(f || "") }; }
 function pose(C, ex, cam) {
   const ez = [-ex[1], ex[0]];
   const at = (o) => [C[0] + o[0] * ex[0] + o[2] * ez[0], o[1], C[1] + o[0] * ex[1] + o[2] * ez[1]];
   const eye = at(cam.eye), t = at(cam.tgt);
   let d = [t[0] - eye[0], t[1] - eye[1], t[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
-  return { eye, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: cam.fov };
+  return { eye, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: cam.deg ? cam.fov * Math.PI / 180 : cam.fov };
 }
 const setCam = async (p, ps) => { await p.evaluate((ps) => globalThis.__oceanViewCmd.free(true, ps), ps); await frames(p, 4); await p.waitForTimeout(250); };
 

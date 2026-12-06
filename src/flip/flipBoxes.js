@@ -66,7 +66,13 @@ const BORE_T = 2.5, FADE_T = 1.5;                  // s after the lip has landed
 const QS_ = new URLSearchParams(globalThis.location ? globalThis.location.search : "");
 const qn_ = (k, d, lo, hi) => { const v = parseFloat(QS_.get(k)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
 const BEHIND = qn_("flipbehind", 3, 2, 6), AHEAD = qn_("flipahead", 5, 3, 12);   // (step 5: 3 + 5 now that the grid follows the box's crest; step 4: 4 + 10)   // box length, in breaker heights behind and in front of the crest
-const TOP = qn_("fliptop", 1.4, 1.1, 2);           // and its lid, breaker heights above still water
+// (step 9, #151) the lid at 2 Hb: at 1.4 Hb (about 2.5 m) it sat under the crest at break (3.34 m, about 1.8 Hb) and the
+// mid slice showed the crest pressed against it. ?fliptop=1.4 is step 8's lid; the clamp now reaches 3.
+const TOP = qn_("fliptop", 2, 1.1, 3);             // and its lid, breaker heights above still water
+// (step 9) ?flipcam=barrel: opt-in, off by default. When a stretch's first box goes live, the free camera is put once at
+// the box's middle, at its predicted break, in front of the crest and beyond its near end, looking along the line into
+// the mouth (the proof tool's "barrel" camera, tools/flip-live-shots.mjs DEFCAM). The viewer can move away at once.
+const FLIPCAM = QS_.get("flipcam") || "0";
 const PER_COL = 42;                                // particles a column at the peak (live: 21 seeded, 27 once the band has filled, over 31 in the bore)
 const FLOOR_DEF = 1.15;                                // the box's floor, break depths under still water, where the bed is deeper
 const LAG_DEF = 1.0;                               // s a stretch may trail the sea before it is faded out early
@@ -1530,6 +1536,15 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             else { g.t = b.tSpawn; g.tLive = f.simTime; g.credit = 2 * BUDGET_MS; }
             b.live = true; b.building = false; b.phase = "build"; b.lastFull = b.tSpawn; solver.live.volRef = b.oceanVolume;
             relink(g);
+            if (FLIPCAM === "barrel" && !g.camSet && globalThis.__oceanViewCmd && globalThis.__oceanViewCmd.free) {
+              g.camSet = true;
+              const Hc = b.Hb, xC = BEHIND * Hc + Math.min(b.maxShift * b.h, b.c * Math.max(0, b.tBreak - b.tSpawn));
+              const at = (X, Y, Z) => { const w = toWorld(b, xC + X, 0.5 * b.W + Z); return [w[0], Y, w[1]]; };
+              const eye = at(2.5 * Hc, 1.0 * Hc, -(0.5 * b.W + 5)), tg = at(1.0 * Hc, 0.6 * Hc, 0.1 * b.W);
+              let d = [tg[0] - eye[0], tg[1] - eye[1], tg[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
+              globalThis.__oceanViewCmd.free(true, { eye, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: 50 * Math.PI / 180 });
+              console.info(`[flip] flipcam barrel ${JSON.stringify({ box: b.id, eye: eye.map((v) => +v.toFixed(1)), at: tg.map((v) => +v.toFixed(1)) })}`);
+            }
             console.info(`[flip] box spawn ${JSON.stringify({ id: b.id, stretch: g.id, tile: b.idx, of: g.tiles.length, t: +b.tSpawn.toFixed(2), joined: +f.simTime.toFixed(2), tau: +b.tau0.toFixed(2), tauFirst: +b.tauMax.toFixed(2), stations: b.stations, lo: b.lo ? b.lo.id : null, hi: b.hi ? b.hi.id : null,
               cells: b.cells, h: +b.h.toFixed(3), sor: b.its, particles: b.seedCount, shift: b.shift, tBreak: +b.tBreak.toFixed(2), tFree: +b.tFree.toFixed(2), seed: b.seed, gpuMB: Math.round(slots.reduce((a, x) => a + x.solver.pool.bytes, 0) / 1048576) })}`);
           }
