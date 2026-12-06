@@ -2328,8 +2328,9 @@ const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
 const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
 const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
 // (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)
-// before the whitening ramps; 0 = step 9
-const FLIP_WW = (() => { const v = Number(FLIP_Q.get("flipww") ?? 0); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 0; })();   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
+// before the whitening ramps. 2 by default (round 10a: the splash-up's curtain white where it was grey-teal; the lip in
+// flight stays clear, it has no aeration); 0 = step 9
+const FLIP_WW = (() => { const v = Number(FLIP_Q.get("flipww") ?? 2); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 0; })();   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
 // (step 6, debug round) ?flipmeshdbg=1: the box's mesh in flat colour, opaque, no rim fade or discard: magenta where the eye
 // sees its outside (lit by its normal's height), yellow where it sees its inside (a back face); 2: the same without the depth test
 const FLIP_MESHDBG = Number(FLIP_Q.get("flipmeshdbg") || 0);
