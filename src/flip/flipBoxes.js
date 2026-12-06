@@ -94,6 +94,7 @@ const SPRAY_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in float aAge;
 uniform mat4 viewProj; uniform float uTau; uniform float uPx; uniform float uK;
 uniform vec4 uFr; uniform vec2 uLand;   // (step 6, item 5) the box's frame (origin, heading) and the crest range (m) whose lip has landed
+uniform float uLip;   // (brief 11, #157) the spray's weight over a lip still in the air (?fliplipspray; 0: none, step 6's rule)
 out float vAl;
 void main() {
   float tau = uTau;
@@ -104,7 +105,7 @@ void main() {
   gl_PointSize = clamp(px, 1.5, 12.0);
   float age = aAge + tau;
   vAl = uK * 0.55 * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(-0.35, -0.05, p.y) * (1.0 - smoothstep(1.6, 2.6, age));
-  if (zB < uLand.x || zB > uLand.y) vAl = 0.0;   // no white over a lip that has not landed yet
+  if (zB < uLand.x || zB > uLand.y) vAl *= uLip;   // no white over a lip that has not landed yet (but its spray in flight, #157)
   if (vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const SPRAY_FS = `#version 300 es
@@ -124,6 +125,7 @@ layout(location = 0) in vec4 aPos; layout(location = 1) in vec4 aVel;
 uniform mat4 viewProj; uniform vec4 uFrame; uniform float uTau; uniform float uPx; uniform float uK;
 uniform vec2 uLand;   // (step 6, item 5) the crest range (m, box frame) whose lip has landed: spray and foam sprites only there
 uniform vec2 uKinds;  // (debug) spray, foam drawn: 1, left out: 0
+uniform float uLip;   // (brief 11, #157) the spray's weight over a lip still in the air (?fliplipspray); its foam stays hidden there
 out float vAl;
 void main() {
   float kind = aVel.w, tau = uTau;
@@ -137,7 +139,7 @@ void main() {
   gl_PointSize = clamp(px, 1.5, 14.0);
   float life = aPos.w - (spray ? 0.35 : 1.0) * tau;
   vAl = uK * (spray ? 0.6 : 0.45) * clamp(px * px / 2.25, 0.0, 1.0) * smoothstep(0.0, 0.3, life);
-  if (aPos.z < uLand.x || aPos.z > uLand.y) vAl = 0.0;   // (round 9: foam too; the solver's diffuse foam rides the forming lip)
+  if (aPos.z < uLand.x || aPos.z > uLand.y) vAl *= spray ? uLip : 0.0;   // (round 9: foam too; the solver's diffuse foam rides the forming lip. #157: spray with ?fliplipspray)
   vAl *= spray ? uKinds.x : uKinds.y;
   if (aPos.w <= 0.0 || kind < 0.5 || kind > 2.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
@@ -231,6 +233,10 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
   // (1 and 2: flat colour, view.js)
   const SPRAY_LAND = q.get("flipsprayland") !== "0";
+  // (brief 11, #157) ?fliplipspray=k: the solver's spray (drops and diffuse spray, not its foam) is drawn at k x its weight over a
+  // lip still in the air as well: the breaking lip throws spray before the splash-up. 0 = step 6's rule (spray only where the
+  // lip has landed). The lip's own water and its aeration are not touched.
+  const LIPSPRAY = clamp(num("fliplipspray", 0), 0, 2);
   const H_FIX = clamp(num("fliphfix", 0), 0, 0.5);   // (step 6b) ?fliphfix= m: the one box's cell size pinned (it follows the stations' mean height: p6e-fps rep 0 ran at 0.13, 246 long)
   const NOSPR = (q.get("flipnospr") || "").split(",");   // (step 6 debug) leave out sprite kinds: drops (MC spray), spray (diffuse), foam (diffuse)   // (step 6, item 5) spray sprites only where the lip has landed
   const DBG_KEEP = q.get("flipkeep") === "1", DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
@@ -298,9 +304,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     // every WGSL module compiles before anything is made, so one load reports every compile error
     await flipCompileAll(device, [...flipSolverSources(BOX_BED_WGSL, { box: true }), ...flipSurfaceSources(flipPrelude(BOX_BED_WGSL), VCAP, ICAP, { box: true, blob: BLOB, thin: LIPFOAM !== 2 })]);
     sprayProg = glProgram(gl, SPRAY_VS, SPRAY_FS, "flip spray");
-    for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint", "uFr", "uLand"]) SU[k] = gl.getUniformLocation(sprayProg, k);
+    for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint", "uFr", "uLand", "uLip"]) SU[k] = gl.getUniformLocation(sprayProg, k);
     diffProg = glProgram(gl, DIFF_VS, SPRAY_FS, "flip diffuse");
-    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand", "uKinds"]) DU[k] = gl.getUniformLocation(diffProg, k);
+    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand", "uKinds", "uLip"]) DU[k] = gl.getUniformLocation(diffProg, k);
     // the sea's atlas of stretch fields (RGBA16F, filtered): height, weight, overhang, foam mask
     { const t0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
       atlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, atlas);
@@ -1700,7 +1706,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       if (!NOSPR.includes("drops")) {
       gl.useProgram(sprayProg);
       gl.uniformMatrix4fv(SU.viewProj, false, vp); gl.uniform1f(SU.uPx, radPx > 0 ? radPx : 0.001);
-      gl.uniform3f(SU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
+      gl.uniform3f(SU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1); gl.uniform1f(SU.uLip, LIPSPRAY);
       for (const b of boxes) {
         if (!b.slot || !b.live || !(b.slot.gl.ny > 0)) continue;
         gl.bindVertexArray(b.slot.gl.yvao);
@@ -1719,7 +1725,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       gl.useProgram(diffProg);
       gl.uniform2f(DU.uKinds, NOSPR.includes("spray") ? 0 : 1, NOSPR.includes("foam") ? 0 : 1);
       gl.uniformMatrix4fv(DU.viewProj, false, vp); gl.uniform1f(DU.uPx, radPx > 0 ? radPx : 0.001);
-      gl.uniform3f(DU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1);
+      gl.uniform3f(DU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1); gl.uniform1f(DU.uLip, LIPSPRAY);
       for (const b of boxes) {
         if (!b.slot || !b.live || !(b.slot.gl.nd > 0)) continue;
         gl.bindVertexArray(b.slot.gl.dvao);
