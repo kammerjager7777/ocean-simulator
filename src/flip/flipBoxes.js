@@ -762,7 +762,8 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     { // the seeded wave on the middle line: where its crest is (the tracker's is 4 Hb from the back) and how high
       const k = nz >> 1; let iMax = 0, lo = Infinity, hi = -Infinity, dLo = Infinity, dHi = -Infinity;
       for (let i = 0; i < nx; i += 1) { const e = eta[k * nx + i], d = e1[(k * nx + i) * 4]; if (e > hi) { hi = e; iMax = i; } lo = Math.min(lo, e); dLo = Math.min(dLo, d); dHi = Math.max(dHi, d); }
-      b.seed = { crestX: +((iMax + 0.5) * h).toFixed(2), crestAt4Hb: +(BEHIND * b.Hb).toFixed(2), amp: +b.amp.toFixed(2), etaMax: +hi.toFixed(2), etaMin: +lo.toFixed(2), drawnMax: +dHi.toFixed(2), drawnMin: +dLo.toFixed(2) };
+      const bedS = b.bed[k * nxT + iMax + S];
+      b.seed = { uCrest: +uOf(k * nx + iMax, bedS).toFixed(2), hdCrest: +Math.max(0, -floorOf(bedS, y0)).toFixed(2), crestX: +((iMax + 0.5) * h).toFixed(2), crestAt4Hb: +(BEHIND * b.Hb).toFixed(2), amp: +b.amp.toFixed(2), etaMax: +hi.toFixed(2), etaMin: +lo.toFixed(2), drawnMax: +dHi.toFixed(2), drawnMin: +dLo.toFixed(2) };
     }
     if (lost) console.info(`[flip] box ${b.id}: ${lost} seed particles over the capacity were left out`);
     let vol = 0;
@@ -1392,10 +1393,38 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         if (b.meshTop && b.meshTop[i] > -1e8 && top[i] > bedI(i) + 0.1) { meshDiff = Math.max(meshDiff, Math.abs(b.meshTop[i] - top[i])); meshN += 1; }
       }
       { const j = clamp(Math.floor((cb.y - y0) / h - 1), 0, ny - 1), n = cb.i + sx * j; uc = vel[n * 4]; }
+      // (brief 13, #156) why the box's water runs fast: over the crest's columns (+-4), the along-heading speed of the body (more
+      // than 4 cells under the top surface), the fastest near the top (the lip / jet, within 2 cells), and of all the water; the
+      // front face (where the top falls below half the crest's height, shoreward of it); the still-water depth under the crest
+      // and the long-wave speed sqrt(g (d + eta)) from it; the tracker's stations near the middle line with H > 0.3 (the crest
+      // log's selection; the trackerCrest above also counts weak stations) and their c, hb, H, sqrt(g (hb + H))
+      let bodyU = 0, bodyN = 0, lipU = -1e9, colU = 0, colN = 0, frontX = NaN;
+      for (let i = Math.max(ZW, cb.i - 4); i <= Math.min(nx - ZW - 1, cb.i + 4); i += 1) {
+        const bed = bedI(i);
+        for (let j = 0; j < ny; j += 1) {
+          const yc = y0 + (j + 0.5) * h; if (yc + h < bed) continue;
+          const n = i + sx * j; if (!(phi[n] < 0)) continue;
+          const u = vel[n * 4];
+          if (yc < top[i] - 4 * h) { bodyU += u; bodyN += 1; } else if (yc > top[i] - 2 * h) lipU = Math.max(lipU, u);
+          colU += u; colN += 1;
+        }
+      }
+      for (let i = cb.i + 1; i < nx - ZW; i += 1) if (top[i] < 0.5 * cb.y) { const a = top[i - 1], c2 = top[i]; frontX = x0 + (i - 0.5 + (a - 0.5 * cb.y) / Math.max(a - c2, 1e-4)) * h; break; }
+      const hdC = Math.max(0, -bedI(cb.i));
+      let sx2 = 0, sn = 0, sC = 0, sHb = 0, sH = 0;
+      if (lastLip) for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
+        const sq = stOf(lastLip.data, qi); if (!(sq.H > 0.3)) continue;
+        const [X, Z] = toLocal(b, sq.x + sq.hx * sq.d, sq.z + sq.hz * sq.d);
+        if (Math.abs(Z - zm) < 2 && X > x0 - 12 && X < x0 + nx * h + 12) { sx2 += X; sC += sq.c; sHb += sq.hb; sH += sq.H; sn += 1; }
+      }
+      const speed = { frontX: +frontX.toFixed(2), bodyU: bodyN ? +(bodyU / bodyN).toFixed(2) : null, lipU: lipU > -1e8 ? +lipU.toFixed(2) : null, colU: colN ? +(colU / colN).toFixed(2) : null,
+        hdC: +hdC.toFixed(2), cTh: +Math.sqrt(9.81 * Math.max(hdC + cb.y, 0)).toFixed(2), trk03: sn ? +(sx2 / sn).toFixed(2) : null,
+        stC: sn ? +(sC / sn).toFixed(2) : null, stHb: sn ? +(sHb / sn).toFixed(2) : null, stH: sn ? +(sH / sn).toFixed(2) : null,
+        stTh: sn ? +Math.sqrt(9.81 * (sHb + sH) / sn).toFixed(2) : null, y0: +y0.toFixed(2), amp: +b.amp.toFixed(2), seed: b.seed };
       const out = { id: b.id, tile: b.idx, tiles: grp.tiles.length, t: +st.t.toFixed(3), age: +(st.t - b.tSpawn).toFixed(3), phase: b.phase, shift: b.shift, backX: +x0.toFixed(2),
         boxCrest: +cb.x.toFixed(2), boxCrestY: +cb.y.toFixed(2), oceanCrest: +co.x.toFixed(2), oceanCrestY: +co.y.toFixed(2),
         trackerCrest: tn ? +(tx / tn).toFixed(2) : null, tau: tn ? +(tau / tn).toFixed(2) : null, want: +(BEHIND * b.Hb).toFixed(2),
-        boxCrestTrack: +(x0 + cb.x).toFixed(2), uCrest: +uc.toFixed(2), c: +b.c.toFixed(2), overturned: over, meshDiff: +meshDiff.toFixed(3), meshCols: meshN, maxSpeed: +st.maxSpeed.toFixed(2) };
+        boxCrestTrack: +(x0 + cb.x).toFixed(2), uCrest: +uc.toFixed(2), c: +b.c.toFixed(2), speed, overturned: over, meshDiff: +meshDiff.toFixed(3), meshCols: meshN, maxSpeed: +st.maxSpeed.toFixed(2) };
       // the picture
       const S = 8, cv = document.createElement("canvas"); cv.width = nx * S; cv.height = ny * S + 22;
       const g = cv.getContext("2d"), small = document.createElement("canvas"); small.width = nx; small.height = ny;
