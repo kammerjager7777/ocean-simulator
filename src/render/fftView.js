@@ -247,6 +247,13 @@ const FLIP_THSTEP = (() => { const v = typeof location !== "undefined" ? Number(
 // (step 8) the three switches (flipBoxes.js reads the same flags) and the sun for the lip's shadow
 const FLIP_Q8 = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams("");
 const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get("flipmouth") !== "0", edge: FLIP_Q8.get("flipedge") !== "0", thick: FLIP_Q8.get("flipthick") !== "0" };
+// (step 9, Part B) ?flipsmooth: the sheet at the box's height step between a cavity column (the sheet is the face inside
+// the tube) and its neighbour with none (a landed curtain's top): 1 (default) the steep sheet triangles across that step
+// are torn out (the fragment stage discards them; the mesh draws the water there), 2 each side keeps its own normal
+// (no sky-white walls, the geometry as step 8), 0 = step 8. ?flipsheetcav (default 1): a sheet pixel over a cavity
+// column (the tube's back wall, seen through the mouth) takes the cavity colour, as a mesh pixel over it does (step 7/8).
+const FLIP_SMOOTH = (() => { const v = Number(FLIP_Q8.get("flipsmooth") ?? 1); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(2, v))) : 1; })();
+const FLIP_SHEETCAV = FLIP_Q8.get("flipsheetcav") !== "0";
 const FLIP_SHTOP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipshtop") ?? 0.6) : 0.6; return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.6; })();
 const FLIP_VERT_DECL = FLIP_SEA ? `
 uniform highp sampler2D uFlipH;
@@ -259,6 +266,7 @@ out vec4 vFlip;
 out vec3 vFlipL;   // (step 7) a mesh pixel over the barrel's cavity: (cavity 0..1, cavity x the jet's thickness m, the column's shade)
 out vec3 vFlipS;   // (step 8) (the sun past the box's lip 0..1, the reflection caught by the lip 0..1, the stretch's weight)
 uniform vec3 uFlipSun;   // (step 8) the way to the sun
+out float vFlipW;   // (step 9) a sheet vertex over a cavity column 0..1 (?flipsmooth=1: steep triangles across 0 / 1 are torn)
 int gFlipSlot = -1;
 float gFlipFirstAt = -1e4;
 bool gFlipAux = false;
@@ -332,7 +340,7 @@ vec4 flipZ() {
   return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
 }
 ` : "";
-const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0);
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0); vFlipW = 0.0;
   if (uFlipM.x > 0.5) {
     // a box's mesh: the sea's fields at its x, z, its own place and normal
     // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
@@ -375,9 +383,12 @@ ${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFli
     vFlip.z = gFlipFoam;
     if (T.y > 0.0) {
       float e = max(gFlipCell, 0.5 * spacing);
+      vec2 uv0 = gFlipUV; int sl0 = gFlipSlot; bool ax0 = gFlipAux;
       vec4 a = flipAt(vWorld.xz - vec2(e, 0.0)), b = flipAt(vWorld.xz + vec2(e, 0.0));
       vec4 c2 = flipAt(vWorld.xz - vec2(0.0, e)), d2 = flipAt(vWorld.xz + vec2(0.0, e));
+      gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0;   // (step 9) the vertex's own column again for flipAux
       float hL = a.y > 0.0 ? a.x : T.x, hR = b.y > 0.0 ? b.x : T.x, hB = c2.y > 0.0 ? c2.x : T.x, hF = d2.y > 0.0 ? d2.x : T.x;
+${FLIP_SMOOTH === 2 ? "      { float J = 0.5 + 1.5 * e; hL = clamp(hL, T.x - J, T.x + J); hR = clamp(hR, T.x - J, T.x + J); hB = clamp(hB, T.x - J, T.x + J); hF = clamp(hF, T.x - J, T.x + J); }   // (step 9) each side of a step keeps its own normal\n" : ""}${FLIP_SMOOTH === 1 || FLIP_SHEETCAV ? "      float cavW = gFlipAux ? smoothstep(0.3, 0.6, flipAux().x) : 0.0;\n" : ""}${FLIP_SMOOTH === 1 ? "      vFlipW = cavW * T.y;\n" : ""}
       vec3 nB = normalize(vec3(hL - hR, 2.0 * e, hB - hF));
       vWorld.y = mix(vWorld.y, T.x, T.y);
       vNormal = normalize(mix(vNormal, nB, T.y));
@@ -385,7 +396,7 @@ ${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFli
       vFlip.x = zF.x * T.y;   // (step 4) the column's aeration: whitewater on the sheet
       vFlip.w = zF.y * T.y;   // (step 6) the barrel's shade on the face under the box's own lip
       vFlipS.z = T.y;
-${FLIP_S8.shadow && FLIP_S8.thick ? "      if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow on the cavity's floor and back wall\n" : ""}${FLIP_S8.mouth && FLIP_S8.thick ? `      // (step 8) the mouth: the face under the lip mirrors the lip's underside (water), not the sky
+${FLIP_SHEETCAV && FLIP_S8.thick ? "      vFlipL = vec3(cavW, cavW * 3.0, zF.y) * T.y;   // (step 9) the tube's back wall: the cavity colour (the wave body's own water, in the lip's shade)\n" : ""}${FLIP_S8.shadow && FLIP_S8.thick ? "      if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow on the cavity's floor and back wall\n" : ""}${FLIP_S8.mouth && FLIP_S8.thick ? `      // (step 8) the mouth: the face under the lip mirrors the lip's underside (water), not the sky
       if (gFlipAux) { vec3 Rr = reflect(-normalize(eye - vWorld), vNormal); if (Rr.y > 0.02) vFlipS.y = T.y * flipLipHit(vWorld, Rr); }
 ` : ""}
     }
