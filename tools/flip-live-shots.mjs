@@ -119,10 +119,10 @@ const DEFCAM = (Hb, Wd, Ws = Wd) => ({
   // (step 9) The fov numbers above are passed to view.js free() as radians, which clamps them to 90 degrees: every
   // camera above has always been a 90-degree view. Kept as it is so q3 and the rest compare with steps 5 to 8.
   // The cameras below take degrees (deg: true). q3z: from beyond the box's near end (not inside it, which left the
-  // box on the frame's left edge), in front and above, onto the middle of the box. barrel: down the line from the
-  // shoulder, at lip height, looking into the mouth (the same pose as the live ?flipcam=barrel, flipBoxes.js).
-  q3z: { eye: [6 * Hb, 2.5 * Hb, -(0.5 * Wd + 6)], tgt: [1.0 * Hb, 0.5 * Hb, 0], fov: 55, deg: true },
-  barrel: { eye: [2.5 * Hb, 1.0 * Hb, -(0.5 * Wd + 5)], tgt: [1.0 * Hb, 0.6 * Hb, 0.1 * Wd], fov: 50, deg: true },
+  // box on the frame's left edge), in front and above, onto the middle of the box. barrel: straight in front of the
+  // box, 12 Hb out and 1.4 Hb up, onto the landing (round 4; eyes inside the box's width or beyond its end failed) (the same pose as the live ?flipcam=barrel, flipBoxes.js).
+  q3z: { eye: [11 * Hb, 2.8 * Hb, -0.44 * Wd], tgt: [2.2 * Hb, 0.55 * Hb, 0.06 * Wd], fov: 50, deg: true },   // (round 4: cK)
+  barrel: { eye: [12.3 * Hb, 1.4 * Hb, -0.125 * Wd], tgt: [2.2 * Hb, 0.67 * Hb, 0], fov: 50, deg: true },   // (round 4: cJ)
 });
 const CAMQ = {};
 for (const c of opts("cam")) { const [k, v] = c.split("="); const [e, t, f] = v.split(":"); CAMQ[k] = { eye: e.split(",").map(Number), tgt: t.split(",").map(Number), fov: parseFloat(f || "45"), deg: /d$/.test(f || "") }; }

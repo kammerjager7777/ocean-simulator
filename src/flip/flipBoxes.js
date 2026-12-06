@@ -70,8 +70,7 @@ const BEHIND = qn_("flipbehind", 3, 2, 6), AHEAD = qn_("flipahead", 5, 3, 12);  
 // mid slice showed the crest pressed against it. ?fliptop=1.4 is step 8's lid; the clamp now reaches 3.
 const TOP = qn_("fliptop", 2, 1.1, 3);             // and its lid, breaker heights above still water
 // (step 9) ?flipcam=barrel: opt-in, off by default. When a stretch's first box goes live, the free camera is put once at
-// the box's middle, at its predicted break, in front of the crest and beyond its near end, looking along the line into
-// the mouth (the proof tool's "barrel" camera, tools/flip-live-shots.mjs DEFCAM). The viewer can move away at once.
+// the box's middle, at its predicted break, straight in front of it, 12 Hb out and 1.4 Hb up, looking at the landing (the proof tool's "barrel" camera, tools/flip-live-shots.mjs DEFCAM). The viewer can move away at once.
 const FLIPCAM = QS_.get("flipcam") || "0";
 const PER_COL = 42;                                // particles a column at the peak (live: 21 seeded, 27 once the band has filled, over 31 in the bore)
 const FLOOR_DEF = 1.15;                                // the box's floor, break depths under still water, where the bed is deeper
@@ -174,7 +173,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const q = new URLSearchParams(location.search);
   const num = (k, d) => { const v = Number(q.get(k)); return q.has(k) && q.get(k) !== "" && Number.isFinite(v) ? v : d; };
   const MAX_LIVE = clamp(Math.round(num("flipmax", 8)), 1, 12);
-  const HF = clamp(num("fliph", 1), 0.5, 2), FLOOR = clamp(num("flipfloor", FLOOR_DEF), 0.6, 4);
+  // (step 9) ?fliph 1.08 by default: cells 0.13 m for Hb 1.75-1.81, so the 2 Hb lid at 32 m holds simRate (0.986 in one
+  // quiet rep); ?fliph=1 = step 8's 0.12 m
+  const HF = clamp(num("fliph", 1.08), 0.5, 2), FLOOR = clamp(num("flipfloor", FLOOR_DEF), 0.6, 4);
   const MAX_CELLS = clamp(num("flipcells", 2.8e6), 5e4, 3.4e6);   // (step 4: the 32 m box at Hb / 14 is 2.4 M cells)
   const CAPACITY = Math.round(clamp(num("flipcap", 2400000), 50000, 2600000));
   const SLOT_NODES = Math.ceil(MAX_CELLS * 1.06);    // every slot holds any box (the one made at load too)
@@ -186,8 +187,9 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // owner guidance (NOTES-3 30): one live box at a time, on the largest breaker; 20 to 30 m of the crest (?flipwide=,
   // nearest the camera; down to ?flipwidemin= when the budget asks); cells no coarser than Hb / ?fliphb= (10), and
   // Hb / ?fliphblast= (8) only when the narrowest box still does not fit; ?flipone=0 gives the stretches their boxes back
-  // (step 9) 28 m (was 32): with the 2 Hb lid, cap 0.20 alone held simRate 0.933; 28 m and cap 0.20 held 0.974 (NOTES-9 4)
-  const ONE = num("flipone", 1) > 0.5, WIDE = clamp(num("flipwide", 28), 8, 200), WIDE_MIN = Math.min(WIDE, clamp(num("flipwidemin", 14), 8, 200));
+  // (step 9) 32 m kept: 28 m held simRate 0.974 but its piece of the crest breaks early and shows less tube (NOTES-9 7, 9);
+  // the cost is met with cells 0.13 m instead (?fliph 1.08 below)
+  const ONE = num("flipone", 1) > 0.5, WIDE = clamp(num("flipwide", 32), 8, 200), WIDE_MIN = Math.min(WIDE, clamp(num("flipwidemin", 14), 8, 200));
   const CELLS = clamp(num("fliphb", 10), 4, 20), CELLS_LAST = Math.min(CELLS, clamp(num("fliphblast", 8), 4, 20));
   // step 4: SOR iterations a substep (?flipits=) and its relaxation factor (?flipomega=); the end zones along the crest (?fliptaper= m,
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
@@ -1544,7 +1546,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
               g.camSet = true;
               const Hc = b.Hb, xC = BEHIND * Hc + Math.min(b.maxShift * b.h, b.c * Math.max(0, b.tBreak - b.tSpawn));
               const at = (X, Y, Z) => { const w = toWorld(b, xC + X, 0.5 * b.W + Z); return [w[0], Y, w[1]]; };
-              const eye = at(2.5 * Hc, 1.0 * Hc, -(0.5 * b.W + 5)), tg = at(1.0 * Hc, 0.6 * Hc, 0.1 * b.W);
+              const eye = at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = at(2.2 * Hc, 0.67 * Hc, 0);
               let d = [tg[0] - eye[0], tg[1] - eye[1], tg[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
               globalThis.__oceanViewCmd.free(true, { eye, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: 50 * Math.PI / 180 });
               console.info(`[flip] flipcam barrel ${JSON.stringify({ box: b.id, eye: eye.map((v) => +v.toFixed(1)), at: tg.map((v) => +v.toFixed(1)) })}`);
