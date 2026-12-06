@@ -17,6 +17,15 @@ export function sunVector(min) {
   const h = ((min / 60 - 12) * 15) * D2R, c = Math.cos(h);
   return [-Math.sin(LAT) * c, Math.cos(LAT) * c, -Math.sin(h)];
 }
+// #147 the celestial sphere at clock min: the matrix (column-major mat3) from equatorial coordinates (X toward RA 0h,
+// Y toward RA 6h, Z the north celestial pole) to the world frame above. At the equinox the sun sits at RA 0h, so the
+// local sidereal time is the sun's hour angle h, and a star at (RA a, Dec d) has hour angle h - a: its column X is
+// sunVector itself, the pole is (cos LAT, sin LAT, 0) (Polaris at altitude LAT, due north), and the sky turns with
+// the sun and the moon on the same clock.
+export function celMatrix(min) {
+  const h = ((min / 60 - 12) * 15) * D2R, ch = Math.cos(h), sh = Math.sin(h), sl = Math.sin(LAT), cl = Math.cos(LAT);
+  return [-sl * ch, cl * ch, -sh, -sl * sh, cl * sh, ch, cl, sl, 0];
+}
 export const azAt = (min) => { const h = ((min / 60 - 12) * 15) * D2R; return Math.atan2(Math.sin(h), Math.cos(h) * Math.sin(LAT)); };
 const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
 const lin = (c) => c.map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
@@ -208,6 +217,13 @@ export function publish(m, enabled = true, VI = null) {
   globalThis.__oceanSun = L;
   const boat = boatLight(m, e, key, ident);
   if (Ldir && MOON_PHASE <= 0) Ldir.moonOn = 0; // #145 no moon disc at new moon
+  // #147 the night sky: the sidereal matrix; the moon (kept opposite the sun) shaded as if the sun stood at the phase's
+  // elongation E along the equator (RA 12h - E; at full moon RA 0h, the real sun); how much its light washes out the
+  // Milky Way and the faint stars (phase x up)
+  const cel = celMatrix(m), E = Math.acos(1 - 2 * MOON_PHASE), ra = Math.PI - E;
+  const moonL = [0, 1, 2].map((i) => cel[i] * Math.cos(ra) + cel[3 + i] * Math.sin(ra));
+  const moonK = Ldir && Ldir.moonOn ? MOON_PHASE * sm(-0.05, 0.3, Ldir.moon[1]) : 0;
+  const nightSky = { cel, moonL, moonK, phase: MOON_PHASE };
   if (stormSky && WX_OLD) {
     // Overcast: the storm grey, dimmed with the clock by the clear sky's own horizon brightness (1 by day, dark at
     // night). Reflection keys: the storm sky over the reflection's own clear colours (REFL_HORIZON #A9CBE0,
@@ -218,7 +234,7 @@ export function publish(m, enabled = true, VI = null) {
     globalThis.__oceanSky = {
       t: m, e, night, storm: 1, zen: STORM_SKY.zen.map((v) => v * b), hor: STORM_SKY.hor.map((v) => v * b), disc: STORM_SKY.hor, dirs: Ldir, stars: 0, moonDisc: STORM_SKY.hor,
       reflHor: STORM_SKY.disp.hor.map((v, i) => (v / RH[i]) * b / t3[i]), reflZen: STORM_SKY.disp.zen.map((v, i) => (v / RZ[i]) * b / t3[i]), glit: [0, 0, 0],
-      sunC: [1, 1, 1], warm: [1, 1, 1, 0], arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" }, boat,
+      sunC: [1, 1, 1], warm: [1, 1, 1, 0], arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" }, boat, nightSky,
     };
     return e;
   }
@@ -230,7 +246,7 @@ export function publish(m, enabled = true, VI = null) {
     // warm: the horizon sky colour relative to noon and its weight, which the sea mixes into its body and reflection.
     sunC: ident ? [1, 1, 1] : night ? [0.75, 0.82, 1.0] : key.disc.map((v, i) => Math.min(1.6, v / noon.disc[i])),
     warm: [...key.hor.map((v, i) => Math.min(3, v / noon.hor[i])), warmW(e)],
-    arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" }, boat,
+    arc: { noonAz: A_NOON, axis: "-X", worldFixed: SUNARC !== "screen" }, boat, nightSky,
   };
   if (night && !NIGHT_OLD) S.glit = S.glit.map((v) => v * MOON_PHASE); // #145 the moon path by phase
   if (WX_OLD) { globalThis.__oceanSky = S; return e; }

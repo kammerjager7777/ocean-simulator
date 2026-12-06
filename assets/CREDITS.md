@@ -1,6 +1,7 @@
 # Asset credits
 
-All third-party assets here are CC0 1.0 (public domain dedication, redistribution allowed), from Poly Haven.
+All third-party assets here are CC0 1.0 (public domain dedication, redistribution allowed), from Poly Haven, except
+the night sky (`assets/sky/`), which is public domain from NASA and the Yale Bright Star Catalogue (below).
 
 ## Sand and rock detail (`assets/sand/`, #116)
 
@@ -30,3 +31,13 @@ re-packed as WebP layers:
 | `galleon/{hull,rigging,sails}-s.webp` | OpenGL normal x, y + roughness + metalness |
 
 `assets/ship.glb` (the v011 pirate ship) is unchanged and is still loaded with `?ship=old` or `?assets=old`.
+
+## Night sky (`assets/sky/`, #147)
+
+| File | Source | Licence |
+|---|---|---|
+| `mw-2048.webp` | Milky Way and stars: NASA/Goddard Space Flight Center Scientific Visualization Studio, Deep Star Maps 2020 (https://svs.gsfc.nasa.gov/4851). Gaia DR2: ESA/Gaia/DPAC. The "Milky Way background" map (no bright stars), celestial plate carree, box-downsampled to 2048x1024 and stored sqrt-encoded (linear = texel² x 0.48278) | Public domain |
+| `stars.bin` | Yale Bright Star Catalogue, 5th ed. (Hoffleit & Warren 1991), via NASA/HEASARC/CDS: the 5080 stars to V 6.0, as float32 RA, Dec (radians, J2000), V, B-V, brightest first | Public domain |
+| `moon-1024.webp` | Moon: NASA's Scientific Visualization Studio, CGI Moon Kit (https://svs.gsfc.nasa.gov/4720), LROC WAC colour map, resized to 1024x512 (sRGB, longitude 0 at the centre); Ernie Wright, Noah Petro | Public domain |
+
+NASA material is used without implying NASA's endorsement. No constellation figures are used.

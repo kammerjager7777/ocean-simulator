@@ -8,10 +8,22 @@ uniform vec3 uZ; // v33: (quad depth, near ndc z, far ndc z): standard (0.9999, 
 void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, uZ.x, 1.0); }`;
 // #145 the night cloud: lit toward half the old sky tint (?night=old: the 0.13.1 tint)
 const NIGHT_CLOUD = typeof location !== "undefined" && new URLSearchParams(location.search).get("night") === "old" ? "1.0" : "0.5";
+// #147 the night sky (NASA SVS Deep Star Maps 2020 Milky Way, the Yale Bright Star Catalogue, the SVS CGI Moon Kit; assets/sky,
+// assets/CREDITS.md): the Milky Way in the dome and a textured moon with its phase, turning with the sidereal clock (sky.js
+// celMatrix); the stars are their own pass (drawStars). ?sky=old (or ?night=old): the 0.13.1 dome, its hashed stars and
+// flat full moon; ?stars=old: only the hashed stars back, in place of the catalogue.
+const SQ = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+const SKY_OLD = SQ.get("sky") === "old" || SQ.get("night") === "old";
+const STARS_OLD = SKY_OLD || SQ.get("stars") === "old";
+const MW_SCALE = 0.4827848970890045; // mw-2048.webp is sqrt-encoded: linear = texel^2 x this (the EXR's units)
+const MW_K = 0.03; // the band's brightest (texel^2 x scale ~0.2-0.38) to ~0.006-0.011 linear over the sky, its median ~0.0004
+const MOON_R = 0.017452; // sin(1 degree): the disc's angular radius (it was 1.47 degrees)
+const MW_UNIT = 30, MOON_UNIT = 31;
 const SKY_FS = `#version 300 es
 precision highp float;
 in vec2 vNdc; out vec4 o;
-uniform vec3 uZ;
+uniform vec3 uZ;${SKY_OLD ? "" : `
+uniform sampler2D uMW, uMoonT; uniform mat3 uCel; uniform vec3 uMoonL; uniform float uPhase, uMoonK; uniform vec2 uTexOn;`}
 uniform mat4 uInv; uniform vec3 uZen, uHor, uDisc, uMoon, uSunD, uMoonD; uniform float uStars, uSunOn, uMoonOn, uT, uAsp, uLens, uCov, uStk; uniform vec2 uDrift;
 vec3 toS(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -27,11 +39,22 @@ void main() {
   // v30.24: stars everywhere in the backdrop (the camera mostly looks below the true horizon), faint, slowly twinkling
   float night = uStars;
   if (night > 0.0) {
-    vec2 g = vec2(atan(d.z, d.x) * 180.0, asin(clamp(y, -1.0, 1.0)) * 180.0); vec2 id = floor(g); float s = h21(id);
+${STARS_OLD ? `    vec2 g = vec2(atan(d.z, d.x) * 180.0, asin(clamp(y, -1.0, 1.0)) * 180.0); vec2 id = floor(g); float s = h21(id);
     float tw = 0.65 + 0.35 * sin(uT * (1.5 + 3.0 * h21(id + 7.0)) + 6.2831 * s);
     float st = step(0.987, s) * smoothstep(0.42, 0.0, length(fract(g) - 0.5)) * night * tw * (0.5 + 0.5 * h21(id + 3.0));
     c += vec3(0.9, 0.93, 1.0) * st * 0.55;
-    // shooting stars: one slot every 7 s, about half of them used; a 0.7 s streak with a fading tail (screen space)
+` : ""}${SKY_OLD ? "" : `    // #147 the Milky Way: the dome direction turned into RA / Dec (uCel is orthonormal), the map read at a level of detail
+    // from the pixel's angular size (no seam at RA 0h, none at the poles), dimmed by the air mass near the horizon and
+    // washed out by a bright moon that is up
+    if (uTexOn.x > 0.5) {
+      vec3 ce = transpose(uCel) * d;
+      vec2 muv = vec2(fract(0.5 - atan(ce.y, ce.x) / 6.2831853), 0.5 - asin(clamp(ce.z, -1.0, 1.0)) / 3.14159265);
+      float pa = max(length(dFdx(d)), length(dFdy(d)));
+      vec3 mw = textureLod(uMW, muv, log2(max(pa * 1024.0 / 3.14159265, 1.0))).rgb;
+      float X = 1.0 / max(y, 0.05);
+      c += mw * mw * ${(MW_SCALE * MW_K).toFixed(6)} * night * (1.0 - 0.85 * uMoonK) * exp(-0.2 * (X - 1.0)) * smoothstep(-0.02, 0.01, y);
+    }
+`}    // shooting stars: one slot every 7 s, about half of them used; a 0.7 s streak with a fading tail (screen space)
     float slot = floor(uT / 7.0), ft = (uT - slot * 7.0) / 0.7;
     if (ft < 1.0 && h21(vec2(slot, 1.7)) > 0.45) {
       vec2 p0 = vec2(mix(-0.8, 0.8, h21(vec2(slot, 2.3))), mix(0.2, 0.85, h21(vec2(slot, 4.1))));
@@ -97,10 +120,27 @@ void main() {
     c = mix(c, vec3(0.39, 0.26, 0.13), sd * (1.0 - smoothstep(0.99962, 0.99965, cs)));
     c = mix(c, sunc, smoothstep(0.99962, 0.99965, cs));
   }
-  if (uMoonOn > 0.5) {
+  if (uMoonOn > 0.5) {${SKY_OLD ? `
     c += vec3(0.0);
     float md = smoothstep(0.99962, 0.99972, cm);
-    c = mix(c, uMoon * (0.92 + 0.08 * h21(floor(d.xz * 4000.0))), md);
+    c = mix(c, uMoon * (0.92 + 0.08 * h21(floor(d.xz * 4000.0))), md);` : `
+    // #147 the moon: a sphere seen from the earth, lunar north toward the celestial pole, its near side (longitude 0 at the
+    // map's centre) toward us, lit from the phase's sun (uMoonL), a faint earthshine on the dark part, a soft halo
+    vec3 mD = normalize(uMoonD), off = d - mD * cm;
+    float pa = max(length(dFdx(d)), length(dFdy(d))), rr = ${MOON_R.toFixed(6)};
+    c += uMoon * uPhase * (0.03 * pow(max(cm, 0.0), 4000.0) + 0.006 * pow(max(cm, 0.0), 300.0)) * (1.0 - 0.7 * sunCov);
+    float qr = length(off) / rr;
+    if (cm > 0.0 && qr < 1.0 + 2.0 * pa / rr) {
+      vec3 ncp = uCel[2], Up = normalize(ncp - dot(ncp, mD) * mD), Rt = cross(mD, Up);
+      vec2 q = vec2(dot(off, Rt), dot(off, Up)) / rr; float q2 = min(dot(q, q), 1.0), zz = sqrt(1.0 - q2);
+      vec3 N = q.x * Rt + q.y * Up - zz * mD;
+      vec2 tuv = vec2(0.5 + atan(q.x, zz) / 6.2831853, 0.5 - asin(clamp(q.y, -1.0, 1.0)) / 3.14159265);
+      vec3 alb = uTexOn.y > 0.5 ? textureLod(uMoonT, tuv, log2(max(256.0 * pa / rr, 1.0))).rgb * 1.98 : vec3(1.0); // 1.98: the map's mean to 1
+      float lit = smoothstep(-0.03, 0.08, dot(N, normalize(uMoonL)));
+      vec3 mc = uMoon * alb * (0.92 * lit + 0.012 * (1.0 - uPhase) * (1.0 - lit));
+      float aa = 1.0 - smoothstep(1.0 - pa / rr, 1.0 + pa / rr, qr);
+      c = mix(c, c * 0.8 * (1.0 - lit) + mc, aa * (1.0 - 0.75 * sunCov));
+    }`}
   }
   o = vec4(toS(c), 1.0);
 }`;
@@ -115,12 +155,109 @@ function inv4(m) {
   o[12] = (a[5] * b07 - a[4] * b09 - a[6] * b06) * det; o[13] = (a[0] * b09 - a[1] * b07 + a[2] * b06) * det; o[14] = (a[13] * b01 - a[12] * b03 - a[14] * b00) * det; o[15] = (a[8] * b03 - a[9] * b01 + a[10] * b00) * det;
   return o;
 }
+// #147 the stars: the Yale Bright Star Catalogue to V 6.0 (5080 stars, assets/sky/stars.bin: RA, Dec in radians, V, B-V),
+// one draw of soft points after the dome and before the scene (so everything in front hides them), additive. Turned by
+// uCel; brightness by magnitude (peak 0.5 linear at V 0, 0.1 at 3, 0.01 at 6, bigger for brighter); colour from B-V;
+// the air mass X = 1 / sin(alt) (from 0.05) dims (exp(-0.2 (X - 1))) and reddens them toward the horizon and drives the
+// scintillation (amplitude ~ X^1.5, each star its own phase and rate: steady overhead); the dome's clouds (the same
+// noise, worked out per star) hide them, and a bright moon that is up washes out the faint ones.
+const STAR_VS = `#version 300 es
+layout(location=0) in vec4 aS;
+uniform mat4 uVP; uniform mat3 uCel; uniform vec3 uZ; uniform float uNight, uT, uPxK, uMoonK, uCov, uStk; uniform vec2 uDrift;
+out vec3 vC; out float vSig, vSize;
+float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { s += a * vn(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p + 3.1; a *= 0.5; } return s; }
+void main() {
+  vec3 d = uCel * vec3(cos(aS.y) * cos(aS.x), cos(aS.y) * sin(aS.x), sin(aS.y));
+  vec4 cp = uVP * vec4(d, 0.0);
+  vSize = 0.0; vSig = 1.0; vC = vec3(0.0);
+  if (d.y < 0.0 || cp.w <= 0.0 || uNight <= 0.0) { gl_Position = vec4(2.0, 2.0, 0.0, 1.0); gl_PointSize = 1.0; return; }
+  gl_Position = vec4(cp.xy, uZ.x * cp.w, cp.w);
+  float m = aS.z, bv = aS.w, X = 1.0 / max(d.y, 0.05), id = float(gl_VertexID);
+  float peak = min(pow(10.0, m < 3.0 ? -0.30103 - 0.233 * m : -1.0 - (m - 3.0) / 3.0), 1.0);
+  float sig = mix(1.3, 0.45, clamp((m + 1.5) / 7.5, 0.0, 1.0)) * uPxK;
+  float amp = min(0.05 * pow(X, 1.5), 0.6);
+  float tw = 1.0 + amp * (0.6 * sin(uT * (4.0 + 5.0 * h21(vec2(id, 1.3))) + 6.2831853 * h21(vec2(id, 2.7)))
+    + 0.4 * sin(uT * (9.0 + 9.0 * h21(vec2(id, 4.1))) + 6.2831853 * h21(vec2(id, 5.9))));
+  vec3 col = bv < 0.0 ? mix(vec3(0.66, 0.76, 1.0), vec3(0.82, 0.87, 1.0), clamp(bv / 0.3 + 1.0, 0.0, 1.0))
+    : bv < 0.6 ? mix(vec3(0.82, 0.87, 1.0), vec3(1.0, 0.96, 0.88), bv / 0.6)
+    : bv < 1.4 ? mix(vec3(1.0, 0.96, 0.88), vec3(1.0, 0.78, 0.55), (bv - 0.6) / 0.8) : vec3(1.0, 0.7, 0.45);
+  col = mix(vec3(1.0), col, 0.75) * mix(vec3(1.0), vec3(1.0, 0.82, 0.62), 1.0 - exp(-0.12 * (X - 1.0)));
+  // the dome's clouds at this direction (SKY_FS), as an opacity
+  float y = d.y, al;
+  if (uCov >= 0.0) {
+    vec2 cq = d.xz / (y + 0.12) * 0.9 - uDrift;
+    float n = fbm(cq + 0.3 * vec2(fbm(cq * 0.7 + 5.0), fbm(cq * 0.7 + 9.0)));
+    float th = mix(0.8, 0.16, uCov);
+    al = smoothstep(th, th + 0.14 + 0.12 * uCov, n) * mix(0.5, 0.95, uCov) * mix(0.55, 1.0, smoothstep(0.0, 0.12, y));
+  } else {
+    vec2 cq = d.xz / (0.35 + y) * 1.6 - uDrift;
+    float n = fbm(cq + 0.25 * vec2(fbm(cq * 0.7 + 5.0), fbm(cq * 0.7 + 9.0)));
+    al = smoothstep(0.52, 0.8, n) * 0.5;
+  }
+  vC = col * peak * tw * exp(-0.2 * (X - 1.0)) * uNight * (1.0 - al) * (1.0 - uStk) * (1.0 - 0.75 * uMoonK * smoothstep(3.0, 6.0, m));
+  vSig = sig; vSize = ceil(sig * 3.0) * 2.0 + 1.0; gl_PointSize = vSize;
+}`;
+const STAR_FS = `#version 300 es
+precision highp float;
+in vec3 vC; in float vSig, vSize; out vec4 o;
+vec3 toS(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+void main() {
+  vec2 p = (gl_PointCoord - 0.5) * vSize;
+  o = vec4(toS(vC * exp(-dot(p, p) / (2.0 * vSig * vSig))), 1.0);
+}`;
+function mkStars(gl) {
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("stars: " + gl.getShaderInfoLog(o)); return o; };
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, STAR_VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, STAR_FS)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error("stars link: " + gl.getProgramInfoLog(p));
+  const U = {}; for (const n of ["uVP", "uCel", "uZ", "uNight", "uT", "uPxK", "uMoonK", "uCov", "uStk", "uDrift"]) U[n] = gl.getUniformLocation(p, n);
+  const st = { p, U, vao: gl.createVertexArray(), n: 0 };
+  fetch("assets/sky/stars.bin?v=0.13.1").then((r) => { if (!r.ok) throw new Error("stars.bin " + r.status); return r.arrayBuffer(); }).then((ab) => {
+    const f = new Float32Array(ab); gl.bindVertexArray(st.vao);
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, f, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0); gl.bindVertexArray(null);
+    st.n = f.length / 4; (globalThis.__oceanNightSky ||= {}).stars = st.n;
+  }).catch((e) => console.warn("stars not loaded:", e && e.message));
+  return st;
+}
+function drawStars(gl, vp, s, ns, T, w) {
+  const st = sky.stars; if (!st.n) return;
+  gl.useProgram(st.p); gl.bindVertexArray(st.vao); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.uniformMatrix4fv(st.U.uVP, false, vp); gl.uniformMatrix3fv(st.U.uCel, false, ns.cel);
+  if (revzOf(gl)) gl.uniform3f(st.U.uZ, 0.0001, 1, 0); else gl.uniform3f(st.U.uZ, 0.9999, -1, 1);
+  gl.uniform1f(st.U.uNight, s.stars); gl.uniform1f(st.U.uT, T % 10000); gl.uniform1f(st.U.uMoonK, ns.moonK);
+  gl.uniform1f(st.U.uPxK, Math.min(2.5, Math.max(1, gl.drawingBufferHeight / 800)));
+  gl.uniform1f(st.U.uCov, Number.isFinite(s.cloudCover) ? s.cloudCover : -1); gl.uniform1f(st.U.uStk, Math.min(1, Math.max(0, +s.storm || 0)));
+  gl.uniform2f(st.U.uDrift, w[0] * T, w[1] * T);
+  gl.drawArrays(gl.POINTS, 0, st.n);
+  gl.disable(gl.BLEND); gl.useProgram(sky.p); gl.bindVertexArray(sky.vao);
+}
 let sky = null;
 function mk(gl) {
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("sky: " + gl.getShaderInfoLog(o)); return o; };
   const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, SKY_VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, SKY_FS)); gl.linkProgram(p);
-  const U = {}; for (const n of ["uZ", "uInv", "uZen", "uHor", "uDisc", "uMoon", "uSunD", "uMoonD", "uStars", "uSunOn", "uMoonOn", "uT", "uAsp", "uDrift", "uLens", "uCov", "uStk"]) U[n] = gl.getUniformLocation(p, n);
-  return { p, U, vao: gl.createVertexArray() };
+  const U = {}; for (const n of ["uZ", "uInv", "uZen", "uHor", "uDisc", "uMoon", "uSunD", "uMoonD", "uStars", "uSunOn", "uMoonOn", "uT", "uAsp", "uDrift", "uLens", "uCov", "uStk",
+    "uMW", "uMoonT", "uCel", "uMoonL", "uPhase", "uMoonK", "uTexOn"]) U[n] = gl.getUniformLocation(p, n);
+  const o = { p, U, vao: gl.createVertexArray(), mw: null, moon: null, stars: null };
+  if (!SKY_OLD) {
+    gl.useProgram(p); gl.uniform1i(U.uMW, MW_UNIT); gl.uniform1i(U.uMoonT, MOON_UNIT);
+    // #147 the Milky Way (linear data, sqrt-encoded) and the moon (sRGB colour): mipmapped, loaded in the background
+    const tex = (url, fmt, unit, wrapS, key) => fetch(url).then((r) => { if (!r.ok) throw new Error(url + " " + r.status); return r.blob(); })
+      .then((b) => createImageBitmap(b, { premultiplyAlpha: "none", colorSpaceConversion: "none" })).then((img) => {
+        const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, fmt, gl.RGBA, gl.UNSIGNED_BYTE, img); if (img.close) img.close();
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapS); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE0); o[key] = t; (globalThis.__oceanNightSky ||= {})[key] = true;
+      }).catch((e) => console.warn("night sky texture not loaded:", e && e.message));
+    tex("assets/sky/mw-2048.webp?v=0.13.1", gl.RGBA8, MW_UNIT, gl.REPEAT, "mw");
+    tex("assets/sky/moon-1024.webp?v=0.13.1", gl.SRGB8_ALPHA8, MOON_UNIT, gl.REPEAT, "moon");
+    if (!STARS_OLD) o.stars = mkStars(gl);
+  }
+  return o;
 }
 const SKY_OFF = typeof location !== "undefined" && new URLSearchParams(location.search).get("dome") === "0";
 // #90 ?sunlens=0: the v30.25 crisp disc with its dark rim, and no lens pass
@@ -149,8 +286,17 @@ export function drawSkyDome(gl, vp) {
   gl.uniform1f(sky.U.uLens, LENS_ON ? (RAYS_OLD ? 1 : 2) : 0);
   gl.uniform1f(sky.U.uCov, Number.isFinite(s.cloudCover) ? s.cloudCover : -1); // #105 (-1: the 0.10 clouds)
   gl.uniform1f(sky.U.uStk, Math.min(1, Math.max(0, +s.storm || 0)));
+  const ns = s.nightSky;
+  if (!SKY_OLD) { // #147
+    gl.activeTexture(gl.TEXTURE0 + MW_UNIT); gl.bindTexture(gl.TEXTURE_2D, sky.mw);
+    gl.activeTexture(gl.TEXTURE0 + MOON_UNIT); gl.bindTexture(gl.TEXTURE_2D, sky.moon); gl.activeTexture(gl.TEXTURE0);
+    gl.uniform2f(sky.U.uTexOn, sky.mw ? 1 : 0, sky.moon ? 1 : 0);
+    gl.uniformMatrix3fv(sky.U.uCel, false, ns ? ns.cel : [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    gl.uniform3fv(sky.U.uMoonL, ns ? ns.moonL : d.sun); gl.uniform1f(sky.U.uPhase, ns ? ns.phase : 1); gl.uniform1f(sky.U.uMoonK, ns ? ns.moonK : 0);
+  }
   gl.drawArrays(gl.TRIANGLES, 0, 3);
-  gl.depthMask(true); if (dt) gl.enable(gl.DEPTH_TEST); if (bl) gl.enable(gl.BLEND);
+  if (sky.stars && ns && s.stars > 0) drawStars(gl, vp, s, ns, T, w);
+  gl.depthMask(true); if (dt) gl.enable(gl.DEPTH_TEST); if (bl) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
   return true;
 }
 // Per-frame uniforms on a sea/block program (looked up once per program).
