@@ -26,7 +26,8 @@ struct Params {
   it: vec4<u32>,     // step number, seed, particles per cell, φ smoothing λ (f32 bits)
   bx: vec4<f32>,     // live box (2b): 1 = open x/z walls, fade weight (0..1), ghost cells, relaxation zone cells
   tk: vec4<f32>,     // live box: track textures' origin x, z, texels per metre, grid shift along the track (cells)
-  vc: vec4<f32>,     // volume control: divergence target (1/s); stats margin (cells off the x/z walls); 1 = free-slip side walls; 0
+  vc: vec4<f32>,     // volume control: divergence target (1/s); stats margin (cells off the x/z walls); 1 = free-slip side walls;
+                     // (brief 11) the crest hold's rate (1/s, 0: none)
   nb: vec4<f32>,     // live box, its neighbours along the crest (tiles of one stretch): this cell row k is row k + nb.x of the
                      // low-z neighbour, k + nb.y of the high-z one; nb.z, nb.w: 1 when there is one
   df: vec4<f32>,     // live box (step 4): diffuse emission gain (0: none); end taper zone, cells; its rate at the wall, 1/s;
@@ -852,6 +853,13 @@ override PASS: u32 = 0u;
       if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, tw); }
       if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) { u.y = mix(u.y, tgtVel(T, x.x + 0.5 * h, x.z + 0.5 * h, x.y).y, tw); }
       if (c.x < nn.x && c.y < nn.y && fr.z > 0.0) { u.z = mix(u.z, 0.0, tw); }
+    }
+    // (brief 11, #156) ?fliphold=k: in the wave's body (more than 2.5 to 5 cells under the box's own surface, so the lip,
+    // the jet and the overturn are left alone) the along-heading velocity is nudged toward the sea's at k per second, half
+    // in each pass: the box's crest is held to the sea's (it outran it by 8 to 12 m by the break)
+    if (P.vc.w > 0.0 && c.y < nn.y && c.z < nn.z && fr.x > 0.0) {
+      let hw = 0.5 * clamp(P.vc.w * P.tm.x, 0.0, 1.0) * (1.0 - smoothstep(-5.0 * h, -2.5 * h, ph));
+      if (hw > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, hw); }
     }
   }
   vel[n] = u;
