@@ -256,6 +256,10 @@ const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get(
 // column (the tube's back wall, seen through the mouth) takes the cavity colour, as a mesh pixel over it does (step 7/8).
 const FLIP_SMOOTH = (() => { const v = Number(FLIP_Q8.get("flipsmooth") ?? 1); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(2, v))) : 1; })();
 const FLIP_SHEETCAV = FLIP_Q8.get("flipsheetcav") !== "0";
+// (brief 10, #155) ?flipfoamout= m: past a field's ends along the crest (up to m metres), the field's edge row of its foam
+// mask (flipBoxes.js compose: there the strongest foam across that row of the box) is carried on, fading out over m, so
+// the sea's foam cover (with the box's foam laid past its ends, layFoam) shows over the shallows there too
+const FLIP_FOAMOUT = (() => { const v = Number(FLIP_Q8.get("flipfoamout") ?? 0); return Number.isFinite(v) ? Math.max(0, Math.min(30, v)) : 0; })();
 const FLIP_SHTOP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipshtop") ?? 0.6) : 0.6; return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.6; })();
 const FLIP_VERT_DECL = FLIP_SEA ? `
 uniform highp sampler2D uFlipH;
@@ -281,7 +285,12 @@ vec4 flipAt(vec2 q) {
     if (B.z <= 0.0) continue;
     vec2 r = q - A.xy;
     vec2 s = vec2(dot(r, A.zw), dot(r, vec2(-A.w, A.z))) * B.xy;
-    if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
+${FLIP_FOAMOUT > 0 ? `    if (s.x >= 0.0 && s.x <= 1.0 && (s.y < 0.0 || s.y > 1.0)) {   // (#155) past the ends: the edge row's foam mask, fading
+      float dz = (s.y < 0.0 ? -s.y : s.y - 1.0) / B.y;
+      if (dz < ${FLIP_FOAMOUT.toFixed(2)}) gFlipFoam = max(gFlipFoam, textureLod(uFlipH, C.xy + vec2(s.x, clamp(s.y, 0.0, 1.0)) * C.zw, 0.0).w * (1.0 - dz / ${FLIP_FOAMOUT.toFixed(2)}));
+      continue;
+    }
+` : ""}    if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
     vec4 T = textureLod(uFlipH, C.xy + s * C.zw, 0.0);
     gFlipFoam = max(gFlipFoam, T.w);
     if (T.y > best.y) { best = T; gFlipCell = B.w; gFlipUV = C.xy + s * C.zw; gFlipSlot = i; gFlipAux = B.z > 1.5; }

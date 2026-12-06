@@ -1221,6 +1221,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     prev = 0;
     for (let kz = totNz - 1; kz >= 0; kz -= 1) prev = wz[kz] = Math.min(wz[kz], prev + stpZ);
     const cut = cutAt && cutAt.g === g ? cutAt.Z : -1e9, M = g.foamMask;
+    // (#155, ?flipfoamout) the foam mask's strongest value along the crest at each column across it, for the end rows
+    let mRow = null;
+    if (FOAM_OUT > 0 && g.foamAny) { mRow = new Float32Array(cx); for (let a = 0; a < cx; a += 1) { const I = Math.min(S + (cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1))), nxT - 1); let mm = 0; for (let kz = 0; kz < totNz; kz += 1) mm = Math.max(mm, M[I + nxT * kz]); mRow[a] = mm; } }
     for (let cc = 0; cc < cz; cc += 1) {
       const kz = cz === totNz ? cc : Math.round(cc * (totNz - 1) / (cz - 1));
       let b0 = null, b1 = null, w0 = 0, w1 = 0;
@@ -1235,7 +1238,8 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         const i = cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1)), o = (cc * cx + a) * 4;
         let Hh = 0, ov = 0, sh = 0, lq = 0, w = 0;
         // the foam mask ends softly at the field's own walls (round 1: a straight foam line at the front wall)
-        const ef = Math.min(ez0, clamp(Math.min(i + 0.5, nx - i - 0.5) * stp, 0, 1)), fm = ef * ef * (3 - 2 * ef);
+        // (#155: with ?flipfoamout not at the ends along the crest, where it is carried on past them)
+        const ef = Math.min(FOAM_OUT > 0 ? 1 : ez0, clamp(Math.min(i + 0.5, nx - i - 0.5) * stp, 0, 1)), fm = ef * ef * (3 - 2 * ef);
         if (b0) {
           const m0 = clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff);
           Hh = b0.snap.H[m0]; ov = DBG_NOAER ? 0 : b0.snap.A[m0]; sh = b0.snap.Sh[m0]; lq = b0.snap.Lq[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
@@ -1258,7 +1262,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             if (U) { X[o] = U[mm * 4]; X[o + 1] = U[mm * 4 + 1]; X[o + 2] = U[mm * 4 + 2]; X[o + 3] = U[mm * 4 + 3]; }
           }
         }
-        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
+        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * (mRow && (cc === 0 || cc === cz - 1) ? Math.max(M[Math.min(S + i, nxT - 1) + nxT * kz], 0.8 * mRow[a]) : M[Math.min(S + i, nxT - 1) + nxT * kz]);
       }
     }
     g.dirty = true; g.hadField = any;
