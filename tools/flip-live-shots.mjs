@@ -458,6 +458,7 @@ if (mode === "shots") {
     const row = { rep: r, flip, fps: +m.fps.toFixed(2), fpsMin: +m.fpsMin.toFixed(2), simRate: +m.simRate.toFixed(3), simRateMin: +m.simRateMin.toFixed(3), tube: m.tubePeak, tubeLines12: m.tubeLines12, otherCpuMax: m.otherCpuMax, contended: m.contended };
     if (m.contended && retries > 0 && waited < WAITCAP) {
       retries -= 1; row.final = false; summary.push(row);
+      for (const x of summary) if (x.rep === r) x.final = false;   // the whole rep (on and off) runs again
       let w = 0; while (busyNow() > BUSY && w < 600 && waited < WAITCAP) { await new Promise((res) => setTimeout(res, 10000)); w += 10; waited += 10; }
       console.log(`fps rep ${r} CONTENDED (other browsers up to ${m.otherCpuMax} %): run again after ${w} s of waiting, ${waited} s of ${WAITCAP} in all (the later line of this rep is the one to read)`);
       r -= 1; break;
