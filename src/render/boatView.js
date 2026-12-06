@@ -5,7 +5,7 @@
 import { lightSampleGlsl, shadowGlsl, SH_FS, lookAt, ortho, mul } from "./light.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 import { parseGLB } from "./glb.js";
-import { BOAT_OLD, SHIP_DRAFT } from "../physics/boat.js";
+import { BOAT_OLD, SHIP_DRAFT, SLOOP_PHYS } from "../physics/boat.js";
 import { UW_GLSL, UW_KNOBS, setUwUniforms } from "./underwater.js";
 import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, RAYS_ON } from "./godRays.js";
 import { ASSETS_OLD } from "./sandTex.js";
@@ -24,12 +24,25 @@ export const SLOOP_NEW = BOAT_OLD && !SLOOP_OLD;
 export const SLOOP_S = Math.min(3, Math.max(0.3, Number(SHIP_Q.get("sloopscale")) || 1));
 // the physics' still waterline in the sloop's body frame: its float points at y -0.8 sink 0.363 m (6500 kg over
 // 12 x 1.456 m2 of waterplane, boat.js K); measured -0.437 in a calm (-0.40 .. -0.44 in wind 8). The model's painted
-// waterline (the boot stripe's foot, the glb's y 0) goes there.
-export const SLOOP_WL = -0.437;
+// waterline (the boot stripe's foot, the glb's y 0) goes there. #146 (item 5) on the physics sized to the model
+// (boat.js SLOOP_PHYS, the default; ?sloopphys=old the above) the body origin floats at the still water: 0.
+export const SLOOP_WL = SLOOP_PHYS ? 0 : -0.437;
+// how far the body origin sits under item 4's (the model stays where it was, on the water): the cameras' and the sea
+// shade's heights over the origin (view.js) add it, so their framing is item 4's
+export const SLOOP_LIFT = SLOOP_NEW && SLOOP_PHYS ? 0.437 : 0;
 // its sails are the model's own sheets (irregular facets, a 0.5 m belly): with the sun in (or near) their plane the boat
 // map shadowed them in big polygonal patches, the rippled sheet over itself. Real canvas lets that light through: on its
 // cloth the map's shadow fades in from the sun's plane over this cosine (?sloopsailsh=0: off, the galleon's rule)
 const SLOOP_SAIL_SH = Number(SHIP_Q.get("sloopsailsh") ?? 0.3);
+// #146 (item 5) the sloop's colours toned toward the galleon's measured palette (side view, same light: out/item5): its
+// cream sails greyed and darkened toward the galleon's weathered canvas, the rest (hull, deck, the teal and red paint)
+// desaturated a little; gain rgb and saturation per class, [cloth rgb, sat, the rest rgb, sat]. ?sloopcolor=old: item 4's
+// colours (no tint); ?slooptint=8 numbers (tuning) overrides.
+const SLOOP_COLOR_OLD = SHIP_Q.get("sloopcolor") === "old";
+const SLOOP_TINT = (() => {
+  const q = (SHIP_Q.get("slooptint") || "").split(",").map(Number);
+  return q.length === 8 && q.every(Number.isFinite) ? q : [0.22, 0.21, 0.195, 0.8, 1.4, 1.4, 1.4, 0.7];
+})();
 // the model's measures at scale 1 (tools/build-sloop.mjs dims, from its painted waterline): the waterline 10.9 m long and
 // 3.24 m wide, the keel 1.0 m under it, the deck 1.07 m (midships) to 1.19 m (aft) over it, the truck 11.6 m
 const SLOOP_M = { wlHalf: 5.46, wlHalfBeam: 1.62, keel: 1.0, deckAft: 1.19, truck: 11.6, stern: -6.31, bow: 10.29 };
@@ -349,12 +362,16 @@ ${RAYS_ON ? `      // and held to the share of an endless path's in-scatter the 
 // map's frame comes from screen derivatives (no tangents in the mesh); glTF's +Y is up the image, against v.
 const VS_TEX = VS.replace("in vec2 mat;", "in vec2 mat; in vec3 tx; out vec3 vTx;").replace("vMat = mat;", "vMat = mat; vTx = tx;");
 const FS_TEX = FS.replace(/\bvC\b/g, "bC")
-  .replace("in vec3 vN; in vec3 bC; in vec3 vW;", "in vec3 vN; in vec3 vC; in vec3 vW; in vec3 vTx;\nuniform highp sampler2DArray uShipA; uniform highp sampler2DArray uShipS; uniform float uTexOn;")
+  .replace("in vec3 vN; in vec3 bC; in vec3 vW;", "in vec3 vN; in vec3 vC; in vec3 vW; in vec3 vTx;\nuniform highp sampler2DArray uShipA; uniform highp sampler2DArray uShipS; uniform float uTexOn;\nuniform float uTintOn; uniform vec4 uTintC; uniform vec4 uTintW;")
   .replace("  if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;\n", `  if (uTwoSide > 0.5 && !gl_FrontFacing) n = -n;
   vec3 bC = vC; float tAO = 1.0, gloss = 1.0, tMetal = 0.0;
   if (uTexOn > 0.5 && vTx.z > -0.5) {
     vec4 ta = texture(uShipA, vTx), ts = texture(uShipS, vTx);
     bC = ta.rgb; tAO = mix(1.0, ta.a, 0.75); gloss = clamp(1.35 - ts.b, 0.1, 1.0); tMetal = ts.a;
+    if (uTintOn > 0.5) { // #146 (item 5) the sloop's albedo toward the galleon's palette: per class (cloth / the rest) saturation (w) and gain (rgb)
+      vec4 tq = vMat.x > 0.5 && vMat.x < 1.5 ? uTintC : uTintW;
+      bC = max(mix(vec3(dot(bC, vec3(0.2126, 0.7152, 0.0722))), bC, tq.w) * tq.rgb, 0.0);
+    }
     vec3 dp1 = dFdx(vW), dp2 = dFdy(vW); vec2 du1 = dFdx(vTx.xy), du2 = dFdy(vTx.xy);
     vec3 dp2p = cross(dp2, n), dp1p = cross(n, dp1);
     vec3 Tg = dp2p * du1.x + dp1p * du2.x, Bg = dp2p * du1.y + dp1p * du2.y;
@@ -895,7 +912,7 @@ export function createBoatView(gl, build = BOAT_OLD ? (SLOOP_OLD ? buildMesh : b
   const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   Object.assign(U, { lit: gl.getUniformLocation(prog, "uLit"), eye: gl.getUniformLocation(prog, "uEye"), skyHor: gl.getUniformLocation(prog, "uSkyHor"), skyZen: gl.getUniformLocation(prog, "uSkyZen"), sunC: gl.getUniformLocation(prog, "uSunC"),
     emisK: gl.getUniformLocation(prog, "uEmisK"), ambK: gl.getUniformLocation(prog, "uAmbK"), sunK: gl.getUniformLocation(prog, "uSunK"), sunUp: gl.getUniformLocation(prog, "uSunUp"),
-    boatShC: gl.getUniformLocation(prog, "uBoatShC"), boatSh: gl.getUniformLocation(prog, "uBoatSh"), boatShVP: gl.getUniformLocation(prog, "uBoatShVP"), boatShK: gl.getUniformLocation(prog, "uBoatShK"),
+    boatShC: gl.getUniformLocation(prog, "uBoatShC"), tintOn: gl.getUniformLocation(prog, "uTintOn"), tintC: gl.getUniformLocation(prog, "uTintC"), tintW: gl.getUniformLocation(prog, "uTintW"), boatSh: gl.getUniformLocation(prog, "uBoatSh"), boatShVP: gl.getUniformLocation(prog, "uBoatShVP"), boatShK: gl.getUniformLocation(prog, "uBoatShK"),
     wind2: gl.getUniformLocation(prog, "uWind2"), flagP: gl.getUniformLocation(prog, "uFlagP"), anchorP: gl.getUniformLocation(prog, "uAnchorP"), anchorA: gl.getUniformLocation(prog, "uAnchorA") });
   const AL = { mat: gl.getAttribLocation(prog, "mat"), clA: gl.getAttribLocation(prog, "clA"), clB: gl.getAttribLocation(prog, "clB"), tx: gl.getAttribLocation(prog, "tx") };
   Object.assign(U, { shipA: gl.getUniformLocation(prog, "uShipA"), shipS: gl.getUniformLocation(prog, "uShipS"), texOn: gl.getUniformLocation(prog, "uTexOn") });
@@ -1008,6 +1025,7 @@ export function createBoatView(gl, build = BOAT_OLD ? (SLOOP_OLD ? buildMesh : b
       gl.activeTexture(gl.TEXTURE0 + BOAT_SH_UNIT); gl.bindTexture(gl.TEXTURE_2D, b.tex); gl.activeTexture(gl.TEXTURE0);
       gl.uniformMatrix4fv(U.boatShVP, false, b.vp); gl.uniform3f(U.boatShK, b.on ? 1 : 0, b.texM, b.zM);
       if (U.boatShC) gl.uniform1f(U.boatShC, build === buildSloop ? SLOOP_SAIL_SH : 0);
+      if (U.tintOn) { const on = build === buildSloop && !SLOOP_COLOR_OLD; gl.uniform1f(U.tintOn, on ? 1 : 0); if (on) { gl.uniform4f(U.tintC, ...SLOOP_TINT.slice(0, 4)); gl.uniform4f(U.tintW, ...SLOOP_TINT.slice(4)); } }
     }
     if (light && U.light) {
       gl.activeTexture(gl.TEXTURE20); gl.bindTexture(gl.TEXTURE_2D, light.tex);

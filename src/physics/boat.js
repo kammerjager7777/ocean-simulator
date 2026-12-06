@@ -21,7 +21,12 @@ export const BOAT_OLD = typeof location !== "undefined" && /^(old|sloop)$/.test(
 export const SHIP_DRAFT = 2.3, SHIP_RISE = 3.5 - SHIP_DRAFT;
 // #58 how far the hull reaches from the body origin in plan (the buoy keeps clear of it as the boat swings):
 // the sloop's 4.2 m, the ship's 22 m (the bowsprit's tip; the stern is 13 m aft).
-export const BOAT_REACH = BOAT_OLD ? 4.2 : 22;
+// #146 (item 5) the Grab3D sloop (?boat=sloop, the default sloop model) floats on physics sized to the model: SLOOP_PHYS.
+// ?sloopphys=old keeps the 8 m / 6.5 t sloop's below; ?sloop=old (or ?assets=old: the procedural sloop) always does.
+const BQ = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+export const SLOOP_PHYS = BOAT_OLD && BQ.get("sloop") !== "old" && BQ.get("assets") !== "old" && BQ.get("sloopphys") !== "old";
+// the Grab3D sloop's reach: the bowsprit's tip 10.3 m forward of the waterline's midpoint (the stern 6.3 m aft)
+export const BOAT_REACH = SLOOP_PHYS ? 10.3 : BOAT_OLD ? 4.2 : 22;
 const RHO = 1025;
 // Old sloop: 6.5 t, 8 m. The ship: the hull's waterline is about 20.5 m by 7.2 m (35 m overall with the
 // bowsprit), about 200 t. Its columns' mean immersion is MASS / (RHO A), 1.84 m, so the probe points sit
@@ -32,13 +37,24 @@ const RHO = 1025;
 // #58 the draft is 2.3 m: the mean immersion (1.84 m, the still-water equilibrium) stays inside it, so the
 // origin still floats at the waterline; a column's immersion caps at 1.6 HULL_D = 3.7 m (2x the still
 // water's).
-const K = BOAT_OLD ? {
-  MASS: 6500, LEN: 8.0, BEAM: 2.8, HULL_D: 1.1, PROBE_Y: -0.8, WP: 0.78, IXK: 1.4, IZK: 0.9, ADDED: 1, DAMP: 2600, QD: 300, RD: 0, AIR: 0.05, PMAX: 0.6, RMAX: 0.8, VANE: 0.02,
+// #146 (item 5) the Grab3D sloop, measured on its glb below the painted waterline (the boot stripe's foot):
+// waterline 10.92 m by 3.24 m, waterplane 29.1 m2 (WP 0.82), the keel 1.00 m under it, 15.8 m3 under water. MASS is
+// that volume's seawater, 16.2 t (a heavy gaff cutter: DLR ~350). PROBE_Y is its mean immersion MASS / (RHO A),
+// 0.54 m, so the body origin (the model's painted waterline) floats at the still water. ADDED 3.1: a shallow beamy
+// hull's heave added mass, ~rho pi B^2 / 8 per metre x 0.75 for the ends = 2.1 x MASS (heave ~2.5 s); IZK / IXK for
+// pitch ~3 s and roll ~3.5 s (the probe columns' own stiffness is ~1.4x (pitch) and ~2x (roll) the hull's real
+// waterplane / GM, the inertias carry that); DAMP heave at the galleon's ~0.6 of critical. WINDAGE, VANE: the old
+// sloop's scaled by the sail area (61.7 m2 against 15.1 m2) over the mass and the yaw inertia.
+const K = SLOOP_PHYS ? {
+  MASS: 16200, LEN: 10.92, BEAM: 3.24, HULL_D: 1.0, PROBE_Y: null, WP: 0.82, IXK: 5.6, IZK: 4.6, ADDED: 3.1, DAMP: 12000, QD: 1100, RD: 0, AIR: 0.05, PMAX: 0.6, RMAX: 0.8, VANE: 0.025, WINDAGE: 0.0197,
+} : BOAT_OLD ? {
+  MASS: 6500, LEN: 8.0, BEAM: 2.8, HULL_D: 1.1, PROBE_Y: -0.8, WP: 0.78, IXK: 1.4, IZK: 0.9, ADDED: 1, DAMP: 2600, QD: 300, RD: 0, AIR: 0.05, PMAX: 0.6, RMAX: 0.8, VANE: 0.02, WINDAGE: 0.012,
 } : {
-  MASS: 200000, LEN: 20.5, BEAM: 7.2, HULL_D: SHIP_DRAFT, PROBE_Y: -1.84, WP: 0.72, IXK: 2.2, IZK: 1.2, ADDED: 1.2, DAMP: 50000, QD: 4500, RD: 120000, AIR: 0.05, PMAX: 0.3, RMAX: 0.4, VANE: 0.01,
+  MASS: 200000, LEN: 20.5, BEAM: 7.2, HULL_D: SHIP_DRAFT, PROBE_Y: -1.84, WP: 0.72, IXK: 2.2, IZK: 1.2, ADDED: 1.2, DAMP: 50000, QD: 4500, RD: 120000, AIR: 0.05, PMAX: 0.3, RMAX: 0.4, VANE: 0.01, WINDAGE: 0.012,
 };
 // ?boatk=DAMP:80000,ADDED:1.2 (tuning only) overrides the constants above
 if (typeof location !== "undefined") for (const kv of (new URLSearchParams(location.search).get("boatk") || "").split(",").filter(Boolean)) { const [k, v] = kv.split(":"); if (k in K && Number.isFinite(Number(v))) K[k] = Number(v); }
+if (K.PROBE_Y === null) K.PROBE_Y = -K.MASS / (RHO * K.LEN * K.BEAM * K.WP);
 const { MASS, LEN, BEAM, HULL_D } = K;
 const IX = MASS * (BEAM * BEAM + HULL_D * HULL_D) / 12 * K.IXK; // roll
 const IZ = MASS * (LEN * LEN) / 12 * K.IZK;                     // pitch
@@ -85,7 +101,7 @@ function shipHome(x0, z0, half, depth, I) {
 }
 export function createBoat() {
   let shipKey = null, shipAt = null;
-  const b = { x: HOME_X, y: BOAT_OLD ? -0.2 : 0, z: HOME_Z, vx: 0, vy: 0, vz: 0, yaw: 0.6, pitch: 0, roll: 0, wy: 0, wp: 0, wr: 0, length: LEN, homeX: HOME_X, homeZ: HOME_Z, isSloop: BOAT_OLD };
+  const b = { x: HOME_X, y: BOAT_OLD && !SLOOP_PHYS ? -0.2 : 0, z: HOME_Z, vx: 0, vy: 0, vz: 0, yaw: 0.6, pitch: 0, roll: 0, wy: 0, wp: 0, wr: 0, length: LEN, homeX: HOME_X, homeZ: HOME_Z, isSloop: BOAT_OLD };
   // #67 under way: a circle of radius R round home (inside the walls), counter-clockwise; from the mooring it
   // spirals out to R. The speed eases in and out (~8 s); stopped, it is moored where it lies.
   let phi = null, rad = 0, spd = 0, sailHalf = 125, moor = null;
@@ -248,8 +264,8 @@ export function createBoat() {
     // drift: windage ~2.5% of the wind + 0.1 m/s current, soft mooring to the centre, water drag
     const wdx = Math.cos(wind.direction), wdz = Math.sin(wind.direction);
     if (b.course) { b.course(dt); return; }
-    const ax = 0.012 * wind.speed * wdx + 0.05 - 0.004 * (b.x - b.homeX) - 0.6 * b.vx;
-    const az = 0.012 * wind.speed * wdz - 0.004 * (b.z - b.homeZ) - 0.6 * b.vz;
+    const ax = K.WINDAGE * wind.speed * wdx + 0.05 - 0.004 * (b.x - b.homeX) - 0.6 * b.vx;
+    const az = K.WINDAGE * wind.speed * wdz - 0.004 * (b.z - b.homeZ) - 0.6 * b.vz;
     b.vx += ax * dt; b.vz += az * dt; b.x += b.vx * dt; b.z += b.vz * dt;
     // Pinned just off the beach unless ?boatdrift=1 (heave, pitch, roll, yaw still free).
     // place() owns the pin, including the slice clamp, so a size change moves it.
@@ -262,5 +278,6 @@ export function createBoat() {
     const X = ex.map((v, i) => v - o[i]), Y = ey.map((v, i) => v - o[i]), Z = ez.map((v, i) => v - o[i]);
     return new Float32Array([...X, 0, ...Y, 0, ...Z, 0, ...o, 1]);
   };
+  globalThis.__oceanBoatBody = b; // read-only probe for test harnesses (pitch, roll, heave traces)
   return b;
 }
