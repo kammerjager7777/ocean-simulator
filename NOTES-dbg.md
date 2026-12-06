@@ -150,3 +150,11 @@ Clouds and underwater motes keep drifting at real speed under slow-mo; they are 
      - anywhere off: "FLIP waits for a curl in view – turn on FLIP anywhere or fly to the break";
      - anywhere on: "FLIP waiting for the next curl".
    - `node --check` clean.
+6. The owner's final gates are in DONE-dbg.md:
+   - 0 console errors;
+   - sim rate 0.99 at 1.0 with both views on;
+   - about 10 fps with FLIP on, flagged under 12 (the same as the e5be551 baseline);
+   - about 20 fps at fliptime 0.25;
+   - flipanywhere proved from the default orbit camera.
+
+   Jump to FLIP can miss once the box has moved. `_ab_before` deleted (never tracked).
