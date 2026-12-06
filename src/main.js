@@ -315,9 +315,14 @@ const FLIP_PAGE = params.get("flip") === "1";
 let timeScale = 1;
 if (FLIP_PAGE && params.get("fliptime") !== null && Number.isFinite(Number(params.get("fliptime")))) timeScale = Math.min(1, Math.max(0.1, Number(params.get("fliptime"))));
 if (FLIP_PAGE) globalThis.__oceanTimeScale = timeScale;
-const flipDbg = FLIP_PAGE ? flipDebugPanel() : null;
+// (#158) the v23 HUD's "FLIP test" group (hud.js, ?flip=1 only) reads and sets these: the slow-mo and, once FLIP is up, its debug API
+if (FLIP_PAGE) globalThis.__flipDbg = {
+  get timeScale() { return timeScale; },
+  setTimeScale(v) { const n = Number(v); timeScale = Number.isFinite(n) ? Math.min(1, Math.max(0.1, n)) : 1; globalThis.__oceanTimeScale = timeScale; return timeScale; },
+  get debug() { return flipBoxes && flipBoxes.debug ? flipBoxes.debug : null; },
+};
 if (params.get("flip") === "1") {
-  if (islandGpu && lipTracker) import("./flip/flipBoxes.js").then((m) => m.createFlipBoxes({ gl: view.gl, islandGpu })).then((b) => { flipBoxes = b; if (b && flipDbg) flipDbg.flipUp(b); }, (e) => { console.info("[flip] fallback: " + (e && e.message || e)); globalThis.__flip = { on: false, reason: String(e && e.message || e) }; });
+  if (islandGpu && lipTracker) import("./flip/flipBoxes.js").then((m) => m.createFlipBoxes({ gl: view.gl, islandGpu })).then((b) => { flipBoxes = b; }, (e) => { console.info("[flip] fallback: " + (e && e.message || e)); globalThis.__flip = { on: false, reason: String(e && e.message || e) }; });
   else { console.info("[flip] fallback: needs island=1 with the breaker layer on"); globalThis.__flip = { on: false, reason: "needs island=1 with the breaker layer on" }; }
 }
 function frame(now) {
@@ -579,47 +584,4 @@ if (params.get("cur") !== null && curInput && Number.isFinite(Number(params.get(
 if (params.get("chop") !== null && Number.isFinite(Number(params.get("chop")))) {
   chopOverride = true;
   chopInput.value = String(Number(params.get("chop")));
-}
-
-// #158 (temporary, ?flip=1 only) the FLIP debug rows in the settings panel, after the Pause row, made here so the page without
-// ?flip=1 has the same DOM: "Slow-mo (test)" at load; "Show FLIP box", "Show FLIP particles", "Jump to FLIP" once FLIP is up.
-function flipDebugPanel() {
-  const pauseRow = document.querySelector('label.srow[for="pause"]');
-  if (!pauseRow) return null;
-  let anchor = pauseRow;
-  const put = (el) => { anchor.after(el); anchor = el; };
-  const wrap = document.createElement("div"); wrap.id = "flipdbg"; wrap.style.cssText = "display:flex;flex-direction:column;gap:8px";
-  wrap.innerHTML = `<div class="srow"><label class="lbl" for="fliptime">Slow-mo (test)</label><span id="fliptime-val" class="val mono">1.00x</span></div>` +
-    `<input id="fliptime" type="range" min="0.1" max="1" step="0.05" aria-label="Slow motion (temporary test), fraction of real time">`;
-  put(wrap);
-  const tIn = wrap.querySelector("#fliptime"), tVal = wrap.querySelector("#fliptime-val");
-  const showT = () => { tVal.textContent = `${timeScale.toFixed(2)}x`; tIn.style.setProperty("--p", ((Number(tIn.value) - 0.1) / 0.9) * 100 + "%"); };
-  tIn.value = String(timeScale); showT();
-  tIn.addEventListener("input", () => {
-    const v = Number(tIn.value);
-    timeScale = Number.isFinite(v) ? Math.min(1, Math.max(0.1, v)) : 1;
-    globalThis.__oceanTimeScale = timeScale; showT();
-  });
-  return {
-    flipUp(fb) {
-      const dbg = fb && fb.debug;
-      if (!dbg) return;
-      const row = (id, text, get, set) => {
-        const l = document.createElement("label"); l.className = "srow"; l.htmlFor = id;
-        l.innerHTML = `<span class="lbl">${text}</span><input id="${id}" class="sw" type="checkbox" role="switch">`;
-        const cb = l.querySelector("input"); cb.checked = get();
-        cb.addEventListener("change", () => set(cb.checked));
-        anchor.after(l); anchor = l; return cb;
-      };
-      row("flipshowbox", "Show FLIP box", () => dbg.box, (v) => { dbg.box = v; });
-      row("flipshowpart", "Show FLIP particles", () => dbg.part, (v) => { dbg.part = v; });
-      const jr = document.createElement("div"); jr.className = "srow";
-      jr.innerHTML = `<span id="flipwhere" class="val mono"></span><button id="flipjump" type="button" style="border:0;background:transparent;color:var(--accent);font:500 11px/14px var(--ui);letter-spacing:0.10em;text-transform:uppercase;cursor:pointer;padding:0">Jump to FLIP</button>`;
-      anchor.after(jr); anchor = jr;
-      const where = jr.querySelector("#flipwhere"), btn = jr.querySelector("#flipjump");
-      btn.addEventListener("click", (e) => { e.stopPropagation(); if (!dbg.jump()) where.textContent = "no FLIP box yet"; });
-      const WORDS = { none: "", on: "", behind: "FLIP box: behind you", left: "FLIP box: off-screen, left", right: "FLIP box: off-screen, right", above: "FLIP box: off-screen, up", below: "FLIP box: off-screen, down" };
-      setInterval(() => { const t = WORDS[dbg.where] ?? ""; if (where.textContent !== t && !(t === "" && where.textContent === "no FLIP box yet" && dbg.where === "none")) where.textContent = t; }, 250);
-    },
-  };
 }

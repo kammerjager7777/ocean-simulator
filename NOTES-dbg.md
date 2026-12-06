@@ -29,9 +29,8 @@ Everything below only under `?flip=1`; every switch off / 1.0 by default.
    - `?fliptime=` (only with `?flip=1`, clamped 0.1..1) gives `timeScale`. The single dt source becomes
      `dt = (fixDt > 0 ? fixDt : max(0, min(cap, wall))) * timeScale`. At 1 this is today's expression exactly (x * 1).
    - `seaDt` = `dt` (today it re-applies the same cap to an already capped dt, so it is identical).
-   - Rows go after the Pause row, made in JS:
-     - "Slow-mo (test)": made at load with `?flip=1`, a range slider 0.1..1 step 0.05 with a "1.00x" readout;
-     - "Show FLIP box" and "Show FLIP particles": `srow` + `sw` switches, made only once FLIP is up.
+   - ~~Rows after the old panel's Pause row~~: that panel is hidden (v23.css `#panel, #strip { display: none }`), so
+     the controls moved to the v23 HUD (log 3).
    - The page without `?flip=1` adds nothing.
 3. Part 5 if cheap: a "Jump to FLIP" button (the `flipcam=barrel` pose factored into a function) and an off-screen label.
 
@@ -84,3 +83,27 @@ Clouds and underwater motes keep drifting at real speed under slow-mo; they are 
    - `node --check` clean on both.
 2. **Runtime checks blocked.** The first headless Chrome run (flip-live-shots `--mode watch`, port 4693) was refused by
    the session's permission classifier, so no browser gate has been run yet. Nothing has been measured; see DONE-dbg.md.
+3. **The old `#panel` is hidden; controls moved to the v23 HUD** (owner's first run, msg1).
+   - f9bd7b7 loaded with 0 console errors with flipshowbox=1&flipshowpart=1 and FLIP ran, but the rows were in the old
+     `#panel`, which v23.css hides. Michael could not see them.
+   - hud.js, behind `?flip=1` only:
+     - a "FLIP test" group (a GROUPS entry after Boat) with its `#hg-flip` panel and back row, so the generic group
+       wiring gives open/close, Esc, focus and aria;
+     - rows:
+       - "Show FLIP box" (`#hr-flipbox`) and "Show FLIP particles" (`#hr-flippart`): `row()` switches, role=switch,
+         aria-checked;
+       - "Slow-mo (test)" (`#hr-fliptime`): `slideRowHtml` + `slideRow`, the Detail distance slider's drag and keys;
+         0.05 a step, Shift 0.25, 12 px a step; "1.00x";
+       - "Jump to FLIP" (`#hr-flipjump`, role=button);
+       - a status row (`#hr-flipwhere`, role=status): "FLIP starting", "FLIP off: <reason>", "FLIP box: on screen /
+         off-screen, left / ...", "No FLIP box yet";
+     - the group row's summary: off / box / dots / box + dots, plus " · 0.25x" under slow-mo;
+     - before FLIP is up, the box, particle and jump rows show the URL's start state, greyed (aria-disabled). The
+       slider works from load;
+     - synced every 250 ms.
+   - Without `?flip=1`, GROUPS is the same array, and the template's insertion is an empty string at the end of the
+     Boat panel's closing line, so the HUD markup is unchanged.
+   - main.js: the old `#panel` rows (`flipDebugPanel`) are removed. `globalThis.__flipDbg` (`timeScale`,
+     `setTimeScale`, `debug`) is set at load with `?flip=1`. The flipBoxes `debug` API is unchanged.
+   - `node --check` clean on main.js, hud.js and flipBoxes.js. The browser gates and frames are run by the owner
+     (servers: 4693 this tree, 4694 `_ab_before`); `_ab_before` stays until told.

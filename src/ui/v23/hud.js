@@ -84,7 +84,9 @@ const KEYS_HTML = `<div class="hk-head"><span class="l1 plate">Keyboard controls
 // Swell-row slider shape (a16ee5e): a value at the right of the row, dragged left and right (v23.css .hrow.hsl)
 const slideRowHtml = (id, name, label) => `<div class="hrow hsl" id="${id}" role="slider" tabindex="0" aria-label="${label}"><span class="nm l1"><span class="plate">${name}</span></span><span class="n4 plate val" id="${id}-v"></span></div>`;
 // #52 the settings groups: the top level is these rows; each opens its own panel over the whole column
-const GROUPS = [["view", "View"], ["island", "Island"], ["ocean", "Ocean"], ["boat", "Boat"], ["info", "Info"]];
+// #158 (temporary) ?flip=1 adds a "FLIP test" group after Boat; without it GROUPS and the HUD's DOM are as before
+const FLIP_HUD = new URLSearchParams(location.search).get("flip") === "1";
+const GROUPS = [["view", "View"], ["island", "Island"], ["ocean", "Ocean"], ["boat", "Boat"], ...(FLIP_HUD ? [["flip", "FLIP test"]] : []), ["info", "Info"]];
 const backRow = (g, name) => `<div class="hrow hg-back" id="hg-${g}-back" role="button" tabindex="0" aria-label="Back to settings"><span class="nm l1"><span class="plate">${BACK}${name}</span></span></div>`;
 // #109 (0.11.1) the tidier menu: Layers is a top-level row (it opens the sheet; the Ocean group held nothing else), the
 // View group in three short sections, and the Layers sheet in two: what is drawn on the water, and the cards. No Solo.
@@ -131,7 +133,15 @@ hud.innerHTML = `
       ${backRow("boat", "Boat")}
       ${row("hr-boat", "Boat", '<span class="tg"></span>')}
       <div class="hrow" id="hr-btype" role="radiogroup" aria-label="Boat type"><span class="nm l1"><span class="plate">Type</span></span><span class="ity n4 plate" role="radio" tabindex="0" data-t="ship">Pirate ship</span><span class="ity n4 plate" role="radio" tabindex="0" data-t="sloop">Sloop</span></div>
-    </div>
+    </div>${FLIP_HUD ? `
+    <div class="hgrp-panel" id="hg-flip" hidden>
+      ${backRow("flip", "FLIP test")}
+      ${row("hr-flipbox", "Show FLIP box", '<span class="tg"></span>', 'aria-label="Show the FLIP box outline"')}
+      ${row("hr-flippart", "Show FLIP particles", '<span class="tg"></span>', 'aria-label="Show the FLIP particles"')}
+      ${slideRowHtml("hr-fliptime", "Slow-mo (test)", "Slow motion, temporary test: the simulation at 0.1 to 1 times real time")}
+      <div class="hrow" id="hr-flipjump" role="button" tabindex="0" title="Put the free camera in front of the FLIP box's barrel"><span class="nm l1"><span class="plate">Jump to FLIP</span></span></div>
+      <div class="hrow" id="hr-flipwhere" role="status" aria-live="polite"><span class="nm l1"><span class="plate" id="hr-flipwhere-t">FLIP starting</span></span></div>
+    </div>` : ""}
     <div class="hgrp-panel" id="hg-info" hidden>
       ${backRow("info", "Info")}
       ${row("hr-stats", "Stats", '<span class="tg"></span>')}
@@ -522,6 +532,38 @@ function slideRow(id, get, set, { step, big, px }) {
 }
 slideRow("#hr-lod", () => globalThis.__detailDist, setLodManual, { step: 0.1, big: 0.5, px: 12 });
 syncLod();
+// #158 (temporary, ?flip=1 only) the FLIP test group: main.js __flipDbg holds the slow-mo and, once FLIP is up, its debug API
+// (flipBoxes.js debug). The box and particle switches show the URL's start (?flipshowbox, ?flipshowpart) greyed until then.
+if (FLIP_HUD) {
+  const fq = new URLSearchParams(location.search), fdbg = () => globalThis.__flipDbg, fapi = () => (fdbg() ? fdbg().debug : null);
+  const sw = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); };
+  const ts = () => (fdbg() ? fdbg().timeScale : 1);
+  let jumpMsg = "", jumpT = 0;
+  const WHERE = { on: "FLIP box: on screen", behind: "FLIP box: behind you", left: "FLIP box: off-screen, left", right: "FLIP box: off-screen, right", above: "FLIP box: off-screen, up", below: "FLIP box: off-screen, down" };
+  const syncFlip = () => {
+    const d = fapi(), up = !!d;
+    const box = up ? d.box : fq.get("flipshowbox") === "1", part = up ? d.part : fq.get("flipshowpart") === "1";
+    for (const [id, on] of [["#hr-flipbox", box], ["#hr-flippart", part], ["#hr-flipjump", null]]) {
+      const el = q(id); if (on !== null) sw(el, on);
+      el.setAttribute("aria-disabled", String(!up)); el.style.opacity = up ? "" : "0.45";
+    }
+    const v = ts(), t = `${v.toFixed(2)}x`, el = q("#hr-fliptime"), out = q("#hr-fliptime-v");
+    if (out.textContent !== t) out.textContent = t;
+    el.setAttribute("aria-valuemin", "0.1"); el.setAttribute("aria-valuemax", "1"); el.setAttribute("aria-valuenow", String(v)); el.setAttribute("aria-valuetext", `${v.toFixed(2)} times real time`);
+    const f = globalThis.__flip, w = up ? d.where : "none";
+    const note = performance.now() < jumpT ? jumpMsg : !f ? "FLIP starting" : f.on === false ? "FLIP off: " + (f.reason || "fallback") : !up ? "FLIP starting" : box ? (WHERE[w] || "No FLIP box yet") : "";
+    const nt = q("#hr-flipwhere-t"); if (nt.textContent !== note) nt.textContent = note;
+    q("#hr-flipwhere").hidden = !note;
+    const sum = (box || part ? [box ? "box" : "", part ? "dots" : ""].filter(Boolean).join(" + ") : "off") + (v < 1 ? ` · ${v.toFixed(2)}x` : "");
+    const se = q("#hg-flip-sum"); if (se && se.textContent !== sum) se.textContent = sum;
+  };
+  act(q("#hr-flipbox"), () => { const d = fapi(); if (d) { d.box = !d.box; syncFlip(); } });
+  act(q("#hr-flippart"), () => { const d = fapi(); if (d) { d.part = !d.part; syncFlip(); } });
+  act(q("#hr-flipjump"), () => { const d = fapi(); if (!d) return; if (!d.jump()) { jumpMsg = "No FLIP box yet"; jumpT = performance.now() + 2500; } syncFlip(); });
+  // (the Detail distance slider's drag and keys: 0.05 a step and 12 px, Shift 0.25)
+  slideRow("#hr-fliptime", ts, (v) => { if (fdbg()) fdbg().setTimeScale(Math.round(v * 20) / 20); syncFlip(); }, { step: 0.05, big: 0.25, px: 12 });
+  syncFlip(); setInterval(syncFlip, 250);
+}
 // #21 (b) the Camera row picks the camera (view.js __oceanViewCmd.mode); Beach is there with the island only.
 // #51: the dock (#hud-cam) and the keys 1-5 / C go through the same camPick, so the three always agree.
 const islandOn = () => new URLSearchParams(location.search).get("island") === "1";
