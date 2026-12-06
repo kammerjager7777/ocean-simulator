@@ -254,6 +254,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   // small (0.05 m sprites), held up by air drag, short-lived (0.5-1.3 s), gone where it meets water, drawn over a lip in
   // flight as well. 0 = none (brief 11). The drops and the diffuse spray over a lip in flight stay behind ?fliplipspray.
   const MIST = clamp(num("flipmist", 0), 0, 40);
+  // (brief 14, #159) ?flipradiate= 1: the seaward end zone radiates (Flather): water the box's own wave leaves behind goes back
+  // out as a long wave instead of standing as a level top behind the crest; 2: both ends; 0: the sea's velocity at the ends (off)
+  const RAD = Math.round(clamp(num("flipradiate", 0), 0, 2));
   // ?flipmistw= its weight (1: 0.35, the spray's 0.6 scaled; round 12c: at 1 and 0.05 m the mist was all but invisible),
   // ?flipmistsz= its sprite, m (0.05)
   const MIST_W = clamp(num("flipmistw", 1), 0, 10), MIST_SZ = clamp(num("flipmistsz", 0.05), 0.02, 0.14);
@@ -771,7 +774,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     b.oceanVolume = vol * h * h;
     return { nx, ny, nz, h, origin: [S * h, y0, 0], shift: S, waveSpeed: c, maxSpeed0: Math.max(c, 2), t0: t1, phi0, vel0, particles: parts, count,
       seed: 131 + b.id, sorIters: b.its, cfl: CFL, dtMax: 1 / 30, omega: OMEGA, spray: SPRAY_GAIN, taper: b.grp.tiles.length === 1 ? TAPER_M / h : 0, taperK: TAPER_K, crest: LIPFOAM === 1 ? CREST : -CREST,
-      tgtAdv: TGT_ADV, hold: 0, mist: MIST, foamG: LIPFOAM === 2 ? IMP_G : 0, tall: TALL, mg: MG_OPT, prof: PROF, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
+      tgtAdv: TGT_ADV, hold: 0, mist: MIST, rad: RAD, foamG: LIPFOAM === 2 ? IMP_G : 0, tall: TALL, mg: MG_OPT, prof: PROF, track: { nxT, nz, ox: 0, oz: 0, bed: b.bed, tgt } };
   }
 
   // the ocean's reference volume at the box's own time: through the last two reads (the box moves into shallower
@@ -1903,6 +1906,6 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     },
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
-  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, hold: HOLD, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, thick: TH_ON ? [TH_GAP, TH_STEP] : 0, s8: [+SW_SHADOW, +SW_MOUTH, +SW_EDGE, AUX_ON ? EDGE_R : -1], follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
+  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, hold: HOLD, radiate: RAD, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, thick: TH_ON ? [TH_GAP, TH_STEP] : 0, s8: [+SW_SHADOW, +SW_MOUTH, +SW_EDGE, AUX_ON ? EDGE_R : -1], follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
   return api;
 }

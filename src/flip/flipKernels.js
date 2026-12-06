@@ -34,7 +34,7 @@ struct Params {
                      // the wave-crest potential's speed threshold, in wave speeds
   ex: vec4<f32>,     // live box (step 5): 1 = the ocean target is carried on at the wave speed between its reads; the time of the last
                      // read; foam only from impacts of this many g (0: step 4's flags); 1 = the bottom row of cells reaches down to the bed
-  ms: vec4<f32>,     // (brief 12, #157) live box: mist from the wave crest, x its spray rate (0: none); 0; 0; 0
+  ms: vec4<f32>,     // (brief 12, #157) live box: mist from the wave crest, x its spray rate (0: none); (brief 14) radiating end zones (0, 1 seaward, 2 both); 0; 0
 };
 @group(0) @binding(0) var<uniform> P: Params;
 struct Particle { pos: vec3<f32>, flags: u32, vel: vec3<f32>, age: f32 };  // 32 B; flags bit0 spray, bit1 foam, bit2 dead (left a live box), bit3 has fallen (step 5), bits 8-15 age
@@ -77,6 +77,7 @@ fn bedN(x: f32, z: f32) -> vec3<f32> { let e = 0.5 / P.tk.z; return normalize(ve
 // least the fade weight everywhere. tgtVel: the tank's seeding form, u = c η / (h_d + η) along the heading,
 // v = ∂η/∂t (y − bed) / (h_d + η); nothing where the still water is under 0.1 m (the swash).
 const ZONE = /* wgsl */`
+const ZONE_IN: i32 = 7;   // (brief 14) the first column clear of the end zones (ghost 2 + zone 4), plus one
 fn zoneD(d: f32) -> f32 {
   if (d < P.bx.z) { return 1.0; }
   let s = clamp((d - P.bx.z + 0.5) / P.bx.w, 0.0, 1.0);
@@ -850,7 +851,30 @@ override PASS: u32 = 0u;
   if (T.ok && PASS != 2u) {
     if (c.y < nn.y && c.z < nn.z && fr.x > 0.0) {
       let w = max(zoneW(c.x - 1, c.z), zoneW(c.x, c.z));
-      if (w > 0.0) { u.x = mix(u.x, tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x, w); }
+      if (w > 0.0) {
+        var ut = tgtVel(T, x.x, x.z + 0.5 * h, x.y + 0.5 * h).x;
+        // (brief 14, #159) ?flipradiate: the end zones let the box's own water out as a long wave (Flather 1976):
+        // u = the sea's u -/+ sqrt(g / d) (η inside - the sea's η), at the seaward (1) or both (2) ends; η inside from the
+        // first column past the zone. Without it the zone sets the sea's u whatever the box holds, and water the box's
+        // own wave leaves behind cannot go back out: it stands as a level top behind the crest.
+        let rad = P.ms.y;
+        let back = c.x < nn.x / 2;
+        if (rad > 0.5 && (back || rad > 1.5)) {
+          let ci = select(nn.x - ZONE_IN - 1, ZONE_IN, back);
+          let xi = P.org.x + (f32(ci) + 0.5) * h; let zi = x.z + 0.5 * h;
+          let yb = bedY(xi, zi);
+          var ei = -1.0e9; var a0 = phi[nidx(vec3<i32>(ci, 0, min(c.z, nn.z - 1)))];
+          for (var j = 1; j < nn.y; j += 1) {
+            let a1 = phi[nidx(vec3<i32>(ci, j, min(c.z, nn.z - 1)))];
+            let yj = P.org.y + (f32(j) - 0.5) * h;
+            if (yj > yb && a0 < 0.0 && a1 >= 0.0) { ei = yj + h * a0 / (a0 - a1); break; }
+            a0 = a1;
+          }
+          let d = max(max(-bedY(x.x, zi), 0.0) + T.eta, 0.3);
+          if (ei > -1.0e8) { ut += select(1.0, -1.0, back) * sqrt(9.81 / d) * clamp(ei - T.eta, -1.0, 1.0); }
+        }
+        u.x = mix(u.x, ut, w);
+      }
     }
     if (c.x < nn.x && c.z < nn.z && fr.y > 0.0) {
       let w = zoneW(c.x, c.z);
