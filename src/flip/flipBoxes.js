@@ -186,7 +186,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // owner guidance (NOTES-3 30): one live box at a time, on the largest breaker; 20 to 30 m of the crest (?flipwide=,
   // nearest the camera; down to ?flipwidemin= when the budget asks); cells no coarser than Hb / ?fliphb= (10), and
   // Hb / ?fliphblast= (8) only when the narrowest box still does not fit; ?flipone=0 gives the stretches their boxes back
-  const ONE = num("flipone", 1) > 0.5, WIDE = clamp(num("flipwide", 32), 8, 200), WIDE_MIN = Math.min(WIDE, clamp(num("flipwidemin", 14), 8, 200));
+  // (step 9) 28 m (was 32): with the 2 Hb lid, cap 0.20 alone held simRate 0.933; 28 m and cap 0.20 held 0.974 (NOTES-9 4)
+  const ONE = num("flipone", 1) > 0.5, WIDE = clamp(num("flipwide", 28), 8, 200), WIDE_MIN = Math.min(WIDE, clamp(num("flipwidemin", 14), 8, 200));
   const CELLS = clamp(num("fliphb", 10), 4, 20), CELLS_LAST = Math.min(CELLS, clamp(num("fliphblast", 8), 4, 20));
   // step 4: SOR iterations a substep (?flipits=) and its relaxation factor (?flipomega=); the end zones along the crest (?fliptaper= m,
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
@@ -241,7 +242,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     omega: clamp(num("flipmgw", 1.3), 0.8, 1.7), omegaC: 1.5, alpha: clamp(num("flipmga", 1.6), 1, 2), gamma: Math.round(clamp(num("flipmgg", 2), 1, 2)) };
   const floorOf = (bed, y0) => (TALL ? bed : Math.max(bed, y0));   // the bed a column's water stands on (step 4: the box's false floor where the bed is deeper)
   const ITS_FIX = Math.round(clamp(num("flipits", 0), 0, 400)), ITS_MIN = Math.round(clamp(num("flipitsmin", 24), 8, 400)), BIG = clamp(num("flipbig", 0.8), 0, 1);
-  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.18), 0.05, 0.3);   // (step 6b: 0.18 s for flipampk 1; step 5: 0.14 s, fewer sea frames to draw beside the box; lag stays under 0.2 s)   // (main.js: the sea's longest step, for a look at slow frames)
+  globalThis.__flipDtCap = clamp(num("flipdtcap", 0.2), 0.05, 0.3);   // (step 9: 0.20 with the 2 Hb lid, the brief's first backstop; ?flipdtcap=0.18 = step 8)   // (step 6b: 0.18 s for flipampk 1; step 5: 0.14 s, fewer sea frames to draw beside the box; lag stays under 0.2 s)   // (main.js: the sea's longest step, for a look at slow frames)
   let hSeen = 0;   // the largest breaker a plan was asked for lately (fades over 30 s)
   // the sea time of a frame once the boxes run too (the frames get longer by about what the boxes cost): what a plan pays for
   const planFrame = () => FRAME_DT || Math.min(0.05, 1.1 * frameDt + 1.5e-3 * BUDGET_MS);
