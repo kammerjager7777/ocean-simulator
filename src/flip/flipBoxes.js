@@ -158,13 +158,13 @@ void main() {
 }`;
 const PART_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in uint aFlags;
-uniform mat4 viewProj; uniform vec4 uFrame; uniform vec2 uPx; uniform float uC; uniform vec2 uClip;
+uniform mat4 viewProj; uniform vec4 uFrame; uniform vec2 uPx; uniform float uC; uniform vec2 uClip; uniform vec2 uSz;
 out vec3 vCol;
 void main() {
   vec2 ex = uFrame.zw, ez = vec2(-ex.y, ex.x);
   vec3 w = vec3(uFrame.x + aPos.x * ex.x + aPos.z * ez.x, aPos.y, uFrame.y + aPos.x * ex.y + aPos.z * ez.y);
   gl_Position = viewProj * vec4(w, 1.0);
-  gl_PointSize = clamp(uPx.x * uPx.y / max(gl_Position.w, 0.05), 1.5, 14.0);
+  gl_PointSize = clamp(uPx.x * uPx.y / max(gl_Position.w, 0.05), uSz.x, uSz.y);   // (#158: 1.5 / 14 for ?flipview; ?flipshowpart its own minimum)
   vCol = mix(vec3(0.02, 0.07, 0.38), vec3(1.0), clamp(length(aVel) / (1.45 * uC), 0.0, 1.0));
   if ((aFlags & 2u) != 0u) vCol = vec3(1.0, 0.86, 0.1);
   if ((aFlags & 1u) != 0u) vCol = vec3(1.0);
@@ -174,6 +174,28 @@ const PART_FS = `#version 300 es
 precision highp float;
 in vec3 vCol; out vec4 o;
 void main() { vec2 d = gl_PointCoord * 2.0 - 1.0; float r = dot(d, d); if (r > 1.0) discard; o = vec4(vCol * (1.0 - 0.35 * r), 1.0); }`;
+// (#158 ?flipshowbox=1) the boxes' outline: world points, w 0 a live box (amber), 1 a planned one (cyan); uA the pass's alpha
+const LINE_VS = `#version 300 es
+layout(location = 0) in vec4 aP;
+uniform mat4 viewProj; uniform float uA;
+out vec4 vC;
+void main() { gl_Position = viewProj * vec4(aP.xyz, 1.0); vC = vec4(aP.w < 0.5 ? vec3(1.0, 0.72, 0.1) : vec3(0.25, 0.9, 1.0), uA); }`;
+const LINE_FS = `#version 300 es
+precision mediump float;
+in vec4 vC; out vec4 o;
+void main() { o = vC; }`;
+// (#158 ?flipshowpart=1) an even sample of a box's particles (at most cap of n, every stride-th) into a small buffer to read back
+const GATHER_WGSL = `struct P { n: u32, cap: u32, stride: f32, pad: u32 }
+@group(0) @binding(0) var<storage, read> src: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<u32>>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  if (i >= p.cap) { return; }
+  let s = min(u32(f32(i) * p.stride), p.n - 1u);
+  dst[2u * i] = src[2u * s];
+  dst[2u * i + 1u] = src[2u * s + 1u];
+}`;
 
 function glProgram(gl, vs, fs, what) {
   const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(what + ": " + gl.getShaderInfoLog(s)); return s; };
@@ -195,6 +217,15 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const CAPACITY = Math.round(clamp(num("flipcap", 2400000), 50000, 2600000));
   const SLOT_NODES = Math.ceil(MAX_CELLS * 1.06);    // every slot holds any box (the one made at load too)
   const VIEW = ["surface", "particles", "both"].includes(q.get("flipview")) ? q.get("flipview") : "surface";
+  // (#158) debug views drawn over the normal picture, switched live from the panel (main.js) or __flip.debug:
+  // ?flipshowbox=1 the boxes' outline, ?flipshowpart=1 their particles (?flipshowpartcap= at most this many a box, read every
+  // ?flipshowpartevery= 2nd snap, dots at least ?flipshowpartpx= 2.5 px, over everything unless ?flipshowpartdepth=1)
+  const DBG = { box: q.get("flipshowbox") === "1", part: q.get("flipshowpart") === "1" };
+  const SHOW_CAP = Math.round(clamp(num("flipshowpartcap", 120000), 1000, 2000000)), SHOW_EVERY = Math.round(clamp(num("flipshowpartevery", 2), 1, 30));
+  const SHOW_PX = clamp(num("flipshowpartpx", 2.5), 1, 14), SHOW_DEPTH = q.get("flipshowpartdepth") === "1";
+  // (#158) slow-mo (main.js ?fliptime=): a stretch waits until it owes this much of a CFL step before it takes one, so a
+  // slow-mo frame does not take a tiny substep (each adds the PIC part's damping); ?fliptimeacc=0: a step every frame
+  const TIME_ACC = clamp(num("fliptimeacc", 0.75), 0, 1);
   const KV = Math.max(0, num("flipkv", 0)), SOR = Math.round(clamp(num("flipsor", 120), 10, 400));
   const LEAD = clamp(num("fliplead", LEAD_DEF), 0.3, 4), LOD = q.get("fliplod") === "1", RECENTRE = q.get("fliprecentre") !== "0", FREE_SIDES = q.get("flipsides") === "free", AMP = q.get("flipamp") !== "0";   // (step 4: on by default, by ?flipampk=)
   // step 3: the frame's GPU budget for all boxes, and what a substep costs (ms a cell and SOR sweep: measured)
@@ -348,7 +379,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
       gl.bindTexture(gl.TEXTURE_2D, t0); }
     partProg = glProgram(gl, PART_VS, PART_FS, "flip particles");
-    for (const k of ["viewProj", "uFrame", "uPx", "uC", "uClip"]) PU[k] = gl.getUniformLocation(partProg, k);
+    for (const k of ["viewProj", "uFrame", "uPx", "uC", "uClip", "uSz"]) PU[k] = gl.getUniformLocation(partProg, k);
   } catch (e) { return fail(e); }
 
   // ---- GL state kept out of the page's way ----
@@ -401,7 +432,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       s = { solver, surface, gl: makeGl(), partStage: null };
       slots.push(s);
     }
-    s.busy = true; s.gl.sni = 0; s.gl.np = 0; s.gl.ny = 0; s.gl.nd = 0; s.partBusy = false;
+    s.busy = true; s.gl.sni = 0; s.gl.np = 0; s.gl.ny = 0; s.gl.nd = 0; s.gl.nq = 0; s.partBusy = false;
     return s;
   }
 
@@ -869,6 +900,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   globalThis.__oceanFlipFoamK = () => (dead || !foamQ.length ? [] : foamQ.splice(0, foamQ.length));
 
   function free(b, why) {
+    lastBox = b;   // (#158: the panel's "Jump to FLIP" after the last box has gone)
     const i = boxes.indexOf(b);
     if (i >= 0) boxes.splice(i, 1);
     tot.freed += 1;
@@ -894,7 +926,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
         orphans.push(o);
       }
       layFoam(b, true);
-      b.slot.solver.setNeighbours(null, null, 0); b.slot.busy = false; b.slot.gl.sni = 0; b.slot.gl.np = 0; b.slot.gl.ny = 0; b.slot.gl.nd = 0;
+      b.slot.solver.setNeighbours(null, null, 0); b.slot.busy = false; b.slot.gl.sni = 0; b.slot.gl.np = 0; b.slot.gl.ny = 0; b.slot.gl.nd = 0; b.slot.gl.nq = 0;
     }
     b.slot = null; b.dead = true; b.live = false; b.phase = "done"; b.snap = null; b.bed = null; b.tgt = null; b.foamList = null; b.sprayData = null; b.diffData = null; b.kNow = 0;
     if (cutAt && cutAt.b === b) cutAt = null;
@@ -1234,6 +1266,56 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
         }, () => { slot.partBusy = false; });
       }
     }
+    if (DBG.part) showRead(b, slot, G);
+  }
+
+  // ---- (#158 ?flipshowpart) a box's particles for the debug dots: an even sample gathered on the GPU, read back now and then ----
+  let gatherPipe = null;
+  const showStat = { reads: 0, lastMs: 0, maxMs: 0, sumMs: 0, n: 0, drawn: 0 };
+  function showRead(b, slot, G) {
+    if (slot.showBusy) return;
+    slot.showTick = (slot.showTick || 0) + 1;
+    if (slot.showTick % SHOW_EVERY !== 0) return;
+    const n = slot.solver.stats.particles;
+    if (!(n > 0)) return;
+    if (!gatherPipe) gatherPipe = device.createComputePipeline({ layout: "auto", compute: { module: device.createShaderModule({ code: GATHER_WGSL, label: "flip show gather" }), entryPoint: "main" } });
+    if (!slot.show) {
+      const P = slot.solver.pool;
+      slot.show = { dst: P.buffer("flip.show.dst", SHOW_CAP * PARTICLE_BYTES, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
+        stage: P.buffer("flip.show.stage", SHOW_CAP * PARTICLE_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
+        uni: P.buffer("flip.show.uni", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST), bg: null, src: null, u: new DataView(new ArrayBuffer(16)) };
+    }
+    const S = slot.show, cap = Math.min(n, SHOW_CAP);
+    if (S.src !== slot.solver.B.partA) {
+      S.src = slot.solver.B.partA;
+      S.bg = device.createBindGroup({ layout: gatherPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: S.src } }, { binding: 1, resource: { buffer: S.dst } }, { binding: 2, resource: { buffer: S.uni } }] });
+    }
+    S.u.setUint32(0, n, true); S.u.setUint32(4, cap, true); S.u.setFloat32(8, n / cap, true); S.u.setUint32(12, 0, true);
+    device.queue.writeBuffer(S.uni, 0, S.u.buffer);
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass(); pass.setPipeline(gatherPipe); pass.setBindGroup(0, S.bg); pass.dispatchWorkgroups(Math.ceil(cap / 256)); pass.end();
+    enc.copyBufferToBuffer(S.dst, 0, S.stage, 0, cap * PARTICLE_BYTES);
+    device.queue.submit([enc.finish()]);
+    slot.showBusy = true;
+    const t0 = performance.now();
+    S.stage.mapAsync(GPUMapMode.READ, 0, cap * PARTICLE_BYTES).then(() => {
+      if (!dead && b.slot === slot && DBG.part) {
+        const view = new Uint8Array(S.stage.getMappedRange(0, cap * PARTICLE_BYTES));
+        if (!G.qvao) {
+          G.qvao = gl.createVertexArray(); G.qbo = gl.createBuffer();
+          withBuffers(G.qvao, () => {
+            gl.bindBuffer(gl.ARRAY_BUFFER, G.qbo);
+            gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, PARTICLE_BYTES, 0);
+            gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, PARTICLE_BYTES, 16);
+            gl.enableVertexAttribArray(2); gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, PARTICLE_BYTES, 12);
+          });
+        }
+        withBuffers(G.qvao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, G.qbo); gl.bufferData(gl.ARRAY_BUFFER, view, gl.DYNAMIC_DRAW); });
+        G.nq = cap;
+      }
+      S.stage.unmap(); slot.showBusy = false;
+      const ms = performance.now() - t0; showStat.reads += 1; showStat.lastMs = ms; showStat.sumMs += ms; showStat.maxMs = Math.max(showStat.maxMs, ms); showStat.n = n;
+    }, () => { slot.showBusy = false; });
   }
 
   // ---- a stretch follows the sea's clock (step 3: the sea never waits) ----
@@ -1281,7 +1363,9 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     const behind = f.simTime - g.t;
     g.lag = Math.max(0, behind); g.clockLagMax = Math.max(g.clockLagMax, g.lag);
     let n = 0;
-    if (behind > CATCH) {   // (also while the sea is paused: a box that trails comes up to the held time)
+    // (#158) under slow-mo (main.js ?fliptime < 1, not paused) a step waits until TIME_ACC of a CFL step is owed; at 1 this is CATCH
+    const TS = globalThis.__oceanTimeScale, owe = !f.paused && TIME_ACC > 0 && TS > 0 && TS < 1 ? Math.max(CATCH, TIME_ACC * dt) : CATCH;
+    if (behind > owe) {   // (also while the sea is paused: a box that trails comes up to the held time)
       // (step 4) as many substeps as bring the box to the sea's time. No budget: the next sea frame waits until this
       // work is done (busy, main.js), so a slow GPU lowers the frame rate and the box never trails
       n = clamp(Math.ceil(behind / dt - 1e-6), 1, SUB_MAX);
@@ -1843,12 +1927,94 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   // (step 6, item 5) the crest range (box frame, m) over which the box's spray is drawn: the rows whose lip has landed
   // (useSnap: overturned LAND_T s ago, the same range the impact foam uses), a row's width round them; all with ?flipsprayland=0
   const landZ = (b) => (!SPRAY_LAND || b.landLo == null ? [-1e9, 1e9] : b.landHi < b.landLo ? [1e9, -1e9] : [(b.landLo - 1) * b.h, (b.landHi + 2) * b.h]);
+  // (step 9 ?flipcam=barrel; #158 factored out for the panel's "Jump to FLIP") the free camera put once in front of box b's
+  // break, looking into the barrel from the shore side
+  function barrelCam(b, what) {
+    // (install merge) the pose comes from flipcamPose (brief 14/15), the same function ?flipcam=barrel uses
+    const ps = flipcamPose(b);
+    globalThis.__oceanViewCmd.free(true, ps);
+    console.info(`[flip] ${what} ${JSON.stringify({ box: b.id, eye: ps.eye.map((v) => +v.toFixed(1)), at: ps.at.map((v) => +v.toFixed(1)) })}`);
+  }
+  // (#158) the panel's "Jump to FLIP": the barrel pose of the live box nearest its break (else a planned one, else the last
+  // freed one's place); false when there has been no box yet
+  let lastBox = null;
+  function jumpCam() {
+    if (dead || !globalThis.__oceanViewCmd || !globalThis.__oceanViewCmd.free) return false;
+    const live = boxes.filter((b) => b.live);
+    const b = live[0] || groups.flatMap((g) => g.tiles).find((t) => !t.dead) || lastBox;
+    if (!b) return false;
+    barrelCam(b, "jump");   // (a box not yet at its break: its crest's place at spawn)
+    return true;
+  }
+
+  // ---- (#158 ?flipshowbox) the boxes' outline ----
+  // Each live box: its cuboid (floor y0 to lid y0 + ny h, where its grid is now) and its footprint on the sea plane (y 0);
+  // a planned box of a stretch: its footprint only. Drawn faint through everything, then bright where it is not hidden.
+  let lineProg = null, LU = {}, lineVao = null, lineBo = null, lineBuf = new Float32Array(0);
+  const tileBox = (b) => { const S = b.live ? b.shift : b.grp.shift; return { x0: S * b.h, x1: (S + b.nx) * b.h, y0: b.y0, y1: b.y0 + b.ny * b.h }; };
+  function boxLines() {
+    const v = [];
+    const P = (b, X, y, Z, k) => { const w = toWorld(b, X, Z); v.push(w[0], y, w[1], k); };
+    const E = (b, a, c, k) => { P(b, a[0], a[1], a[2], k); P(b, c[0], c[1], c[2], k); };
+    for (const g of groups) for (const b of g.tiles) {
+      if (b.dead || b.phase === "done" || b.phase === "missed") continue;
+      const { x0, x1, y0, y1 } = tileBox(b), W = b.W, k = b.live ? 0 : 1;
+      const rect = (y) => { E(b, [x0, y, 0], [x1, y, 0], k); E(b, [x1, y, 0], [x1, y, W], k); E(b, [x1, y, W], [x0, y, W], k); E(b, [x0, y, W], [x0, y, 0], k); };
+      rect(0);
+      if (!b.live) continue;
+      rect(y0); rect(y1);
+      for (const [X, Z] of [[x0, 0], [x1, 0], [x1, W], [x0, W]]) E(b, [X, y0, Z], [X, y1, Z], k);
+    }
+    return v;
+  }
+  function drawBoxes(vp) {
+    const v = boxLines();
+    if (!v.length) return;
+    if (!lineProg) {
+      try { lineProg = glProgram(gl, LINE_VS, LINE_FS, "flip box outline"); } catch (e) { console.error("[flip] " + (e && e.message || e)); DBG.box = false; return; }
+      for (const k of ["viewProj", "uA"]) LU[k] = gl.getUniformLocation(lineProg, k);
+      lineVao = gl.createVertexArray(); lineBo = gl.createBuffer();
+      withBuffers(lineVao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, lineBo); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0); });
+    }
+    if (lineBuf.length < v.length) lineBuf = new Float32Array(v.length * 2);
+    lineBuf.set(v);
+    withBuffers(lineVao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, lineBo); gl.bufferData(gl.ARRAY_BUFFER, lineBuf.subarray(0, v.length), gl.DYNAMIC_DRAW); });
+    gl.useProgram(lineProg); gl.bindVertexArray(lineVao);
+    gl.uniformMatrix4fv(LU.viewProj, false, vp);
+    gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.depthMask(false);
+    gl.disable(gl.DEPTH_TEST); gl.uniform1f(LU.uA, 0.4); gl.drawArrays(gl.LINES, 0, v.length / 4);
+    gl.enable(gl.DEPTH_TEST); gl.uniform1f(LU.uA, 1); gl.drawArrays(gl.LINES, 0, v.length / 4);
+    gl.depthMask(true);
+  }
+  // where the boxes are on screen (for the panel's "FLIP box: off-screen" note): "none" with no box, "on", or the side it is off to
+  let boxWhere = "none";
+  function boxOnScreen(vp) {
+    let any = false, on = false, sx = 0, sy = 0, behindN = 0, n = 0;
+    for (const g of groups) for (const b of g.tiles) {
+      if (b.dead || b.phase === "done" || b.phase === "missed") continue;
+      any = true;
+      const { x0, x1, y0, y1 } = tileBox(b);
+      for (const X of [x0, x1]) for (const y of [y0, y1]) for (const Z of [0, b.W]) {
+        const w = toWorld(b, X, Z), cw = vp[3] * w[0] + vp[7] * y + vp[11] * w[1] + vp[15];
+        const cx = vp[0] * w[0] + vp[4] * y + vp[8] * w[1] + vp[12], cy = vp[1] * w[0] + vp[5] * y + vp[9] * w[1] + vp[13];
+        n += 1;
+        if (cw <= 1e-4) { behindN += 1; continue; }
+        const nx = cx / cw, ny = cy / cw;
+        if (Math.abs(nx) <= 1 && Math.abs(ny) <= 1) on = true;
+        sx += nx; sy += ny;
+      }
+    }
+    boxWhere = !any ? "none" : on ? "on" : behindN === n ? "behind" : Math.abs(sx) >= Math.abs(sy) ? (sx < 0 ? "left" : "right") : (sy < 0 ? "below" : "above");
+  }
+
   // After the lip (view.js): the boxes' spray, and that of freed boxes while it flies; the debug particles.
   function draw(gl2, vp, eye, sun, radPx) {
     if (dead) return;
     const anySpray = !DBG_NOSPRAY && (orphans.length > 0 || boxes.some((b) => b.live && b.slot && (b.slot.gl.ny > 0 || b.slot.gl.nd > 0)));
     const anyPart = VIEW !== "surface" && boxes.some((b) => b.live && b.slot && b.slot.gl.np > 0);
-    if (!anySpray && !anyPart) return;
+    const anyShow = DBG.part && boxes.some((b) => b.live && b.slot && b.slot.gl.nq > 0), showBox = DBG.box && groups.length > 0;   // (#158)
+    if (DBG.box) boxOnScreen(vp);
+    if (!anySpray && !anyPart && !anyShow && !showBox) return;
     const cullOn = gl.isEnabled(gl.CULL_FACE), blendOn = gl.isEnabled(gl.BLEND), depthOn = gl.isEnabled(gl.DEPTH_TEST);
     const day = globalThis.__oceanDay;
     gl.disable(gl.CULL_FACE); gl.enable(gl.DEPTH_TEST);
@@ -1861,6 +2027,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
         gl.bindVertexArray(b.slot.gl.pvao);
         gl.uniformMatrix4fv(PU.viewProj, false, vp); gl.uniform4f(PU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
         gl.uniform2f(PU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3], 0.5 * b.h); gl.uniform1f(PU.uC, b.c); gl.uniform2f(PU.uClip, clip[0], clip[1]);
+        gl.uniform2f(PU.uSz, 1.5, 14);
         gl.drawArrays(gl.POINTS, 0, b.slot.gl.np);
       }
     }
@@ -1905,6 +2072,25 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       }
       gl.depthMask(true);
     }
+    // (#158) the debug views, over the normal picture: the particles as dots, then the boxes' outline
+    if (anyShow) {
+      gl.disable(gl.BLEND); gl.depthMask(false);
+      if (!SHOW_DEPTH) gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(partProg);
+      let drawn = 0;
+      for (const b of boxes) {
+        if (!b.slot || !b.live || !(b.slot.gl.nq > 0)) continue;
+        const clip = clipOf(b);
+        gl.bindVertexArray(b.slot.gl.qvao);
+        gl.uniformMatrix4fv(PU.viewProj, false, vp); gl.uniform4f(PU.uFrame, b.O[0], b.O[1], b.ex[0], b.ex[1]);
+        gl.uniform2f(PU.uPx, Math.hypot(vp[1], vp[5], vp[9]) * 0.5 * gl.getParameter(gl.VIEWPORT)[3], 0.5 * b.h); gl.uniform1f(PU.uC, b.c); gl.uniform2f(PU.uClip, clip[0], clip[1]);
+        gl.uniform2f(PU.uSz, SHOW_PX, Math.max(SHOW_PX, 14));
+        gl.drawArrays(gl.POINTS, 0, b.slot.gl.nq); drawn += b.slot.gl.nq;
+      }
+      showStat.drawn = drawn;
+      gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+    }
+    if (showBox) drawBoxes(vp);
     gl.bindVertexArray(null);
     if (cullOn) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
     if (blendOn) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
@@ -1945,8 +2131,16 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   globalThis.__flipSeaDraw = drawSea;
   globalThis.__flipSea = seaUniforms;
 
+  // (#158) the debug views, live: the panel's switches (main.js) and the tools set these
+  const debug = {
+    get box() { return DBG.box; }, set box(v) { DBG.box = !!v; if (!DBG.box) boxWhere = "none"; },
+    get part() { return DBG.part; }, set part(v) { DBG.part = !!v; if (!DBG.part) for (const s of slots) s.gl.nq = 0; },
+    get where() { return DBG.box ? boxWhere : "none"; },
+    stats: () => ({ ...showStat, meanMs: showStat.reads ? +(showStat.sumMs / showStat.reads).toFixed(2) : 0, cap: SHOW_CAP, every: SHOW_EVERY, px: SHOW_PX, depth: SHOW_DEPTH, timeAcc: TIME_ACC }),
+    jump: () => jumpCam(),
+  };
   const api = {
-    update, behind, busy,
+    update, behind, busy, debug,
     get on() { return !dead; }, get reason() { return reason; },
   };
   globalThis.__flip = {
@@ -1982,6 +2176,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       return best;
     },
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
+    debug,
   };
   console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, hold: HOLD, radiate: RAD, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, thick: TH_ON ? [TH_GAP, TH_STEP] : 0, s8: [+SW_SHADOW, +SW_MOUTH, +SW_EDGE, AUX_ON ? EDGE_R : -1], follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
   return api;

@@ -1,0 +1,86 @@
+# NOTES-dbg: FLIP box / particles view and a temporary slow-mo slider (#158)
+
+Branch v016-flip-debug, worktree os-wt-v016d, from e5be551. Local commits only.
+
+## Plan
+Everything below only under `?flip=1`; every switch off / 1.0 by default.
+
+1. **`src/flip/flipBoxes.js`**
+   - **Box outline (`?flipshowbox=1`).** A small GL line program (its own VAO and buffer; no texture, nothing on the sea
+     shader). Each frame it is filled on the CPU from the stretches.
+     - Every live box: the cuboid from the floor `y0` to the lid `y0 + ny h`, at the box's shifted x range
+       (`shift h .. (shift + nx) h`, z `0 .. W`), plus its footprint on the sea plane (y 0).
+     - Planned boxes: the footprint only, in a second colour.
+     - Drawn twice: a faint pass without depth test (so lines under the water still show), then a bright pass with
+       depth test. Amber for live, cyan for planned.
+   - **Particles (`?flipshowpart=1`).** A new path beside `flipview` (which stays as it is):
+     - a tiny WGSL gather kernel copies an even stride sample of `partA` (at most `?flipshowpartcap=` 120000) into a
+       small buffer;
+     - that buffer is read back every `?flipshowpartevery=` 2nd snap, one read in flight;
+     - it goes into its own GL buffer and is drawn with partProg (same colours) after the spray.
+     - partProg gets a `uSz` uniform (min and max point size); flipview keeps 1.5 / 14. The new view uses a
+       larger minimum (`?flipshowpartpx=` 2.5).
+     - Dots are drawn over the picture (depth test off: most particles are under the sheet). `?flipshowpartdepth=1`
+       depth-tests them instead.
+     - Nothing is read while the switch is off.
+   - **Live API.** `api.debug.box` / `api.debug.part` get/set, and `__flip.debug` for the tools.
+   - **Slow-mo in `advance`.** It reads `globalThis.__oceanTimeScale`.
+2. **`src/main.js`**
+   - `?fliptime=` (only with `?flip=1`, clamped 0.1..1) gives `timeScale`. The single dt source becomes
+     `dt = (fixDt > 0 ? fixDt : max(0, min(cap, wall))) * timeScale`. At 1 this is today's expression exactly (x * 1).
+   - `seaDt` = `dt` (today it re-applies the same cap to an already capped dt, so it is identical).
+   - Rows go after the Pause row, made in JS:
+     - "Slow-mo (test)": made at load with `?flip=1`, a range slider 0.1..1 step 0.05 with a "1.00x" readout;
+     - "Show FLIP box" and "Show FLIP particles": `srow` + `sw` switches, made only once FLIP is up.
+   - The page without `?flip=1` adds nothing.
+3. Part 5 if cheap: a "Jump to FLIP" button (the `flipcam=barrel` pose factored into a function) and an off-screen label.
+
+## Wall-clock audit (for slow-mo)
+Every reader of `dt` / `simTime` follows the scaled clock:
+- `surface.step(simTime, dt)` (FFT sea; the wind's gusts are `gustFactor(simTime)`);
+- the swash solver (`seaDt = dt`);
+- `boat.step(dt)` and `updateShipFx(dt)`; the ripples (`simTime`);
+- shoreWaves (`simTime`), the break and lip trackers (the sea's state);
+- FLIP (`f.simTime`). Its plan's `frameDt` low-pass sees the smaller sea step, which only changes the logged cost
+  estimate: the one box's size (`flipone`, default) does not read it.
+
+Wall time left as it is, since none of it is sim state:
+- camera moves (view.js free / boat / glide / ease);
+- UI timers (core.js `ui.dt`, buoy drag, arrow / solar / seastate sampling, hud auto-quality fps);
+- `breakers.update` `now` (a 250 ms recompute throttle);
+- shoreWaves bake mix (300 ms), the sun lens fade, sky cloud drift `uT`, underwater shaft / particulate animation
+  `t`, the ripple bed's 8 s ease after a slider move;
+- FLIP's `busy()` 4 s guard;
+- `?perf` / light timing.
+
+Clouds and underwater motes keep drifting at real speed under slow-mo; they are visual only.
+
+## Decisions (conservative default; alternative behind a switch)
+1. **Slow-mo substeps (`?fliptimeacc=`, default 0.75).**
+   - FLIP_ALPHA is 0.95, so each substep adds 5 % PIC damping.
+   - At 0.1x a frame owes ~0.004 s, and the old rule (step whenever over CATCH 0.002 s) would take about 5x as many
+     substeps per sim second as at 1x: a more viscous wave in slow-mo.
+   - Under slow-mo (and not paused), a stretch now waits until it owes 0.75 of its CFL step. The box then trails the
+     sea by under one CFL step (about 0.01-0.02 s sim).
+   - At 1x the rule is CATCH, exactly as before.
+   - `?fliptimeacc=0` takes a step every frame (lag ~0).
+2. **Particles drawn over everything (depth test off).** Most particles are under the drawn sheet, so depth-tested
+   dots would show only the spray. `?flipshowpartdepth=1` depth-tests them.
+3. **`?fixdt` is scaled by slow-mo too**, so the tools' fixed-step runs can be taken in slow-mo. At 1 it is fixdt
+   exactly.
+4. **Box outline drawn twice.** A 40 % pass through everything (under-water edges show), then a full pass with depth
+   test.
+
+## Log
+1. Plan written; parts 1-4 and part 5 (Jump to FLIP, off-screen note) built.
+   - flipBoxes.js:
+     - DBG switches, `debug` API (also `__flip.debug`), line program, GPU gather + readback (`showRead`);
+     - `uSz` on partProg (`flipview` keeps 1.5 / 14);
+     - `barrelCam()` factored out of the flipcam=barrel spawn code (same expressions), `jumpCam()`;
+     - the slow-mo accumulator in `advance`.
+   - main.js:
+     - `timeScale` at the dt source; `seaDt = dt`;
+     - `flipDebugPanel()`: rows after Pause.
+   - `node --check` clean on both.
+2. **Runtime checks blocked.** The first headless Chrome run (flip-live-shots `--mode watch`, port 4693) was refused by
+   the session's permission classifier, so no browser gate has been run yet. Nothing has been measured; see DONE-dbg.md.
