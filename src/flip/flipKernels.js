@@ -988,7 +988,7 @@ override PASS: u32 = 0u;
   let nn = vec3<f32>(NN());
   if (any(g < vec3<f32>(0.5)) || any(g > nn - 0.5) || any(pos != pos) || any(v != v)) { dparts[i * 2u] = vec4<f32>(0.0); return; }
   let ph = phi_phi(g);
-  if (ph > 0.75 * h) {
+  if (ph > 0.75 * h || (mist && ph > 0.0)) {   // (#157, round 12c: mist is spray anywhere out of the water; it starts in the 0.75 h band)
     kind = 1.0;
     let sp = length(v);
     v += dt * (vec3<f32>(0.0, -grav, 0.0) - select(0.05, 0.4, mist) * sp * v);
