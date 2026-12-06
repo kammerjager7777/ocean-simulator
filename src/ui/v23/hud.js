@@ -138,6 +138,7 @@ hud.innerHTML = `
       ${backRow("flip", "FLIP test")}
       ${row("hr-flipbox", "Show FLIP box", '<span class="tg"></span>', 'aria-label="Show the FLIP box outline"')}
       ${row("hr-flippart", "Show FLIP particles", '<span class="tg"></span>', 'aria-label="Show the FLIP particles"')}
+      ${row("hr-flipany", "FLIP anywhere (test)", '<span class="tg"></span>', 'aria-label="FLIP anywhere: a box on any breaking curl, not only one near and in view" title="A box on any breaking curl, not only one near the camera and in view (from the next curl)"')}
       ${slideRowHtml("hr-fliptime", "Slow-mo (test)", "Slow motion, temporary test: the simulation at 0.1 to 1 times real time")}
       <div class="hrow" id="hr-flipjump" role="button" tabindex="0" title="Put the free camera in front of the FLIP box's barrel"><span class="nm l1"><span class="plate">Jump to FLIP</span></span></div>
       <div class="hrow" id="hr-flipwhere" role="status" aria-live="polite"><span class="nm l1"><span class="plate" id="hr-flipwhere-t">FLIP starting</span></span></div>
@@ -549,8 +550,8 @@ if (FLIP_HUD) {
   const WHERE = { on: "FLIP box: on screen", behind: "FLIP box: behind you", left: "FLIP box: off-screen, left", right: "FLIP box: off-screen, right", above: "FLIP box: off-screen, up", below: "FLIP box: off-screen, down" };
   const syncFlip = () => {
     const d = fapi(), up = !!d;
-    const box = up ? d.box : fq.get("flipshowbox") === "1", part = up ? d.part : fq.get("flipshowpart") === "1";
-    for (const [id, on] of [["#hr-flipbox", box], ["#hr-flippart", part], ["#hr-flipjump", null]]) {
+    const box = up ? d.box : fq.get("flipshowbox") === "1", part = up ? d.part : fq.get("flipshowpart") === "1", any = up ? d.anywhere : fq.get("flipanywhere") === "1";
+    for (const [id, on] of [["#hr-flipbox", box], ["#hr-flippart", part], ["#hr-flipany", any], ["#hr-flipjump", null]]) {
       const el = q(id); if (on !== null) sw(el, on);
       el.setAttribute("aria-disabled", String(!up)); el.style.opacity = up ? "" : "0.45";
     }
@@ -561,15 +562,16 @@ if (FLIP_HUD) {
     const note = performance.now() < jumpT ? jumpMsg : !f ? "FLIP starting" : f.on === false ? "FLIP off: " + (f.reason || "fallback") : !up ? "FLIP starting" : box || part ? (WHERE[w] || "No FLIP box yet") : "";
     const nt = q("#hr-flipwhere-t"); if (nt.textContent !== note) nt.textContent = note;
     q("#hr-flipwhere").hidden = !note;
-    const sum = (box || part ? [box ? "box" : "", part ? "dots" : ""].filter(Boolean).join(" + ") : "off") + (DIR[w] ? ` · ${DIR[w]}` : "") + (v < 1 ? ` · ${v.toFixed(2)}x` : "");
+    const sum = (box || part ? [box ? "box" : "", part ? "dots" : ""].filter(Boolean).join(" + ") : "off") + (DIR[w] ? ` · ${DIR[w]}` : "") + (any ? " · anywhere" : "") + (v < 1 ? ` · ${v.toFixed(2)}x` : "");
     // the plate: an overlay on and the box off-screen ("Jump" goes to it), or no box yet; hidden when it is in view
-    const pt = up && (box || part) ? (DIR[w] ? WHERE[w] : w === "none" ? "FLIP waiting for a curl" : "") : "";
+    const pt = up && (box || part) ? (DIR[w] ? WHERE[w] : w === "none" ? (any ? "FLIP waiting for the next curl" : "FLIP waits for a curl in view – turn on FLIP anywhere or fly to the break") : "") : "";
     const pe = q("#hfn-t"); if (pe.textContent !== pt) pe.textContent = pt;
     q("#hfn-j").hidden = !DIR[w]; plate.hidden = !pt || hud.classList.contains("clean");
     const se = q("#hg-flip-sum"); if (se && se.textContent !== sum) se.textContent = sum;
   };
   act(q("#hr-flipbox"), () => { const d = fapi(); if (d) { d.box = !d.box; syncFlip(); } });
   act(q("#hr-flippart"), () => { const d = fapi(); if (d) { d.part = !d.part; syncFlip(); } });
+  act(q("#hr-flipany"), () => { const d = fapi(); if (d) { d.anywhere = !d.anywhere; syncFlip(); } });
   act(q("#hfn-jump"), () => { const d = fapi(); if (d) d.jump(); syncFlip(); });
   act(q("#hr-flipjump"), () => { const d = fapi(); if (!d) return; if (!d.jump()) { jumpMsg = "No FLIP box yet"; jumpT = performance.now() + 2500; } syncFlip(); });
   // (the Detail distance slider's drag and keys: 0.05 a step and 12 px, Shift 0.25)

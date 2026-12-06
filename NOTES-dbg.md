@@ -130,3 +130,23 @@ Clouds and underwater motes keep drifting at real speed under slow-mo; they are 
    - The "FLIP test" row's summary gets the direction too (e.g. "box · left").
    - Item 3 (a wider Jump pose) skipped as told: the barrel pose is unchanged.
    - `node --check` clean.
+5. **Round 3: why Michael "can't see the FLIP waves" (owner's runs of e4e473c).**
+   - Finding: `pickSpawn` only takes an armed crest that is within 250 m of the eye and inside the current camera's
+     view (|ndc| <= 1.15). It returns nothing at all without a camera (`__oceanView` vp / eye).
+   - From the default orbit camera no box ever spawns. The owner proved it: same run, camera left alone, 0 boxes and
+     `crossedWithoutBox` for every crest; with the camera on the break a box spawns.
+   - The proof tools always park the camera on the strongest station first, which Michael's page never does, so the
+     overlays had nothing to show unless he flew to a breaking crest.
+   - **`?flipanywhere=1` (off by default; `__flip.debug.anywhere`, live).** pickSpawn skips:
+     - the 250 m test;
+     - the view test;
+     - the no-camera early return (the priority then uses a distance of 100).
+   - Everything else in spawn planning is unchanged: budget, LEAD, armed, the largest-breaker rule, the stretch layout
+     and its window nearest the camera. Without a camera, layout's `camZ` was already 0, the picked station's own
+     place. A change applies to the next crest picked.
+   - HUD "FLIP test" group: a switch row "FLIP anywhere (test)" (`#hr-flipany`, the same `row()` style), showing the
+     URL state at load (greyed until FLIP is up); " · anywhere" in the group's summary.
+   - Off-screen plate with an overlay on and no box yet:
+     - anywhere off: "FLIP waits for a curl in view – turn on FLIP anywhere or fly to the break";
+     - anywhere on: "FLIP waiting for the next curl".
+   - `node --check` clean.

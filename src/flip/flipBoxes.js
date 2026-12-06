@@ -237,7 +237,8 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // (#158) debug views drawn over the normal picture, switched live from the panel (main.js) or __flip.debug:
   // ?flipshowbox=1 the boxes' outline, ?flipshowpart=1 their particles (?flipshowpartcap= at most this many a box, read every
   // ?flipshowpartevery= 2nd snap, dots at least ?flipshowpartpx= 2.5 px, over everything unless ?flipshowpartdepth=1)
-  const DBG = { box: q.get("flipshowbox") === "1", part: q.get("flipshowpart") === "1" };
+  // (#158 round 3) ?flipanywhere=1: a crest gets a box wherever it breaks, not only within 250 m of the eye and in view (pickSpawn)
+  const DBG = { box: q.get("flipshowbox") === "1", part: q.get("flipshowpart") === "1", anywhere: q.get("flipanywhere") === "1" };
   const SHOW_CAP = Math.round(clamp(num("flipshowpartcap", 120000), 1000, 2000000)), SHOW_EVERY = Math.round(clamp(num("flipshowpartevery", 2), 1, 30));
   const SHOW_PX = clamp(num("flipshowpartpx", 2.5), 1, 14), SHOW_DEPTH = q.get("flipshowpartdepth") === "1", BOX_PX = clamp(num("flipshowboxpx", 3), 1, 12);
   // (#158) slow-mo (main.js ?fliptime=): a stretch waits until it owes this much of a CFL step before it takes one, so a
@@ -514,8 +515,9 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
 
   // ---- spawn: the best plunging station whose crest has just crossed -lead, and the stretch round it ----
   function pickSpawn(lip, f) {
-    const d = lip.data, V = globalThis.__oceanView;
-    if (!V || !V.vp || !V.eye) return null;
+    const d = lip.data, V = globalThis.__oceanView, ANY = DBG.anywhere;   // (#158: ANY skips the eye's distance and view tests)
+    const hasEye = !!(V && V.vp && V.eye);
+    if (!hasEye && !ANY) return null;
     let best = null;
     for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
       if (!armed[qi]) continue;
@@ -523,13 +525,15 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       if (s.str < 0.5 || s.H < 0.5) continue;
       const cx = s.x + s.hx * s.d, cz = s.z + s.hz * s.d;
       if (groups.some((g) => insideG(g, cx, cz) > -1)) continue;
-      const dist = Math.hypot(cx - V.eye[0], V.eye[1], cz - V.eye[2]);
-      if (dist > 250) continue;
-      const m = V.vp, y = 0.5 * s.H;
-      const cw = m[3] * cx + m[7] * y + m[11] * cz + m[15];
-      if (cw <= 0.05) continue;
-      const nxp = (m[0] * cx + m[4] * y + m[8] * cz + m[12]) / cw, nyp = (m[1] * cx + m[5] * y + m[9] * cz + m[13]) / cw;
-      if (Math.abs(nxp) > 1.15 || Math.abs(nyp) > 1.15) continue;
+      const dist = hasEye ? Math.hypot(cx - V.eye[0], V.eye[1], cz - V.eye[2]) : 100;
+      if (!ANY) {
+        if (dist > 250) continue;
+        const m = V.vp, y = 0.5 * s.H;
+        const cw = m[3] * cx + m[7] * y + m[11] * cz + m[15];
+        if (cw <= 0.05) continue;
+        const nxp = (m[0] * cx + m[4] * y + m[8] * cz + m[12]) / cw, nyp = (m[1] * cx + m[5] * y + m[9] * cz + m[13]) / cw;
+        if (Math.abs(nxp) > 1.15 || Math.abs(nyp) > 1.15) continue;
+      }
       const prio = s.H * s.str / Math.max(dist, 20);
       if (!best || prio > best.prio) best = { qi, s, prio, dist, cx, cz };
     }
@@ -2167,6 +2171,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   const debug = {
     get box() { return DBG.box; }, set box(v) { DBG.box = !!v; },
     get part() { return DBG.part; }, set part(v) { DBG.part = !!v; if (!DBG.part) for (const s of slots) s.gl.nq = 0; },
+    get anywhere() { return DBG.anywhere; }, set anywhere(v) { DBG.anywhere = !!v; },
     get where() { return DBG.box || DBG.part ? boxWhere : "none"; },   // (with either overlay on: "none" no box, "on", or the side it is off to)
     stats: () => ({ ...showStat, meanMs: showStat.reads ? +(showStat.sumMs / showStat.reads).toFixed(2) : 0, cap: SHOW_CAP, every: SHOW_EVERY, px: SHOW_PX, depth: SHOW_DEPTH, timeAcc: TIME_ACC }),
     jump: () => jumpCam(),
