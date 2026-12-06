@@ -2325,6 +2325,7 @@ const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(
 const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
 const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
+const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
 // (step 6, debug round) ?flipmeshdbg=1: the box's mesh in flat colour, opaque, no rim fade or discard: magenta where the eye
 // sees its outside (lit by its normal's height), yellow where it sees its inside (a back face); 2: the same without the depth test
 const FLIP_MESHDBG = Number(FLIP_Q.get("flipmeshdbg") || 0);
@@ -2716,7 +2717,22 @@ function flipSeaFs(src) {
   const i = src.indexOf(decl), m = src.lastIndexOf(head);
   if (i < 0 || m < 0 || src.indexOf(decl, i + 1) >= 0) throw new Error("flip: the sea shader changed under it");
   src = src.slice(0, m) + "void seaMainF() {" + src.slice(m + head.length);
-  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nvec3 vNormal;");
+  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nin vec3 vFlipL;\nvec3 vNormal;");
+  // (step 7, brief: the jet coloured by its real thickness) A box's mesh pixel over the barrel's cavity (vFlipL, from the
+  // box's columns: the jet's underside over the first surface, fftView.js flipZ) is not a column of water down to the sand:
+  // the view goes through the lip's own water only (its thickness, along the refracted ray, at most 3 x it), then across
+  // the air of the cavity to the face's water beyond (the water's own colour, Rcol), which lies in the lip's shadow (the
+  // column's shade, the same tint the face under the lip takes). The bed, its sand and its marker are not seen through it.
+  const cv = "    // v30.6 aeration: bubbles are bright";
+  if (FLIP_THICK && src.split(cv).length === 2) src = src.replace(cv, `    if (vFlipL.x > 0.01) {
+      float cK = clamp(vFlipL.x, 0.0, 1.0), Lh = vFlipL.y / max(vFlipL.x, 1e-3);
+      float Lp = min(Lh / max(abs(dr.y), 0.2), 3.0 * Lh);
+      vec3 Tl = exp(-KdW * (Lh + Lp));
+      vec3 cav = Rcol * mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlipL.z, 0.0, 1.0));
+      Rw = mix(Rw, Rcol * (1.0 - Tl) + cav * Tl, cK);
+    }
+` + cv);
+  else if (FLIP_THICK) console.info("[flip] sea shader: the cavity hook was not found (the jet's thickness is off)");
   // the sea's foam cover is faded out over the island's shallows (foamSh); where a box has laid its foam it is shown
   const fo = "    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;";
   if (src.split(fo).length === 2) src = src.replace(fo, "    foamSh = max(foamSh, clamp(vFlip.z, 0.0, 1.0));\n" + fo);

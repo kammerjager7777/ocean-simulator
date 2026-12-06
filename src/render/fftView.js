@@ -242,6 +242,8 @@ const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" 
 // marks the mesh for the fragment stage, vFlip.z is the foam mask.
 const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "1";
 export const FLIP_TEX_UNIT = 29;
+// (step 7) the thickness step the box packs (flipBoxes.js ?flipthstep=, the same URL flag)
+const FLIP_THSTEP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipthstep") ?? 0.15) : 0.15; return Number.isFinite(v) ? Math.max(0.03, Math.min(0.5, v)) : 0.15; })();
 const FLIP_SHTOP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipshtop") ?? 0.6) : 0.6; return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.6; })();
 const FLIP_VERT_DECL = FLIP_SEA ? `
 uniform highp sampler2D uFlipH;
@@ -251,6 +253,7 @@ uniform vec4 uFlipC[4];
 uniform vec4 uFlipM;
 out vec3 vNormalF;
 out vec4 vFlip;
+out vec3 vFlipL;   // (step 7) a mesh pixel over the barrel's cavity: (cavity 0..1, cavity x the jet's thickness m, the column's shade)
 float gFlipCell = 0.0;
 vec2 gFlipUV = vec2(-1.0);   // (step 6) the atlas place of the last flipAt's chosen stretch (flipZ reads it)
 float gFlipFoam = 0.0;   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
@@ -270,16 +273,20 @@ vec4 flipAt(vec2 q) {
 }
 // (step 6) the field's third channel packs the column's aeration and the barrel's shade (flipBoxes.js compose: a + 16 s,
 // 4 bits each), so it is read unfiltered: four texels by hand, decoded, then mixed. -> (aeration, shade), 0..1
-vec2 flipDec(ivec2 t) { float k = floor(texelFetch(uFlipH, t, 0).z + 0.5); float sh = floor(k / 16.0); return vec2(k - 16.0 * sh, sh) / 15.0; }
-vec2 flipZ() {
-  if (gFlipUV.x < 0.0) return vec2(0.0);
+// (step 7) and + 256 x the jet's thickness over a cavity (0..7 steps of ${FLIP_THSTEP} m): zw = (cavity 0..1, cavity x thickness m)
+vec4 flipDec(ivec2 t) {
+  float k = floor(texelFetch(uFlipH, t, 0).z + 0.5); float L = floor(k / 256.0); k -= 256.0 * L; float sh = floor(k / 16.0);
+  return vec4(vec2(k - 16.0 * sh, sh) / 15.0, step(0.5, L), L * ${FLIP_THSTEP.toFixed(4)});
+}
+vec4 flipZ() {
+  if (gFlipUV.x < 0.0) return vec4(0.0);
   ivec2 sz = textureSize(uFlipH, 0);
   vec2 q = gFlipUV * vec2(sz) - 0.5, q0 = floor(q), f = q - q0;
   ivec2 a = clamp(ivec2(q0), ivec2(0), sz - 1), b = clamp(ivec2(q0) + 1, ivec2(0), sz - 1);
   return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
 }
 ` : "";
-const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0);
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0);
   if (uFlipM.x > 0.5) {
     // a box's mesh: the sea's fields at its x, z, its own place and normal
     // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
@@ -288,7 +295,8 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0);
     float seaY = vWorld.y; vec3 seaN = vNormal;
     gFlipUV = vec2(-1.0);
     vec4 T = flipAt(p);
-    vec2 zF = flipZ();
+    vec4 zF = flipZ();
+    vFlipL = vec3(zF.z, zF.w, zF.y) * T.y;
     float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
     float mz = meta.z - 8.0 * qR;
     float sN = mz > 2.0 ? -1.0 : 1.0;
@@ -307,7 +315,7 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0);
   } else if (meta.w < 2.5 && uIsland > 0.5) {
     gFlipUV = vec2(-1.0);
     vec4 T = flipAt(vWorld.xz);
-    vec2 zF = flipZ();
+    vec4 zF = flipZ();
     vFlip.z = gFlipFoam;
     if (T.y > 0.0) {
       float e = max(gFlipCell, 0.5 * spacing);

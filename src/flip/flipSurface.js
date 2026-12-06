@@ -195,7 +195,9 @@ ${bedT}const ICAP: u32 = ${icap}u;
 // (step 3, a live box) What the sea's sheet and the hand-back need of a box, a column of cells each:
 // hfield: (the surface of the water standing on the bed: the first water-to-air crossing going up, or just under the
 //          bed where the bed is dry; the highest crossing; the number of crossings (3 or more: overturned, or water
-//          in the air over it); the bed).
+//          in the air over it); (step 7) the jet's underside: the highest air-to-water crossing over the first
+//          surface (the top layer's lower side, over the barrel's cavity), the highest surface where there is none.
+//          It takes the place of the bed, which nothing read).
 // pick:   the spray particles (position, age; velocity, index), up to SPRAY_CAP, their count in pk[0]; and the
 //         number of foam particles a column from pk[4] on.
 export const SPRAY_CAP = 16384;
@@ -211,7 +213,7 @@ export function flipFieldCode(prelude, blob = 8) {
   let h = HH();
   let bed = bedY(P.org.x + (f32(i) + 0.5) * h, P.org.z + (f32(k) + 0.5) * h);
   var first = max(bed, P.org.y) - 0.05;
-  var top = first; var cnt = 0.0; var got = false; var started = false;
+  var top = first; var cnt = 0.0; var got = false; var started = false; var und = -1.0e4;
   for (var j = 0; j < nn.y - 1; j++) {
     let yc = P.org.y + (f32(j) + 0.5) * h;
     if (yc < bed - 0.5 * h) { continue; }
@@ -224,11 +226,12 @@ export function flipFieldCode(prelude, blob = 8) {
       if (a < 0.0) {
         if (!got) { first = yx; got = true; }
         top = max(top, yx);
-      }
+      } else if (got) { und = yx; }
     }
   }
+  if (und <= first || und >= top) { und = top; }
   let o = u32(i + nn.x * k) * 4u;
-  hf[o] = first; hf[o + 1u] = top; hf[o + 2u] = cnt; hf[o + 3u] = bed;
+  hf[o] = first; hf[o + 1u] = top; hf[o + 2u] = cnt; hf[o + 3u] = und;
 }`;
   // (step 4) blob: the level set the mesh is made from. Water in blobs of under BLOB cells (fewer wet cells than that in
   // the 5 x 5 x 5 round a cell near the surface) is taken out: those drops are spray particles, not mesh.

@@ -205,7 +205,11 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   const ALIGN = q.get("flipalign") !== "0", ALIGN_M = clamp(num("flipblend", 15), 2, 30), PROF = q.get("flipprof") === "1";
   // (step 6) the barrel's shade a column (flipShade): full where the box's own water hangs ?flipshgap= Hb (0.2) over the
   // face, spread ?flipshx= cells (5) across and along the crest. ?flipsh=0 turns the shade off (view.js reads the same flag).
-  const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
+  // (step 7) the jet's real thickness: in a column with a cavity under its top layer (overturned, the jet's underside over
+// ?flipthgap= cells above the first surface) the top layer's thickness, in ?flipthstep= m steps (1..7, 0 = no cavity),
+// packed in the field's third channel over the aeration and the shade (fftView.js flipDec); ?flipthick=0: none
+const TH_ON = num("flipthick", 1) > 0, TH_GAP = clamp(num("flipthgap", 1.5), 0.5, 8), TH_STEP = clamp(num("flipthstep", 0.15), 0.03, 0.5);
+const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
   // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
   // (1 and 2: flat colour, view.js)
@@ -730,7 +734,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     const st = b.slot ? b.slot.solver.stats : null, x0 = b.shift * b.h, Lx = b.nx * b.h;
     const cen = toWorld(b, x0 + 0.5 * Lx, 0.5 * b.W), xCrest = BEHIND * b.Hb + Math.min(b.maxShift * b.h, b.c * Math.max(0, (st ? st.t : b.tAsk) - b.tSpawn));
     const r = st && b.phase !== "seed" ? row(b) : {};
-    return { id: b.id, land: [b.landLo ?? -1, b.landHi ?? -1], Hb: +b.Hb.toFixed(3), h: +b.h.toFixed(4), dims: [b.nx, b.ny, b.nz], cells: b.nx * b.ny * b.nz, particles: r.particles ?? 0, age: r.age ?? 0, phase: b.phase,
+    return { id: b.id, land: [b.landLo ?? -1, b.landHi ?? -1], thick: [b.thickCols ?? 0, b.thickMean ?? 0], Hb: +b.Hb.toFixed(3), h: +b.h.toFixed(4), dims: [b.nx, b.ny, b.nz], cells: b.nx * b.ny * b.nz, particles: r.particles ?? 0, age: r.age ?? 0, phase: b.phase,
       pos: [cen[0], 0.5 * (b.y0 + TOP * b.Hb), cen[1]], heading: +(Math.atan2(b.ex[1], b.ex[0]) * 180 / Math.PI).toFixed(2),
       volume: r.volume ?? 0, oceanVolume: r.oceanVolume ?? 0, drift: r.drift ?? null, gpuMs: r.gpuMs ?? null,
       // more than the brief asks: what a camera or a table needs
@@ -904,6 +908,14 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       over[i + nx * k] = v;
     }
     const Sh = flipShade(r.hf, nx, nz, h, b.Hb, slot);
+    const Lq = new Uint8Array(cols);
+    if (TH_ON) for (let m = 0; m < cols; m += 1) {
+      const o = m * 4;
+      if (r.hf[o + 2] < 3) continue;
+      const und = r.hf[o + 3], L = r.hf[o + 1] - und;
+      if (und - r.hf[o] > TH_GAP * h && L > 0) Lq[m] = clamp(Math.round(L / TH_STEP), 1, 7);
+    }
+    { let n = 0, sL = 0; for (let m = 0; m < cols; m += 1) if (Lq[m]) { n += 1; sL += Lq[m]; } b.thickCols = n; b.thickMean = n ? +(sL / n * TH_STEP).toFixed(3) : 0; }
     // foam: the columns that hold foam particles (at most 2048 kept), and the stretch's mask of where foam has been
     let foamCols = 0, fn = 0;
     const fl = grow(b, "foamList", Int32Array, 4096), M = g.foamMask, nxT = g.nxT, totNz = g.totNz;
@@ -1015,7 +1027,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       });
       G.sni = kept;
     } else if (!r.mesh) tot.skipped += 1;
-    b.snap = { shift, t, H, A, Sh, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
+    b.snap = { shift, t, H, A, Sh, Lq, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
     if (b.tSnap0 < 0) b.tSnap0 = lastT;
     // (?flipview=particles|both: the particles, for a look at them; read on their own, not every frame)
     if (VIEW !== "surface" && !slot.partBusy) {
@@ -1166,23 +1178,24 @@ export async function createFlipBoxes({ gl, islandGpu }) {
       const wzr = wz[kz], sunk = kz * h < cut, ez0 = clamp(Math.min(kz + 0.5, totNz - kz - 0.5) * stp, 0, 1);
       for (let a = 0; a < cx; a += 1) {
         const i = cx === nx ? a : Math.round(a * (nx - 1) / (cx - 1)), o = (cc * cx + a) * 4;
-        let Hh = 0, ov = 0, sh = 0, w = 0;
+        let Hh = 0, ov = 0, sh = 0, lq = 0, w = 0;
         // the foam mask ends softly at the field's own walls (round 1: a straight foam line at the front wall)
         const ef = Math.min(ez0, clamp(Math.min(i + 0.5, nx - i - 0.5) * stp, 0, 1)), fm = ef * ef * (3 - 2 * ef);
         if (b0) {
           const m0 = clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff);
-          Hh = b0.snap.H[m0]; ov = DBG_NOAER ? 0 : b0.snap.A[m0]; sh = b0.snap.Sh[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
+          Hh = b0.snap.H[m0]; ov = DBG_NOAER ? 0 : b0.snap.A[m0]; sh = b0.snap.Sh[m0]; lq = b0.snap.Lq[m0];   // (step 4: the third channel is the column's aeration; it was the overhang flag, unread)
           if (b1) {
             const m1 = clamp(S + i - b1.snap.shift, 0, nx - 1) + nx * (kz - b1.zOff);
-            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = DBG_NOAER ? 0 : Math.max(ov, b1.snap.A[m1]); sh = Math.max(sh, b1.snap.Sh[m1]);
+            Hh = (w0 * Hh + w1 * b1.snap.H[m1]) / (w0 + w1); ov = DBG_NOAER ? 0 : Math.max(ov, b1.snap.A[m1]); sh = Math.max(sh, b1.snap.Sh[m1]); lq = Math.max(lq, b1.snap.Lq[m1]);
           }
           const t = clamp(Math.min(wzr, Math.min(i + 0.5, nx - i - 0.5) * stp), 0, 1);
           w = t * t * (3 - 2 * t);
           if (sunk) { Hh = g.y0 - 0.3; w = 1; }   // (__flip.cut: the sheet out of the way of a look into the stretch)
         }
         // (step 6) the third channel packs the aeration and the barrel's shade, 4 bits each (an integer 0..255, exact in
-        // RGBA16F): the sea's vertex stage reads it unfiltered, four texels by hand (fftView.js flipZ)
-        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15); F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
+        // RGBA16F): the sea's vertex stage reads it unfiltered, four texels by hand (fftView.js flipZ). (step 7) + 256 x the
+        // jet's thickness over a cavity (0..7): at most 2047, still exact
+        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * M[Math.min(S + i, nxT - 1) + nxT * kz];
       }
     }
     g.dirty = true; g.hadField = any;
@@ -1691,6 +1704,6 @@ export async function createFlipBoxes({ gl, islandGpu }) {
     },
     past: () => past.map((p) => ({ id: p.id, info: p.info, rows: p.history.length })),
   };
-  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
+  console.info(`[flip] on ${JSON.stringify({ max: MAX_LIVE, maxCells: MAX_CELLS, capacity: CAPACITY, view: VIEW, timestamps: !!gpu.timestamps, its: ITS, omega: OMEGA, cfl: CFL, crest: WIDE, taper: TAPER_M, spray: SPRAY_GAIN, blob: BLOB, behind: BEHIND, ahead: AHEAD, top: TOP, deep: DEEP, mg: MG_OPT.cycles ? MG_OPT : 0, shiftSub: SHIFT_SUB, tgtAdv: TGT_ADV, lipfoam: LIPFOAM, impG: IMP_G, align: ALIGN, blend: ALIGN_M, alignFade: ALIGN_FADE, fall: FALL, land: LAND_T, thick: TH_ON ? [TH_GAP, TH_STEP] : 0, follow: FOLLOW, msIter: +msIter.toExponential(2), costFrom })}`);
   return api;
 }

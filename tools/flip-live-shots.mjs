@@ -236,7 +236,7 @@ if (mode === "shots") {
         delete d.png;
         console.log(`diag ${w} ` + JSON.stringify({ held, ...d }));
         cur[w] = c; liveW.push(w);
-        console.log(`row ${w} ` + JSON.stringify({ held, id, land: c.land, live: st.boxes.length, phase: c.phase, age: c.age, particles: c.particles, fluidCells: c.fluidCells, volume: c.volume, oceanVolume: c.oceanVolume, drift: c.drift,
+        console.log(`row ${w} ` + JSON.stringify({ held, id, land: c.land, thick: c.thick, live: st.boxes.length, phase: c.phase, age: c.age, particles: c.particles, fluidCells: c.fluidCells, volume: c.volume, oceanVolume: c.oceanVolume, drift: c.drift,
           volSmooth: c.volSmooth, maxSpeed: c.maxSpeed, residual: c.residual, dt: c.dt, substeps: c.substeps, gpuMs: c.gpuMs, shift: c.shift, nan: c.nan, mesh: c.mesh, lo: c.lo, hi: c.hi,
           volume0: c.volume0, inflow: c.inflow, volBudget: c.volBudget, driftBudget: c.driftBudget, lag: c.lag, lagShown: c.lagShown, weight: c.weight, sor: c.sor, spray: c.spray, foam: c.foam,
           tubeNow: c.tubeNow, tubePeak: c.tubePeak, tubeLines: c.tubeLines, tubeLinesPeak: c.tubeLinesPeak, overNow: c.overNow, overPeak: c.overPeak, dSpray: c.dSpray, dFoam: c.dFoam, dBubble: c.dBubble, residualMean: c.residualMean }));
