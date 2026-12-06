@@ -25,6 +25,10 @@ export const SHIP_DRAFT = 2.3, SHIP_RISE = 3.5 - SHIP_DRAFT;
 // ?sloopphys=old keeps the 8 m / 6.5 t sloop's below; ?sloop=old (or ?assets=old: the procedural sloop) always does.
 const BQ = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 export const SLOOP_PHYS = BOAT_OLD && BQ.get("sloop") !== "old" && BQ.get("assets") !== "old" && BQ.get("sloopphys") !== "old";
+// #146 (item 6) the sail's heeling moment on the new sloop physics; ?sloopheel=0 turns it off (item 5's physics)
+const SLOOP_HEEL = SLOOP_PHYS && BQ.get("sloopheel") !== "0";
+// #146 (item 6) ?sloopdamp=old: item 5's shared pitch / roll damping (with ?sloopheel=0: 660e59c's sloop physics exactly)
+const SLOOP_DAMP_OLD = BQ.get("sloopdamp") === "old";
 // the Grab3D sloop's reach: the bowsprit's tip 10.3 m forward of the waterline's midpoint (the stern 6.3 m aft)
 export const BOAT_REACH = SLOOP_PHYS ? 10.3 : BOAT_OLD ? 4.2 : 22;
 const RHO = 1025;
@@ -45,8 +49,14 @@ const RHO = 1025;
 // pitch ~3 s and roll ~3.5 s (the probe columns' own stiffness is ~1.4x (pitch) and ~2x (roll) the hull's real
 // waterplane / GM, the inertias carry that); DAMP heave at the galleon's ~0.6 of critical. WINDAGE, VANE: the old
 // sloop's scaled by the sail area (61.7 m2 against 15.1 m2) over the mass and the yaw inertia.
+// #146 (item 6) PDK / RLK: the share of the columns' linear damping (DAMP, on the speed relative to the water) that the
+// pitch / roll torques take (the heave keeps it whole): free pitch and roll ring ~2-3 cycles
+// (zeta ~0.17, to 5% in ~3 cycles) instead of settling in under one (the shared DAMP gave 0.54 / 0.48). 1 = the shared damping (the
+// galleon, the old sloop). HEEL: the sail's heeling moment (sailHeel below); GM the hull's physical metacentric height.
+// Old sloop and galleon: PDK = RLK = 1, HEEL 0 (their arithmetic is untouched).
 const K = SLOOP_PHYS ? {
   MASS: 16200, LEN: 10.92, BEAM: 3.24, HULL_D: 1.0, PROBE_Y: null, WP: 0.82, IXK: 5.6, IZK: 4.6, ADDED: 3.1, DAMP: 12000, QD: 1100, RD: 0, AIR: 0.05, PMAX: 0.6, RMAX: 0.8, VANE: 0.025, WINDAGE: 0.0197,
+  PDK: SLOOP_DAMP_OLD ? 1 : 0.3, RLK: SLOOP_DAMP_OLD ? 1 : 0.3, HEEL: SLOOP_HEEL ? 1 : 0, GM: 0.94,
 } : BOAT_OLD ? {
   MASS: 6500, LEN: 8.0, BEAM: 2.8, HULL_D: 1.1, PROBE_Y: -0.8, WP: 0.78, IXK: 1.4, IZK: 0.9, ADDED: 1, DAMP: 2600, QD: 300, RD: 0, AIR: 0.05, PMAX: 0.6, RMAX: 0.8, VANE: 0.02, WINDAGE: 0.012,
 } : {
@@ -55,6 +65,7 @@ const K = SLOOP_PHYS ? {
 // ?boatk=DAMP:80000,ADDED:1.2 (tuning only) overrides the constants above
 if (typeof location !== "undefined") for (const kv of (new URLSearchParams(location.search).get("boatk") || "").split(",").filter(Boolean)) { const [k, v] = kv.split(":"); if (k in K && Number.isFinite(Number(v))) K[k] = Number(v); }
 if (K.PROBE_Y === null) K.PROBE_Y = -K.MASS / (RHO * K.LEN * K.BEAM * K.WP);
+const ROT_SPLIT = (K.PDK ?? 1) !== 1 || (K.RLK ?? 1) !== 1;
 const { MASS, LEN, BEAM, HULL_D } = K;
 const IX = MASS * (BEAM * BEAM + HULL_D * HULL_D) / 12 * K.IXK; // roll
 const IZ = MASS * (LEN * LEN) / 12 * K.IZK;                     // pitch
@@ -67,6 +78,36 @@ for (const fx of [-0.42, -0.14, 0.14, 0.40]) for (const fz of [-0.42, 0, 0.42]) 
   PTS.push([fx * LEN, K.PROBE_Y, fz * BEAM * narrow]);
 }
 const AREA = (LEN * BEAM * K.WP) / PTS.length;
+// #146 (item 6) the sloop's wind heel. The sails (tools/build-sloop.mjs, one face of each two-sided sheet): main 36.5 m2 +
+// jib 25.3 m2 = 61.7 m2, their centre of effort 5.33 m over the painted waterline (area-weighted: main 5.37, jib 5.27).
+// Force: 0.5 rho_air V^2 A C_H(AWA), V the apparent wind (sailPose's own formula: the true wind less the boat's drift,
+// the speed it is pinned at, so ~the true wind) and C_H the side-force (heeling) coefficient over the apparent wind angle
+// (0 head to wind .. 180 dead run): luffing to 20 deg, 1.1 close-hauled (45), the peak 1.3 on a beam reach (90), 1.0 at
+// 120, 0.5 at 150, 0 dead downwind (the force is then along the boat), a typical gaff sloop's (CL max ~1.3-1.5, Marchaj).
+// Over 10 m/s the rig is reefed: V^2 counts 0.3 of the excess to 14 m/s (the first reef), 0.05 above (the second reef,
+// then storm canvas: in waves the beam sea's own roll adds to the heel, so it stays well short of the 46 deg roll stop).
+// Moment = force x cos(heel) (the heeled sail's smaller face to the wind) x 5.33 m x cos(heel), to leeward (the
+// side the rig swings to: sailPose's cross > 0, the wind toward starboard, rolls starboard down, +roll). The hull's own
+// righting is MASS g GM sin(heel), GM 0.94 m (KB 0.675 m over the keel + BM_T 1.267 m - KG ~1.0 m, an estimate for a
+// ballasted gaff sloop), while the sim's columns right it as if GM were GM_EFF (~1.9 m): the moment is scaled by
+// GM_EFF / GM so the steady heel is the physical one (~10 deg at 10 m/s on a beam reach). The apparent wind counts the
+// centre of effort's own roll speed, so the drawing sails also damp the roll (more with the wind; none on a dead run
+// or in a calm, as on a real boat).
+const SAIL_A = 61.7, SAIL_CE = 5.33, RHO_AIR = 1.225;
+const CH_T = [[0, 0], [20, 0], [45, 1.1], [90, 1.3], [120, 1.0], [150, 0.5], [180, 0]];
+const chOf = (deg) => { for (let i = 1; i < CH_T.length; i++) if (deg <= CH_T[i][0]) { const [a0, c0] = CH_T[i - 1], [a1, c1] = CH_T[i]; return c0 + (c1 - c0) * (deg - a0) / (a1 - a0); } return 0; };
+const GM_EFF = RHO * AREA * PTS.reduce((s, p) => s + p[2] * p[2], 0) / MASS;
+export function sailHeel(b, wind) { // the heeling moment (N m, + rolls starboard down) and its parts, for the sim and for tests
+  const spd = wind && Number.isFinite(wind.speed) ? wind.speed : 0, dir = wind && Number.isFinite(wind.direction) ? wind.direction : 0;
+  const ax = Math.cos(dir) * spd - (b.vx || 0), az = Math.sin(dir) * spd - (b.vz || 0), cy = Math.cos(b.yaw), sy = Math.sin(b.yaw);
+  // the centre of effort's own sideways speed as the hull rolls (wr x 5.33 m: + roll moves it to starboard) takes off
+  // the wind across the sail: rolling to leeward eases the force, to windward adds to it (the rig damps the roll)
+  const along = ax * cy - az * sy, cross = ax * sy + az * cy - (b.wr || 0) * SAIL_CE * Math.cos(b.roll), v2 = along * along + cross * cross;
+  const awa = Math.abs(Math.atan2(-cross, -along)) * 180 / Math.PI, ch = chOf(awa);
+  const v2e = v2 <= 100 ? v2 : v2 <= 196 ? 100 + 0.3 * (v2 - 100) : 128.8 + 0.05 * (v2 - 196);
+  const cr = Math.cos(b.roll), m = 0.5 * RHO_AIR * v2e * SAIL_A * ch * SAIL_CE * cr * cr * Math.sign(cross);
+  return { m, awa, ch, cross, aw: Math.sqrt(v2), heelPhys: Math.asin(Math.max(-1, Math.min(1, m / (MASS * GRAVITY * (K.GM || 1))))) };
+}
 // Just off the beach, on a 250 m slice (the wall is at 125 m). The old pin
 // (158, 25) sat in the void. place() pulls this inside the current sea.
 const HOME_X = 76, HOME_Z = 12;
@@ -201,6 +242,7 @@ export function createBoat() {
   // point come from the last three readbacks (their own sim times) and are extrapolated to the substep's time.
   // Fixed 120 Hz substeps (semi-implicit Euler).
   const SUB = 1 / 120, NP = PTS.length;
+  let heelM = 0; // the wind's heeling moment (sim-scaled), refreshed once a step
   const hist = PTS.map(() => []); let histT = -1, simLast = 0, acc = 0;
   const wat = PTS.map(() => ({ t: 0, h: 0, w: 0, a: 0, ok: false }));
   b.hull = PTS.map(() => ({ x: 0, z: 0, y: 0, d: 0, vr: 0, h: 0 })); // per point, for the wake and foam (#67)
@@ -238,9 +280,17 @@ export function createBoat() {
       const vr = vp - ws;                                   // relative to the water's
       const f = RHO * GRAVITY * AREA * d - wet * (K.DAMP * vr + K.QD * vr * Math.abs(vr)) + wet * ADDM * W.a;
       mw += wet;
-      fy += f; tp += f * p[0] * cp; tr -= (f - wet * K.RD * vr) * p[2] * cr; // RD: the bilge's roll damping
+      if (!ROT_SPLIT) { fy += f; tp += f * p[0] * cp; tr -= (f - wet * K.RD * vr) * p[2] * cr; } // RD: the bilge's roll damping
+      else { // #146 (item 6) in the pitch / roll torques the columns' linear damping (on the speed relative to the water) counts
+        // PDK / RLK of DAMP; the heave keeps it whole. The water's own speed drives through the same term, so the waves'
+        // grip on pitch and roll scales with it (a hull's wave excitation follows its damping): lighter, not more lively.
+        fy += f;
+        tp += (f + wet * K.DAMP * (1 - K.PDK) * vr) * p[0] * cp;
+        tr -= (f - wet * K.RD * vr + wet * K.DAMP * (1 - K.RLK) * vr) * p[2] * cr;
+      }
       o.x = w[0]; o.z = w[2]; o.y = w[1]; o.d = d; o.vr = vr; o.h = hs;
     });
+    if (heelM) { const c = Math.cos(b.roll); tr += heelM * c * c; }
     const m = MASS + ADDM * mw, wf = mw / NP;
     b.vy += (fy / m) * h;
     // the rotational inertias carry their added share the same way (K.IXK / K.IZK are the wet values)
@@ -256,6 +306,7 @@ export function createBoat() {
     dt = Math.min(dt, 0.05);
     const now = Number.isFinite(simT) ? simT : simLast + dt; simLast = now; b.simT = now;
     takeHeights(heights, Number.isFinite(probeT) && probeT >= 0 ? probeT : now - dt);
+    if (K.HEEL) { const hz = sailHeel(b, wind), c = Math.cos(b.roll); heelM = hz.m / Math.max(1e-6, c * c) * (GM_EFF / K.GM); b.heel = hz; }
     if (heights && wat.every((W) => W.ok)) {
       acc = Math.min(acc + dt, 0.1);
       let tau = now - acc;

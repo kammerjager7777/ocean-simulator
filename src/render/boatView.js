@@ -38,10 +38,14 @@ const SLOOP_SAIL_SH = Number(SHIP_Q.get("sloopsailsh") ?? 0.3);
 // cream sails greyed and darkened toward the galleon's weathered canvas, the rest (hull, deck, the teal and red paint)
 // desaturated a little; gain rgb and saturation per class, [cloth rgb, sat, the rest rgb, sat]. ?sloopcolor=old: item 4's
 // colours (no tint); ?slooptint=8 numbers (tuning) overrides.
+// #146 (item 6) lighter, neutral canvas: the cloth gain in a mild warm ratio 1 : 0.96 : 0.88 (no green skew, R >= G >= B),
+// on the texture desaturated to grey (sat 0: the cream had a yellow that read olive when darkened), lifted so the main is
+// about level with the galleon's lateen at 11:00. ?sloopcolor=g: item 5's (660e59c) grey-olive cloth.
 const SLOOP_COLOR_OLD = SHIP_Q.get("sloopcolor") === "old";
+const SLOOP_CLOTH = SHIP_Q.get("sloopcolor") === "g" ? [0.22, 0.21, 0.195, 0.8] : [0.296, 0.284, 0.26, 0];
 const SLOOP_TINT = (() => {
   const q = (SHIP_Q.get("slooptint") || "").split(",").map(Number);
-  return q.length === 8 && q.every(Number.isFinite) ? q : [0.22, 0.21, 0.195, 0.8, 1.4, 1.4, 1.4, 0.7];
+  return q.length === 8 && q.every(Number.isFinite) ? q : [...SLOOP_CLOTH, 1.4, 1.4, 1.4, 0.7];
 })();
 // the model's measures at scale 1 (tools/build-sloop.mjs dims, from its painted waterline): the waterline 10.9 m long and
 // 3.24 m wide, the keel 1.0 m under it, the deck 1.07 m (midships) to 1.19 m (aft) over it, the truck 11.6 m
