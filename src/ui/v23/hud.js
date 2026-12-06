@@ -539,6 +539,13 @@ if (FLIP_HUD) {
   const sw = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria-checked", String(on)); };
   const ts = () => (fdbg() ? fdbg().timeScale : 1);
   let jumpMsg = "", jumpT = 0;
+  // the off-screen plate (msg2): just above the camera dock, seen without opening the menu, only while an overlay is on
+  const plate = document.createElement("div"); plate.id = "hud-flipnote"; plate.className = "plate"; plate.hidden = true;
+  plate.setAttribute("role", "status"); plate.setAttribute("aria-live", "polite");
+  plate.style.cssText = "position:absolute;left:50%;bottom:64px;transform:translateX(-50%);white-space:nowrap;pointer-events:auto";
+  plate.innerHTML = `<span class="l1 tx" id="hfn-t"></span><span id="hfn-j"><span class="sep">·</span><span class="n4" id="hfn-jump" role="button" tabindex="0" style="cursor:pointer;text-decoration:underline" title="Put the free camera in front of the FLIP box's barrel">Jump</span></span>`;
+  hud.appendChild(plate);
+  const DIR = { behind: "behind", left: "left", right: "right", above: "up", below: "down" };
   const WHERE = { on: "FLIP box: on screen", behind: "FLIP box: behind you", left: "FLIP box: off-screen, left", right: "FLIP box: off-screen, right", above: "FLIP box: off-screen, up", below: "FLIP box: off-screen, down" };
   const syncFlip = () => {
     const d = fapi(), up = !!d;
@@ -551,14 +558,19 @@ if (FLIP_HUD) {
     if (out.textContent !== t) out.textContent = t;
     el.setAttribute("aria-valuemin", "0.1"); el.setAttribute("aria-valuemax", "1"); el.setAttribute("aria-valuenow", String(v)); el.setAttribute("aria-valuetext", `${v.toFixed(2)} times real time`);
     const f = globalThis.__flip, w = up ? d.where : "none";
-    const note = performance.now() < jumpT ? jumpMsg : !f ? "FLIP starting" : f.on === false ? "FLIP off: " + (f.reason || "fallback") : !up ? "FLIP starting" : box ? (WHERE[w] || "No FLIP box yet") : "";
+    const note = performance.now() < jumpT ? jumpMsg : !f ? "FLIP starting" : f.on === false ? "FLIP off: " + (f.reason || "fallback") : !up ? "FLIP starting" : box || part ? (WHERE[w] || "No FLIP box yet") : "";
     const nt = q("#hr-flipwhere-t"); if (nt.textContent !== note) nt.textContent = note;
     q("#hr-flipwhere").hidden = !note;
-    const sum = (box || part ? [box ? "box" : "", part ? "dots" : ""].filter(Boolean).join(" + ") : "off") + (v < 1 ? ` · ${v.toFixed(2)}x` : "");
+    const sum = (box || part ? [box ? "box" : "", part ? "dots" : ""].filter(Boolean).join(" + ") : "off") + (DIR[w] ? ` · ${DIR[w]}` : "") + (v < 1 ? ` · ${v.toFixed(2)}x` : "");
+    // the plate: an overlay on and the box off-screen ("Jump" goes to it), or no box yet; hidden when it is in view
+    const pt = up && (box || part) ? (DIR[w] ? WHERE[w] : w === "none" ? "FLIP waiting for a curl" : "") : "";
+    const pe = q("#hfn-t"); if (pe.textContent !== pt) pe.textContent = pt;
+    q("#hfn-j").hidden = !DIR[w]; plate.hidden = !pt || hud.classList.contains("clean");
     const se = q("#hg-flip-sum"); if (se && se.textContent !== sum) se.textContent = sum;
   };
   act(q("#hr-flipbox"), () => { const d = fapi(); if (d) { d.box = !d.box; syncFlip(); } });
   act(q("#hr-flippart"), () => { const d = fapi(); if (d) { d.part = !d.part; syncFlip(); } });
+  act(q("#hfn-jump"), () => { const d = fapi(); if (d) d.jump(); syncFlip(); });
   act(q("#hr-flipjump"), () => { const d = fapi(); if (!d) return; if (!d.jump()) { jumpMsg = "No FLIP box yet"; jumpT = performance.now() + 2500; } syncFlip(); });
   // (the Detail distance slider's drag and keys: 0.05 a step and 12 px, Shift 0.25)
   slideRow("#hr-fliptime", ts, (v) => { if (fdbg()) fdbg().setTimeScale(Math.round(v * 20) / 20); syncFlip(); }, { step: 0.05, big: 0.25, px: 12 });

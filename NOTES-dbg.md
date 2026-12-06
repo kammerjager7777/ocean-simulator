@@ -107,3 +107,26 @@ Clouds and underwater motes keep drifting at real speed under slow-mo; they are 
      `setTimeScale`, `debug`) is set at load with `?flip=1`. The flipBoxes `debug` API is unchanged.
    - `node --check` clean on main.js, hud.js and flipBoxes.js. The browser gates and frames are run by the owner
      (servers: 4693 this tree, 4694 `_ab_before`); `_ab_before` stays until told.
+4. **Round 2 polish (msg2; the owner's runs of db02803).**
+   - Results: 0 console errors, fps and sim rate fine, slow-mo 0.25x at 20 fps with sim rate 0.25. The box and dots
+     sit on the curl, but from the default orbit camera the box is not in view.
+   - **Outline (flipBoxes.js).** Each edge is now a screen-space quad (6 vertices; the vertex stage widens it in
+     pixels and cuts an end that is behind the eye back to the near side).
+     - It is `?flipshowboxpx=` 3 CSS px wide, scaled from CSS px to the drawing's own pixels (viewport width over
+       canvas clientWidth), so it is 3 px on a retina screen too.
+     - Brighter colours: amber (1, 0.78, 0) live, cyan (0, 0.95, 1) planned.
+     - Passes:
+       - the faint pass through everything, kept (alpha 0.45);
+       - a dark halo 2 px wider at 0.55, depth-tested, so amber reads on white foam;
+       - the line itself, depth-tested.
+     - No texture or sampler.
+   - **Where the box is.** `debug.where` now works with either overlay on (box or particles), not only the box.
+   - **Off-screen plate (hud.js, `?flip=1` only, made in JS).** `#hud-flipnote`, a HUD `plate` just above the camera
+     dock (bottom 64 px, centred).
+     - It shows while an overlay is on and the box is off screen: "FLIP box: off-screen, left · Jump", where Jump
+       calls the existing jump.
+     - With no box yet it says "FLIP waiting for a curl".
+     - It is hidden when the box is in view, with both overlays off, before FLIP is up, and in clean view.
+   - The "FLIP test" row's summary gets the direction too (e.g. "box · left").
+   - Item 3 (a wider Jump pose) skipped as told: the barrel pose is unchanged.
+   - `node --check` clean.

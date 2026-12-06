@@ -174,12 +174,29 @@ const PART_FS = `#version 300 es
 precision highp float;
 in vec3 vCol; out vec4 o;
 void main() { vec2 d = gl_PointCoord * 2.0 - 1.0; float r = dot(d, d); if (r > 1.0) discard; o = vec4(vCol * (1.0 - 0.35 * r), 1.0); }`;
-// (#158 ?flipshowbox=1) the boxes' outline: world points, w 0 a live box (amber), 1 a planned one (cyan); uA the pass's alpha
+// (#158 ?flipshowbox=1) the boxes' outline as screen-space quads: each edge is 6 vertices (aA: one end + kind, w 0 a live
+// box (amber), 1 a planned one (cyan); aB: the other end; aS: side +-1, which end 0 / 1), widened to uW pixels (half width) in
+// a viewport of 2 uVp pixels. An end behind the eye is first cut back to the near side. uMode 1: the dark halo under the line.
 const LINE_VS = `#version 300 es
-layout(location = 0) in vec4 aP;
-uniform mat4 viewProj; uniform float uA;
+layout(location = 0) in vec4 aA; layout(location = 1) in vec3 aB; layout(location = 2) in vec2 aS;
+uniform mat4 viewProj; uniform float uA; uniform vec2 uVp; uniform float uW; uniform float uMode;
 out vec4 vC;
-void main() { gl_Position = viewProj * vec4(aP.xyz, 1.0); vC = vec4(aP.w < 0.5 ? vec3(1.0, 0.72, 0.1) : vec3(0.25, 0.9, 1.0), uA); }`;
+void main() {
+  vec4 a = viewProj * vec4(aA.xyz, 1.0), b = viewProj * vec4(aB, 1.0);
+  const float N = 0.02;
+  vC = vec4(0.0);
+  if (a.w < N && b.w < N) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (a.w < N) a = mix(a, b, (N - a.w) / (b.w - a.w));
+  if (b.w < N) b = mix(b, a, (N - b.w) / (a.w - b.w));
+  vec2 d = b.xy / b.w * uVp - a.xy / a.w * uVp;
+  float l = length(d); d = l > 1e-4 ? d / l : vec2(1.0, 0.0);
+  vec2 n = vec2(-d.y, d.x);
+  vec4 p = aS.y < 0.5 ? a : b;
+  p.xy += (n * aS.x + d * (aS.y < 0.5 ? -1.0 : 1.0)) * uW / uVp * p.w;
+  gl_Position = p;
+  vec3 c = aA.w < 0.5 ? vec3(1.0, 0.78, 0.0) : vec3(0.0, 0.95, 1.0);
+  vC = vec4(uMode > 0.5 ? vec3(0.06, 0.03, 0.0) : c, uA);
+}`;
 const LINE_FS = `#version 300 es
 precision mediump float;
 in vec4 vC; out vec4 o;
@@ -222,7 +239,7 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?flipshowpartevery= 2nd snap, dots at least ?flipshowpartpx= 2.5 px, over everything unless ?flipshowpartdepth=1)
   const DBG = { box: q.get("flipshowbox") === "1", part: q.get("flipshowpart") === "1" };
   const SHOW_CAP = Math.round(clamp(num("flipshowpartcap", 120000), 1000, 2000000)), SHOW_EVERY = Math.round(clamp(num("flipshowpartevery", 2), 1, 30));
-  const SHOW_PX = clamp(num("flipshowpartpx", 2.5), 1, 14), SHOW_DEPTH = q.get("flipshowpartdepth") === "1";
+  const SHOW_PX = clamp(num("flipshowpartpx", 2.5), 1, 14), SHOW_DEPTH = q.get("flipshowpartdepth") === "1", BOX_PX = clamp(num("flipshowboxpx", 3), 1, 12);
   // (#158) slow-mo (main.js ?fliptime=): a stretch waits until it owes this much of a CFL step before it takes one, so a
   // slow-mo frame does not take a tiny substep (each adds the PIC part's damping); ?fliptimeacc=0: a step every frame
   const TIME_ACC = clamp(num("fliptimeacc", 0.75), 0, 1);
@@ -1954,8 +1971,11 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   const tileBox = (b) => { const S = b.live ? b.shift : b.grp.shift; return { x0: S * b.h, x1: (S + b.nx) * b.h, y0: b.y0, y1: b.y0 + b.ny * b.h }; };
   function boxLines() {
     const v = [];
-    const P = (b, X, y, Z, k) => { const w = toWorld(b, X, Z); v.push(w[0], y, w[1], k); };
-    const E = (b, a, c, k) => { P(b, a[0], a[1], a[2], k); P(b, c[0], c[1], c[2], k); };
+    // an edge: 6 vertices of 9 floats (one end x y z + kind, the other end x y z, side, which end)
+    const E = (b, a, c, k) => {
+      const wa = toWorld(b, a[0], a[2]), wc = toWorld(b, c[0], c[2]);
+      for (const [sd, e] of [[-1, 0], [1, 0], [1, 1], [-1, 0], [1, 1], [-1, 1]]) v.push(wa[0], a[1], wa[1], k, wc[0], c[1], wc[1], sd, e);
+    };
     for (const g of groups) for (const b of g.tiles) {
       if (b.dead || b.phase === "done" || b.phase === "missed") continue;
       const { x0, x1, y0, y1 } = tileBox(b), W = b.W, k = b.live ? 0 : 1;
@@ -1972,18 +1992,30 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     if (!v.length) return;
     if (!lineProg) {
       try { lineProg = glProgram(gl, LINE_VS, LINE_FS, "flip box outline"); } catch (e) { console.error("[flip] " + (e && e.message || e)); DBG.box = false; return; }
-      for (const k of ["viewProj", "uA"]) LU[k] = gl.getUniformLocation(lineProg, k);
+      for (const k of ["viewProj", "uA", "uVp", "uW", "uMode"]) LU[k] = gl.getUniformLocation(lineProg, k);
       lineVao = gl.createVertexArray(); lineBo = gl.createBuffer();
-      withBuffers(lineVao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, lineBo); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0); });
+      withBuffers(lineVao, () => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineBo);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 36, 0);
+        gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, 16);
+        gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 36, 28);
+      });
     }
     if (lineBuf.length < v.length) lineBuf = new Float32Array(v.length * 2);
     lineBuf.set(v);
     withBuffers(lineVao, () => { gl.bindBuffer(gl.ARRAY_BUFFER, lineBo); gl.bufferData(gl.ARRAY_BUFFER, lineBuf.subarray(0, v.length), gl.DYNAMIC_DRAW); });
     gl.useProgram(lineProg); gl.bindVertexArray(lineVao);
     gl.uniformMatrix4fv(LU.viewProj, false, vp);
+    // ?flipshowboxpx= CSS px wide (3), in the drawing's own pixels (it may be drawn under the canvas's size)
+    const V = gl.getParameter(gl.VIEWPORT), cw = gl.canvas && gl.canvas.clientWidth > 0 ? gl.canvas.clientWidth : V[2] / (globalThis.devicePixelRatio || 1);
+    const px = BOX_PX * V[2] / cw, nv = v.length / 9;
+    gl.uniform2f(LU.uVp, 0.5 * V[2], 0.5 * V[3]);
     gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.depthMask(false);
-    gl.disable(gl.DEPTH_TEST); gl.uniform1f(LU.uA, 0.4); gl.drawArrays(gl.LINES, 0, v.length / 4);
-    gl.enable(gl.DEPTH_TEST); gl.uniform1f(LU.uA, 1); gl.drawArrays(gl.LINES, 0, v.length / 4);
+    // faint through everything (the edges under the water), then where nothing hides it: a dark halo 2 px wider, then the line
+    gl.disable(gl.DEPTH_TEST); gl.uniform1f(LU.uMode, 0); gl.uniform1f(LU.uW, 0.5 * px); gl.uniform1f(LU.uA, 0.45); gl.drawArrays(gl.TRIANGLES, 0, nv);
+    gl.enable(gl.DEPTH_TEST);
+    gl.uniform1f(LU.uMode, 1); gl.uniform1f(LU.uW, 0.5 * px + px / BOX_PX); gl.uniform1f(LU.uA, 0.55); gl.drawArrays(gl.TRIANGLES, 0, nv);
+    gl.uniform1f(LU.uMode, 0); gl.uniform1f(LU.uW, 0.5 * px); gl.uniform1f(LU.uA, 1); gl.drawArrays(gl.TRIANGLES, 0, nv);
     gl.depthMask(true);
   }
   // where the boxes are on screen (for the panel's "FLIP box: off-screen" note): "none" with no box, "on", or the side it is off to
@@ -2013,7 +2045,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     const anySpray = !DBG_NOSPRAY && (orphans.length > 0 || boxes.some((b) => b.live && b.slot && (b.slot.gl.ny > 0 || b.slot.gl.nd > 0)));
     const anyPart = VIEW !== "surface" && boxes.some((b) => b.live && b.slot && b.slot.gl.np > 0);
     const anyShow = DBG.part && boxes.some((b) => b.live && b.slot && b.slot.gl.nq > 0), showBox = DBG.box && groups.length > 0;   // (#158)
-    if (DBG.box) boxOnScreen(vp);
+    if (DBG.box || DBG.part) boxOnScreen(vp);
     if (!anySpray && !anyPart && !anyShow && !showBox) return;
     const cullOn = gl.isEnabled(gl.CULL_FACE), blendOn = gl.isEnabled(gl.BLEND), depthOn = gl.isEnabled(gl.DEPTH_TEST);
     const day = globalThis.__oceanDay;
@@ -2133,9 +2165,9 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
 
   // (#158) the debug views, live: the panel's switches (main.js) and the tools set these
   const debug = {
-    get box() { return DBG.box; }, set box(v) { DBG.box = !!v; if (!DBG.box) boxWhere = "none"; },
+    get box() { return DBG.box; }, set box(v) { DBG.box = !!v; },
     get part() { return DBG.part; }, set part(v) { DBG.part = !!v; if (!DBG.part) for (const s of slots) s.gl.nq = 0; },
-    get where() { return DBG.box ? boxWhere : "none"; },
+    get where() { return DBG.box || DBG.part ? boxWhere : "none"; },   // (with either overlay on: "none" no box, "on", or the side it is off to)
     stats: () => ({ ...showStat, meanMs: showStat.reads ? +(showStat.sumMs / showStat.reads).toFixed(2) : 0, cap: SHOW_CAP, every: SHOW_EVERY, px: SHOW_PX, depth: SHOW_DEPTH, timeAcc: TIME_ACC }),
     jump: () => jumpCam(),
   };
