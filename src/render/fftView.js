@@ -343,12 +343,7 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFli
     vec4 T = flipAt(p);
     vec4 zF = flipZ();
     vFlipL = vec3(zF.z, zF.w, zF.y) * T.y;
-${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux) {   // (step 8) the cavity along the refracted view ray (flipCavRay), not the column straight down
-      vec3 Vv = normalize(eye - vWorld), nn = dot(vNormal, Vv) < 0.0 ? -vNormal : vNormal;
-      float cL = flipCavRay(vWorld, refract(-Vv, nn, 1.0 / 1.33));
-      vFlipL.xy = cL >= 0.0 ? vec2(1.0, cL) * T.y : vec2(0.0);
-    }
-` : ""}
+
     float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
     float mz = meta.z - 8.0 * qR;
     float sN = mz > 2.0 ? -1.0 : 1.0;
@@ -360,7 +355,12 @@ ${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux) {   // (step 8) the cavity 
     vSea.w = 0.0;
     vSurfY = yM;
     vFlipS.z = T.y;
-${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow\n" : ""}
+${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow\n" : ""}${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux) {   // (step 8) the cavity along the refracted view ray (flipCavRay), not the column straight down
+      vec3 Vv = normalize(eye - vWorld), nn = dot(vNormal, Vv) < 0.0 ? -vNormal : vNormal;
+      float cL = flipCavRay(vWorld, refract(-Vv, nn, 1.0 / 1.33));
+      vFlipL.xy = cL >= 0.0 ? vec2(1.0, cL) * T.y : vec2(0.0);
+    }
+` : ""}
     // (step 6, brief item 2) the barrel's shade on the jet: full on its down-facing underside; its other faces over the
     // cavity take ?flipshtop= of it (0.6, round 3): the sea's colour for a mesh pixel is a column of water from its height
     // down to the sand, but a thin lip over the barrel shows the dark cavity behind it, not the bed
