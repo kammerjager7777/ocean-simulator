@@ -277,7 +277,8 @@ float gFlipFirstAt = -1e4;
 bool gFlipAux = false;
 float gFlipCell = 0.0;
 vec2 gFlipUV = vec2(-1.0);   // (step 6) the atlas place of the last flipAt's chosen stretch (flipZ reads it)
-float gFlipFoam = 0.0;   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
+float gFlipFoam = 0.0;
+float gFlipFoamOut = 0.0;   // (#155) the box's foam carried past a field's ends (fading), for the sheet's whitewater there   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
 vec4 flipAt(vec2 q) {
   vec4 best = vec4(0.0);
   for (int i = 0; i < 4; i += 1) {
@@ -287,7 +288,7 @@ vec4 flipAt(vec2 q) {
     vec2 s = vec2(dot(r, A.zw), dot(r, vec2(-A.w, A.z))) * B.xy;
 ${FLIP_FOAMOUT > 0 ? `    if (s.x >= 0.0 && s.x <= 1.0 && (s.y < 0.0 || s.y > 1.0)) {   // (#155) past the ends: the edge row's foam mask, fading
       float dz = (s.y < 0.0 ? -s.y : s.y - 1.0) / B.y;
-      if (dz < ${FLIP_FOAMOUT.toFixed(2)}) gFlipFoam = max(gFlipFoam, textureLod(uFlipH, C.xy + vec2(s.x, clamp(s.y, 0.0, 1.0)) * C.zw, 0.0).w * (1.0 - dz / ${FLIP_FOAMOUT.toFixed(2)}));
+      if (dz < ${FLIP_FOAMOUT.toFixed(2)}) { float fo = textureLod(uFlipH, C.xy + vec2(s.x, clamp(s.y, 0.0, 1.0)) * C.zw, 0.0).w * (1.0 - dz / ${FLIP_FOAMOUT.toFixed(2)}); gFlipFoam = max(gFlipFoam, fo); gFlipFoamOut = max(gFlipFoamOut, fo); }
       continue;
     }
 ` : ""}    if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
@@ -391,7 +392,7 @@ ${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFli
     vec4 T = flipAt(vWorld.xz);
     vec4 zF = flipZ();
     vFlip.z = gFlipFoam;
-    if (T.y > 0.0) {
+${FLIP_FOAMOUT > 0 ? "    vFlip.x = 0.7 * gFlipFoamOut;   // (#155) past the box's ends: its whitewater carried on, fading (the sea's own sheet there)\n" : ""}    if (T.y > 0.0) {
       float e = max(gFlipCell, 0.5 * spacing);
       vec2 uv0 = gFlipUV; int sl0 = gFlipSlot; bool ax0 = gFlipAux;
       vec4 a = flipAt(vWorld.xz - vec2(e, 0.0)), b = flipAt(vWorld.xz + vec2(e, 0.0));
