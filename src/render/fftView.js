@@ -156,6 +156,7 @@ import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_ED
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { LIP_ON, LIP_SHAPE_GLSL } from "../physics/breakLip.js";
+import { FLIP_FULLMESH_MODE } from "../flip/flipFlags.js";
 import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0, shoreFadeGLSL, WRAP_DBG, WRAP_ON } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
@@ -255,13 +256,13 @@ const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get(
 // there, the holes showed: dropped.) ?flipsheetcav (default 1): a sheet pixel over a cavity
 // column (the tube's back wall, seen through the mouth) takes the cavity colour, as a mesh pixel over it does (step 7/8).
 const FLIP_SMOOTH = (() => { const v = Number(FLIP_Q8.get("flipsmooth") ?? 1); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(2, v))) : 1; })();
-const FLIP_SHEETCAV = FLIP_Q8.get("flipsheetcav") !== "0";
+const FLIP_SHEETCAV = FLIP_Q8.has("flipsheetcav") ? FLIP_Q8.get("flipsheetcav") !== "0" : FLIP_FULLMESH_MODE === 0;   // (brief 19) off by default with the mesh drawing (flipFlags.js)
 // (brief 15, #160) ?flipfullmesh=1 (flipBoxes.js FULLMESH): the box's mesh draws the face under its lip too. The cavity
 // colour (vFlipL, the column's lip over its cavity, step 7, and the cavity ray, step 8) is the jet's: on a vertex at or
 // below the column's first surface (the face) it drew the face as seen through a lip it is not under (round 15z: the dark
 // patch under the lip, its edge the lip's footprint in whole columns), so there it is kept to the vertices that stand
 // clear of the first surface, on the same ramp the mesh's own weight uses (0.35 h to 1.1 h)
-const FLIP_FULLMESH_V = FLIP_Q8.get("flipfullmesh") === "1";
+const FLIP_FULLMESH_V = FLIP_FULLMESH_MODE > 0, FLIP_LIGHTMESH_V = FLIP_FULLMESH_MODE === 2;   // (flipFlags.js)
 // (brief 10, #155) ?flipfoamout= m: past a field's ends along the crest (up to m metres), the field's edge row of its foam
 // mask (flipBoxes.js compose: there the strongest foam across that row of the box) is carried on, fading out over m, so
 // the sea's foam cover (with the box's foam laid past its ends, layFoam) shows over the shallows there too
@@ -308,7 +309,7 @@ ${FLIP_FOAMOUT > 0 ? `    if (s.x >= 0.0 && s.x <= 1.0 && (s.y < 0.0 || s.y > 1.
 // 4 bits each), so it is read unfiltered: four texels by hand, decoded, then mixed. -> (aeration, shade), 0..1
 // (step 7) and + 256 x the jet's thickness over a cavity (0..7 steps of ${FLIP_THSTEP} m): zw = (cavity 0..1, cavity x thickness m)
 vec4 flipDec(ivec2 t) {
-  float k = floor(texelFetch(uFlipH, t, 0).z + 0.5); float L = floor(k / 256.0); k -= 256.0 * L; float sh = floor(k / 16.0);
+  float k = texelFetch(uFlipH, t, 0).z; k = floor((k < 0.0 ? -1.0 - k : k) + 0.5); float L = floor(k / 256.0); k -= 256.0 * L; float sh = floor(k / 16.0);
   return vec4(vec2(k - 16.0 * sh, sh) / 15.0, step(0.5, L), L * ${FLIP_THSTEP.toFixed(4)});
 }
 // (step 8) the second field (flipBoxes.js AUX: texels 128 on of the slot): filtered at the chosen place -> (soft cavity,
@@ -355,6 +356,17 @@ vec4 flipZ() {
   vec2 q = gFlipUV * vec2(sz) - 0.5, q0 = floor(q), f = q - q0;
   ivec2 a = clamp(ivec2(q0), ivec2(0), sz - 1), b = clamp(ivec2(q0) + 1, ivec2(0), sz - 1);
   return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
+}
+// (brief 19, ?flipfullmesh=2) how much of the chosen place lies in the box's mesh region (flipBoxes.js meshMask: the third
+// channel's sign), filtered over the four texels as flipZ
+float flipMeshAt() {
+  if (gFlipUV.x < 0.0) return 0.0;
+  ivec2 sz = textureSize(uFlipH, 0);
+  vec2 q = gFlipUV * vec2(sz) - 0.5, q0 = floor(q), f = q - q0;
+  ivec2 a = clamp(ivec2(q0), ivec2(0), sz - 1), b = clamp(ivec2(q0) + 1, ivec2(0), sz - 1);
+  float m00 = step(texelFetch(uFlipH, a, 0).z, -0.5), m10 = step(texelFetch(uFlipH, ivec2(b.x, a.y), 0).z, -0.5);
+  float m01 = step(texelFetch(uFlipH, ivec2(a.x, b.y), 0).z, -0.5), m11 = step(texelFetch(uFlipH, b, 0).z, -0.5);
+  return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
 }
 ` : "";
 const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0);
@@ -433,7 +445,7 @@ ${FLIP_SMOOTH === 1 ? `      {   // (step 9) onto the step's mid-height line alo
       vSea.w *= 1.0 - T.y;
       vFlip.x = zF.x * T.y;   // (step 4) the column's aeration: whitewater on the sheet
       vFlip.w = zF.y * T.y;   // (step 6) the barrel's shade on the face under the box's own lip
-      vFlipS.z = T.y;
+      vFlipS.z = T.y;${FLIP_LIGHTMESH_V ? " vFlipS.z *= flipMeshAt();   // (brief 19) the sheet gives way to the mesh in its region only" : ""}
 ${FLIP_SHEETCAV && FLIP_S8.thick ? "      vFlipL = vec3(cavW, cavW * 3.0, zF.y) * T.y;   // (step 9) the tube's back wall: the cavity colour (the wave body's own water, in the lip's shade)\n" : ""}${FLIP_S8.shadow && FLIP_S8.thick ? "      if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow on the cavity's floor and back wall\n" : ""}${FLIP_S8.mouth && FLIP_S8.thick ? `      // (step 8) the mouth: the face under the lip mirrors the lip's underside (water), not the sky
       if (gFlipAux) { vec3 Rr = reflect(-normalize(eye - vWorld), vNormal); if (Rr.y > 0.02) vFlipS.y = T.y * flipLipHit(vWorld, Rr); }
 ` : ""}

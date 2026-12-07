@@ -52,6 +52,8 @@ import { createFlipSolver, flipSolverSources, FLIP_ALPHA } from "./flipSolver.js
 import { flipPrelude, flipRadius, BOX_BED_WGSL, PARTICLE_BYTES, DCAP } from "./flipKernels.js";
 import { createFlipSurface, flipSurfaceSources, SPRAY_CAP } from "./flipSurface.js";
 import { FLIP_TEX_UNIT } from "../render/fftView.js";
+import { FLIP_FULLMESH_MODE, FLIP_MESH_STEEP } from "./flipFlags.js";
+import { polyOffset } from "../render/depth.js";
 
 const GHOST = 2, ZONE = 4, ZW = GHOST + ZONE;      // cells: the ocean's own values, then the blend (w = (1 - s)^2)
 const LEAD_DEF = 2.0;                              // s before the break a box is made (fixed: the cleanest overturn, NOTES-2b 21-25)
@@ -239,7 +241,8 @@ const TH_ON = num("flipthick", 1) > 0, TH_GAP = clamp(num("flipthgap", 1.5), 0.5
 // -1e4 where there is no cavity), soft cavity x the lip's thickness)
 const SW_SHADOW = num("flipshadow", 1) > 0, SW_MOUTH = num("flipmouth", 1) > 0, SW_EDGE = num("flipedge", 1) > 0;
 const AUX_ON = TH_ON && (SW_SHADOW || SW_MOUTH || SW_EDGE), EDGE_R = Math.round(clamp(num("flipedger", 0), 0, 6));   // (round 2: 0; the +-2 average thinned the lip, which is ~4 columns thick)
-const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
+const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19) off by default with the mesh drawing (flipFlags.js)
+  SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 2), SH_X = Math.round(clamp(num("flipshx", 5), 0, 8));   // (round 2: 0.3 Hb and 3 cells shaded a thin rim)
   // (step 6, debug round) ?flipkeep=1 every mesh triangle drawn (no "stands clear of the sheet" test); ?flipnospray=1 no spray or
   // diffuse sprites; ?flipnoaer=1 no aeration white on the mesh or the sheet; ?flipmeshdbg=2 the mesh drawn without the depth test
   // (1 and 2: flat colour, view.js)
@@ -265,7 +268,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   // (brief 15, #160) ?flipfullmesh=1: the box's water is drawn by its own marching-cubes mesh everywhere inside it (every triangle
   // kept), and the sea's sheet is not drawn there (view.js flipSeaFs): the sheet's vertices are the sea's grid (fftL / 256, about
   // 1 m at size 250) and cannot follow the box's 0.13 m face, whose steep part they draw as a sawtooth of long triangles
-  const FULLMESH = q.get("flipfullmesh") === "1";
+  const FULLMESH = FLIP_FULLMESH_MODE === 1, LIGHTMESH = FLIP_FULLMESH_MODE === 2;   // (brief 19) 2: the mesh only where the sheet cannot draw (flipFlags.js)
   const DBG_KEEP = q.get("flipkeep") === "1" || FULLMESH, DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
@@ -895,7 +898,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   }
 
   // ---- a box's water read back for the sea (flipSurface.js snapshot): nobody waits for it ----
-  let seaL = 250;
+  let seaL = 250, seaN = 256;
   function takeSnap(b) {
     const g = b.grp, slot = b.slot, shift = b.shift, t = slot.solver.stats.t, clip = clipOf(b);
     const cz = cutAt && cutAt.g === g ? cutAt.Z - b.zOff * b.h : -1e9;
@@ -1110,6 +1113,43 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     // overturns, and only this box's own part of the stretch (up to the seam with its neighbour)
     let kept = 0, nvK = 0;
     const tMesh0 = performance.now();   // (brief 15) the mesh's filter and upload, timed (stats: meshMs, meshKeptMax)
+    // (brief 19, ?flipfullmesh=2) the mesh's region: blocks of MB x MB columns that are steep (their heights over the 3 x 3
+    // blocks round them span more than FLIP_MESH_STEEP x that width) or hold an overturn, widened by 1.5 sheet cells (the
+    // sheet's own triangles next to a face must not reach across it). One byte a column (mk), kept with the snapshot: the
+    // sheet is told by the field (flipField), so the two draw exactly the same region.
+    let mk = null;
+    if (LIGHTMESH && r.mesh) {
+      const MB = 4, nbx = Math.ceil(nx / MB), nbz = Math.ceil(nz / MB), nb = nbx * nbz;
+      const bmn = grow(slot, "mbMn", Float32Array, nb).fill(1e9), bmx = grow(slot, "mbMx", Float32Array, nb).fill(-1e9), bst = grow(slot, "mbSt", Uint8Array, nb).fill(0), bd = grow(slot, "mbD", Uint8Array, nb);
+      for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) {
+        const m = i + nx * k, q2 = ((i / MB) | 0) + nbx * ((k / MB) | 0), y = H[m];
+        if (y < bmn[q2]) bmn[q2] = y; if (y > bmx[q2]) bmx[q2] = y;
+        if (over[m]) bst[q2] = 1;
+      }
+      const span = FLIP_MESH_STEEP * 3 * MB * h;
+      for (let bz = 0; bz < nbz; bz += 1) for (let bx = 0; bx < nbx; bx += 1) {
+        let lo = 1e9, hi = -1e9;
+        for (let dz = -1; dz <= 1; dz += 1) for (let dx = -1; dx <= 1; dx += 1) {
+          const X = bx + dx, Z = bz + dz;
+          if (X < 0 || Z < 0 || X >= nbx || Z >= nbz) continue;
+          const q2 = X + nbx * Z; if (bmn[q2] < lo) lo = bmn[q2]; if (bmx[q2] > hi) hi = bmx[q2];
+        }
+        if (hi - lo > span) bst[bx + nbx * bz] = 1;
+      }
+      const R = Math.max(1, Math.ceil(1.5 * seaL / seaN / (MB * h)));
+      for (let bz = 0; bz < nbz; bz += 1) for (let bx = 0; bx < nbx; bx += 1) {   // widen along x, then z
+        let v = 0; for (let d = -R; d <= R && !v; d += 1) { const X = bx + d; if (X >= 0 && X < nbx && bst[X + nbx * bz]) v = 1; }
+        bd[bx + nbx * bz] = v;
+      }
+      for (let bz = 0; bz < nbz; bz += 1) for (let bx = 0; bx < nbx; bx += 1) {
+        let v = 0; for (let d = -R; d <= R && !v; d += 1) { const Z = bz + d; if (Z >= 0 && Z < nbz && bd[bx + nbx * Z]) v = 1; }
+        bst[bx + nbx * bz] = v;
+      }
+      mk = new Uint8Array(nx * nz);
+      let nOn = 0;
+      for (let k = 0; k < nz; k += 1) for (let i = 0; i < nx; i += 1) { const v = bst[((i / MB) | 0) + nbx * ((k / MB) | 0)]; mk[i + nx * k] = v; nOn += v; }
+      tot.meshMaskFrac = nOn / (nx * nz);
+    }   // (brief 15) the mesh's filter and upload, timed (stats: meshMs, meshKeptMax)
     if (r.mesh && VIEW !== "particles") {
       const nv = r.nv, ni = r.ni, f32 = new Float32Array(r.vb.buffer, r.vb.byteOffset, nv * 4), u32 = new Uint32Array(r.vb.buffer, r.vb.byteOffset, nv * 4);
       const aw = grow(slot, "sAw", Float32Array, nv), remap = grow(slot, "sMap", Int32Array, nv), vout = grow(slot, "sV", Float32Array, nv * 6), idx = grow(slot, "sI", Uint32Array, ni);
@@ -1118,7 +1158,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         const gx = (f32[v * 4] - x0) / h - 0.5, gz = f32[v * 4 + 2] / h - 0.5;
         const i0 = clamp(Math.floor(gx), 0, nx - 2), k0 = clamp(Math.floor(gz), 0, nz - 2), fx = clamp(gx - i0, 0, 1), fz = clamp(gz - k0, 0, 1), m = i0 + nx * k0;
         const Hc = (H[m] * (1 - fx) + H[m + 1] * fx) * (1 - fz) + (H[m + nx] * (1 - fx) + H[m + nx + 1] * fx) * fz;
-        aw[v] = DBG_KEEP ? 1 : over[clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1)] ? sstep(e0, e1, f32[v * 4 + 1] - Hc) : 0;
+        aw[v] = DBG_KEEP || (mk && mk[clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1)]) ? 1 : over[clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1)] ? sstep(e0, e1, f32[v * 4 + 1] - Hc) : 0;
         remap[v] = -1;
       }
       const put = (v) => {
@@ -1153,7 +1193,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       tot.meshMs += performance.now() - tMesh0; tot.meshN += 1; tot.meshMsMax = Math.max(tot.meshMsMax, performance.now() - tMesh0);
       tot.meshKeptMax = Math.max(tot.meshKeptMax, kept / 3); tot.meshNvMax = Math.max(tot.meshNvMax, nvK);
     } else if (!r.mesh) tot.skipped += 1;
-    b.snap = { shift, t, H, A, Sh, Lq, Ux, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
+    b.snap = { shift, t, H, A, Sh, Lq, Ux, over, mk, nv: r.nv, ni: r.ni, kept, ns, foamCols };
     if (b.tSnap0 < 0) b.tSnap0 = lastT;
     // (?flipview=particles|both: the particles, for a look at them; read on their own, not every frame)
     if (VIEW !== "surface" && !slot.partBusy) {
@@ -1345,7 +1385,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
             if (U) { X[o] = U[mm * 4]; X[o + 1] = U[mm * 4 + 1]; X[o + 2] = U[mm * 4 + 2]; X[o + 3] = U[mm * 4 + 3]; }
           }
         }
-        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq); F[o + 3] = fm * (mRow && (cc === 0 || cc === cz - 1) ? mRow[cc === 0 ? 0 : 1][a] : M[Math.min(S + i, nxT - 1) + nxT * kz]);
+        F[o] = Hh; F[o + 1] = w; F[o + 2] = Math.round(clamp(ov, 0, 1) * 15) + 16 * Math.round(clamp(sh, 0, 1) * 15) + 256 * (sunk ? 0 : lq);
+        // (brief 19, ?flipfullmesh=2) the column is in the mesh's region (flipDec: the third channel's sign, -1 - k)
+        if (LIGHTMESH && b0 && !sunk) { const mk0 = b0.snap.mk, mk1 = b1 && b1.snap.mk; if ((mk0 && mk0[clamp(S + i - b0.snap.shift, 0, nx - 1) + nx * (kz - b0.zOff)]) || (mk1 && mk1[clamp(S + i - b1.snap.shift, 0, nx - 1) + nx * (kz - b1.zOff)])) F[o + 2] = -1 - F[o + 2]; } F[o + 3] = fm * (mRow && (cc === 0 || cc === cz - 1) ? mRow[cc === 0 ? 0 : 1][a] : M[Math.min(S + i, nxT - 1) + nxT * kz]);
       }
     }
     g.dirty = true; g.hadField = any;
@@ -1521,7 +1563,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     if (dead) return;
     const dtFrame = lastT >= 0 ? Math.max(0, f.simTime - lastT) : 0;
     if (!FRAME_DT && dtFrame > 0.002 && dtFrame < 0.06) frameDt += 0.05 * (dtFrame - frameDt);   // the sea time a frame, for the plan's budget
-    lastT = f.simTime; lastLip = f.lip || lastLip; seaL = f.L || seaL;
+    lastT = f.simTime; lastLip = f.lip || lastLip; seaL = f.L || seaL; seaN = f.N || seaN;
     const lip = f.lip;
     try {
       if (lip && !f.paused) crossings(lip);
@@ -1771,7 +1813,9 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         G.sKey = key;
       }
       if (!any) { gl.uniform4f(U.uFlipM, 1, 0, 0, 0); any = true; if (DBG_NODEPTH) gl.disable(gl.DEPTH_TEST); }
+      if (LIGHTMESH) { gl.enable(gl.POLYGON_OFFSET_FILL); polyOffset(gl, 1.0, 4.0); }   // (brief 19) behind the sheet where both draw
       gl.drawElements(gl.TRIANGLES, G.sni, gl.UNSIGNED_INT, 0);
+      if (LIGHTMESH) { gl.disable(gl.POLYGON_OFFSET_FILL); polyOffset(gl, 0, 0); }
     }
     if (any) { gl.uniform4f(U.uFlipM, 0, 0, 0, 0); if (DBG_NODEPTH) gl.enable(gl.DEPTH_TEST); }
     gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, ab0);
@@ -1889,7 +1933,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     flipcamPose: (id, kind) => { const b = boxes.find((x) => x.id === id); return b && b.tBreak > 0 ? flipcamPose(b, kind) : null; },
     get on() { return !dead; }, get reason() { return reason; },
     boxes: () => boxes.map(info),
-    stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped, meshMs: tot.meshN ? +(tot.meshMs / tot.meshN).toFixed(2) : 0, meshMsMax: +tot.meshMsMax.toFixed(1), meshTriMax: tot.meshKeptMax, meshVertMax: tot.meshNvMax,
+    stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped, meshMs: tot.meshN ? +(tot.meshMs / tot.meshN).toFixed(2) : 0, meshMsMax: +tot.meshMsMax.toFixed(1), meshTriMax: tot.meshKeptMax, meshVertMax: tot.meshNvMax, meshMaskFrac: +(tot.meshMaskFrac || 0).toFixed(3),
       stretchesSpawned: tot.stretches, stretchesCapped: tot.capped, stationsSkipped: tot.late, lead: LEAD,
       // step 3: the budget and what follows the sea how closely
       budgetMs: BUDGET_MS, msIter, costFrom, frameDt, plannedMs: groups.reduce((a, g) => a + g.cost, 0), overBudget: tot.overBudget, lagged: tot.lagged,

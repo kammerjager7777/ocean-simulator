@@ -41,6 +41,7 @@ import { CURL_DBG } from "../physics/breakers.js";
 import { createBreakDebug } from "./breakDebug.js";
 import { ROCK_DBG } from "../physics/breakRock.js";
 import { LIP_ON } from "../physics/breakLip.js";
+import { FLIP_FULLMESH_MODE } from "../flip/flipFlags.js";
 import { createLipView, LIP_TEX_UNIT } from "./lipView.js";
 import { createRockView, ROCK_SPRAY_ON } from "./rockView.js";
 import { createRockSheet } from "./rockSheet.js";
@@ -2322,10 +2323,10 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 // (step 6) ?flipsh= the barrel shade's strength (1; 0 off), ?flipshtint=r,g,b its colour at full shade (the drawn barrel's
 // inside against its face in off-q3-t09.25: about 0.16, 0.39, 0.43; round 2 0.14, 0.36, 0.4: the shade is seldom full)
 const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(globalThis.location.search) : new URLSearchParams("");
-const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
+const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? (FLIP_FULLMESH_MODE > 0 ? 0 : 1)) || 0));
 const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
-const FLIP_FULLMESH = FLIP_Q.get("flipfullmesh") === "1";   // (brief 15, #160) the box drawn by its own mesh only: no sheet inside it (flipBoxes.js FULLMESH)
+const FLIP_FULLMESH = FLIP_FULLMESH_MODE > 0;   // (brief 15, #160) the box drawn by its own mesh only: no sheet inside it (flipBoxes.js FULLMESH)
 const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
 const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
 // (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)

@@ -39,11 +39,15 @@ export const ROCK_ON = LIP_ON && Q.get("rock") !== "0";
 // ran at 6.7-7.8 m/s, sqrt(g (h_b + H)) = 6.9, against the tracker's 5.3). The speed rises from c to it over the lip's
 // fall time (smoothstep), so the crest does not jump. Everything placed from the station's crest (the sheet's breaker,
 // the lip, its whitewater, a FLIP box's tracker) moves with it. Values in (0, 1.5] scale the extra speed; 0: off.
-export const BREAK_BORE = Math.min(1.5, Math.max(0, num("breakbore", 0)));
+// (brief 19, Michael 10:35 PM) with the box's water on (?flip=1) the drawn wave goes on at bore speed after its break
+// (breakbore 1) and its crest moves onto the front face (breakfront 4, below), so it and the box's wave line up; with flip
+// off both stay 0. Either given in the address wins (breakbore=0&breakfront=0: the old path under flip=1).
+const FLIP_PAGE = Q.get("flip") === "1";
+export const BREAK_BORE = Math.min(1.5, Math.max(0, num("breakbore", FLIP_PAGE ? 1 : 0)));
 // (brief 15) ?breakfront=k (0 off): NOTES-13 decision 1a's other half, the breaker on the front face. As a wave steepens to
 // its break (tau from -Tb to 0) its crest moves forward onto what was the linear front face, by k wave heights (smoothstep),
 // and stays there: a shoaling wave's crest runs ahead of the linear one (FLIP's by 5-8 m, NOTES-13 entry 7).
-export const BREAK_FRONT = Math.min(6, Math.max(0, num("breakfront", 0)));
+export const BREAK_FRONT = Math.min(6, Math.max(0, num("breakfront", FLIP_PAGE ? 4 : 0)));   // (brief 19: 4 under ?flip=1)
 export const LIP_ROWS = ROCK_ON ? 12 : 4; // texel rows a station (lipView.js uploads them as they are)
 export const LIP_JET = 1.45;          // the lip's speed as it leaves the crest, in wave speeds (0.45 c faster than the crest)
 export const LIP_UP = 0.11;           // and its upward speed then, in wave speeds (the crest is still rising)
