@@ -40,6 +40,10 @@ export const ROCK_ON = LIP_ON && Q.get("rock") !== "0";
 // fall time (smoothstep), so the crest does not jump. Everything placed from the station's crest (the sheet's breaker,
 // the lip, its whitewater, a FLIP box's tracker) moves with it. Values in (0, 1.5] scale the extra speed; 0: off.
 export const BREAK_BORE = Math.min(1.5, Math.max(0, num("breakbore", 0)));
+// (brief 15) ?breakfront=k (0 off): NOTES-13 decision 1a's other half, the breaker on the front face. As a wave steepens to
+// its break (tau from -Tb to 0) its crest moves forward onto what was the linear front face, by k wave heights (smoothstep),
+// and stays there: a shoaling wave's crest runs ahead of the linear one (FLIP's by 5-8 m, NOTES-13 entry 7).
+export const BREAK_FRONT = Math.min(6, Math.max(0, num("breakfront", 0)));
 export const LIP_ROWS = ROCK_ON ? 12 : 4; // texel rows a station (lipView.js uploads them as they are)
 export const LIP_JET = 1.45;          // the lip's speed as it leaves the crest, in wave speeds (0.45 c faster than the crest)
 export const LIP_UP = 0.11;           // and its upward speed then, in wave speeds (the crest is still rising)
@@ -172,14 +176,15 @@ export function createLipTracker() {
         const shift = Math.min(8, Math.max(-8, (hb - hbW) / slope));
         tau = (d - shift) / C[q];
         aL = lipLandTime(H, C[q]);
+        // the time the wave takes to steepen: its travel up the slope from LIP_BUILD_DEPTH deeper, at most 0.4 of its length
+        Tb = Math.min((0.4 * 2 * Math.PI) / K[q], Math.max(LIP_BUILD * H, (LIP_BUILD_DEPTH * hbW) / slope)) / C[q];
+        if (BREAK_FRONT > 0 && tau > -Tb) { const u = Math.min(1, (tau + Tb) / Tb); d += BREAK_FRONT * H * u * u * (3 - 2 * u); }
         if (BREAK_BORE > 0 && tau > 0) {
           // the extra travel since the break: (cb - c) times the integral of the speed's ramp, smoothstep over aL
           const cb = Math.sqrt(GRAVITY * (hbW + H)), Tr = Math.max(aL, 0.2), u = Math.min(1, tau / Tr);
           const ramp = tau < Tr ? Tr * (u * u * u - 0.5 * u * u * u * u) : 0.5 * Tr + (tau - Tr);
           d += BREAK_BORE * Math.max(0, cb - C[q]) * ramp;
         }
-        // the time the wave takes to steepen: its travel up the slope from LIP_BUILD_DEPTH deeper, at most 0.4 of its length
-        Tb = Math.min((0.4 * 2 * Math.PI) / K[q], Math.max(LIP_BUILD * H, (LIP_BUILD_DEPTH * hbW) / slope)) / C[q];
         const big = Math.min(1, Math.max(0, (H / Math.max(Hb, 1e-3) - 0.55) / 0.25));
         strength = str[q] * big * big * (3 - 2 * big);
         if (strength > 0 && tau > -Tb && tau < aL + 1.5) { live += 1; if (H > maxH) maxH = H; }

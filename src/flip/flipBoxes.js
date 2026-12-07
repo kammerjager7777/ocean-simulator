@@ -793,7 +793,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     const Hc = b.Hb, xC = BEHIND * Hc + Math.min(b.maxShift * b.h, b.c * Math.max(0, b.tBreak - b.tSpawn));
     const at = (X, Y, Z) => { const w = toWorld(b, xC + X, 0.5 * b.W + Z); return [w[0], Y, w[1]]; };
     const M = kind === "m";
-    const eye = M ? at(16 * Hc, 1.6 * Hc, -0.75 * b.W) : at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = M ? at(1.5 * Hc, 0.4 * Hc, 0.1 * b.W) : at(2.2 * Hc, 0.67 * Hc, 0);
+    const eye = M ? at(9 * Hc, 1.3 * Hc, -0.45 * b.W) : at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = M ? at(2 * Hc, 0.4 * Hc, 0.15 * b.W) : at(2.2 * Hc, 0.67 * Hc, 0);
     let d = [tg[0] - eye[0], tg[1] - eye[1], tg[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
     return { eye, at: tg, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: 50 * Math.PI / 180 };
   }
