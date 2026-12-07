@@ -274,10 +274,10 @@ if (mode === "shots") {
             await on.p.evaluate(() => __flip.cut(0));
             shots.push({ name: `side-${w}`, ps });
           }
-        } else if (v === "flipcam" || v === "mpose") {
+        } else if (v === "flipcam" || v === "mpose" || v === "mposez") {
           // (brief 14) the page's own ?flipcam=barrel view: fixed for the middle box, the pose flipBoxes.js gives it;
           // (brief 15) mpose: Michael's oblique view of his 4174 frames (flipBoxes.js flipcamPose kind "m")
-          if (!camX[v]) camX[v] = await on.p.evaluate(([id, k]) => (globalThis.__flip.flipcamPose ? __flip.flipcamPose(id, k) : null), [S.boxes[N >> 1].id, v === "mpose" ? "m" : "barrel"]);
+          if (!camX[v]) camX[v] = await on.p.evaluate(([id, k]) => (globalThis.__flip.flipcamPose ? __flip.flipcamPose(id, k) : null), [S.boxes[N >> 1].id, v === "mpose" ? "m" : v === "mposez" ? "mz" : "barrel"]);
           if (!camX[v]) continue;
           const ps = camX[v];
           await setCam(on.p, ps); await on.p.screenshot({ path: `${out}/on-${v}-${tag}.png` });

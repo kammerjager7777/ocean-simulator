@@ -2325,6 +2325,7 @@ const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(
 const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? 1) || 0));
 const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
 const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
+const FLIP_FULLMESH = FLIP_Q.get("flipfullmesh") === "1";   // (brief 15, #160) the box drawn by its own mesh only: no sheet inside it (flipBoxes.js FULLMESH)
 const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
 const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
 // (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)
@@ -2757,7 +2758,7 @@ function flipSeaFs(src) {
   return src + `
 void main() {
   vNormal = vNormalF;
-  if (vFlip.y > 0.5) {
+${FLIP_FULLMESH ? "  if (vFlip.y < 0.5 && vFlipS.z > 0.985) discard;   // (brief 15) inside a box its mesh draws the water\n" : ""}  if (vFlip.y > 0.5) {
     if (vFlip.x < 0.004${FLIP_MESHDBG ? " && false" : ""}) discard;
     if (dot(vNormalF, eye - vWorld) < 0.0) vNormal = -vNormalF;
   }

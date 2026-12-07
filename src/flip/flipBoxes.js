@@ -262,7 +262,11 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   const MIST_W = clamp(num("flipmistw", 1), 0, 10), MIST_SZ = clamp(num("flipmistsz", 0.05), 0.02, 0.14);
   const H_FIX = clamp(num("fliphfix", 0), 0, 0.5);   // (step 6b) ?fliphfix= m: the one box's cell size pinned (it follows the stations' mean height: p6e-fps rep 0 ran at 0.13, 246 long)
   const NOSPR = (q.get("flipnospr") || "").split(",");   // (step 6 debug) leave out sprite kinds: drops (MC spray), spray (diffuse), foam (diffuse)   // (step 6, item 5) spray sprites only where the lip has landed
-  const DBG_KEEP = q.get("flipkeep") === "1", DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
+  // (brief 15, #160) ?flipfullmesh=1: the box's water is drawn by its own marching-cubes mesh everywhere inside it (every triangle
+  // kept), and the sea's sheet is not drawn there (view.js flipSeaFs): the sheet's vertices are the sea's grid (fftL / 256, about
+  // 1 m at size 250) and cannot follow the box's 0.13 m face, whose steep part they draw as a sawtooth of long triangles
+  const FULLMESH = q.get("flipfullmesh") === "1";
+  const DBG_KEEP = q.get("flipkeep") === "1" || FULLMESH, DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
   const SHIFT_SUB = q.get("flipshift") !== "frame", TGT_ADV = q.get("fliptgt") !== "lin";
@@ -792,10 +796,10 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
   function flipcamPose(b, kind = "barrel") {
     const Hc = b.Hb, xC = BEHIND * Hc + Math.min(b.maxShift * b.h, b.c * Math.max(0, b.tBreak - b.tSpawn));
     const at = (X, Y, Z) => { const w = toWorld(b, xC + X, 0.5 * b.W + Z); return [w[0], Y, w[1]]; };
-    const M = kind === "m";
-    const eye = M ? at(9 * Hc, 1.3 * Hc, -0.45 * b.W) : at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = M ? at(2 * Hc, 0.4 * Hc, 0.15 * b.W) : at(2.2 * Hc, 0.67 * Hc, 0);
+    const M = kind === "m" || kind === "mz", MZ = kind === "mz";
+    const eye = M ? at(9 * Hc, 1.3 * Hc, -0.45 * b.W) : at(12.3 * Hc, 1.4 * Hc, -0.125 * b.W), tg = MZ ? at(2.5 * Hc, 0.7 * Hc, 0.15 * b.W) : M ? at(2 * Hc, 0.4 * Hc, 0.15 * b.W) : at(2.2 * Hc, 0.67 * Hc, 0);
     let d = [tg[0] - eye[0], tg[1] - eye[1], tg[2] - eye[2]]; const l = Math.hypot(...d) || 1; d = d.map((v) => v / l);
-    return { eye, at: tg, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: 50 * Math.PI / 180 };
+    return { eye, at: tg, yaw: Math.atan2(-d[2], d[0]), pitch: Math.asin(Math.max(-0.9999, Math.min(0.9999, d[1]))), fov: (MZ ? 22 : 50) * Math.PI / 180 };
   }
   // ---- a box's life ----
   const phaseOf = (b, t) => (t < b.tBreak ? "build" : t < b.tLand ? "break" : t < b.tFade ? "bore" : t < b.tFree ? "fade" : "done");
