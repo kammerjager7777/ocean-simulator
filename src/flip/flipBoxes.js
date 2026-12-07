@@ -269,7 +269,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   // kept), and the sea's sheet is not drawn there (view.js flipSeaFs): the sheet's vertices are the sea's grid (fftL / 256, about
   // 1 m at size 250) and cannot follow the box's 0.13 m face, whose steep part they draw as a sawtooth of long triangles
   const FULLMESH = FLIP_FULLMESH_MODE === 1, LIGHTMESH = FLIP_FULLMESH_MODE === 2;
-  const MESH_CL = Math.max(1, Math.min(4, Math.round(num("flipmeshcl", 2))));   // (brief 19) the face mesh merged on k cells (mode 2; 1 = off)   // (brief 19) 2: the mesh only where the sheet cannot draw (flipFlags.js)
+  const MESH_CL = Math.max(1, Math.min(4, Math.round(num("flipmeshcl", 3))));   // (brief 19) the face mesh merged on k cells (mode 2; 1 = off; 3: round 19b, as fast as 2 and the same look)   // (brief 19) 2: the mesh only where the sheet cannot draw (flipFlags.js)
   const DBG_KEEP = q.get("flipkeep") === "1" || FULLMESH, DBG_NOSPRAY = q.get("flipnospray") === "1", DBG_NOAER = q.get("flipnoaer") === "1", DBG_NODEPTH = q.get("flipmeshdbg") === "2";
   const alignIn = new Uint8Array(BREAK_RAYS);
   const alignW = new Float32Array(BREAK_RAYS), alignD = new Float32Array(BREAK_RAYS), alignT = new Float32Array(BREAK_RAYS);
@@ -1155,34 +1155,31 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       const nv = r.nv, ni = r.ni, f32 = new Float32Array(r.vb.buffer, r.vb.byteOffset, nv * 4), u32 = new Uint32Array(r.vb.buffer, r.vb.byteOffset, nv * 4);
       const aw = grow(slot, "sAw", Float32Array, nv), remap = grow(slot, "sMap", Int32Array, nv), vout = grow(slot, "sV", Float32Array, nv * 6), idx = grow(slot, "sI", Uint32Array, ni);
       const e0 = 0.35 * h, e1 = 1.1 * h, half = 0.5 * seaL, cl = grow(slot, "sCl", Int32Array, nv);
+      // (brief 19, ?flipmeshcl=k, mode 2) the face's vertices (in the region, not standing clear of the first surface: not the
+      // lip or its roof) merged on a grid of k cells over the box (vertex clustering): each takes the first vertex of its grid
+      // cell, and a triangle two of whose corners merge is dropped. The lip keeps the solver's own 0.13 m; the face, a smooth
+      // sheet of water, is drawn at k x 0.13 m with about 1 / k^2 of the vertices (each runs the sea's whole vertex stage)
+      const ch = MESH_CL * h, yMn = b.y0 - 2 * h, cxN = Math.ceil(nx / MESH_CL) + 2, czN = Math.ceil(nz / MESH_CL) + 2, cyN = Math.ceil((b.ny + 4) / MESH_CL) + 2;
+      const CLU = LIGHTMESH && MESH_CL > 1 && mk && cxN * czN * cyN <= 4e6, cg = CLU ? grow(slot, "sCg", Int32Array, cxN * czN * cyN) : null;
+      if (CLU) cg.fill(-1, 0, cxN * czN * cyN);
       for (let v = 0; v < nv; v += 1) {
         const gx = (f32[v * 4] - x0) / h - 0.5, gz = f32[v * 4 + 2] / h - 0.5;
         const i0 = clamp(Math.floor(gx), 0, nx - 2), k0 = clamp(Math.floor(gz), 0, nz - 2), fx = clamp(gx - i0, 0, 1), fz = clamp(gz - k0, 0, 1), m = i0 + nx * k0;
         const Hc = (H[m] * (1 - fx) + H[m + 1] * fx) * (1 - fz) + (H[m + nx] * (1 - fx) + H[m + nx + 1] * fx) * fz;
         const mc = clamp(Math.round(gx), 0, nx - 1) + nx * clamp(Math.round(gz), 0, nz - 1), awOld = over[mc] ? sstep(e0, e1, f32[v * 4 + 1] - Hc) : 0;
         aw[v] = DBG_KEEP || (mk && mk[mc]) ? 1 : awOld;
-        cl[v] = mk && mk[mc] && awOld <= 0 ? -2 : v;   // (brief 19) a face vertex of the mesh's region: merged on a coarser grid below
+        cl[v] = v;
+        if (CLU && mk[mc] && awOld <= 0) {   // (brief 19) a face vertex of the mesh's region: merged on the coarser grid
+          const q3 = clamp(Math.floor((f32[v * 4] - x0) / ch) + 1, 0, cxN - 1) + cxN * (clamp(Math.floor(f32[v * 4 + 2] / ch) + 1, 0, czN - 1) + czN * clamp(Math.floor((f32[v * 4 + 1] - yMn) / ch), 0, cyN - 1));
+          if (cg[q3] < 0) cg[q3] = v;
+          cl[v] = cg[q3];
+        }
         remap[v] = -1;
       }
       // (brief 19, ?flipmeshcl=k, mode 2) the face's vertices (in the region, not standing clear of the first surface: not the
       // lip or its roof) merged on a grid of k cells (vertex clustering): each takes the first vertex of its grid cell, and a
       // triangle two of whose corners merge is dropped. The lip keeps the solver's own 0.13 m; the face, a smooth sheet of
       // water, is drawn at k x 0.13 m with about 1 / k^2 of the vertices (each runs the sea's whole vertex stage)
-      if (LIGHTMESH && MESH_CL > 1 && mk) {
-        let yMn = 1e9, yMx = -1e9;
-        for (let v = 0; v < nv; v += 1) if (cl[v] === -2) { const y = f32[v * 4 + 1]; if (y < yMn) yMn = y; if (y > yMx) yMx = y; }
-        const ch = MESH_CL * h, cxN = Math.ceil(nx / MESH_CL) + 2, czN = Math.ceil(nz / MESH_CL) + 2, cyN = Math.ceil((yMx - yMn) / ch) + 2, nC = cxN * czN * cyN;
-        if (yMx >= yMn && nC <= 4e6) {
-          const cg = grow(slot, "sCg", Int32Array, nC); cg.fill(-1, 0, nC);
-          for (let v = 0; v < nv; v += 1) {
-            if (cl[v] !== -2) continue;
-            const ci = Math.floor((f32[v * 4] - x0) / ch) + 1, ck = Math.floor(f32[v * 4 + 2] / ch) + 1, cj = Math.floor((f32[v * 4 + 1] - yMn) / ch);
-            const q3 = clamp(ci, 0, cxN - 1) + cxN * (clamp(ck, 0, czN - 1) + czN * clamp(cj, 0, cyN - 1));
-            if (cg[q3] < 0) cg[q3] = v;
-            cl[v] = cg[q3];
-          }
-        } else for (let v = 0; v < nv; v += 1) cl[v] = v;
-      } else for (let v = 0; v < nv; v += 1) if (cl[v] === -2) cl[v] = v;
       const put = (v) => {
         if (remap[v] >= 0) return remap[v];
         const X = f32[v * 4], y = f32[v * 4 + 1], Z = f32[v * 4 + 2], o = nvK * 6;
