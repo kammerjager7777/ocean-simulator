@@ -9,7 +9,8 @@
 // With 1 or 2 the barrel's shade and the sheet's cavity colour default off (flipsh=0, flipsheetcav=0): the box's water
 // takes the sea's own colour; either given in the address still wins.
 const Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(globalThis.location.search) : new URLSearchParams("");
-export const FULLMESH_DEFAULT = 0;
+// (brief 19, round 19c: mode 2 at the old defaults' fps within the reps' spread, simRate 1.00) 2 by default
+export const FULLMESH_DEFAULT = 2;
 export const FLIP_FULLMESH_MODE = (() => { const v = Number(Q.get("flipfullmesh") ?? FULLMESH_DEFAULT); return v === 1 || v === 2 ? v : 0; })();
 // ?flipmeshsteep=s (mode 2): a block of the box's columns is steep where its heights over the 3 x 3 blocks round it span
 // more than s x their width (0.5: the breaking face, not the swell's own slope)

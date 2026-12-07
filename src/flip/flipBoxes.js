@@ -1176,10 +1176,6 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
         }
         remap[v] = -1;
       }
-      // (brief 19, ?flipmeshcl=k, mode 2) the face's vertices (in the region, not standing clear of the first surface: not the
-      // lip or its roof) merged on a grid of k cells (vertex clustering): each takes the first vertex of its grid cell, and a
-      // triangle two of whose corners merge is dropped. The lip keeps the solver's own 0.13 m; the face, a smooth sheet of
-      // water, is drawn at k x 0.13 m with about 1 / k^2 of the vertices (each runs the sea's whole vertex stage)
       const put = (v) => {
         if (remap[v] >= 0) return remap[v];
         const X = f32[v * 4], y = f32[v * 4 + 1], Z = f32[v * 4 + 2], o = nvK * 6;
