@@ -22,9 +22,13 @@ register("./query-loader.mjs", import.meta.url);
 
 const I_ = await import("../src/physics/island.js");
 const { bedRelief, VISUAL_CUT, cutOf, cutT, drawnDepth, abyssOf, openBedY, bedY } = await import("../src/render/seabed.js");
-const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, setReefMode, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_FINE, SHELF_MAX } = I_;
+const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_FINE, SHELF_MAX } = I_;
 
 const fails = [];
+// Brief 24: BEDRAMP=1 node tools/island-profile.mjs runs every check with the beach's two-part toe (?bedramp=1).
+const RAMP = process.env.BEDRAMP ? { slope: Number(process.env.BEDRAMP) === 1 ? 0.2 : Number(process.env.BEDRAMP), knee: Number(process.env.BEDRAMPD) || 5 } : null;
+const setReefMode = (m) => I_.setReefMode({ ...m, ramp: RAMP });
+setReefMode({ old: false });
 const fail = (msg) => { fails.push(msg); };
 
 // ---- the GLSL core as JS -------------------------------------------------------------
@@ -55,7 +59,7 @@ setReefMode({ old: true }); const coreJsOld = { reef: glslToJs(islandCoreGlsl("r
   for (const t of Object.keys(only)) for (const o of Object.keys(only)) if (o !== t) for (const w of only[o])
     if (new RegExp(`\\b${w}\\b`).test(islandCoreGlsl(t))) fail(`islandCoreGlsl(${t}) carries ${o}'s ${w}`);
 }
-const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF", "uIsG", "uIsH", "uIsI", "uIsJ", "uIsK", "uIsR", "uIsS"];
+const UNIS = ["uIsA", "uIsB", "uIsC", "uIsD", "uIsE", "uIsF", "uIsG", "uIsH", "uIsI", "uIsJ", "uIsK", "uIsR", "uIsS", "uIsT"];
 function glslFor(I) {
   const u = islandUniformVecs(I);
   // Uniforms go to the card as float32.
@@ -453,7 +457,7 @@ if (process.argv.includes("--report")) {
 
 if (fails.length) {
   console.error(`island profile: ${fails.length} failure(s)`);
-  for (const m of fails.slice(0, 60)) console.error("  " + m);
+  for (const m of fails.slice(0, process.env.ALLFAILS ? fails.length : 60)) console.error("  " + m);
   process.exitCode = 1;
 } else {
   console.log("island profile ok: GLSL = JS within 1 mm, no NaN, joins C0/C1, toe on the shelf at Rbank, reef flat, 30-45 deg fore-reef, beach 1:8 swash face, trough and bar(s) as designed at the caps, onto the Dean A 0.1 shoreface, beach toe under its cap, rocky 70 deg cliff / -1.2 m bench / 40 deg drop (or forced to land inside the wall), the shelf at every wall point and corner, visual map monotone and drawn at real height, waterline fixed, depth cap at the designed slope (0.5-4000 on the deep stops with the island off), #47 island-off drawn depth strictly increasing, 38% to 40 m, true 100-250 m, 250 m bottomless block 500-4000 m");

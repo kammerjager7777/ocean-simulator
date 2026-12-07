@@ -87,11 +87,25 @@ let reefSeed = REEF_SEED;
 // before it counts as forced, and the 1:10 nearshore zone ends by half the room (was 3/4), so the drop-off starts there.
 const BEACH_SHELF_OLD = REEF_Q.get("beachshelf") === "old";
 let beachShelfOld = BEACH_SHELF_OLD;
+// Brief 24 (#159), ?bedramp= (beach only, off by default): the toe seaward of the bar is a two-part
+// approach, a gentle ramp at a slope of BED_RAMP.slope (?bedramp=1: 0.2; or the slope itself, 0.05-0.5)
+// from the end of the nearshore zone (Rt0) down to BED_RAMP.knee m (?bedrampd=, default 5), then a
+// steeper scarp to the shelf, its foot at the shallowest wall radius (Rwall) instead of Rland. The bar,
+// trough, inner beach, face and crown do not move. Only where the old toe is steeper than the ramp and
+// the two parts fit in the room (islandShape). The worker gets it from the bake (setReefMode).
+const BED_RAMP_Q = REEF_Q.get("bedramp");
+const BED_RAMP = (() => {
+  const v = Number(BED_RAMP_Q);
+  if (BED_RAMP_Q === null || BED_RAMP_Q === "" || !Number.isFinite(v) || v <= 0) return null;
+  const kq = Number(REEF_Q.get("bedrampd"));
+  return { slope: v === 1 ? 0.2 : Math.min(0.5, Math.max(0.05, v)), knee: Number.isFinite(kq) && kq > 0 ? Math.min(15, Math.max(2, kq)) : 5 };
+})();
+let bedRamp = BED_RAMP;
 const BEACH_TOE_MAX = 0.3;
 // The page uses the deeper beach shelf (the clusters keep their heads off its drop-off).
 export const BEACH_SHELF10 = !BEACH_SHELF_OLD;
-export const REEF_MODE = { old: REEF_OLD, seed: Number.isFinite(REEF_SEED) ? REEF_SEED : null, shelfOld: BEACH_SHELF_OLD };
-export function setReefMode(m) { if (m) { reefOld = !!m.old; reefSeed = Number.isFinite(m.seed) ? m.seed : NaN; beachShelfOld = !!m.shelfOld; } }
+export const REEF_MODE = { old: REEF_OLD, seed: Number.isFinite(REEF_SEED) ? REEF_SEED : null, shelfOld: BEACH_SHELF_OLD, ramp: BED_RAMP };
+export function setReefMode(m) { if (m) { reefOld = !!m.old; reefSeed = Number.isFinite(m.seed) ? m.seed : NaN; beachShelfOld = !!m.shelfOld; bedRamp = m.ramp && m.ramp.slope > 0 ? { slope: m.ramp.slope, knee: m.ramp.knee } : null; } }
 
 // The builder knobs. Slopes are rise over run.
 export const ISLAND_DEFAULTS = Object.freeze({
@@ -473,11 +487,22 @@ function islandShape(size, depth, type, opts) {
   }
   // The toe runs at its mean slope m to the shelf, at Rland at the latest (over at least the
   // 1 m span sandbarBed reads it on, for a shelf just under the reef flat).
-  const Rbank = Rt0 + Math.max(drop / m, 1);
+  let Rbank = Rt0 + Math.max(drop / m, 1);
   // Toe slopes in units of drop / span: starts at the reef-flat or Dean slope, holds
   // toeM through the middle, and lands on the shelf with slope 0.
-  const toeA0 = Math.min((a0 * (Rbank - Rt0)) / drop, 1.6 / B);
+  let toeA0 = Math.min((a0 * (Rbank - Rt0)) / drop, 1.6 / B);
   const toeM = (1 - (B * toeA0) / 2) / (1 - B);
+  // Brief 24 (?bedramp=): the two-part beach toe (islandToeRamp), in the same drop / span units:
+  // a0 -> ramp slope over e, ramp to uK, ramp -> scarp over e, scarp, scarp -> 0 over e.
+  let toeRamp = [0, 0, 0, 0];
+  if (kind === "beach" && bedRamp && m > bedRamp.slope && bedRamp.knee > -yT0 + 0.5) {
+    const RbankR = Math.max(Rbank, Rwall), span = RbankR - Rt0;
+    const e = Math.min(0.15, 4 / span), a0n = (a0 * span) / drop, sR = (bedRamp.slope * span) / drop;
+    const A1 = (e * (a0n + sR)) / 2, uK = e + ((bedRamp.knee + yT0) / drop - A1) / sR;
+    const sM = (1 - A1 - sR * (uK - e) - (e * sR) / 2) / (1 - e - uK);
+    // (Not where the scarp would be steeper than 3, 72 degrees: a deep shelf on a small sea keeps the old toe.)
+    if (uK > e && uK < 1 - 3 * e && sM > sR && (sM * drop) / span <= 3 && a0n < 1.6 / e) { Rbank = RbankR; toeA0 = a0n; toeRamp = [sR, uK, sM, e]; }
+  }
   // Spurs and grooves on the toe, zero slope at both ends of it. At most 0.08 of the
   // drop, so they add under a quarter of the mean slope and never dig below the shelf.
   const spur = Math.min(0.55 * peak, 0.08 * drop) * (kind === "beach" ? 0.5 : 1);
@@ -558,6 +583,8 @@ function islandShape(size, depth, type, opts) {
     toeSlope: m,
     toeA0,
     toeM,
+    // Brief 24: [ramp slope, ramp end u, scarp slope, ease] in drop / span units; all 0 = the old toe.
+    toeRamp,
     // Where the toe lands on the shelf (lump-normalised radius), never past Rland.
     Rbank,
     Rwall,
@@ -689,6 +716,16 @@ export function stillDepth(x, z, depth, I = currentIsland()) {
 // The toe: 0 at the start, 1 on the floor. Slope a0 at the start, m through
 // the middle, 0 on the floor, each change spread over a share b of the span.
 // Its area is 1 because m = (1 - b a0 / 2) / (1 - b).
+// Brief 24: the two-part toe (?bedramp=). Slope a0 eases to the ramp's sR over e, holds it to uK, eases
+// to the scarp's sM over e, holds it, and eases to 0 over the last e. Area 1 (sM is solved for it).
+export function islandToeRamp(u, a0, sR, uK, sM, e) {
+  const A1 = (e * (a0 + sR)) / 2, A2 = A1 + sR * (uK - e), A3 = A2 + (e * (sR + sM)) / 2;
+  if (u < e) return a0 * u + ((sR - a0) * u * u) / (2 * e);
+  if (u < uK) return A1 + sR * (u - e);
+  if (u < uK + e) { const t = u - uK; return A2 + sR * t + ((sM - sR) * t * t) / (2 * e); }
+  if (u < 1 - e) return A3 + sM * (u - uK - e);
+  return 1 - (sM * (1 - u) * (1 - u)) / (2 * e);
+}
 export function islandToe(u, a0, m, b) {
   if (u < b) return a0 * u + ((m - a0) * u * u) / (2 * b);
   if (u > 1 - b) return 1 - (m * (1 - u) * (1 - u)) / (2 * b);
@@ -727,7 +764,8 @@ export function sandbarBed(x, z, depth, I = currentIsland()) {
   } else if (r >= I.Rt0) {
     // Out to the shelf: the fore-reef (or the beach toe) with soft shoulders, C1 at both ends.
     const span = Math.max(I.Rbank - I.Rt0, 1);
-    y = I.yT0 - Math.max(I.yT0 - yFloor, 0) * islandToe((r - I.Rt0) / span, I.toeA0, I.toeM, I.toeShoulder);
+    const R = I.toeRamp;
+    y = I.yT0 - Math.max(I.yT0 - yFloor, 0) * (R && R[0] > 0 ? islandToeRamp((r - I.Rt0) / span, I.toeA0, R[0], R[1], R[2], R[3]) : islandToe((r - I.Rt0) / span, I.toeA0, I.toeM, I.toeShoulder));
   } else if (I.type === "beach") {
     y = beachFaceBed(r, th, I);
     if (r > I.Rbeach) {
@@ -985,6 +1023,8 @@ export function islandUniformVecs(I, cx = I.cx, cz = I.cz) {
     uIsJ: [I.barVar || 0, islandTapSlope(I), I.tide || 0, 0],
     uIsR: I.reef ? [I.reef.thW, I.reef.thT, I.reef.nCh, reefSpurN(I)] : [0, 0, 0, 0],
     uIsS: I.reef ? [I.reef.ch[0], I.reef.ch[1], I.reef.ch[2], I.size / 250] : [0, 0, 0, 1],
+    // Brief 24: the beach's two-part toe (?bedramp=), islandToeRamp; all 0 = the old toe.
+    uIsT: I.toeRamp ? I.toeRamp.slice() : [0, 0, 0, 0],
   };
 }
 export function setIslandUniforms(gl, program, I, cx, cz) {
@@ -1217,7 +1257,17 @@ float islandToe(float u, float a0, float m, float b) {
   if (u > 1.0 - b) return 1.0 - m * (1.0 - u) * (1.0 - u) / (2.0 * b);
   return b * (a0 + m) * 0.5 + m * (u - b);
 }
-${GLSL_HELPERS[t]}// (#41) How much of the spur-and-groove relief the drawn bed shows: 1 (all of it, the physics bed, and
+${t === "beach" && bedRamp ? `float islandToeRamp(float u, float a0, float sR, float uK, float sM, float e) {
+  float A1 = e * (a0 + sR) * 0.5;
+  float A2 = A1 + sR * (uK - e);
+  float A3 = A2 + e * (sR + sM) * 0.5;
+  if (u < e) return a0 * u + (sR - a0) * u * u / (2.0 * e);
+  if (u < uK) return A1 + sR * (u - e);
+  if (u < uK + e) { float t = u - uK; return A2 + sR * t + (sM - sR) * t * t / (2.0 * e); }
+  if (u < 1.0 - e) return A3 + sM * (u - uK - e);
+  return 1.0 - sM * (1.0 - u) * (1.0 - u) / (2.0 * e);
+}
+` : ""}${GLSL_HELPERS[t]}// (#41) How much of the spur-and-groove relief the drawn bed shows: 1 (all of it, the physics bed, and
 // island.js reefBed's own) unless a drawing stage fades it out under a coarse pixel footprint, where its
 // 7.5 m spacing read as a comb. It never moves the physics: only the floor's drawn height and colour and
 // the sea's depth tint at range set it.
@@ -1233,7 +1283,7 @@ ${GLSL_HEAD_ANGLE[pw ? "powers" : "polar"]}  float yFloor = -max(D, 0.5);
   float Rt0 = uIsD.x;
   float yT0 = uIsD.y;
   float y = 0.0;
-${GLSL_BED[t === "reef" && !reefOld ? "reefIrr" : t]}${t === "rocky" ? "" : pw ? GLSL_CROWN_SAND_POWERS : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
+${t === "beach" && bedRamp ? GLSL_BED.beach.replace("islandToe((r - Rt0) / spanT, uIsD.w, uIsE.x, uIsE.w)", "(uIsT.x > 0.0 ? islandToeRamp((r - Rt0) / spanT, uIsD.w, uIsT.x, uIsT.y, uIsT.z, uIsT.w) : islandToe((r - Rt0) / spanT, uIsD.w, uIsE.x, uIsE.w))") : GLSL_BED[t === "reef" && !reefOld ? "reefIrr" : t]}${t === "rocky" ? "" : pw ? GLSL_CROWN_SAND_POWERS : GLSL_CROWN_SAND}  float uS = clamp((r - Rt0) / max(Rbank - Rt0, 1.0), 0.0, 1.0);
   float sp = sin(3.14159265 * uS);
   y += uIsE.y * ${pw ? `(${trig("7", 0.8)})` : "sin(7.0 * th + 0.8)"} * sp * sp;
   y = max(y, yFloor);
@@ -1280,6 +1330,7 @@ uniform vec4 uIsI; // beach outer bar: trough foot radius (0: none), its depth, 
 uniform vec4 uIsJ; // beach bar crests' alongshore rise and fall (share of the depth), the bed's slope bound (view.js), the tide (m, #42), unused
 uniform vec4 uIsR; // the reef's layout (#41, reefBed): wide-flat angle thW, terrace angle thT, passes nCh, spur count
 uniform vec4 uIsS; // the reef's pass angles (3), size / 250
+uniform vec4 uIsT; // brief 24, the beach's two-part toe (?bedramp=): ramp slope, ramp end, scarp slope, ease (drop / span units); 0 = old
 ${ISLAND_CORE_GLSL}
 float islandBedD(vec2 xz, float D) {
   vec2 rel = xz - uIslandC;
