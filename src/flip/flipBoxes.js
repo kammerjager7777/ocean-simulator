@@ -309,7 +309,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
 
   let dead = false, reason = "";
   const boxes = [], groups = [], slots = [], past = [], ghosts = [], orphans = [], foamQ = [];
-  const tot = { spawned: 0, freed: 0, steps: 0, skipped: 0, stretches: 0, late: 0, capped: 0, overBudget: 0, lagged: 0, snaps: 0, snapBusy: 0, foamLaid: 0 };
+  const tot = { spawned: 0, freed: 0, steps: 0, skipped: 0, stretches: 0, late: 0, capped: 0, overBudget: 0, lagged: 0, snaps: 0, snapBusy: 0, foamLaid: 0, meshMs: 0, meshN: 0, meshMsMax: 0, meshKeptMax: 0, meshNvMax: 0 };
   let nextId = 1, nextGroup = 1, lastSpawnTry = -1, cutAt = null;
   const fail = (why) => {
     if (dead) return null;
@@ -1109,6 +1109,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     // the mesh for the sea's program: only what stands clear of the sheet (the columns' water) where the water
     // overturns, and only this box's own part of the stretch (up to the seam with its neighbour)
     let kept = 0, nvK = 0;
+    const tMesh0 = performance.now();   // (brief 15) the mesh's filter and upload, timed (stats: meshMs, meshKeptMax)
     if (r.mesh && VIEW !== "particles") {
       const nv = r.nv, ni = r.ni, f32 = new Float32Array(r.vb.buffer, r.vb.byteOffset, nv * 4), u32 = new Uint32Array(r.vb.buffer, r.vb.byteOffset, nv * 4);
       const aw = grow(slot, "sAw", Float32Array, nv), remap = grow(slot, "sMap", Int32Array, nv), vout = grow(slot, "sV", Float32Array, nv * 6), idx = grow(slot, "sI", Uint32Array, ni);
@@ -1149,6 +1150,8 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx.subarray(0, Math.max(kept, 3)), gl.DYNAMIC_DRAW);
       });
       G.sni = kept;
+      tot.meshMs += performance.now() - tMesh0; tot.meshN += 1; tot.meshMsMax = Math.max(tot.meshMsMax, performance.now() - tMesh0);
+      tot.meshKeptMax = Math.max(tot.meshKeptMax, kept / 3); tot.meshNvMax = Math.max(tot.meshNvMax, nvK);
     } else if (!r.mesh) tot.skipped += 1;
     b.snap = { shift, t, H, A, Sh, Lq, Ux, over, nv: r.nv, ni: r.ni, kept, ns, foamCols };
     if (b.tSnap0 < 0) b.tSnap0 = lastT;
@@ -1886,7 +1889,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     flipcamPose: (id, kind) => { const b = boxes.find((x) => x.id === id); return b && b.tBreak > 0 ? flipcamPose(b, kind) : null; },
     get on() { return !dead; }, get reason() { return reason; },
     boxes: () => boxes.map(info),
-    stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped,
+    stats: () => ({ on: !dead, reason, live: boxes.length, stretches: groups.length, max: MAX_LIVE, spawned: tot.spawned, freed: tot.freed, steps: tot.steps, meshSkipped: tot.skipped, meshMs: tot.meshN ? +(tot.meshMs / tot.meshN).toFixed(2) : 0, meshMsMax: +tot.meshMsMax.toFixed(1), meshTriMax: tot.meshKeptMax, meshVertMax: tot.meshNvMax,
       stretchesSpawned: tot.stretches, stretchesCapped: tot.capped, stationsSkipped: tot.late, lead: LEAD,
       // step 3: the budget and what follows the sea how closely
       budgetMs: BUDGET_MS, msIter, costFrom, frameDt, plannedMs: groups.reduce((a, g) => a + g.cost, 0), overBudget: tot.overBudget, lagged: tot.lagged,

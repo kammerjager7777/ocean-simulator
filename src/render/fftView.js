@@ -256,6 +256,12 @@ const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get(
 // column (the tube's back wall, seen through the mouth) takes the cavity colour, as a mesh pixel over it does (step 7/8).
 const FLIP_SMOOTH = (() => { const v = Number(FLIP_Q8.get("flipsmooth") ?? 1); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(2, v))) : 1; })();
 const FLIP_SHEETCAV = FLIP_Q8.get("flipsheetcav") !== "0";
+// (brief 15, #160) ?flipfullmesh=1 (flipBoxes.js FULLMESH): the box's mesh draws the face under its lip too. The cavity
+// colour (vFlipL, the column's lip over its cavity, step 7, and the cavity ray, step 8) is the jet's: on a vertex at or
+// below the column's first surface (the face) it drew the face as seen through a lip it is not under (round 15z: the dark
+// patch under the lip, its edge the lip's footprint in whole columns), so there it is kept to the vertices that stand
+// clear of the first surface, on the same ramp the mesh's own weight uses (0.35 h to 1.1 h)
+const FLIP_FULLMESH_V = FLIP_Q8.get("flipfullmesh") === "1";
 // (brief 10, #155) ?flipfoamout= m: past a field's ends along the crest (up to m metres), the field's edge row of its foam
 // mask (flipBoxes.js compose: there the strongest foam across that row of the box) is carried on, fading out over m, so
 // the sea's foam cover (with the box's foam laid past its ends, layFoam) shows over the shallows there too
@@ -374,14 +380,14 @@ const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFli
     vSea.w = 0.0;
     vSurfY = yM;
     vFlipS.z = T.y;
-${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow\n" : ""}${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux) {   // (step 8) the cavity along the refracted view ray (flipCavRay), not the column straight down
+${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow\n" : ""}${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux${FLIP_FULLMESH_V ? " && meta.x - T.x > 0.35 * gFlipCell" : ""}) {   // (brief 15: under flipfullmesh not on the face, where its result is not used) (step 8) the cavity along the refracted view ray (flipCavRay), not the column straight down
       vec3 Vv = normalize(eye - vWorld), nn = dot(vNormal, Vv) < 0.0 ? -vNormal : vNormal;
       float cL = flipCavRay(vWorld, refract(-Vv, nn, 1.0 / 1.33));
       // (round 5) where the ray finds none (a thin gap under the lip that a 0.1 m step jumps over), the column's own
       // cavity straight down (step 7) stands
       if (cL >= 0.0) vFlipL.xy = vec2(1.0, cL) * T.y;
     }
-` : ""}
+` : ""}${FLIP_FULLMESH_V ? "    vFlipL *= smoothstep(0.35 * gFlipCell, 1.1 * gFlipCell, meta.x - T.x);   // (brief 15) the cavity colour on the jet only, not the face\n" : ""}
     // (step 6, brief item 2) the barrel's shade on the jet: full on its down-facing underside; its other faces over the
     // cavity take ?flipshtop= of it (0.6, round 3): the sea's colour for a mesh pixel is a column of water from its height
     // down to the sand, but a thin lip over the barrel shows the dark cavity behind it, not the bed
