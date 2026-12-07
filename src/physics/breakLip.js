@@ -63,6 +63,7 @@ export function lipLandTime(H, c) {
 export function createLipTracker() {
   const n = BREAK_RAYS;
   const data = new Float32Array(n * LIP_ROWS * 4);
+  const extra = new Float32Array(n);   // (brief 15) each station's crest moved on past the linear one (breakfront + breakbore, m)
   let version = -1, st = null;
   const stats = { stations: 0, live: 0, maxH: 0, plunging: 0, spilling: 0 };
   const jump = new Uint8Array(n), ease = new Float32Array(n).fill(1);
@@ -152,7 +153,7 @@ export function createLipTracker() {
     let live = 0, maxH = 0, stations = 0;
     for (let q = 0; q < n; q += 1) {
       const o = q * LIP_ROWS * 4, x = X[q], z = Z[q];
-      let H = 0, tau = -99, d = 0, strength = 0, aL = 1, Tb = 1;
+      let H = 0, tau = -99, d = 0, strength = 0, aL = 1, Tb = 1; extra[q] = 0;
       if (str[q] > 0 && wW > 0) {
         stations += 1;
         // Z = sum over the swell band's four components and two arrivals of amp e^(i phase): shoreMod's terms
@@ -178,6 +179,7 @@ export function createLipTracker() {
         aL = lipLandTime(H, C[q]);
         // the time the wave takes to steepen: its travel up the slope from LIP_BUILD_DEPTH deeper, at most 0.4 of its length
         Tb = Math.min((0.4 * 2 * Math.PI) / K[q], Math.max(LIP_BUILD * H, (LIP_BUILD_DEPTH * hbW) / slope)) / C[q];
+        const dLin = d;
         if (BREAK_FRONT > 0 && tau > -Tb) { const u = Math.min(1, (tau + Tb) / Tb); d += BREAK_FRONT * H * u * u * (3 - 2 * u); }
         if (BREAK_BORE > 0 && tau > 0) {
           // the extra travel since the break: (cb - c) times the integral of the speed's ramp, smoothstep over aL
@@ -185,6 +187,7 @@ export function createLipTracker() {
           const ramp = tau < Tr ? Tr * (u * u * u - 0.5 * u * u * u * u) : 0.5 * Tr + (tau - Tr);
           d += BREAK_BORE * Math.max(0, cb - C[q]) * ramp;
         }
+        extra[q] = d - dLin;
         const big = Math.min(1, Math.max(0, (H / Math.max(Hb, 1e-3) - 0.55) / 0.25));
         strength = str[q] * big * big * (3 - 2 * big);
         if (strength > 0 && tau > -Tb && tau < aL + 1.5) { live += 1; if (H > maxH) maxH = H; }
@@ -208,7 +211,7 @@ export function createLipTracker() {
     for (let q = 0; q < n; q += 1) { if (ease[q] < 1) { data[q * R + 7] *= ease[q]; data[q * R + 15] *= ease[q]; ease[q] = 1; } }
     stats.stations = stations; stats.live = live; stats.maxH = maxH;
     { let a = 0, b = 0; for (let q = 0; q < n; q += 1) { if (data[q * R + 7] > 0) a += 1; if (data[q * R + 15] > 0) b += 1; } stats.plunging = a; stats.spilling = b; }
-    return { data, n, rows: LIP_ROWS, cx: I.cx, cz: I.cz };
+    return { data, n, rows: LIP_ROWS, cx: I.cx, cz: I.cz, extra };
   }
   return { update, stats };
 }

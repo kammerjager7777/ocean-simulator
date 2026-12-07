@@ -1191,9 +1191,11 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
     // (step 5, round 3) ... and it follows the box's own crest: the box's wave gains 8 to 10 m on the tracker's by the break
     // (NOTES-5 entry 22), which is most of a short box's room in front. The measured offset (the tiles' middle value, low-passed
     // 0.5 s, never back) is added to the grid's travel (?flipfollow=0: the tracker's speed alone).
+    // (brief 15) The offset is taken against the linear tracker: with ?breakfront / ?breakbore the tracker runs ahead of it
+    // by lip.extra, which the grid (at c) does not take.
     if (FOLLOW > 0) {
       const offs = [];
-      for (const b of tiles) if (b.align) { const v = b.align.off.slice(1, 4).filter(Number.isFinite).sort((x, y) => x - y); if (v.length) offs.push(v[v.length >> 1]); }
+      for (const b of tiles) if (b.align) { const v = b.align.off.slice(1, 4).map((o, n) => o + (b.align.ex ? b.align.ex[n + 1] : 0)).filter(Number.isFinite).sort((x, y) => x - y); if (v.length) offs.push(v[v.length >> 1]); }
       if (offs.length) { offs.sort((x, y) => x - y); const want = clamp(FOLLOW * offs[offs.length >> 1], 0, FOLLOW_MAX); g.follow = Math.max(g.follow || 0, (g.follow || 0) + (1 - Math.exp(-Math.max(0, f.simTime - (g.followT ?? f.simTime)) / 0.5)) * (want - (g.follow || 0))); }
       g.followT = f.simTime;
     }
@@ -1572,7 +1574,7 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
       // before the tracker's break (tau 0) the box's line overturned (s). Logged every 0.25 s.
       if (lip && !f.paused) for (const b of boxes) {
         if (!b.live || !b.crestRows || b.crestT === b.alignT) continue;
-        const d = lip.data, acc = b.crestRows.map(() => [0, 0, 0, 0]), dtA = Math.max(0, b.crestT - (b.alignT ?? b.crestT));
+        const d = lip.data, acc = b.crestRows.map(() => [0, 0, 0, 0, 0]), dtA = Math.max(0, b.crestT - (b.alignT ?? b.crestT));
         b.alignT = b.crestT;
         b.crestDbg = DIAG ? [] : null;   // (brief 13) the middle row's stations, for the diag
         for (let qi = 0; qi < BREAK_RAYS; qi += 1) {
@@ -1580,12 +1582,13 @@ const SH_ON = num("flipsh", 1) > 0, SH_GAP = clamp(num("flipshgap", 0.2), 0.05, 
           if (!(sq.H > 0.3)) continue;
           const [X, Z] = toLocal(b, sq.x + sq.hx * sq.d, sq.z + sq.hz * sq.d);
           if (X < b.shift * b.h - 12 || X > (b.shift + b.nx) * b.h + 12) continue;
-          b.crestRows.forEach((r, n) => { if (Math.abs(Z - r.z) < 1) { if (n === 2 && DIAG) (b.crestDbg || (b.crestDbg = [])).push([qi, +X.toFixed(2), +Z.toFixed(2), +sq.H.toFixed(2)]); acc[n][0] += X - sq.c * (f.simTime - b.crestT); acc[n][1] += sq.tau - (f.simTime - b.crestT); acc[n][2] += sq.H; acc[n][3] += 1; } });
+          b.crestRows.forEach((r, n) => { if (Math.abs(Z - r.z) < 1) { if (n === 2 && DIAG) (b.crestDbg || (b.crestDbg = [])).push([qi, +X.toFixed(2), +Z.toFixed(2), +sq.H.toFixed(2)]); acc[n][0] += X - sq.c * (f.simTime - b.crestT); acc[n][1] += sq.tau - (f.simTime - b.crestT); acc[n][2] += sq.H; acc[n][3] += 1; if (lip.extra) acc[n][4] += lip.extra[qi]; } });
         }
-        const al = b.align || (b.align = { off: b.crestRows.map(() => NaN), lead: b.crestRows.map(() => NaN), leadNow: 0, z: b.crestRows.map((r) => r.z) }), ka = 1 - Math.exp(-dtA / 0.3);
+        const al = b.align || (b.align = { ex: b.crestRows.map(() => 0), off: b.crestRows.map(() => NaN), lead: b.crestRows.map(() => NaN), leadNow: 0, z: b.crestRows.map((r) => r.z) }), ka = 1 - Math.exp(-dtA / 0.3);
         const rows = b.crestRows.map((r, n) => {
           const a = acc[n], m = a[3] || 1, raw = a[3] ? clamp(r.x - a[0] / m, -3, 14) : NaN, tau = a[3] ? a[1] / m : NaN;
           if (Number.isFinite(raw)) al.off[n] = Number.isFinite(al.off[n]) ? al.off[n] + ka * (raw - al.off[n]) : raw;
+          if (a[3]) al.ex[n] = a[4] / m;   // (brief 15) the tracker's crest past the linear one here (breakfront, breakbore)
           if (b.tOver[n] >= 0 && !Number.isFinite(al.lead[n]) && Number.isFinite(tau)) al.lead[n] = clamp(-(tau - (b.crestT - b.tOver[n])), -0.3, 0.8);
           return { z: +r.z.toFixed(1), box: +r.x.toFixed(2), y: +r.y.toFixed(2), over: r.over, tOver: +b.tOver[n].toFixed(2), trk: a[3] ? +(a[0] / m).toFixed(2) : null, off: Number.isFinite(raw) ? +raw.toFixed(2) : null,
             offLp: Number.isFinite(al.off[n]) ? +al.off[n].toFixed(2) : null, tau: a[3] ? +tau.toFixed(2) : null, H: a[3] ? +(a[2] / m).toFixed(2) : null, lead: Number.isFinite(al.lead[n]) ? +al.lead[n].toFixed(2) : null };
