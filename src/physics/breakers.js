@@ -21,6 +21,7 @@
 // ?curl=old: none of this runs, the bake is asked for nothing more, and the page is 0.11's exactly.
 // ?curldbg=1: the break lines drawn on the bed, coloured by kind (view.js, createBreakDebug).
 import { GRAVITY } from "./gravity.js";
+import { SWELL_GAMMA } from "./swellLimits.js";
 import { wavenumber } from "./spectrum.js";
 import { sandbarBed } from "./island.js";
 import { SHORE_ARRIVALS, SHORE_SWELL, LAND_DEPTH } from "./shoreBake.js";
@@ -30,7 +31,7 @@ export const CURL_OLD = Q.get("curl") === "old";
 export const CURL_ON = !CURL_OLD;
 export const CURL_DBG = CURL_ON && Q.get("curldbg") !== null && Q.get("curldbg") !== "0" ? Number(Q.get("curldbg")) || 1 : 0;
 
-export const BREAK_GAMMA = 0.78;            // McCowan: Hb / hb
+export const BREAK_GAMMA = SWELL_GAMMA;     // McCowan: Hb / hb (0.78; brief 22: ?swellbreak=)
 export const XI_SPILL = 0.5, XI_PLUNGE = 3.3; // Battjes (1974)
 export const BREAK_RAYS = 720;              // lines in to the island centre (every half degree)
 // The kinds, as the numbers the break line carries. NONE: the wave reaches the waterline unbroken on that

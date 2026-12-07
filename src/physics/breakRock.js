@@ -38,6 +38,7 @@
 // roller across the bench: lipView.js, bvs) is the surging stretches' alone, cliff or gentle shore.
 // ?rock=0: none of it (LIP_ROWS stays 4, the page is 0.12.1's). ?curl=old: never built.
 import { GRAVITY } from "./gravity.js";
+import { swellLim } from "./swellLimits.js";
 import { wavenumber } from "./spectrum.js";
 import { sandbarBed } from "./island.js";
 import { SHORE_ARRIVALS, SHORE_SWELL } from "./shoreBake.js";
@@ -308,7 +309,7 @@ export function createRockTracker() {
         re += amp * Math.cos(ph); im += amp * Math.sin(ph); vr += 0.5 * amp * amp;
       }
       const hb = HB[q], Hb = Math.max(HBW[q], 1e-3), slope = Math.max(SL[q], 0.06);
-      const cap = Math.min(1, (BREAK_GAMMA * hb) / Math.max(4 * Math.sqrt(vr), 1e-4));
+      const cap = swellLim(hb, 4 * Math.sqrt(vr));   // (brief 22: the drawn clamp's profile)
       const H = 2 * Math.hypot(re, im) * cap;
       let dth = Math.PI / 2 - Math.atan2(im, re);
       dth -= 2 * Math.PI * Math.round(dth / (2 * Math.PI));

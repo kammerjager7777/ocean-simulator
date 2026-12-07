@@ -24,6 +24,7 @@
 // Only stations whose breaker is plunging by its Iribarren number carry any of it: a collapsing or surging stretch
 // gets no barrel, a spilling one no lip. ?curl=old: none of it.
 import { GRAVITY } from "./gravity.js";
+import { swellLim } from "./swellLimits.js";
 import { wavenumber } from "./spectrum.js";
 import { SHORE_ARRIVALS, SHORE_SWELL } from "./shoreBake.js";
 import { BREAK_STRIDE, BREAK_NONE, BREAK_RAYS, BREAK_GAMMA, CURL_ON, XI_SPILL, XI_PLUNGE } from "./breakers.js";
@@ -170,7 +171,7 @@ export function createLipTracker() {
         }
         const hb = HB[q], Hb = HBW[q], slope = Math.max(SL[q], 0.06);
         // the layer's own height cap (shoreMod: Hs at most 0.78 of the depth)
-        const cap = Math.min(1, (BREAK_GAMMA * hb) / Math.max(4 * Math.sqrt(vr), 1e-4));
+        const cap = swellLim(hb, 4 * Math.sqrt(vr));   // (brief 22: the drawn clamp's profile)
         H = 2 * Math.hypot(re, im) * cap;
         // sin(theta) is the height: the crest is where theta = pi / 2, (pi / 2 - theta) / k further along the heading
         let dth = Math.PI / 2 - Math.atan2(im, re);

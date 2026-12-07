@@ -157,6 +157,7 @@ import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { LIP_ON, LIP_SHAPE_GLSL } from "../physics/breakLip.js";
 import { FLIP_FULLMESH_MODE } from "../flip/flipFlags.js";
+import { SWELL_LIM_GLSL } from "../physics/swellLimits.js";
 import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0, shoreFadeGLSL, WRAP_DBG, WRAP_ON } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
@@ -907,7 +908,7 @@ vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
   vec4 d = texelFetch(coastState, o + i1, 0);
   return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
 }
-${SHORE_FADE_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
+${SHORE_FADE_GLSL}${SWELL_LIM_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
 float shoreFade(vec2 p, out float hh) {
   hh = 0.0; gShoreEdge = 0.0;${WRAP_ON ? " gShoreWD = 1.0;" : ""}
   vec2 uv = (p - uMapOrigin) / uMapSpan;
@@ -976,7 +977,7 @@ ${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1
 ${SURF10_V ? `  // (the two counts are kept in step by SHORE_PH0 and the second arrival's lead, so they part by a part of a wave:
   // a plain blend has no wrap to cross)
   gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), smoothstep(0.08, 0.6, aA / max(aB, vec3(1e-5)))) / 6.2831853;` : "  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;"}
-${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
+${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = swellLim(hh, 4.0 * sqrt(var));
   // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
   // the back of a long one are squeezed and stand higher on its crest, and are drawn out and
   // lie lower in its trough (Longuet-Higgins and Stewart), so the wind sea's height, shift and

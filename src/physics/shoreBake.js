@@ -19,6 +19,7 @@
 // Pure and deterministic: no DOM, no clock in the result. Runs in shoreBakeWorker.js for the
 // page and directly in tools/shore-bake-test.mjs.
 import { GRAVITY } from "./gravity.js";
+import { SWELL_GAMMA } from "./swellLimits.js";
 import { wavenumber } from "./spectrum.js";
 import { islandAt, sandbarBed, setReefMode } from "./island.js";
 
@@ -61,7 +62,7 @@ export const BEACH_LOSS_DEPTH = 0.6;
 // (k 0.10, inside the 0.1 to 0.2 the model is fitted with; at its laboratory 0.15 a 2.5 m swell that
 // starts to break 4.8 m deep on the 1000 m sea's shoreface was down to Hs 0.50 of the depth on the
 // outer bar's crest, a third of it under the surf's threshold; at 0.10, 0.56 and none.)
-export const BEACH_BREAK = Object.freeze({ on: 0.6, stable: 0.42, k: 0.10, cap: 0.78 });
+export const BEACH_BREAK = Object.freeze({ on: 0.6 * SWELL_GAMMA / 0.78, stable: 0.42, k: 0.10, cap: SWELL_GAMMA });   // (brief 22: ?swellbreak= scales the onset and the cap; 0.78: on 0.6, cap 0.78 as before)
 export const RAY_SMOOTH = 3;      // metres: blur of the counted ray energy (takes the count's grain off, no more)
 export const DIFFRACT_RANGE = 40;  // metres: the range the diffraction into a shadow is worked out for (the island's own scale)
 // #8 (34.38) the wind sea's wrap: its three bands work their diffraction into the island's shadow out to

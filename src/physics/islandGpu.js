@@ -7,6 +7,7 @@
 import { GRAVITY } from "./gravity.js";
 import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW, BEACH_SHELF10 } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
+import { SWELL_LIM_GLSL } from "./swellLimits.js";
 import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK, SWASH_OLD, SWELLWRAP_OLD, RECEDE_OLD, shoreFadeGLSL } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
@@ -45,7 +46,7 @@ vec4 shoreTile(int b, vec2 p) {
 // amplitude x (sin, cos) of its phase, the swell's variance and the whole layer's (m^2), as drawn (after the depth limit).
 vec2 gShoreQ = vec2(0.0);
 float gShoreVarQ = 0.0, gShoreVar = 0.0;
-${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
+${SHORE_FADE_GLSL}${SWELL_LIM_GLSL}float shoreEta(vec2 p, float eta, float D) {
   gShoreQ = vec2(0.0); gShoreVarQ = 0.0; gShoreVar = 0.0;
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
@@ -76,7 +77,7 @@ ${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
   }
   // the wind sea rides the swell (shoreMod, mQ)
   float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
-  float lim = min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4));
+  float lim = swellLim(D, 4.0 * sqrt(var));
   gShoreQ = lim * vec2(hQ, hQc); gShoreVarQ = lim * lim * varQ; gShoreVar = lim * lim * var;
   return mQ * wF * eta + lim * (mQ * hS + hQ);
 }

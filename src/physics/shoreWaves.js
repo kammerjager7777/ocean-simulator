@@ -18,6 +18,7 @@ import { peakScale } from "./steepness.js";
 import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, SHORE_SWELL, SHORE_TILE_BANDS, SWELL_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
 import { REEF_MODE } from "./island.js";
 import { CURL_ON } from "./breakers.js";
+import { SWELL_CAP, SWELL_GAMMA, swellLim } from "./swellLimits.js";
 
 const Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 // ?island=1 only, and on unless ?shore=0. Off, every shader and the atlas are as they were.
@@ -92,7 +93,7 @@ export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 //    side.
 export const SWELL_OFFSET_DEG = 25;
 export const SWELL_PERIODS = Object.freeze([8, 13]);
-export const SWELL_HEIGHTS = Object.freeze([0.3, 2.5]);
+export const SWELL_HEIGHTS = Object.freeze([0.3, 2.5]);   // (the wind-derived swell's hold; brief 22: the user's cap is SWELL_CAP, ?swellcap=)
 // age: 0 young .. 1 old. windSpeed: m/s. windDir: radians, the wind's heading (as the bake's dir).
 // Returns { on, dir (radians, toward), period (s), height (m, significant), amount (0..1) }.
 export function swellFromSea(age, windSpeed, windDir) {
@@ -126,7 +127,7 @@ export const SWELL_SPREAD_DEFAULT = (SWELL_SPREAD - SWELL_SPREAD_RANGE[0]) / (SW
 // cyan arrow the direction; ?swellH=, ?swellT=, ?swelldir= carry them, ?swell=0 is off). A field the
 // user has not touched is null and keeps following swellFromSea. The direction override is an
 // absolute heading in degrees, counted like the wind control (toward), not an offset from the wind.
-export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, SWELL_HEIGHTS[1]] });
+export const SWELL_LIMITS = Object.freeze({ period: [8, 18], height: [0, SWELL_CAP] });
 // ?swell=1 with no ?swellH= turns it on at this height (as before 0030a81).
 export const SWELL_ON_HEIGHT = 1.4;
 export function swellUserFromSearch(search) {
@@ -167,7 +168,7 @@ export const SWELL_SHADE = 3;
 // Depth-limited breaking (Miche): a swell wave higher than this share of the still depth under it
 // breaks. The sea shader draws its surf there (view.js, the island's surf). On the beach the bake
 // breaks the swell itself (shoreBake.js, BEACH_BREAK) and the surf follows the bake's breaking.
-export const SWELL_BREAK = 0.78;
+export const SWELL_BREAK = SWELL_GAMMA;   // (brief 22: ?swellbreak=, 0.78 the old sea)
 // The swell band's four components sit closer together than a wind-sea band's: in frequency
 // (+-6% against +-15%) and in heading (0.4 of the scatter).
 const SWELL_FREQ = 0.06, SWELL_HEAD = 0.4;
@@ -494,7 +495,7 @@ export function createShoreWaves() {
     }
     // the wind sea rides the swell (shoreMod, mQ)
     const mQ = 1 + Math.min(0.6, Math.max(-0.6, last.swMod * hQ));
-    return mQ * wF * eta + Math.min(1, (0.78 * D) / Math.max(4 * Math.sqrt(vr), 1e-4)) * (mQ * hS + hQ);
+    return mQ * wF * eta + swellLim(D, 4 * Math.sqrt(vr)) * (mQ * hS + hQ);
   }
 
   return { update, etaAt, get bake() { return bake; }, stats };
