@@ -16,7 +16,7 @@ import { GRAVITY } from "./gravity.js";
 import { wavenumber, peakAngularFrequency } from "./spectrum.js";
 import { peakScale } from "./steepness.js";
 import { SHORE_N, SHORE_BANDS, SHORE_ARRIVALS, SHORE_SPREAD, SHORE_SWELL, SHORE_TILE_BANDS, SWELL_SPREAD, shoreBandPeriods, bakeShore } from "./shoreBake.js";
-import { REEF_MODE } from "./island.js";
+import { REEF_MODE, ISLAND_PAGE_TYPE } from "./island.js";
 import { CURL_ON } from "./breakers.js";
 import { SWELL_CAP, SWELL_GAMMA, swellLim } from "./swellLimits.js";
 
@@ -93,6 +93,11 @@ export const SHORE_ROWS = SHORE_ON ? SHORE_TILE_BANDS * SHORE_N : 0;
 //    side.
 export const SWELL_OFFSET_DEG = 25;
 export const SWELL_PERIODS = Object.freeze([8, 13]);
+// Brief 23: the beach (island=1&islandtype=beach) holds its derived swell at BEACH_SWELL_H (4 m, at most
+// SWELL_CAP) whatever the wind and sea age: its period still follows the sea age. The user's own ?swellH=,
+// ?swell=0 or the Swell box still win (resolveSwell). ?beachswell=0: the wind-derived swell as before.
+// Reef, rocky, island off and ?shore=0 are unchanged.
+export const BEACH_SWELL_H = SHORE_ON && ISLAND_PAGE_TYPE === "beach" && Q.get("beachswell") !== "0" ? Math.min(4, SWELL_CAP) : 0;
 export const SWELL_HEIGHTS = Object.freeze([0.3, 2.5]);   // (the wind-derived swell's hold; brief 22: the user's cap is SWELL_CAP, ?swellcap=)
 // age: 0 young .. 1 old. windSpeed: m/s. windDir: radians, the wind's heading (as the bake's dir).
 // Returns { on, dir (radians, toward), period (s), height (m, significant), amount (0..1) }.
@@ -102,7 +107,7 @@ export function swellFromSea(age, windSpeed, windDir) {
   // #11: a sea age past 1 (older swell) lengthens it by up to 3 s (age 1.3), inside SWELL_LIMITS.period.
   const older = 10 * Math.min(0.3, Math.max(0, (Number(age) || 0) - 1));
   const period = Math.round(Math.min(18, SWELL_PERIODS[0] + (SWELL_PERIODS[1] - SWELL_PERIODS[0]) * amount + older) * 4) / 4;
-  const height = amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
+  const height = BEACH_SWELL_H > 0 ? BEACH_SWELL_H : amount * Math.min(SWELL_HEIGHTS[1], Math.max(SWELL_HEIGHTS[0], 0.125 * Math.max(0, Number(windSpeed) || 0)));
   return { on: height > 0.005, dir: (Number(windDir) || 0) + (SWELL_OFFSET_DEG * Math.PI) / 180, period, height, amount, spread: SWELL_SPREAD };
 }
 // #70: with the island off (the open sea, no shore layer) the swell is its own sea, not the local
