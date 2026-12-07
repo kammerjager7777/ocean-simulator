@@ -210,7 +210,10 @@ export async function createFlipBoxes({ gl, islandGpu }) {
   // ?fliptaperk= 1/s at the wall); the diffuse particles' emission gain (?flipspray=, 0: none) and the wave-crest potential's speed
   // threshold in wave speeds (?flipcrest=); blobs under ?flipblob= cells are not meshed; ?flipqueue= frames of box work the sea may run ahead
   const JET = clamp(num("flipjet", 0), 0, 2);   // (step 9) see vOf
-  const AMP_K = clamp(num("flipampk", 1), 0, 1);   // (step 6b: 1, the owner's call for a bigger throw; 0.7 by URL for comparison (step 6 rounds 1 to 8)) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
+  // (brief 21, Michael: drop the boost) default 0: the seeded wave, the zones' targets (and so tgtVel's velocities) and the volume
+  // reference are the sea's own wave, amp 1.0. ?flipampk=1 (or =1.6) is the old boost: x (the stations' height over the box's
+  // middle-line swell), at most 1.6 (on the beach scene, the cap); values in 0..1 scale toward it as before.
+  const AMP_K = clamp(num("flipampk", 0), 0, 1);   // (was 1: step 6b, the owner's call for a bigger throw)   // (step 6b: 1, the owner's call for a bigger throw; 0.7 by URL for comparison (step 6 rounds 1 to 8)) how far the seeded wave is scaled toward the stations' height (round 2: 0 breaks 0.4 to 0.9 s late, 1 about 0.6 s early)
   const ITS = Math.round(clamp(num("flipits", 24), 8, 400)), OMEGA = clamp(num("flipomega", 1.6), 1, 1.95);
   const TAPER_M = clamp(num("fliptaper", 6), 0, 12), TAPER_K = clamp(num("fliptaperk", 2), 0, 20), SPRAY_GAIN = clamp(num("flipspray", 4), 0, 100), CREST = clamp(num("flipcrest", 1), 0.5, 2);
   const BLOB = Math.round(clamp(num("flipblob", 24), 0, 40))   /* (step 6b: 24, was 8: smaller detached pieces drew as grey flecks along the thrown lip; they are spray now) */, QUEUE = Math.round(clamp(num("flipqueue", 1), 1, 4));
