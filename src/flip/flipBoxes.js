@@ -79,7 +79,7 @@ const FLOOR_DEF = 1.15;                                // the box's floor, break
 const LAG_DEF = 1.0;                               // s a stretch may trail the sea before it is faded out early
 const U_PLAN = 2.2;                                // the fastest water of a breaking box, in wave speeds (the plan's guess for the step)
 const AW = 256, SLOT_H = 512, SLOTS = 4, AUXX = 128;           // the sea's atlas of stretch fields: a slot a stretch
-const GHOST_T = 8;                                 // s a freed stretch's foam mask is kept for the sea
+const GHOST_T0 = 8;                                 // s a freed stretch's foam mask is kept for the sea
 const VCAP = 1 << 19, ICAP = 3 << 19;              // mesh vertices and indices a box
 const SUB_MAX = 32;                                // substeps a frame at most (step 4: as many as reach the sea's time; this only stops a runaway)
 const CATCH = 0.002;                               // s: a box this close behind the sea's clock is level with it
@@ -358,7 +358,11 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   // lip still in the air as well: the breaking lip throws spray before the splash-up. 0 = step 6's rule (spray only where the
   // lip has landed). The lip's own water and its aeration are not touched.
   const LIPSPRAY = clamp(num("fliplipspray", 0), 0, 4);
-  const FOAM = q.get("foam") === "1";   // (brief 26, #161) whitewater look (FOAM_VS / FOAM_FS; view.js FLIP_FOAM); off by default
+  const FOAM = q.get("foam") === "1";
+  // (brief 26 stage 2) with ?foam=1 a freed stretch's foam mask stays ~30 s (its fade 5 s -> 12 s, kept 30 s), and layFoam
+  // lays more, smaller, lace-broken patches: up to 32 a frame (192 at free), each a 0.5-1.2 m splat and a smaller satellite
+  // off it, brighter fresh and heavier residual; columns already dense with foam are picked less (the emission limit)
+  const GHOST_T = FOAM ? 30 : GHOST_T0, MASK_T = FOAM ? 12 : 5;   // (brief 26, #161) whitewater look (FOAM_VS / FOAM_FS; view.js FLIP_FOAM); off by default
   // ?fliplipsz= the in-flight spray's sprite size (x; its weight / the same): 1 = the landed spray's (round 11d: rows of bright dots along the lip from q3)
   const LIPSZ = clamp(num("fliplipsz", 1), 1, 6);
   // (brief 12, #157) ?flipmist=k: the solver sheds fine mist off the wave crest (flipKernels g2p) at k x the crest's spray rate:
@@ -961,6 +965,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     if (!n || !b.snap || !b.foamList) return;
     const want = last ? Math.min(96, n) : Math.min(12, n), x0 = b.snap.shift * b.h, k = last ? 1 : b.kNow;
     if (k < 0.05) return;
+    if (FOAM) { layFoamLace(b, last, n, x0, k); return; }
     for (let e = 0; e < want; e += 1) {
       const j = Math.min(n - 1, Math.floor(frnd() * n)), m = b.foamList[j * 2], cnt = b.foamList[j * 2 + 1];
       const i = m % b.nx, kz = (m - i) / b.nx;
@@ -972,6 +977,19 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
         const wo = toWorld(b, x0 + (i + frnd()) * b.h, Zl < 0.5 * b.W ? -d : b.W + d);
         if (fo > 0.03) pushFoam(wo[0], wo[1], 0.7 + 0.9 * frnd() + (last ? 0.4 : 0), fo, Math.min(0.9, last ? 0.85 * fo + 0.2 : 0.7 * fo));
       }
+    }
+  }
+  function layFoamLace(b, last, n, x0, k) {
+    const want = last ? Math.min(192, n) : Math.min(32, n);
+    for (let e = 0, tries = 0; e < want && tries < 3 * want; tries += 1) {
+      const j = Math.min(n - 1, Math.floor(frnd() * n)), m = b.foamList[j * 2], cnt = b.foamList[j * 2 + 1];
+      if (frnd() > 6 / (6 + cnt)) continue;   // the emission limit: dense columns already carry their foam
+      e += 1;
+      const i = m % b.nx, kz = (m - i) / b.nx;
+      const w = toWorld(b, x0 + (i + frnd()) * b.h, (kz + frnd()) * b.h);
+      const f = Math.min(0.95, 0.4 + 0.1 * cnt) * k, res = Math.min(0.95, last ? 0.95 * f + 0.25 : 0.85 * f), r = 0.5 + 0.7 * frnd();
+      pushFoam(w[0], w[1], r, f, res);
+      if (!last || e % 2 === 0) { const a = 6.283 * frnd(), d = r * (0.8 + 0.6 * frnd()); pushFoam(w[0] + d * Math.cos(a), w[1] + d * Math.sin(a), 0.5 * r, 0.8 * f, 0.9 * res); }
     }
   }
   globalThis.__oceanFlipFoamK = () => (dead || !foamQ.length ? [] : foamQ.splice(0, foamQ.length));
@@ -1495,8 +1513,8 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     const { nx, h, nxT, cx, cz, totNz, field: F, pz: P, wz } = g;
     let S = -1, any = false;
     for (const b of g.tiles) { b.kNow = tileK(b, simTime); if (b.live && b.snap) { S = Math.max(S, b.snap.shift); any = true; } }
-    if (g.foamAny) { // the foam mask fades (5 s)
-      const dk = Math.exp(-Math.max(dtFrame, 0) / 5), M = g.foamMask; let mx = 0;
+    if (g.foamAny) { // the foam mask fades (5 s; 12 s with ?foam=1)
+      const dk = Math.exp(-Math.max(dtFrame, 0) / MASK_T), M = g.foamMask; let mx = 0;
       for (let m = 0; m < M.length; m += 1) { const v = M[m]; if (v > 0) { const u = v * dk; M[m] = u < 0.02 ? 0 : u; if (u > mx) mx = u; } }
       g.foamAny = mx >= 0.02 ? 1 : 0;
     }

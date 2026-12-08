@@ -200,6 +200,9 @@ const AI32 = "array<atomic<i32>>", AU32 = "array<atomic<u32>>";
 // name → { binds, code, kind: grid | part | one }
 // box: the kernels of a live box (2b). Its bed is a texture (bedTex, bound in every kernel after the buffers), its
 // x/z walls are open, and it has four more kernels: relax, relaxP, shift, fracK. Without it: the tank's, as in 2a.
+// (brief 26 stage 2, #161) ?foam=1: the splash-up. Trapped air (in water that has been through the jet's impact, the
+// impact rows) rolls 2.6 x instead of 1.5 x, so the second plume throws spray and foam. Box only; off: the same text.
+const FOAM_SPLASH = typeof location !== "undefined" && new URLSearchParams(location.search).get("foam") === "1";
 export function flipKernels(bedWgsl, { box = false } = {}) {
   const K = {};
   const BOX = !!box;
@@ -652,7 +655,7 @@ ${BOX ? `      // (step 4) Diffuse particles after Ihmsen et al. 2012, from the 
         var iwc = 0.0;
         if (gl > 1.0e-6 && sp > 1.0e-3) { iwc = smoothstep(0.5, 0.9, dot(p.vel, gn) / (sp * gl)) * smoothstep(0.85 * abs(P.df.w), 1.15 * abs(P.df.w), sp / c0); }
         if (P.df.w > 0.0 && iwc > 0.5 && (p.flags & 2u) == 0u) { p.flags = 2u; p.age = 0.0; }   // (df.w < 0, ?fliplipfoam=0: the lip stays clear water until it lands)
-        let rate = P.df.x * ek * (1.5 * ita + cw * iwc);
+        let rate = P.df.x * ek * (${box && FOAM_SPLASH ? "2.6" : "1.5"} * ita + cw * iwc);
         var s = pcg(i ^ pcg(P.it.x * 9781u + 77u));
         if (f32(s >> 8u) / 16777216.0 < rate * P.tm.x) {
           s = pcg(s); let r1 = f32(s >> 8u) / 16777216.0;
