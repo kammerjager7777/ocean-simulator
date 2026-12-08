@@ -2768,7 +2768,8 @@ function flipSeaFs(src) {
         float fwL = smoothstep(thr - 0.12, thr + 0.12, fwF);
         float ring = smoothstep(0.05, 0.25, fwF) * (1.0 - smoothstep(0.3, 0.55, fwF)) * smoothstep(0.55, 0.72, fn);
         float fw = max(fwL, ring);
-        foamCol = mix(foamCol, foamWhiteG, 0.9 * fw); fa = max(fa, 0.9 * fw);
+        // the inside of a thick patch is not flat paper either: the noise shades its white and its cover a little
+        foamCol = mix(foamCol, foamWhiteG, 0.9 * fw * (0.72 + 0.28 * fn)); fa = max(fa, 0.9 * fw * (0.8 + 0.2 * fn));
       } }
 ` + fc);
   else if (src.split(fc).length === 2) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
