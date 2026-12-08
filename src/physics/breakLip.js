@@ -65,6 +65,17 @@ export function lipLandTime(H, c) {
   return (vu + Math.sqrt(vu * vu + 2 * GRAVITY * drop)) / GRAVITY;
 }
 
+// Brief 25 (#159): the tracker's crest is solved on the drawn swell itself, not extrapolated. The linear crest, (pi / 2 -
+// theta) / k(hb) from the break station, leaves the station's phase at the wavenumber of the break depth over up to half a
+// wavelength. On the 500 m beach's long, gentle approach that put the tracker's crest 7-12 m ahead of the drawn sea's
+// (and its tau about 1 s early). With it on, the same swell sum the sea shader draws (shoreMod) is evaluated along the
+// heading, the bake's phase and height read along it, and the crest found where theta = pi / 2 (secant steps from the
+// linear guess). ?breakcrest=1 on, 0 off; by default on where the sea is larger than 300 m, so the 250 m sea is as
+// before.
+const CREST_Q = Q.get("breakcrest");
+const CREST_S0 = -32, CREST_DS = 1, CREST_NS = 49;   // samples along the heading: -32 .. +16 m from the station
+export function lipCrestSolve(size) { return CREST_Q === "1" ? true : CREST_Q === "0" ? false : Number(size) > 300; }
+
 export function createLipTracker() {
   const n = BREAK_RAYS;
   const data = new Float32Array(n * LIP_ROWS * 4);
@@ -144,7 +155,22 @@ export function createLipTracker() {
         A[q * 8 + a] = bil(tile, 1); PH[q * 8 + a] = bil(tile, 0); // per arrival: the height's share, the bake's psi
       }
     }
-    return { t, P, w, str, mP, mS, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH, omega };
+    // (brief 25) the bake's height share and phase along each working station's heading (lipCrestSolve)
+    let AS = null, PS = null;
+    if (lipCrestSolve(I.size)) {
+      AS = new Float32Array(n * CREST_NS * 2); PS = new Float32Array(n * CREST_NS * 2);
+      for (let q = 0; q < n; q += 1) {
+        if (!(str[q] > 0)) continue;
+        for (let k = 0; k < CREST_NS; k += 1) {
+          const sx = X[q] + HX[q] * (CREST_S0 + k * CREST_DS), sz = Z[q] + HZ[q] * (CREST_S0 + k * CREST_DS);
+          const u = Math.min(N - 1.001, Math.max(0, ((sx - I.mapOriginX) / I.mapSpan) * N - 0.5)), v = Math.min(N - 1.001, Math.max(0, ((sz - I.mapOriginZ) / I.mapSpan) * N - 0.5));
+          const i = Math.floor(u), j = Math.floor(v), tx = u - i, tz = v - j, c0 = j * N + i;
+          const bil = (tile, ch) => (tileAt(tile, c0, ch) * (1 - tx) + tileAt(tile, c0 + 1, ch) * tx) * (1 - tz) + (tileAt(tile, c0 + N, ch) * (1 - tx) + tileAt(tile, c0 + N + 1, ch) * tx) * tz;
+          for (let a = 0; a < Math.min(2, SHORE_ARRIVALS); a += 1) { const tile = SHORE_SWELL * SHORE_ARRIVALS + a, o = (q * CREST_NS + k) * 2 + a; AS[o] = bil(tile, 1); PS[o] = bil(tile, 0); }
+        }
+      }
+    }
+    return { t, P, w, str, mP, mS, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH, omega, AS, PS };
   }
 
   // Once a frame. B: the break lines (breakers.js); bake, shoreU: the shore layer's bake and this frame's components
@@ -153,7 +179,7 @@ export function createLipTracker() {
     if (!LIP_ON || !B || !bake || !shoreU || !I) return null;
     if (B.version !== version) { st = build(B, bake, I); version = B.version; }
     if (!st) return null;
-    const { P, str, mP, mS, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH } = st, S = BREAK_STRIDE;
+    const { P, str, mP, mS, X, Z, HX, HZ, HB, HBW, SL, K, C, arc, A, PH, AS, PS } = st, S = BREAK_STRIDE;
     const sw0 = shoreU.sw0, sw1 = shoreU.sw1, wW = shoreU.swell * shoreU.mix;
     let live = 0, maxH = 0, stations = 0;
     for (let q = 0; q < n; q += 1) {
@@ -177,6 +203,32 @@ export function createLipTracker() {
         let dth = Math.PI / 2 - Math.atan2(im, re);
         dth -= 2 * Math.PI * Math.round(dth / (2 * Math.PI));
         d = dth / K[q];
+        if (AS) {
+          // (brief 25) theta of the drawn swell sum at s m along the heading (the bake read along it, linearly)
+          const thAt = (sv) => {
+            const f = Math.min(CREST_NS - 1.001, Math.max(0, (sv - CREST_S0) / CREST_DS)), k0 = Math.floor(f), tf = f - k0;
+            const px = x + HX[q] * sv, pz = z + HZ[q] * sv;
+            let r2 = 0, i2 = 0;
+            for (let a = 0; a < Math.min(2, SHORE_ARRIVALS); a += 1) {
+              const o0 = (q * CREST_NS + k0) * 2 + a, o1 = o0 + 2, Aa = AS[o0] * (1 - tf) + AS[o1] * tf, Pa = PS[o0] * (1 - tf) + PS[o1] * tf;
+              for (let j = 0; j < 4; j += 1) {
+                const i = (4 * SHORE_SWELL + j) * 4, amp = sw0[i] * Aa * wW;
+                const ph = sw0[i + 1] * (sw1[i + 2 * a] * px + sw1[i + 2 * a + 1] * pz) + sw0[i + 3] * Pa + sw0[i + 2] + a * (1.9 + 2.4 * j);
+                r2 += amp * Math.cos(ph); i2 += amp * Math.sin(ph);
+              }
+            }
+            return Math.atan2(i2, r2);
+          };
+          const wrap = (v) => v - 2 * Math.PI * Math.round(v / (2 * Math.PI));
+          let sv = d;
+          for (let it = 0; it < 4; it += 1) {
+            const th = thAt(sv), g = wrap(thAt(sv + 0.5) - thAt(sv - 0.5));
+            const step = wrap(Math.PI / 2 - th) / Math.max(g, 0.25 * K[q]);
+            sv = Math.min(CREST_S0 + (CREST_NS - 1) * CREST_DS - 0.5, Math.max(CREST_S0 + 0.5, sv + Math.max(-12, Math.min(12, step))));
+            if (Math.abs(step) < 0.02) break;
+          }
+          if (Math.abs(wrap(Math.PI / 2 - thAt(sv))) < 0.2) d = sv;
+        }
         // this wave's own break point: at the depth where its height is 0.78 of it, along the heading
         const hbW = hb * Math.min(1.6, H / Math.max(Hb, 1e-3));
         const shift = Math.min(8, Math.max(-8, (hb - hbW) / slope));
