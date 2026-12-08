@@ -366,6 +366,35 @@ function ghostSquare(ctx, half) {
   ctx.stroke();
   ctx.restore();
 }
+// #111 (0.11.1) the depth drag's ghost, as the size drag's: while the seabed's depth is dragged, the block's outline at
+// the depth it will take (the drawn sand line at each corner for that depth, joined round the bottom), dashed, with a
+// dashed drop from the floor drawn now to it at each corner. ?depthghost=old: none (0.11).
+const DEPTH_GHOST = ui.P.get("depthghost") !== "old";
+// #111 pass 2: the drag only previews. The floor the sea draws and the handles' solid outline stay at the depth the drag
+// started from; the dashed ghost alone shows the depth it will take, which is applied on release (the keys still apply
+// a step at once), as the size drag's ghostSquare leads the applied size. ?depthhold=old: the first pass (the floor
+// follows the drag once the cursor rests, the ghost leading it); ?depthghost=old: no ghost at all (0.11).
+const DEPTH_HOLD = DEPTH_GHOST && ui.P.get("depthhold") !== "old";
+function ghostDepth(ctx, D) {
+  const S = ui.S(), h = S / 2, islandOn = ui.P.get("island") === "1", type = currentIsland().type;
+  const at = bedFor(S, D, islandOn, type), now = bedFor(S, ui.D(), islandOn, type);
+  const cs = [[-h, -h], [h, -h], [h, h], [-h, h]];
+  const bot = cs.map(([x, z]) => ui.proj(x, at(x, z).drawn, z));
+  const from = cs.map(([x, z]) => ui.proj(x, now(x, z).drawn, z));
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = "rgba(236, 239, 242, 0.78)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const a = bot[i], b = bot[(i + 1) % 4];
+    if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+    const f = from[i];
+    if (a && f && Math.hypot(a[0] - f[0], a[1] - f[1]) > 2) { ctx.moveTo(f[0], f[1]); ctx.lineTo(a[0], a[1]); }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
 function make(o) {
   const st = { g: null };
   const kb = ui.slider(o.aria, () => [o.get(), o.vt(o.get())], (e) => {
@@ -517,9 +546,9 @@ function make(o) {
           st.shown = step[0];
           st.vel = step[1];
         }
-        paintDepth = st.shown;
-        // The sim rebuilds only once the cursor has settled, or on pointerup.
-        if (ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.request != null && st.request !== depthAsked()) askDepth(st.request);
+        paintDepth = DEPTH_HOLD ? st.grabDepth : st.shown;
+        // The sim rebuilds only once the cursor has settled, or on pointerup (#111 pass 2: on pointerup only).
+        if (!DEPTH_HOLD && ui.now - (st.settleAt || 0) >= DEPTH_SETTLE && st.request != null && st.request !== depthAsked()) askDepth(st.request);
       }
       const g = domainEdges();
       const live = st.dragging ? "drag" : (ui.hover && ui.hover.obj === obj) ? "hover" : "idle";
@@ -590,6 +619,7 @@ function make(o) {
           }
         });
       }
+      if (o.key === "depth" && st.dragging && st.target != null && DEPTH_GHOST) ghostDepth(ctx, st.target); // #111
       if (o.key === "depth" && st.dragging && st.target != null && cursor) dragValue(ctx, cursor[0], cursor[1], depthText(st.target), 1);
       else if (o.key !== "size" && st.fade > 0.04 && cursor) dragValue(ctx, cursor[0], cursor[1], o.val(), st.fade);
       ui.debug[o.key] = { v: o.get(), live, mode: o.key === "size" ? (st.mode || "edge") : "edge" };

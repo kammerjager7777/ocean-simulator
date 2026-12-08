@@ -5,9 +5,10 @@
 // shallow-water equations. The spectral elevation is not added on again.
 
 import { GRAVITY } from "./gravity.js";
-import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW } from "./island.js";
+import { ISLAND, islandById, sampleIsland, bakeShadow, useIsland, islandR2, sandbarBed, ISLAND_GLSL, ISLAND_PAGE_TYPE, setIslandUniforms, SWE_EDGE_GLSL, sweEdgeW, BEACH_SHELF10 } from "./island.js";
 import { WAVENUMBER_GLSL } from "./spectrum.js";
-import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK } from "./shoreWaves.js";
+import { SWELL_LIM_GLSL } from "./swellLimits.js";
+import { SHORE_ON, SHORE_SWE, SHORE_ROWS, SHORE_COMPS, SHORE_FADE_GLSL, SWELL_BREAK, SWASH_OLD, SWELLWRAP_OLD, RECEDE_OLD, shoreFadeGLSL } from "./shoreWaves.js";
 
 const VERT = `#version 300 es
 void main() {
@@ -41,17 +42,22 @@ vec4 shoreTile(int b, vec2 p) {
   vec4 d = texelFetch(st, o + i1, 0);
   return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
 }
-${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
+// (0.10 #97) what shoreEta leaves behind for the beach's swash (boreIn): the swell's own part of the height it returned as
+// amplitude x (sin, cos) of its phase, the swell's variance and the whole layer's (m^2), as drawn (after the depth limit).
+vec2 gShoreQ = vec2(0.0);
+float gShoreVarQ = 0.0, gShoreVar = 0.0;
+${SHORE_FADE_GLSL}${SWELL_LIM_GLSL}float shoreEta(vec2 p, float eta, float D) {
+  gShoreQ = vec2(0.0); gShoreVarQ = 0.0; gShoreVar = 0.0;
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return eta;
   float wE = uShoreMix * smoothstep(0.0, 0.08, e);
-  float wF = mix(1.0, shoreFadeW(D), wE);
+  float wF = mix(1.0, ${shoreFadeGLSL("D", "p")}, wE);
   float wW = uShoreSw * wE;
   bool wind = wF < 0.9999;
   if (!wind && wW <= 0.0) return eta;
   float wS = sqrt(max(0.0, 1.0 - wF * wF));
-  float hS = 0.0, hQ = 0.0, var = 0.0;
+  float hS = 0.0, hQ = 0.0, hQc = 0.0, var = 0.0, varQ = 0.0;
   for (int b = 0; b < 4; b += 1) {
     if (b < 3 ? !wind : wW <= 0.0) continue;
     float wB = b < 3 ? wS : wW;
@@ -62,18 +68,111 @@ ${SHORE_FADE_GLSL}float shoreEta(vec2 p, float eta, float D) {
         vec4 a = sw0[4 * b + j];
         vec2 d = r == 0 ? sw1[4 * b + j].xy : sw1[4 * b + j].zw;
         float amp = a.x * B.y * wB;
-        float hh = amp * sin(a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j)));
-        if (b < 3) hS += hh; else hQ += hh;
+        float ph = a.y * dot(d, p) + a.w * B.x + a.z + float(r) * (1.9 + 2.4 * float(j));
+        float hh = amp * sin(ph);
+        if (b < 3) hS += hh; else { hQ += hh; hQc += amp * cos(ph); varQ += 0.5 * amp * amp; }
         var += 0.5 * amp * amp;
       }
     }
   }
   // the wind sea rides the swell (shoreMod, mQ)
   float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
-  return mQ * wF * eta + min(1.0, 0.78 * D / max(4.0 * sqrt(var), 1e-4)) * (mQ * hS + hQ);
+  float lim = swellLim(D, 4.0 * sqrt(var));
+  gShoreQ = lim * vec2(hQ, hQc); gShoreVarQ = lim * lim * varQ; gShoreVar = lim * lim * var;
+  return mQ * wF * eta + lim * (mQ * hS + hQ);
 }
 ` : "";
 const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
+// 0.10 #97 The beach's swash, driven by the surf that reaches it (the beach page only; ?swash=old: as before).
+// The solver was handed, in over 1 m of still water, the baked swell as it stands: a smooth sine about 0.2 m high on
+// still water. On a 1:8 face that only rocks the waterline (measured: 0.3 m up, 2.5 m along the sand, for a 2.5 m 8 s
+// swell whose Stockdon run-up is 1.7 m, 14 m along the face). Two things a surf zone hands its beach were missing:
+//  - the set-up. Breaking waves pile water against the shore: Stockdon's 0.35 beta sqrt(H0 L0) at the waterline
+//    (0.7 m for that swell), eased in from nothing over 3 m to 1 m of depth on the face (not over the bar), less
+//    where less of the sea arrives (the lee: the baked height against the depth-limited one), and breathing with
+//    the swell's groups (the envelope's energy against its mean), which is the slow surf beat of a real swash;
+//  - the bore. A broken swell in a metre of water is not a sine, it is a bore: a steep front and a long falling
+//    back. The swell's own part of the handed height keeps its phase (so each bore is the wave the surf drew) and is
+//    reshaped, from 2.4 m of depth in to the hand-over at 1 m, into that sawtooth. Its height is the shore break's:
+//    SWASH_BORE of the water under it, set-up included (on a face as steep as 1:8 a swell breaks at 1.2 to 1.4 of
+//    its depth, Weggel 1972), where the baked swell is itself at its depth limit, and falls with the baked swell
+//    where it is not (a lull between sets, the island's lee).
+// The solver does the rest: the bore collapses at the waterline, the sheet runs up the face and drains back. What it
+// climbs to is close to the crest's own level at the hand-over (the wave is long against the 8 m of free water), which
+// is what the height above is set against: measured, the same swell now runs 1.2 to 1.5 m up, 10 to 12 m along the
+// face from the still waterline, wave by wave and set by set, and falls back to 2 to 5 m.
+// uSwash: the set-up at the waterline (m), the bore's height as a share of the depth, the face's foot and the
+// trough's middle (lump-normalised radii; 0: no bar). uSwashC: the island's centre.
+export const SWASH10 = SHORE_SWE && ISLAND_PAGE_TYPE === "beach" && !SWASH_OLD;
+// 0.11 #101 The backwash falls back to the still line (?recede=old: the 0.10 swash). Measured on 16 seas (swell 0.5 to
+// 3 m at 8 s, wind 0 to 15 m/s), the 0.10 swash ran up to Stockdon's R2 but, for a 2 to 3 m swell, never fell back
+// below 0.2 to 0.4 m above still water (1.4 to 3.2 m up the face), where Stockdon's run-down is 0.1 to 0.2 m below it;
+// and a 5 s wind sea ran up as far as a long swell (+73 and +115% over Stockdon at 10 m/s). Three causes, three changes:
+//  A. the level the solver was handed in a metre of water. The set-up (0.6 of Stockdon's, which is the mean at the
+//     shoreline, not in a metre of water) stood under a sawtooth whose back fell in a straight line, so the hand-over
+//     stayed 0.2 to 0.5 m above still water through the whole back-wash: the lower face never emptied, the back-wash
+//     piled into a standing jump against it and that came back up the sand ahead of the next bore. Now the solver is
+//     handed 0.3 of the set-up (its own bores pile up the rest on the face: the mean waterline comes out at Stockdon's
+//     set-up) under a taller bore with a hollow back (it falls as (1 - u)^2.5, to half its height in a fifth of the
+//     wave) that stands 0.65 above and 0.35 below that level. The crest, which sets the run-up, is where it was; the
+//     trough is 0.3 to 0.5 m lower and lasts most of the wave. The bore's height is SWASH_BORE of the water under it
+//     times the share of the depth's limit this shore's swell holds (to the power 1, it was 1.5: a swell the surf has
+//     already broken down to 0.42 d arrives with half the limit and was getting 0.4 of the bore).
+//  B. the wind sea's period. Stockdon's swash goes as sqrt(H0 L0), that is as T: a 5 s wind sea of the same height
+//     runs 0.6 as far as an 8 s swell, and its short bores have spent themselves before the last metre of water. The
+//     part of the handed sea that is not the swell is scaled, from 2.4 m in to the hand-over, by (Tp / 8 s)^3 of the
+//     wind sea's peak period (0.24 at 5 s, 0.82 at 7.5 s, 1 from 8 s) and its crests held to 0.45 d times that.
+//     (The swell itself cannot be shorter than 8 s; at 12 and 16 s the solver's run-up follows Stockdon's as it is.)
+//  C. the thin film. Manning's n^2 on the sheet under 12 cm is halved (n = 0.014, smooth wet sand), and the sand takes
+//     the last 5 cm of a back-wash (it was 3) at 10 cm/s (it was 5), so the sheet leaves the upper face as it thins
+//     instead of standing on it for a second or two.
+export const RECEDE11 = SWASH10 && !RECEDE_OLD;
+export const SWASH_BORE = RECEDE11 ? 1.4 : 1.25;
+// (0.10, after the deeper beach shelf) the deep approach no longer spends the swell before the shore, so the swash got
+// a fuller set-up: the solver's R2 rose to 2.24 m against Stockdon's 1.71 (it was 1.58 over the old shelf, which
+// sheltered the beach). Stockdon is fitted to open beaches like the new one: the set-up is taken at 0.6 of his, which
+// puts the solver's R2 at 1.74 m (size 1000, 2.5 m 8 s). ?beachshelf=old: the full set-up, with the old shelf.
+export const SWASH_SETUP_K = BEACH_SHELF10 ? (RECEDE11 ? 0.3 : 0.6) : 1.0;
+const SWASH_GLSL = SWASH10 ? `uniform vec4 uSwash;
+uniform vec2 uSwashC;${RECEDE11 ? "\nuniform float uSwashT; // (#101) the wind sea's peak period (s)" : ""}
+float boreIn(vec2 p, float D, inout float eta) {
+  vec2 rel = p - uSwashC;
+  float th = length(rel) < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre is NaN)
+  float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
+  float gS = uSwash.w > 0.0 ? 1.0 - smoothstep(uSwash.z, uSwash.w, length(rel) / kL) : 1.0;
+  if (gS <= 0.0) return 0.0;
+  float A = length(gShoreQ);
+  // (0.10 #98: against the most the depth holds, 0.78 d, as the bore below; ?swellwrap=old: against the reformed 0.42 d,
+  // which gave the lee's unbroken swell over half the exposed side's set-up)
+  float sat = clamp(4.0 * sqrt(gShoreVar) / (${SWELLWRAP_OLD ? "0.42" : "0.78"} * max(D, 0.3)), 0.0, 1.0);
+  float grp = gShoreVarQ > 1e-8 ? mix(1.0, min(A * A / (2.0 * gShoreVarQ), 2.5), 0.4 * gShoreVarQ / max(gShoreVar, 1e-8)) : 1.0;
+  float setup = uSwash.x * sat * grp * gS * (1.0 - smoothstep(1.0, 3.0, D));
+  float bK = gS * (1.0 - smoothstep(1.0, 2.4, D));
+${RECEDE11 ? `  if (bK > 0.0) {
+    // (#101 B) what is not the swell is the wind sea: scaled by its period, its crests held to its share of 0.45 d
+    float fW = pow(clamp(uSwashT / 8.0, 0.3, 1.0), 3.0);
+    float wnd = min((eta - gShoreQ.x) * mix(1.0, fW, bK), 0.45 * max(D, 0.3) * mix(1.0 / 0.45, fW, bK));
+    eta = gShoreQ.x + wnd;
+  }
+` : ""}  if (A > 1e-4 && bK > 0.0) {
+    float u = fract((1.5707963 - atan(gShoreQ.x, gShoreQ.y)) / 6.2831853); // 0 at the crest, growing down its back
+${RECEDE11 ? `    // (#101 A) the front takes a tenth of the wave; the back is hollow, 0.65 above and 0.35 below the set-up
+    float saw = (u < 0.9 ? pow(1.0 - u / 0.9, 2.5) : (u - 0.9) / 0.1) - 0.35;` : `    float saw = (u < 0.9 ? 1.0 - u / 0.9 : (u - 0.9) / 0.1) - 0.5; // the front takes a tenth of the wave`}
+${SWELLWRAP_OLD ? `    float Hb = max(2.0 * A, uSwash.y * (D + setup) * clamp(2.0 * A / (0.25 * max(D, 0.3)), 0.0, 1.0));` : `    // (0.10 #98) how much of the shore break this shore gets: the baked swell's own Hs here against the most the depth
+    // holds (0.78 d), not the height of the wave passing now against a quarter of the depth, which was full at a
+    // third of the exposed side's swell (so the lee, with a fifth of it, ran up nearly as far) and fell and rose
+    // along the shore with the two arrivals' standing pattern.
+    float Hq = 4.0 * sqrt(gShoreVarQ);
+    // (to the power 1.5: a shore with a third of the depth's limit gets a bore about as high as its own swell, not twice it)
+    float Hb = max(2.0 * A, uSwash.y * (D + setup) * pow(clamp(Hq / (0.78 * max(D, 0.3)), 0.0, 1.0), ${RECEDE11 ? "1.0" : "1.5"}));`}
+    // Where the swell's two arrivals cancel (a null of the envelope: the phase turns a full circle round it) there is no
+    // wave to make a bore of, and a sawtooth of that phase drew its fronts as closed loops round the null. The sine is
+    // kept there: the bore comes in as the envelope passes a tenth to under a half of its rms.
+    eta += bK * ${SWELLWRAP_OLD ? "1.0" : "smoothstep(0.1, 0.45, A / sqrt(max(2.0 * gShoreVarQ, 1e-8)))"} * (Hb * saw - gShoreQ.x);
+  }
+  return setup;
+}
+` : "";
 // The rocky island (built into the rocky page's solver only; the reef and the beach are as they were).
 // There the forced band (D > 1 m) runs right up to the cliff foot: a bench 1.2 m deep, 8 m wide, at the
 // top of a 40 degree drop, so the open sea's full swell reaches it. In a gale (wind 20, an old sea) the
@@ -81,10 +180,28 @@ const SHORE_SWE_GLSL = SHORE_SWE ? SHORE_ETA_GLSL : "";
 // for 50-170 m/s; past the CFL bound the cells blew up, a column stood at the drawn bound (sweTop) and the
 // NaNs spread across the solver's square, which drew the sea down onto the bed there (the brown slab).
 // So on the rocky page (1) the forced crest and trough are both held to 0.45 D and the forced flux is the
-// linear one of that held height, and (2) every cell the pass writes is kept to the drawn bound (the
+// linear one of that held height (0.13.1 #141: only past the bench, over 3 to 5 m of water and deeper; see the
+// step's forcing and ROCKY_WALL_GLSL), and (2) every cell the pass writes is kept to the drawn bound (the
 // vertex shader's sweTop) and to a speed under 1.5 cMax less its wave speed, which keeps |u| + c inside
 // the CFL bound the step was sized for (main.js, CFL 0.25 of cMax). Neither binds on healthy water.
 const ROCKY_SWE = ISLAND_PAGE_TYPE === "rocky";
+// 0.13.1 #141: the bench runs free and the cliff reflects. The forcing above reached onto the bench (D > 1 m, tau
+// 0.22 s) and its 0.45 D cap held the 1.2-1.5 m bench to about +-0.55 m while the swell outside stood +-1.5-2.4 m: at a
+// crest the drawn water sloped down to the cliff, and the bench pumped in phase all round the island. Now the sea is
+// handed in on the drop only (the relaxation eased in over 3 to 5 m of water, the normal tau), the waves cross the bench
+// in the solver alone, and a face whose neighbour is the cliff (a dry cell, its bed more than a cell width above this
+// cell's and 0.3 m over its water) is a wall: the neighbour is this cell mirrored (the normal velocity reversed), so
+// the face passes no water and the crest reflects (a standing wave, up to twice the height at the face) instead of
+// draining into or piling against a dry cell. Once the water stands within 0.3 m of the cliff cell's bed it runs up
+// as before. ?rockswe=old: the 0.13.0 bench (forced from 1 m, no wall).
+const ROCKY_SWE_OLD = ROCKY_SWE && typeof location !== "undefined" && new URLSearchParams(location.search).get("rockswe") === "old";
+const ROCKY_WALL = ROCKY_SWE && !ROCKY_SWE_OLD;
+const ROCKY_WALL_GLSL = ROCKY_WALL ? `bool rockWall(Cell C, Cell N) {
+  return N.h < 0.02 && N.b - C.b > uDx && N.b > C.b + C.h + 0.3;
+}
+Cell mirX(Cell c) { c.u = -c.u; return c; }
+Cell mirY(Cell c) { c.v = -c.v; return c; }
+` : "";
 const ROCKY_GUARD_GLSL = ROCKY_SWE ? `vec4 sweGuard(vec4 s, float b) {
   float top = max(0.45 * uDHi, uR2) + uHs + 1.0;
   s.r = clamp(s.r, 0.0, max(0.0, top - b));
@@ -197,7 +314,7 @@ ${SHORE_ON ? `float shoreW(vec2 p, float D, out float wE) {
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   wE = (e <= 0.0 || uShoreMix <= 0.0) ? 0.0 : uShoreMix * smoothstep(0.0, 0.08, e);
-  return mix(1.0, shoreFadeW(D), wE);
+  return mix(1.0, ${shoreFadeGLSL("D", "p")}, wE);
 }
 // the shore layer's three trains here, as shoreMod (fftView.js) works them out for the surf:
 // per train the sum of amplitude x (sin, cos) of its phase, and its mean wavenumber
@@ -395,7 +512,7 @@ vec2 specFlux(vec2 world, float etaS, float D) {
   return inland * (etaS * uOmega / k) * faceW;
 }
 
-${SHORE_SWE_GLSL}${ROCKY_GUARD_GLSL}
+${SHORE_SWE_GLSL}${SWASH_GLSL}${ROCKY_GUARD_GLSL}${ROCKY_WALL_GLSL}
 Cell specAt(vec2 world) {
   Cell c;
   c.b = bedAt(world);
@@ -421,8 +538,9 @@ void main() {
   vec2 uv = fract(world / uL + 0.5);
   vec4 oc = texture(ocean, uv);
   float etaS = oc.r;
-${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : ""}  float hS = max(0.0, etaS - b);
-  vec2 flux = specFlux(world, etaS, D);
+  float setup = 0.0;
+${SHORE_SWE ? `  if (D > 1.0 || w < 0.02) { etaS = shoreEta(world, etaS, D);${SWASH10 ? " setup = boreIn(world, D, etaS);" : ""} }\n` : ""}  float hS = max(0.0, etaS + setup - b);
+  vec2 flux = specFlux(world, etaS, D + setup);
   vec4 spec = vec4(hS, flux.x, flux.y, 0.0);
   if (w < 0.02) { o = ${ROCKY_SWE ? "sweGuard(spec, b)" : "spec"}; return; }
   Cell C = loadAt(p.x, p.y);
@@ -440,7 +558,16 @@ ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : 
   if (p.x == uN - 1) { RR = R; R = specAt(world + vec2(uDx, 0.0)); }
   if (p.y == 0) { BB = B; B = specAt(world - vec2(0.0, uDy)); }
   if (p.y == uN - 1) { TT = T; T = specAt(world + vec2(0.0, uDy)); }
-  float eLL = LL.h + LL.b, eL = L.h + L.b, eC = C.h + C.b, eR = R.h + R.b, eRR = RR.h + RR.b;
+${ROCKY_WALL ? `  // (#141) the cliff is a wall: a ghost of this cell, mirrored, in place of each cliff neighbour
+  {
+    bool wR = rockWall(C, R), wL = rockWall(C, L), wT = rockWall(C, T), wB = rockWall(C, B);
+    Cell nR = R, nL = L, nT = T, nB = B;
+    if (wR) { R = mirX(C); RR = mirX(nL); if (wL) RR = C; }
+    if (wL) { L = mirX(C); LL = mirX(nR); if (wR) LL = C; }
+    if (wT) { T = mirY(C); TT = mirY(nB); if (wB) TT = C; }
+    if (wB) { B = mirY(C); BB = mirY(nT); if (wT) BB = C; }
+  }
+` : ""}  float eLL = LL.h + LL.b, eL = L.h + L.b, eC = C.h + C.b, eR = R.h + R.b, eRR = RR.h + RR.b;
   float eBB = BB.h + BB.b, eB = B.h + B.b, eT = T.h + T.b, eTT = TT.h + TT.b;
   float fhR, fnR, ftR, hRkeep, fhL, fnL, ftL, hLkeep;
   float ghT, gnT, gtT, hTkeep, ghB, gnB, gtB, hBkeep;
@@ -488,7 +615,7 @@ ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : 
   // Only the very thin sheet. A 0.3 m bore must not be rubbed out on the face.
   if (hn > uEps && hn < 0.12) {
     float spd = length(vec2(hun, hvn)) / max(hn, 0.02);
-    float drag = uG * 0.0004 * spd / pow(max(hn, 0.03), 1.333);
+    float drag = uG * ${RECEDE11 ? "0.0002" : "0.0004"} * spd / pow(max(hn, 0.03), 1.333);
     float damp = 1.0 / (1.0 + uDt * drag);
     hun *= damp;
     hvn *= damp;
@@ -505,7 +632,9 @@ ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : 
   // Wet sand keeps percolating, including once the cell reads saturated.
   if (b > 0.0 && hn > 0.0) {
     float perc = uK * (0.4 + 0.6 * (1.0 - un.a));
-    if (b > 0.25) perc += 0.06;
+${SWASH10 ? `    // (#97) the sheet now stands and runs well above 0.25 m, so the sand no longer drinks 6 cm a second of whatever
+    // is up there: only the last film of a back-wash (under 3 cm) sinks in fast, so the face is bare between waves.
+    perc += ${RECEDE11 ? "0.1 * (1.0 - smoothstep(0.0, 0.05, hn))" : "0.05 * (1.0 - smoothstep(0.0, 0.03, hn))"};` : `    if (b > 0.25) perc += 0.06;`}
     hn = max(0.0, hn - perc * uDt);
   }
   if (hn < uEps) { hun = 0.0; hvn = 0.0; }
@@ -521,8 +650,12 @@ ${SHORE_SWE ? "  if (D > 1.0 || w < 0.02) etaS = shoreEta(world, etaS, D);\n" : 
     // slower blend stays.
     float tau = D < 2.4 ? 0.22 : (D > uDHi ? 0.35 : 1.2);
     float a = 1.0 - exp(-uDt / tau);
-${ROCKY_SWE ? `    float crest = min(max(etaS, -0.45 * D), 0.45 * max(D, 0.3));
-    vec2 fC = specFlux(world, crest, D);` : `    float crest = min(max(etaS, -0.9 * D), 0.45 * max(D, 0.3));
+${ROCKY_WALL ? `    // (#141) not on the bench: the sea is handed in on the drop, past 3-5 m of water, at the normal tau
+    a = (1.0 - exp(-uDt / (D > uDHi ? 0.35 : 1.2))) * smoothstep(3.0, 5.0, D);
+` : ""}${ROCKY_SWE ? `    float crest = min(max(etaS, -0.45 * D), 0.45 * max(D, 0.3));
+    vec2 fC = specFlux(world, crest, D);` : SWASH10 ? `    // (#97) the bore's crest may stand to 0.8 of the water under it, on the set-up
+    float crest = min(max(etaS, -0.9 * D), max(0.45 * max(D, 0.3), 0.8 * uSwash.y * (D + setup))) + setup;
+    vec2 fC = flux;` : `    float crest = min(max(etaS, -0.9 * D), 0.45 * max(D, 0.3));
     vec2 fC = flux;`}
     float hCap = max(0.0, crest - b);
     hn = mix(hn, hCap, a);
@@ -531,7 +664,7 @@ ${ROCKY_SWE ? `    float crest = min(max(etaS, -0.45 * D), 0.45 * max(D, 0.3));
   }
   float wet = un.a;
   if (hn > 0.012) wet = min(1.0, wet + uDt * 1.4);
-  else wet *= exp(-uDt / 3.0);
+  else wet *= exp(-uDt / ${SWASH10 ? "4.5" : "3.0"}); // (#97: the sheet leaves more sand wet, and it stays dark a little longer)
   if (b > uR2) wet *= exp(-uDt / 1.5);
   vec4 swe = vec4(hn, hun, hvn, wet);
   o = mix(spec, swe, w);
@@ -635,7 +768,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "island link");
   const loc = {};
-  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uHs", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"]) {
+  for (const name of ["st", "st0", "uStage", "ocean", "uDt", "uDx", "uDy", "uG", "uEps", "uOrigin", "uWind", "uL", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweY", "uDLo", "uDHi", "uOmega", "uR2", "uHs", "uN", "uK", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1", "uShoreWrapZ", "uSwash", "uSwashC", "uSwashT"]) {
     loc[name] = gl.getUniformLocation(prog, name);
   }
   let cur = 0;
@@ -643,7 +776,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   // The surface probe (PROBE_FRAG): its own small program and a row of texels, read back without
   // waiting (one read in flight, a fence, two buffers in turn as gpuSurface.js does).
   // The section (SECTION_FRAG) is the same read along a line: its own program and 64 texels.
-  const PROBE_UNIFORMS = ["st", "ocean", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1"];
+  const PROBE_UNIFORMS = ["st", "ocean", "uL", "uPhysN", "uDepth", "uMapOrigin", "uMapSpan", "uHm", "uAtlasH", "uAtlasW", "uSweN", "uSweOrigin", "uSweSpan", "uR2", "uDLo", "uDHi", "uHs", "uShoreMix", "uShoreAtlas", "uShoreSw", "uSwMod", "sw0", "sw1", "uShoreWrapZ"];
   function probeProgram(frag, extra, what) {
     const pr = gl.createProgram();
     gl.attachShader(pr, compile(gl, gl.VERTEX_SHADER, VERT));
@@ -676,7 +809,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   const probePbo = [gl.createBuffer(), gl.createBuffer()];
   let probePi = 0, probeCur = null, probeFence = null;
   const probeAsk = new Float32Array(PROBE_PTS * 2); // the points of the read in flight
-  const probeOut = { data: new Float32Array(PROBE_PTS * 4), pts: new Float32Array(PROBE_PTS * 2), ready: false };
+  const probeOut = { data: new Float32Array(PROBE_PTS * 4), pts: new Float32Array(PROBE_PTS * 2), ready: false, time: -1 };
   const scratch = gl.createFramebuffer();
 
   function guard(fn) {
@@ -692,7 +825,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     }
   }
 
-  function step(dt, oceanTex, L, windX, windZ, windSpeed, hs, tp) {
+  function step(dt, oceanTex, L, windX, windZ, windSpeed, hs, tp, tw) {
     // Forward in time only. The scheme is unstable for dt < 0 (anti-diffusion): one -0.37 s
     // step on a slow first frame left columns of 1e24 m that took over 10 s to drain.
     if (!(dt > 0)) return;
@@ -730,12 +863,21 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       if (loc.uHs) gl.uniform1f(loc.uHs, hs || 0.8);
       gl.uniform1i(loc.uN, nx);
       gl.uniform1f(loc.uK, 0.012);
+      if (loc.uSwash) {
+        // (#97) Stockdon's set-up at the waterline for this sea, 0.35 beta sqrt(H0 L0)
+        const beta = Math.max(0.02, Math.min(0.2, profile.faceSlope || 0.08));
+        const setup = 0.35 * beta * Math.sqrt(Math.max(0.05, hs || 0.8) * GRAVITY * period * period / (2 * Math.PI));
+        gl.uniform4f(loc.uSwash, setup * SWASH_SETUP_K, SWASH_BORE, profile.nBars > 0 ? profile.RfaceS : 0, profile.nBars > 0 ? profile.RtrC : 0);
+        gl.uniform2f(loc.uSwashC, profile.cx, profile.cz);
+        if (loc.uSwashT) gl.uniform1f(loc.uSwashT, Number(tw) > 0 ? Number(tw) : period);
+      }
       if (loc.uShoreMix) {
         gl.uniform1f(loc.uShoreMix, shoreNow ? shoreNow.mix : 0);
         gl.uniform4f(loc.uShoreAtlas, HM + ny, shoreNow ? shoreNow.n : 256, shoreNow ? shoreNow.fadeDepth : 1, shoreNow ? shoreNow.floor : 1);
         gl.uniform1f(loc.uShoreSw, shoreNow ? shoreNow.swell : 0);
         gl.uniform1f(loc.uSwMod, shoreNow ? shoreNow.swMod : 0);
         if (shoreNow) { gl.uniform4fv(loc.sw0, shoreNow.sw0); gl.uniform4fv(loc.sw1, shoreNow.sw1); }
+      if (loc.uShoreWrapZ) { const z = shoreNow && shoreNow.wrapZ; gl.uniform4f(loc.uShoreWrapZ, z ? z[0] : 1, z ? z[1] : 0, z ? z[2] : 0, z ? z[3] : 1); }
       }
       for (const [stage, from, to] of [[0, cur, mid], [1, mid, nxt]]) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[to]);
@@ -803,24 +945,27 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
       gl.uniform1f(ploc.uShoreSw, shoreNow ? shoreNow.swell : 0);
       gl.uniform1f(ploc.uSwMod, shoreNow ? shoreNow.swMod : 0);
       if (shoreNow) { gl.uniform4fv(ploc.sw0, shoreNow.sw0); gl.uniform4fv(ploc.sw1, shoreNow.sw1); }
+      if (ploc.uShoreWrapZ) { const z = shoreNow && shoreNow.wrapZ; gl.uniform4f(ploc.uShoreWrapZ, z ? z[0] : 1, z ? z[1] : 0, z ? z[2] : 0, z ? z[3] : 1); }
     }
   }
 
   // Once a frame, with the points to float things on (x, z pairs, up to PROBE_PTS), the sea's
   // height texture and tile, and the run-up and wave height the sea shader is given. Returns
   // { data, pts, ready }: the last finished read (a frame or two old) and the points it was for.
-  function probe(pts, oceanTex, L, physN, r2, hs) {
+  // #77 (34.34): t is the sim time of the sea texture the read is drawn from; probeOut.time is the read's.
+  let probeAskT = -1;
+  function probe(pts, oceanTex, L, physN, r2, hs, t) {
     guard(() => {
       if (probeFence && gl.clientWaitSync(probeFence, 0, 0) !== gl.TIMEOUT_EXPIRED) {
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probeCur);
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, probeOut.data);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.deleteSync(probeFence); probeFence = null;
-        probeOut.pts.set(probeAsk); probeOut.ready = true;
+        probeOut.pts.set(probeAsk); probeOut.ready = true; probeOut.time = probeAskT;
       }
       if (!probeFence && pts && oceanTex) {
         probeAsk.fill(0); probeAsk.set(pts.subarray(0, Math.min(pts.length, PROBE_PTS * 2)));
-        drawProbe(probeAsk, oceanTex, L, physN, r2, hs);
+        drawProbe(probeAsk, oceanTex, L, physN, r2, hs); probeAskT = Number.isFinite(t) ? t : -1;
         probeCur = probePbo[probePi]; probePi ^= 1;
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, probeCur);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, PROBE_PTS * 16, gl.STREAM_READ);
@@ -873,6 +1018,69 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
     const data = new Float32Array(SECTION_TEXELS * 4);
     guard(() => { drawSection(line, oceanTex, brkTex, L, physN, r2, hs); gl.readPixels(0, 0, SECTION_TEXELS, 1, gl.RGBA, gl.FLOAT, data); });
     return data;
+  }
+
+  // v0.14 #131 (?flip=1, flipBoxes.js): the drawn height (drawnAt, as the probe) on grids of points, each into its
+  // own rectangle of one float target W x H, read back without waiting (sync: now). regions: [{ x, y, w, h, o: [x, z],
+  // ax: [dx, dz], az: [dx, dz] }]: the point of texel (x + a, y + b) is o + a ax + b az. Returns the texels (sync), or
+  // { poll() }: the texels once the read has landed, null before. Built on first use: without flip nothing here runs.
+  let grid = null;
+  function gridProbe(W, H, regions, oceanTex, L, physN, r2, hs, sync = false) {
+    let out = null, pbo = null, fence = null;
+    guard(() => {
+      if (!grid) {
+        const [pr, l] = probeProgram(PROBE_COMMON + `uniform vec4 uGA; uniform vec4 uGB;
+void main() { vec2 q = floor(gl_FragCoord.xy) - uGB.zw; o = drawnAt(uGA.xy + uGA.zw * q.x + uGB.xy * q.y); }`, ["uGA", "uGB"], "island grid probe link");
+        grid = { pr, l, fbs: new Map() };
+      }
+      const key = W + "x" + H;
+      let fb = grid.fbs.get(key);
+      if (!fb) {
+        const t = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, W, H);
+        for (const q of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, q, gl.NEAREST);
+        fb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+        if (grid.fbs.size > 12) grid.fbs.clear(); // (their textures go with the page; a dozen sizes is already odd)
+        grid.fbs.set(key, fb);
+      }
+      const blend = gl.isEnabled(gl.BLEND), depth = gl.isEnabled(gl.DEPTH_TEST), scissor = gl.isEnabled(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST);
+      gl.useProgram(grid.pr);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      probeUniforms(grid.pr, grid.l, oceanTex, L, physN, r2, hs);
+      for (const r of regions) {
+        gl.viewport(r.x, r.y, r.w, r.h);
+        gl.uniform4f(grid.l.uGA, r.o[0], r.o[1], r.ax[0], r.ax[1]);
+        gl.uniform4f(grid.l.uGB, r.az[0], r.az[1], r.x, r.y);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      if (sync) { out = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, out); }
+      else {
+        pbo = gl.createBuffer();
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, W * H * 16, gl.STREAM_READ);
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, 0);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+      }
+      if (blend) gl.enable(gl.BLEND); if (depth) gl.enable(gl.DEPTH_TEST); if (scissor) gl.enable(gl.SCISSOR_TEST);
+    });
+    if (sync) return out;
+    return {
+      poll() {
+        if (!fence || gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED) return null;
+        const data = new Float32Array(W * H * 4);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, data);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        gl.deleteSync(fence); gl.deleteBuffer(pbo); fence = null; pbo = null;
+        return data;
+      },
+    };
   }
 
   // The island vertex code's steps on the CPU: the drawn height at (x, z) from the sea height
@@ -1124,7 +1332,7 @@ export function createIslandGpu(gl, depthIn, sizeIn) {
   }
 
   return {
-    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, section, sectionNow, drawnHeight,
+    step, read, measures, updateShadow, setDepth, sync, setShore, probe, probeNow, gridProbe, section, sectionNow, drawnHeight,
     setShoreWaves(u) { shoreNow = u || null; },
     get shoreRow() { return HM + ny; },
     get depth() { return bedDepth; },

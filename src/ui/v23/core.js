@@ -11,9 +11,16 @@ export const store = {
   get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
-// [json key, layer name, default, key digit]. Beaufort is not a layer: the wind card always shows it.
-export const LAYERS = [["wind", "Wind", true, 1], ["buoy", "Buoy", false, 2], ["section", "Cross-section", false, 3],
-  ["ripple", "Ripple touch", false, 4], ["tod", "Sky & time", true, 5], ["tools", "Block handles", true, 6]];
+// [json key, layer name, default, key digit, part of the Layers sheet]. Beaufort is not a layer: the wind card always shows it.
+// #109 (0.11.1): the right-hand cards (Presets, Sea state, Water, Weather) and the Stats line are layers too ("card"),
+// Shift+7 / 8 / 9 / 0 for the four cards (Stats keeps its S). ?menu012=old: the 0.11 Layers sheet (its six, with Solo)
+// and the cards always up.
+export const MENU_OLD = new URLSearchParams(location.search).get("menu012") === "old";
+export const LAYERS = [["wind", "Wind", true, 1, "water"], ["buoy", "Buoy", false, 2, "water"], ["section", "Cross-section", false, 3, "water"],
+  ["ripple", "Ripple touch", false, 4, "water"], ["tod", "Sky & time", true, 5, "card"], ["tools", "Block handles", true, 6, "water"],
+  ...(MENU_OLD ? [] : [["presets", "Presets", true, 7, "card"], ["sea", "Sea state", true, 8, "card"], ["water", "Water", true, 9, "card"], ["weather", "Weather", true, 0, "card"], ["stats", "Stats", true, null, "card"]])];
+// The Stats line is ui.js's strip (S, Info > Stats), saved there as ocean.ui.strip: the layer reads and sets that.
+const stripShown = () => store.get("ocean.ui.strip", "shown") !== "hidden";
 export function migrateLayers(raw) {
   const d = Object.fromEntries(LAYERS.map(([k, , v]) => [k, v]));
   let j = null; try { j = JSON.parse(raw); } catch { return d; }
@@ -22,16 +29,18 @@ export function migrateLayers(raw) {
   if (j.v === 2) { j = { ...j, v: 3 }; }
   if (j.v === 3) { const { streaks, ...rest } = j; j = { ...rest, v: 4 }; }
   if (j.v === 4) j = { ...j, v: 5, section: false };
-  if (j.v === 5 || j.v === 6) { for (const k of Object.keys(d)) if (typeof j[k] === "boolean") d[k] = j[k]; }
+  // v7 (#109) adds the cards, on: a v5 / v6 set keeps its own six and gets every card shown
+  if (j.v === 5 || j.v === 6 || j.v === 7) { for (const k of Object.keys(d)) if (typeof j[k] === "boolean") d[k] = j[k]; }
   return d;
 }
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const UI_OFF = P.get("ui") === "0";
 const layers = migrateLayers(store.get("ocean.ui.layers", ""));
+if ("stats" in layers) layers.stats = stripShown();
 const LAYER_URL = P.get("layers"); // ?layers=all|none|wind,tod,... (timing and review only; not saved)
 if (LAYER_URL) { const want = LAYER_URL === "all" ? LAYERS.map((l) => l[0]) : LAYER_URL === "none" ? [] : LAYER_URL.split(","); for (const [k] of LAYERS) layers[k] = want.includes(k); }
 let solo = null, soloSaved = null; // #55 the soloed layer, and the set it stands in for (never saved)
-const saveLayers = () => { if (!LAYER_URL && !solo) store.set("ocean.ui.layers", JSON.stringify({ v: 6, ...layers })); };
+const saveLayers = () => { if (!LAYER_URL && !solo) store.set("ocean.ui.layers", JSON.stringify({ v: MENU_OLD ? 6 : 7, ...layers })); };
 saveLayers();
 let clean = store.get("ocean.ui.clean", "off") === "on";
 const vis = {}; for (const [k] of LAYERS) vis[k] = layers[k] && !clean ? 1 : 0;
@@ -139,7 +148,9 @@ function layerAlpha(o) {
   return vis[o.layer] || 0;
 }
 // A layer key or switch while soloed goes back to the saved set first, then toggles that layer in it.
-function setLayer(k, on) { if (solo) { Object.assign(layers, soloSaved); solo = null; soloSaved = null; } if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on; saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
+function setLayer(k, on) { if (solo) { Object.assign(layers, soloSaved); solo = null; soloSaved = null; } if (clean) { clean = false; store.set("ocean.ui.clean", "off"); } layers[k] = on;
+  if (k === "stats" && window.__ui) window.__ui.setStripHidden(!on); // (ui.js saves it)
+  saveLayers(); syncLayerUI(); ui.toast(LNAME[k], on); }
 function setClean(on) { clean = on; store.set("ocean.ui.clean", on ? "on" : "off"); syncLayerUI(); ui.toast("Clean view", on); }
 // #55 Solo: show only layer k (null puts the set back as it was). Clean view stays its own switch.
 function soloLayer(k) {
@@ -165,7 +176,8 @@ addEventListener("keydown", (e) => {
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   // #51: Shift+1..6 toggle the layers (by e.code, so Shift+1 is not "!"); bare 1..5 are the cameras (hud.js).
-  const m = e.shiftKey && /^(?:Digit|Numpad)([1-6])$/.exec(e.code);
+  // #109: Shift+7, 8, 9, 0 the cards
+  const m = e.shiftKey && (MENU_OLD ? /^(?:Digit|Numpad)([1-6])$/ : /^(?:Digit|Numpad)([0-9])$/).exec(e.code);
   if (m) { const k = DIGIT[Number(m[1])]; if (k) setLayer(k, !layers[k]); e.preventDefault(); return; } // in clean view: exit clean view first, then toggle
   if (ui.photo && /^[uUhH]$/.test(e.key)) { e.preventDefault(); return; } // #53 photo mode owns the chrome: U and H wait until it ends
   if (e.key === "u" || e.key === "U") { setClean(!clean); e.preventDefault(); return; }

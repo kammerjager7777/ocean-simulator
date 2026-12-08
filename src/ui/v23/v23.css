@@ -105,6 +105,9 @@
 .ink-diff #v23-hud, .ink-diff #onsea-ui .v23c { --hud-text: #FFFFFF; --hud-muted: #FFFFFF; --ink-ac: #FFFFFF; color: #FFFFFF; text-shadow: none; }
 /* hover shine on the HUD rows (item 9: only a very slight light under the cursor) */
 .hrow.waves-soon { opacity: 0.42; pointer-events: none; }
+/* #109 the menu's section labels (View; the Layers sheet's On the water / Cards) */
+.hsub { margin: 12px 0 2px 6px; opacity: 0.62; pointer-events: none; }
+.hrow + .hsub, .hg-back + .hsub, #hs-back + .hsub { margin-top: 10px; }
 .hrow { position: relative; } .hrow::after { content: ""; position: absolute; inset: 2px -6px 2px 0; border-radius: 3px; background: radial-gradient(closest-side, rgba(255,255,255,0.16), rgba(255,255,255,0)); opacity: 0; transition: opacity 160ms var(--ease); pointer-events: none; }
 .hrow:hover::after { opacity: 1; }
 .ink-dark .hrow::after { background: radial-gradient(closest-side, rgba(255,255,255,0.4), rgba(255,255,255,0)); }
@@ -417,6 +420,7 @@
 #onsea-ui.clean #sea-stack { opacity: 0; pointer-events: none; }
 #sea-stack [hidden] { display: none !important; }
 #sea-stack .ss-card { background: #000; border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 18px; }
+#sea-stack .ss-card.ly-off { display: none; } /* #109 a card turned off in Layers */
 #sea-stack button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
 #sea-stack [role=slider]:focus-visible, #sea-stack button:focus-visible { outline: 1px solid #F5F7FB; outline-offset: 2px; }
 #sea-stack .ss-ico { width: 12px; height: 12px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; color: var(--ss-muted); }
@@ -437,6 +441,9 @@
 /* cards' titles */
 #sea-stack .ss-sea { padding: 8px 10px 8px; }
 #sea-stack .ss-water { padding: 8px 10px 7px; }
+#sea-stack .ss-weather { padding: 8px 10px 7px; }
+#sea-stack .ss-wxrow { grid-template-columns: repeat(3, 1fr); margin: 0 0 6px; }
+#sea-stack .ss-wxnote { font: 500 8px/10px var(--sans); letter-spacing: 1px; color: rgba(201, 211, 221, 0.48); }
 #sea-stack .ss-title { display: flex; align-items: center; justify-content: space-between; font: 500 11px/13px var(--sans); letter-spacing: 1.8px; text-transform: uppercase; margin: 0 2px 6px; }
 #sea-stack .ss-info { width: 13px; height: 13px; box-sizing: border-box; display: grid; place-items: center; border-radius: 50%; border: 1px solid rgba(246, 248, 255, 0.75); background: #000; color: #F6F8FF;
   font: 600 9px/1 Barlow, sans-serif; letter-spacing: 0; text-transform: none; }

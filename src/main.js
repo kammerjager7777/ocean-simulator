@@ -1,3 +1,4 @@
+import "./render/samplerCheck.js"; // dev: ?samplercheck=1 logs sampler units and flags different types on one unit
 import { GRAVITY_NOTE } from "./physics/gravity.js";
 import { scenario } from "./physics/scenario.js";
 import { createWind } from "./physics/wind.js";
@@ -5,6 +6,9 @@ import { createSurface } from "./physics/surface.js";
 import { createView } from "./render/view.js";
 import { createIslandGpu } from "./physics/islandGpu.js";
 import { createShoreWaves, SHORE_ON, swellFromSea, swellDerived, swellUser, resolveSwell } from "./physics/shoreWaves.js";
+import { createBreakers, CURL_ON } from "./physics/breakers.js";
+import { createLipTracker, LIP_ON } from "./physics/breakLip.js";
+import { createRockTracker, ROCK_ON } from "./physics/breakRock.js";
 import { useIsland, islandR2, sandbarBed, SHELF_DEFAULT, SHELF_MAX, OPEN_MAX, maxShelfDepth, depthRequest, islandTypeFromSearch, setIslandTide, clampTide } from "./physics/island.js";
 import { parseShare, applyShareToInputs, islandRedirect } from "./ui/v23/share.js";
 import { sunVector } from "./ui/v23/sky.js";
@@ -14,6 +18,14 @@ import { createGpuSurface, gpuPhysicsProblem } from "./physics/gpuSurface.js";
 import { createBoat } from "./physics/boat.js";
 import { createPerf } from "./perf.js";
 import { rippleHeight, prune as pruneRipples } from "./physics/ripples.js";
+import { updateShipFx } from "./physics/shipFx.js";
+
+// v0.14 #131 stage 2a: ?flip=tank runs the Narrow Band FLIP test tank alone on its own WebGPU canvas. Nothing
+// below runs then (no WebGL context, no ocean); without it nothing of src/flip/ is loaded.
+if (typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "tank") {
+  (await import("./flip/flipTank.js")).runFlipTank();
+  await new Promise(() => {});
+}
 
 // ?chopSpectrum=pm (or =elfouhaily) picks the chop band's spectrum for A/B comparison.
 // It only changes that band's scenario setting; nothing else reads it.
@@ -77,7 +89,7 @@ if (physicsMode === "gpu") {
 }
 if (!surface) surface = createSurface(scenario, wind);
 if (typeof window !== "undefined") window.__surface = surface;
-if (typeof window !== "undefined") { window.__physics = { mode: physicsMode, note: physicsNote }; window.__surface = surface; }
+if (typeof window !== "undefined") { window.__physics = { mode: physicsMode, note: physicsNote }; window.__surface = surface; window.__wind = wind; }
 const perf = params.get("perf") === "1" ? createPerf(view.gl, physicsMode) : null;
 
 const dir = document.querySelector("#dir");
@@ -175,7 +187,7 @@ let last = performance.now();
 let simTime = 0;
 let state = null;
 let islandProbe = null; const islandProbePts = new Float32Array(40); // the drawn surface under the boat and buoy (islandGpu.probe)
-const rippled = new WeakSet(); let pts0 = null; // v30.23 ripple heights already added to these readbacks
+let rippledT = null; let pts0 = null; // v30.23 ripple heights already added to the readback of this time
 
 function label(id, text) {
   document.querySelector(id).textContent = text;
@@ -192,6 +204,13 @@ spd.addEventListener("input", () => {
 gust.addEventListener("change", () => {
   wind.gust = gust.value;
 });
+// #91 the menu has no gust or break-flag control: ?gust=gusty|continuous and ?flags=1 set them on a normal load
+// (default continuous, flags off), through the same change handlers the hidden inputs always had.
+{
+  const g = params.get("gust");
+  if (g === "gusty" || g === "continuous") { gust.value = g; gust.dispatchEvent(new Event("change", { bubbles: true })); }
+  if (params.get("flags") === "1") { flags.checked = true; flags.dispatchEvent(new Event("change", { bubbles: true })); }
+}
 depthInput.addEventListener("input", () => {
   if (!capping) depthReq.edit(Number(depthInput.value)); // a slider move or ui.set: the new request
   depth = Number(depthInput.value);
@@ -281,6 +300,31 @@ if (islandOn && view.gl && !islandGlProblem(view.gl)) {
 }
 // The shore-wave layer: baked crest phase and amplitude over the island's bed (off with ?shore=0).
 const shoreWaves = islandGpu && SHORE_ON ? createShoreWaves() : null;
+// 0.12 #66/#112: where the shore layer's waves break on the island, and how (breakers.js). ?curl=old: not at all.
+const breakers = shoreWaves && CURL_ON ? createBreakers() : null;
+// #113: each plunging wave's crest and how far through its break it is, a frame at a time (breakLip.js)
+const lipTracker = breakers && LIP_ON ? createLipTracker() : null;
+// 0.13 #129: the surging stretches' bores and where they hit a cliff (breakRock.js), into the lip tracker's rows 4-6
+const rockTracker = lipTracker && ROCK_ON ? createRockTracker() : null;
+// v0.14 #131 stage 2b: ?flip=1 puts Narrow Band FLIP boxes on the plunging crests (flip/flipBoxes.js, WebGPU). Loaded
+// only then; on any failure it logs "[flip] fallback: ..." and the mesh curl stays as it is.
+let flipBoxes = null;
+// #158 (temporary, ?flip=1 only) slow-mo: the whole scene's sim time runs at timeScale of the wall's (sea, tracker, swash, boat,
+// wind, FLIP alike), set once at the single dt source in frame(). ?fliptime= sets the start (0.1..1); the panel's slider changes it.
+const FLIP_PAGE = params.get("flip") === "1";
+let timeScale = 1;
+if (FLIP_PAGE && params.get("fliptime") !== null && Number.isFinite(Number(params.get("fliptime")))) timeScale = Math.min(1, Math.max(0.1, Number(params.get("fliptime"))));
+if (FLIP_PAGE) globalThis.__oceanTimeScale = timeScale;
+// (#158) the v23 HUD's "FLIP test" group (hud.js, ?flip=1 only) reads and sets these: the slow-mo and, once FLIP is up, its debug API
+if (FLIP_PAGE) globalThis.__flipDbg = {
+  get timeScale() { return timeScale; },
+  setTimeScale(v) { const n = Number(v); timeScale = Number.isFinite(n) ? Math.min(1, Math.max(0.1, n)) : 1; globalThis.__oceanTimeScale = timeScale; return timeScale; },
+  get debug() { return flipBoxes && flipBoxes.debug ? flipBoxes.debug : null; },
+};
+if (params.get("flip") === "1") {
+  if (islandGpu && lipTracker) import("./flip/flipBoxes.js").then((m) => m.createFlipBoxes({ gl: view.gl, islandGpu })).then((b) => { flipBoxes = b; }, (e) => { console.info("[flip] fallback: " + (e && e.message || e)); globalThis.__flip = { on: false, reason: String(e && e.message || e) }; });
+  else { console.info("[flip] fallback: needs island=1 with the breaker layer on"); globalThis.__flip = { on: false, reason: "needs island=1 with the breaker layer on" }; }
+}
 function frame(now) {
   // Next frame first: an exception in this one must not stop the loop (v27.1; a stopped
   // loop is why a ?perf=1 run could end without its __perf line).
@@ -289,11 +333,16 @@ function frame(now) {
   // timestamp is the start of that frame, which on a slow start is earlier (measured -0.37 s).
   // One backwards step of that size is what blew the island's shallow-water solver up to
   // 1e24 m columns (drawn on the reef since A0 as spikes into the sky).
-  const dt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, (now - last) / 1000));
+  // (#158: x timeScale, 1 unless ?flip=1's slow-mo slider is down; the wall step is capped first, then scaled)
+  const dt = (fixDt > 0 ? fixDt : Math.max(0, Math.min(globalThis.__flipDtCap || 0.05, (now - last) / 1000))) * timeScale;
   applySteepness();
   // Before any reader asks for the island this frame (island.js useIsland rebuilds it on a new tide).
   if (islandOn) setIslandTide(tideIn ? Number(tideIn.value) : 0);
-  const waitCard = surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG;
+  // (#131 step 3: the sea's clock never waits for a FLIP box; the boxes follow it, flipBoxes.js advance)
+  // (#131 step 4: a frame whose FLIP box work is still on the GPU waits for it, as for the card: the next step takes the wall time, up to
+  // the cap, so a slow GPU lowers the frame rate and not the sea's speed. Such a frame draws nothing: the GPU is the box's.)
+  const flipWait = !!(flipBoxes && flipBoxes.busy && state && !pause.checked && flipBoxes.busy());
+  const waitCard = (surface.backlog && state && !pause.checked && surface.backlog() > MAX_BACKLOG) || flipWait;
   if (!waitCard) last = now;
   const t0 = performance.now();
   if (perf) perf.beginPhysics();
@@ -328,13 +377,21 @@ function frame(now) {
     // Island on: the boat (texels 0-15) and the buoy (16-19) float on the surface that is drawn
     // there (faded FFT + shore waves, the solver's surface on the reef), from the island's own
     // probe, not on the raw FFT height. The ripple rings are added to the boat's, as below.
+    // #67 (34.34): the ship's own heave rings and wake ("ship") are left out of its own heights: they are
+    // the waves its motion radiates, which the buoyancy's damping already stands for.
+    let probeT = state.probe ? state.probe.time : -1;
     if (pdat && islandProbe && islandProbe.ready) {
-      for (let k = 0; k < 20; k += 1) pdat[k * 4] = islandProbe.data[k * 4] + (k < 16 && pts0 ? rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime) : 0);
-      rippled.add(pdat);
+      for (let k = 0; k < 20; k += 1) pdat[k * 4] = islandProbe.data[k * 4] + (k < 16 && pts0 ? rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime, "ship") : 0);
+      rippledT = state.probe.time; if (Number.isFinite(islandProbe.time) && islandProbe.time >= 0) probeT = islandProbe.time;
     }
-    if (pdat && !rippled.has(pdat) && pts0) { rippled.add(pdat); for (let k = 0; k < 16; k++) pdat[k * 4] += rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime); }
+    // 34.34: keyed on the readback's time: the two reused readback arrays (v30.22g) were both in the old
+    // WeakSet after the first two reads, so the rings had stopped reaching the boat.
+    if (pdat && rippledT !== state.probe.time && pts0) { rippledT = state.probe.time; for (let k = 0; k < 16; k++) pdat[k * 4] += rippleHeight(pts0[k * 2], pts0[k * 2 + 1], simTime, "ship"); }
     if (!pause.checked) pruneRipples(simTime);
-    if (on && !held && !pause.checked) boat.step(dt, state.probe && state.probe.data, wind);
+    // #77: the readback's own sim time goes with it, so the boat extrapolates the sea to now
+    if (on && !held && !pause.checked) boat.step(dt, state.probe && state.probe.data, wind, probeT, simTime);
+    // #67: the ship's heave rings, waterline / bow foam and wake (shipFx.js); the sloop keeps none of it
+    updateShipFx(boat.hull && !boat.isSloop ? boat : null, simTime, on && !held && !pause.checked ? dt : 0, on && !!boat.hull && !boat.isSloop);
     if (islandOn) useIsland(scenario.size, depth);
     boat.place(scenario.size, depth, islandOn);
     pts0 = on ? boat.probePoints() : null;
@@ -366,6 +423,12 @@ function frame(now) {
       simTime, upload: (tiles, n) => islandGpu.setShore(tiles, n), swell: swellNow(state.fx ? state.fx.dir : Math.PI / 2), tide: islandGpu.profile.tide || 0,
     }) : null;
     islandGpu.setShoreWaves(shoreU);
+    if (breakers) {
+      const v = shoreU && shoreWaves.stats.variance;
+      state.breakers = shoreU ? breakers.update({ bake: shoreWaves.bake, I: islandGpu.profile, swellHs: shoreU.swellHs, windHs: v ? 4 * Math.sqrt(v[0] + v[1] + v[2]) : 0, now: performance.now() }) : null;
+      if (lipTracker) state.lip = lipTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile });
+      if (rockTracker) state.rock = rockTracker.update({ B: state.breakers, bake: shoreWaves.bake, shoreU, I: islandGpu.profile, lip: state.lip, time: simTime });
+    }
     // the chop card's swell line shows the swell that is drawn (metres, significant)
     if (window.__steep) window.__steep.swellHs = shoreU ? shoreU.swellHs : 0;
     const sun = globalThis.__oceanShadeSun;
@@ -390,7 +453,9 @@ function frame(now) {
       // cMax is the swash solver's own: still depth below dHi (6 m) plus the 0.45 D crest cap
       // and 3 m/s of flow, about 12.2 m/s. At dx ≈ 0.89 m a 0.018 s step is the limit, so a
       // 60 fps frame needs one; a long capture frame (dt capped at 0.05 s) needs three.
-      const seaDt = fixDt > 0 ? fixDt : Math.max(0, Math.min(0.05, dt));
+      // (#158) the frame's dt, already capped (and scaled by slow-mo): at timeScale 1 the same value the old
+      // fixDt > 0 ? fixDt : max(0, min(cap, dt)) gave, since dt is that expression already
+      const seaDt = dt;
       const cMax = islandGpu.cMax;
       const dtCfl = 0.25 * islandGpu.dx / cMax;
       const nCfl = Math.max(1, Math.ceil(seaDt / Math.max(dtCfl, 1e-4)));
@@ -399,7 +464,7 @@ function frame(now) {
       const sub = seaDt / nSub;
       globalThis.__swashCfl = { seaDt, dtCfl, nSub, sub, dx: islandGpu.dx, cMax };
       const dir = state.fx ? state.fx.dir : Math.PI / 2;
-      for (let s = 0; s < nSub && sub > 0; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp);
+      for (let s = 0; s < nSub && sub > 0; s += 1) islandGpu.step(sub, state.gpu.A, state.gpu.fft.L, Math.cos(dir), Math.sin(dir), state.fx ? state.fx.speed : 12, H0, Tp, Tpw);
     }
     const shore = islandGpu.profile || useIsland(scenario.size, depth);
     const r2 = islandR2(shore, H0, Tp);
@@ -416,13 +481,15 @@ function frame(now) {
       hs: H0,
       Rbeach: shore.Rbeach, Rbank: shore.Rbank, peak: shore.peak,
     };
-    globalThis.__islandGpu = islandGpu;
+    globalThis.__islandGpu = islandGpu; islandGpu.probeArgs = { r2, hs: H0 };   // (probeArgs: for the flip tool's levels measure)
     if (state.gpu && state.gpu.A && state.gpu.fft) {
       islandProbePts.fill(0);
       if (pts0) islandProbePts.set(pts0.subarray(0, 32));
       const up = surface.uiPts;
       if (up) islandProbePts.set(up.subarray(0, 8), 32);
-      islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0);
+      islandProbe = islandGpu.probe(islandProbePts, state.gpu.A, state.gpu.fft.L, state.gpu.fft.N, r2, H0, simTime);
+      // #131: the FLIP boxes: spawn, seed and drive them from this frame's sea, and take the lip off the stations they cover
+      if (flipBoxes) flipBoxes.update({ lip: state.lip, simTime, paused: pause.checked, oceanTex: state.gpu.A, L: state.gpu.fft.L, N: state.gpu.fft.N, r2, hs: H0, I: islandGpu.profile, depth: islandGpu.depth });
       // The cross-section (key 3) plots the drawn height too: texels 20..83 of the surface's
       // probe readback (the FFT height along the line) are replaced by the island's section, the
       // same packing (4 heights a texel, + 1000 where breaking), the faded FFT + shore waves and the
@@ -465,7 +532,7 @@ function frame(now) {
       }
     }
   }
-  if (!noDraw || pause.checked || (capT && capT.length && simTime >= capT[0] - 1e-6)) view.draw(state, flags.checked);
+  if ((!noDraw || pause.checked || (capT && capT.length && simTime >= capT[0] - 1e-6)) && !flipWait) view.draw(state, flags.checked);
   const fine = state.chopPatch && state.chopPatch.modes
     ? ` · Fine chop on its own ${state.chopPatch.size} m patch (${state.chopPatch.longest.toFixed(1)} to ${state.chopPatch.shortest.toFixed(1)} m waves): ${state.chopPatch.significantHeight.toFixed(2)} m`
     : "";

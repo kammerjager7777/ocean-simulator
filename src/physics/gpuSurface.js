@@ -1092,6 +1092,36 @@ precision highp float;
 in vec2 vI; out vec4 o;
 void main() { o = vec4(vI, 0.0, 1.0); }`;
 
+// #67 (34.34) the ship's white water (shipFx.js emitters: waterline, bow wave, stern) laid into the foam cover K
+// after each 30 Hz cover step, as round soft splats with MAX blending into fresh (.x) and residual (.y) only.
+// From there it is the sea's own foam: it drifts, blurs, decays and draws as the whitecaps' foam does, and a
+// ship under way leaves it behind as its trail. K is on the undisplaced (Lagrangian) grid, so each emitter's
+// world xz is carried back through the chop shift (tA, 4 fixed-point steps) first.
+const SHIP_SPLAT_VS = HEADER + `
+uniform sampler2D tA; uniform float uL; uniform int uM; uniform vec4 uP[64]; uniform float uPr[64];
+out vec2 vF;
+vec4 aAt(ivec2 c) { return texelFetch(tA, (c % uN + uN) % uN, 0); }
+vec4 aBil(vec2 pt) { float sp = uL / float(uN); vec2 u = (pt + 0.5 * uL) / sp; vec2 i0 = floor(u); vec2 f = u - i0; ivec2 c = ivec2(i0);
+  return mix(mix(aAt(c), aAt(c + ivec2(1, 0)), f.x), mix(aAt(c + ivec2(0, 1)), aAt(c + ivec2(1, 1)), f.x), f.y); }
+void main() {
+  vec4 p = uP[gl_VertexID];
+  vec2 q = p.xy; for (int i = 0; i < 4; i += 1) q = p.xy - aBil(q).yz;
+  float tx = uL / float(uM);
+  vec2 fc = (q + 0.5 * uL) / tx + 0.5;            // K texel j's centre is at x = -L/2 + j L/M (cover pass)
+  vec2 uv = fract(fc / float(uM));
+  gl_Position = p.z > 0.0 ? vec4(uv * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_PointSize = clamp(2.0 * p.z / tx, 1.0, 64.0);
+  vF = vec2(p.w, uPr[gl_VertexID]);
+}`;
+const SHIP_SPLAT_FS = `#version 300 es
+precision highp float;
+in vec2 vF; out vec4 o;
+void main() {
+  float r = 2.0 * length(gl_PointCoord - 0.5);
+  float a = exp(-2.5 * r * r) * (1.0 - smoothstep(0.75, 1.0, r));
+  o = vec4(vF * a, 0.0, 0.0);
+}`;
+
 // v30.4 boat buoyancy: the sea height at up to 16 world points (bilinear on tA, the FFT tile wraps).
 const PROBE_FS = HEADER + `
 uniform sampler2D tA;
@@ -1102,13 +1132,19 @@ uniform sampler2D tG;   // v30.21: break flag (.w) for the section
 uniform float uTile;
 out vec4 o;
 vec4 aAt(ivec2 c) { return texelFetch(tA, (c % uN + uN) % uN, 0); }
+vec4 aBil(vec2 pt, float sp) { vec2 u = (pt + 0.5 * uTile) / sp; vec2 i0 = floor(u); vec2 f = u - i0; ivec2 c = ivec2(i0);
+  return mix(mix(aAt(c), aAt(c + ivec2(1, 0)), f.x), mix(aAt(c + ivec2(0, 1)), aAt(c + ivec2(1, 1)), f.x), f.y); }
 void main() {
   int k = int(gl_FragCoord.x);
   float sp = uTile / float(uN);
   if (k < 20) {
     vec2 pt = k < 16 ? uPts[k] : uPts2[k - 16];
-    vec2 u = (pt + 0.5 * uTile) / sp; vec2 i0 = floor(u); vec2 f = u - i0; ivec2 c = ivec2(i0);
-    o = mix(mix(aAt(c), aAt(c + ivec2(1, 0)), f.x), mix(aAt(c + ivec2(0, 1)), aAt(c + ivec2(1, 1)), f.x), f.y);
+    // #77 (34.34): the drawn surface at pt is the column that the chop shift moved there, so find the
+    // undisplaced q with q + shift(q) = pt (fixed point, 4 steps) and read its height. 34.33 read the
+    // height at pt itself, which is a different column wherever the waves carry a horizontal shift.
+    vec2 q = pt;
+    for (int it = 0; it < 4; it += 1) q = pt - aBil(q, sp).yz;
+    o = aBil(q, sp);
     return;
   }
   // v31.8: four domain edges, 32 heights each, packed 4 per texel in texels 84..115.
@@ -1563,6 +1599,7 @@ export function createGpuSurface(gl, scenario, wind) {
     strandDraw: makeProgram(gl, STRAND_FS, "strandDraw", STRAND_VS),
     strandPts: makeProgram(gl, STRAND_PT_FS, "strandPts", STRAND_PT_VS),
     foamTrail: makeProgram(gl, STRAND_PT_FS, "foamTrail", TRAIL_VS),
+    shipSplat: makeProgram(gl, SHIP_SPLAT_FS, "shipSplat", SHIP_SPLAT_VS),
     strandDecay: makeProgram(gl, "#version 300 es\nprecision highp float; uniform float uK; out vec4 o; void main() { o = vec4(0.0, uK, 0.0, 1.0); }", "strandDecay"),
     jmask: makeProgram(gl, JMASK_FS, "jmask"),
     joinpaint: makeProgram(gl, JOINPAINT_FS, "joinpaint"),
@@ -2146,6 +2183,15 @@ export function createGpuSurface(gl, scenario, wind) {
           gl.uniform1f(u.uLod, FOAM_LOD);
         });
         kCur = 1 - kCur;
+        // (#131 ?flip=1: the FLIP boxes' foam the same way, flipBoxes.js foamBatches: sets of up to 64 emitters)
+        for (const sf of [globalThis.__oceanShipFoamK, ...(globalThis.__oceanFlipFoamK ? globalThis.__oceanFlipFoamK() : [])]) { // #67 the ship's white water into the step just written
+          if (sf && sf.n > 0) { const Q = programs.shipSplat, QU = Q.uniforms;
+            gl.useProgram(Q.program); gl.bindFramebuffer(gl.FRAMEBUFFER, fbs.cover[1 - kCur].fb); gl.viewport(0, 0, M, M);
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.A); gl.uniform1i(QU.tA, 0);
+            gl.uniform1i(QU.uN, n); gl.uniform1f(QU.uL, L); gl.uniform1i(QU.uM, M); gl.uniform4fv(QU.uP, sf.pts); gl.uniform1fv(QU.uPr, sf.res);
+            gl.enable(gl.BLEND); gl.blendEquation(gl.MAX); gl.colorMask(true, true, false, false);
+            gl.drawArrays(gl.POINTS, 0, sf.n);
+            gl.colorMask(true, true, true, true); gl.blendEquation(gl.FUNC_ADD); gl.disable(gl.BLEND); } }
         // A2: the mips of the step just written are the halo / far coverage the sea reads
         timed("coverMip", () => { gl.bindTexture(gl.TEXTURE_2D, tex.K[kCur]); gl.generateMipmap(gl.TEXTURE_2D); gl.bindTexture(gl.TEXTURE_2D, null); });
       }

@@ -152,13 +152,34 @@ vec3 seaNormalPix(vec2 p, float lod) {
 `;
 
 import { BED_GLSL } from "./seabed.js";
-import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
+import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL, sandbarBed } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
-import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0 } from "../physics/shoreWaves.js";
+import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
+import { LIP_ON, LIP_SHAPE_GLSL } from "../physics/breakLip.js";
+import { FLIP_FULLMESH_MODE } from "../flip/flipFlags.js";
+import { SWELL_LIM_GLSL } from "../physics/swellLimits.js";
+import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SHORE_FADE_GLSL, SWELL_SHADE, shorePhase0, shoreFadeGLSL, WRAP_DBG, WRAP_ON } from "../physics/shoreWaves.js";
 // The sea fragment shader is already at the 16 texture-unit minimum. The island
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
 const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
+// 0.13.1 #139: the land is its own static mesh (buildLandMesh, meta.w 7, drawn by view.js with this program) and the sea
+// is water only. Before, the sea sheet was also the land: land vertices sat on the bed (plus the swash film) and water
+// vertices on the moving sea, so triangles across the waterline stretched with the water corners and the sand painted
+// on them moved; on the rocky island the cliff was one band of sea triangles whose foot rode the water. Now:
+//  - LAND: rings round the island from the centre down to below the lowest trough (the bed at -2 m), on the analytic bed
+//    (islandBed in the shader), never moving; on the rocky island rings on the crown edge, across the face and on its
+//    foot, so the cliff is a fixed wall. It runs the sea's own island vertex code with no chop (join 0) and its height
+//    put back on the bed, and the sea fragment's own land paint with the cover forced to 1 (view.js): the same sand,
+//    rock, wet and damp sand (still from the live solver), shadows, sun and fog. vBedG.y is 1 on it.
+//  - SEA: in the land's footprint the sea vertex stands at least 3 cm over the bed, and its fragment is discarded where
+//    the solver's water at the pixel (shoreRead in view.js: the one read the wet sand also takes) is under 1 cm. Water
+//    meets land in the depth buffer; the land is drawn pushed back a little (polygon offset).
+//  - The floor grid, in the main view, sits 0.3 m under the bed wherever the land mesh covers it.
+// From under the water (uLandOn 0) the land mesh is not drawn and the sea is as it was (#135). ?land=old: 0.13.0.
+export const LAND_NEW = FFT_ISLAND && new URLSearchParams(globalThis.location?.search ?? "").get("land") !== "old";
+export const LAND_BOTTOM = -2.0; // the land mesh reaches down to this bed height (m), past the lowest trough
+export const LAND_SQ = 0.68; // ... and out to this cube-norm of the solver's half span (the solver is the drawn sea inside it)
 // A0: draw the existing SWE η on the reef (D < 2 m, blend 2–6 m). ?refract=0 restores the
 // film-only path. ?crestdir=1 colours the water by surface slope direction (bending debug).
 // ?circdbg=2 (v32-circle diagnosis): the vertex stage hands view.js the drawn solver's weights in vSwS.
@@ -176,8 +197,284 @@ export const hazeOff = (name) => HAZE_OFF.has("all") || HAZE_OFF.has(name);
 // aeration skirt) is off for now: it read as a smudge around the island. ?smudge=1 draws it again.
 // The sand, the water and the solver's moving swash sheet are not part of it.
 export const SHORE_SMUDGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("smudge") === "1";
+// 0.12 #113 the plunging breaker (breakLip.js, lipView.js). The breaking crest is drawn by its own mesh; here the
+// sea's sheet is only reshaped round it, the vertex's height and nothing else (no physics, no probe, no foam reads it):
+// up to the point where a heightfield can no longer follow, the sheet itself is the steepening wave (the crest peaks,
+// the face steepens, the trough in front flattens); from there its face is squeezed back to a wall under the breaker's
+// skin, which takes over (breakLip.js, lipSea). uLip: the stations of the
+// swell's break line, one a half degree round the island (breakLip.js, update()); uLipC: the island's centre (z unused),
+// and the radius inside which any of this is looked at (0: off).
+const LIP_VERT_DECL = FFT_ISLAND && LIP_ON ? `
+uniform highp sampler2D uLip;
+uniform vec4 uLipC;
+uniform vec3 uLipSun; // (#119) the way to the sun
+out float vLipSh;      // (#119) how far in the lip's shadow this vertex is
+float gLipSh = 0.0, gLipShade = 0.0;
+${LIP_SHAPE_GLSL}
+// how far under a standing barrel this vertex is (0..1): the old shore foam is not drawn on the tube's floor
+float gLipCover = 0.0;
+vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
+  q = (q % 720 + 720) % 720;
+  vec4 a = texelFetch(uLip, ivec2(q, 0), 0), b = texelFetch(uLip, ivec2(q, 1), 0), c = texelFetch(uLip, ivec2(q, 2), 0), e = texelFetch(uLip, ivec2(q, 3), 0);
+  rst = e.y; gLipSh = 0.0;
+  vec2 rel = p - (a.xy + a.zw * b.x);
+  nrm = a.zw; lat = dot(rel, vec2(-a.w, a.z));
+  if (b.w <= 0.0) return vec3(0.0);
+  { float xi = dot(rel, a.zw), H = max(b.y, 0.05);
+    gLipCover = max(gLipCover, b.w * smoothstep(0.0, 0.15, b.z) * (1.0 - smoothstep(c.w, c.w + 0.4, b.z)) * smoothstep(-0.9 * H, -0.6 * H, xi) * (1.0 - smoothstep(1.2 * H, 1.8 * H, xi))); }
+  vec2 mv = lipSea(dot(rel, a.zw), b.y, c.x, lipB(b.y, b.z, e.z, c.w) * b.w);
+  { float H = max(b.y, 0.05), xi = dot(rel, a.zw); vec3 Ls = normalize(uLipSun);
+    // (only near the lip: nothing further behind the crest or in front of it can be in its shadow)
+    if (xi > -0.8 * H && xi < 2.6 * H) { vec2 tip; float ytop, w; lipShadowOf(H, b.z, c.x, c.y, c.w, e.z, b.w, tip, ytop, w);
+      if (w > 0.0) gLipSh = w * lipShadeSea(vec2(xi, lipFront(xi, H, c.x, lipB(H, b.z, e.z, c.w) * b.w)), tip, ytop, vec2(dot(Ls.xz, a.zw), Ls.y), H); } }
+  return vec3(mv.x * a.z, mv.y, mv.x * a.w);
+}
+vec3 breakerMove(vec2 p) {
+  vec2 d = p - uLipC.xy;
+  float r = length(d);
+  // (r < 1 mm: the vertex at the exact centre; atan(0, 0) is NaN on ANGLE/Metal and cut a hexagon hole, #140)
+  if (uLipC.w <= 0.0 || r > uLipC.w || r < 1e-3) return vec3(0.0);
+  float th = atan(d.y, d.x);
+  float qf = th / 6.28318531 * 720.0;
+  float lat, rst; vec2 nrm;
+  lipMoveAt(int(floor(qf + 0.5)), p, lat, nrm, rst);
+  // the station whose own section plane (along its heading) holds this vertex: one step along the crest
+  float along = dot(vec2(-sin(th), cos(th)), vec2(-nrm.y, nrm.x));
+  if (abs(along) > 0.3) qf = floor(qf + 0.5) + clamp(lat / (max(rst, 1.0) * 6.28318531 / 720.0 * along), -60.0, 60.0);
+  float q0 = floor(qf);
+  vec3 m0 = lipMoveAt(int(q0), p, lat, nrm, rst); float s0 = gLipSh; vec3 m1 = lipMoveAt(int(q0) + 1, p, lat, nrm, rst);
+  gLipShade = mix(s0, gLipSh, qf - q0);
+  return mix(m0, m1, qf - q0);
+}
+` : "";
+const LIP_VERT_MAIN = FFT_ISLAND && LIP_ON && !(typeof location !== "undefined" && new URLSearchParams(location.search).get("lipsea") === "0") ? `  vLipSh = 0.0;
+  if (meta.w < 2.5 && uIsland > 0.5) { vWorld += breakerMove(vWorld.xz); vLipSh = gLipShade; float keep = 1.0 - gLipCover; vFoam *= keep; vBroken *= keep; vRecent *= keep; }
+` : (FFT_ISLAND && LIP_ON ? "  vLipSh = 0.0;\n" : "");
+// v0.14 #131 step 3 (?flip=1 only: without it this is no source at all). Inside a live FLIP stretch the sea's sheet
+// takes the box's own water surface, blended with the ocean's over a margin (flipBoxes.js composes the field and the
+// weight): uFlipH is one atlas of up to four stretches' fields, a texel a column of the box: (height of the water
+// standing on the bed: the first surface going up, blend weight 0..1, overhang near here 0..1, foam laid here lately).
+// uFlipA = world x, z of column (0, 0)'s centre and the heading; uFlipB = 1 / the field's span along the heading and
+// along the crest (m), on, cell size; uFlipC = the stretch's rectangle in the atlas (texel centres: u0, v0, du, dv).
+// The same program draws the boxes' marching-cubes meshes (uFlipM.x = 1; flipBoxes.js drawSea): xz = world x, z,
+// meta = (y, normal x + 4 x how clear of the sheet it stands (0..15), normal z (+4 where the normal points down), 1 in
+// the tile). Only what stands clear of the sheet is kept (lip, roof, detached sheets): vFlip.x is its opacity, vFlip.y
+// marks the mesh for the fragment stage, vFlip.z is the foam mask.
+const FLIP_SEA = FFT_ISLAND && typeof location !== "undefined" && new URLSearchParams(location.search).get("flip") === "1";
+export const FLIP_TEX_UNIT = 29;
+// (step 7) the thickness step the box packs (flipBoxes.js ?flipthstep=, the same URL flag)
+const FLIP_THSTEP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipthstep") ?? 0.15) : 0.15; return Number.isFinite(v) ? Math.max(0.03, Math.min(0.5, v)) : 0.15; })();
+// (step 8) the three switches (flipBoxes.js reads the same flags) and the sun for the lip's shadow
+const FLIP_Q8 = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams("");
+const FLIP_S8 = { shadow: FLIP_Q8.get("flipshadow") !== "0", mouth: FLIP_Q8.get("flipmouth") !== "0", edge: FLIP_Q8.get("flipedge") !== "0", thick: FLIP_Q8.get("flipthick") !== "0" };
+// (step 9, Part B) ?flipsmooth: the sheet at the box's height step between a cavity column (the sheet is the face inside
+// the tube) and its neighbour with none (a landed curtain's top), which the sheet's own grid, oblique to the box's, draws
+// as a sawtooth: 1 (default) a sheet vertex within 2 cells of such a step slides along the field's slope onto the step's
+// mid-height line (just on its own side), so the step is one straight wall, and each side keeps its own normal; 2 the
+// normals only (the geometry as step 8); 0 = step 8. (Round B1 tore the steep triangles out instead: no mesh draws
+// there, the holes showed: dropped.) ?flipsheetcav (default 1): a sheet pixel over a cavity
+// column (the tube's back wall, seen through the mouth) takes the cavity colour, as a mesh pixel over it does (step 7/8).
+const FLIP_SMOOTH = (() => { const v = Number(FLIP_Q8.get("flipsmooth") ?? 1); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(2, v))) : 1; })();
+const FLIP_SHEETCAV = FLIP_Q8.has("flipsheetcav") ? FLIP_Q8.get("flipsheetcav") !== "0" : FLIP_FULLMESH_MODE === 0;   // (brief 19) off by default with the mesh drawing (flipFlags.js)
+// (brief 15, #160) ?flipfullmesh=1 (flipBoxes.js FULLMESH): the box's mesh draws the face under its lip too. The cavity
+// colour (vFlipL, the column's lip over its cavity, step 7, and the cavity ray, step 8) is the jet's: on a vertex at or
+// below the column's first surface (the face) it drew the face as seen through a lip it is not under (round 15z: the dark
+// patch under the lip, its edge the lip's footprint in whole columns), so there it is kept to the vertices that stand
+// clear of the first surface, on the same ramp the mesh's own weight uses (0.35 h to 1.1 h)
+const FLIP_FULLMESH_V = FLIP_FULLMESH_MODE > 0, FLIP_LIGHTMESH_V = FLIP_FULLMESH_MODE === 2;   // (flipFlags.js)
+// (brief 10, #155) ?flipfoamout= m: past a field's ends along the crest (up to m metres), the field's edge row of its foam
+// mask (flipBoxes.js compose: there the strongest foam across that row of the box) is carried on, fading out over m, so
+// the sea's foam cover (with the box's foam laid past its ends, layFoam) shows over the shallows there too
+const FLIP_FOAMOUT = (() => { const v = Number(FLIP_Q8.get("flipfoamout") ?? 0); return Number.isFinite(v) ? Math.max(0, Math.min(30, v)) : 0; })();
+const FLIP_SHTOP = (() => { const v = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("flipshtop") ?? 0.6) : 0.6; return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.6; })();
+const FLIP_VERT_DECL = FLIP_SEA ? `
+uniform highp sampler2D uFlipH;
+uniform vec4 uFlipA[4];
+uniform vec4 uFlipB[4];
+uniform vec4 uFlipC[4];
+uniform vec4 uFlipM;
+out vec3 vNormalF;
+out vec4 vFlip;
+out vec3 vFlipL;   // (step 7) a mesh pixel over the barrel's cavity: (cavity 0..1, cavity x the jet's thickness m, the column's shade)
+out vec3 vFlipS;   // (step 8) (the sun past the box's lip 0..1, the reflection caught by the lip 0..1, the stretch's weight)
+uniform vec3 uFlipSun;   // (step 8) the way to the sun
+int gFlipSlot = -1;
+float gFlipFirstAt = -1e4;
+bool gFlipAux = false;
+float gFlipCell = 0.0;
+vec2 gFlipUV = vec2(-1.0);   // (step 6) the atlas place of the last flipAt's chosen stretch (flipZ reads it)
+float gFlipFoam = 0.0;
+float gFlipFoamOut = 0.0;   // (#155) the box's foam carried past a field's ends (fading), for the sheet's whitewater there   // where a box's foam has been laid lately (the sea's foam cover is shown there in the shallows too)
+vec4 flipAt(vec2 q) {
+  vec4 best = vec4(0.0);
+  for (int i = 0; i < 4; i += 1) {
+    vec4 A = uFlipA[i], B = uFlipB[i], C = uFlipC[i];
+    if (B.z <= 0.0) continue;
+    vec2 r = q - A.xy;
+    vec2 s = vec2(dot(r, A.zw), dot(r, vec2(-A.w, A.z))) * B.xy;
+${FLIP_FOAMOUT > 0 ? `    if (s.x >= 0.0 && s.x <= 1.0 && (s.y < 0.0 || s.y > 1.0)) {   // (#155) past the ends: the edge row's foam mask, fading
+      float dz = (s.y < 0.0 ? -s.y : s.y - 1.0) / B.y;
+      if (dz < ${FLIP_FOAMOUT.toFixed(2)}) { float fo = textureLod(uFlipH, C.xy + vec2(s.x, clamp(s.y, 0.0, 1.0)) * C.zw, 0.0).w * (1.0 - dz / ${FLIP_FOAMOUT.toFixed(2)}); gFlipFoam = max(gFlipFoam, fo); gFlipFoamOut = max(gFlipFoamOut, fo); }
+      continue;
+    }
+` : ""}    if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) continue;
+    vec4 T = textureLod(uFlipH, C.xy + s * C.zw, 0.0);
+    gFlipFoam = max(gFlipFoam, T.w);
+    if (T.y > best.y) { best = T; gFlipCell = B.w; gFlipUV = C.xy + s * C.zw; gFlipSlot = i; gFlipAux = B.z > 1.5; }
+  }
+  return best;
+}
+// (step 6) the field's third channel packs the column's aeration and the barrel's shade (flipBoxes.js compose: a + 16 s,
+// 4 bits each), so it is read unfiltered: four texels by hand, decoded, then mixed. -> (aeration, shade), 0..1
+// (step 7) and + 256 x the jet's thickness over a cavity (0..7 steps of ${FLIP_THSTEP} m): zw = (cavity 0..1, cavity x thickness m)
+vec4 flipDec(ivec2 t) {
+  float k = texelFetch(uFlipH, t, 0).z; k = floor((k < 0.0 ? -1.0 - k : k) + 0.5); float L = floor(k / 256.0); k -= 256.0 * L; float sh = floor(k / 16.0);
+  return vec4(vec2(k - 16.0 * sh, sh) / 15.0, step(0.5, L), L * ${FLIP_THSTEP.toFixed(4)});
+}
+// (step 8) the second field (flipBoxes.js AUX: texels 128 on of the slot): filtered at the chosen place -> (soft cavity,
+// underside y, top y, soft cavity x thickness); and nearest at any point of the chosen stretch (0 outside it)
+vec4 flipAux() { return gFlipAux && gFlipUV.x >= 0.0 ? textureLod(uFlipH, gFlipUV + vec2(0.5, 0.0), 0.0) : vec4(0.0, -1e4, -1e4, 0.0); }
+vec4 flipAuxAt(vec2 q) {
+  if (gFlipSlot < 0 || !gFlipAux) return vec4(0.0, -1e4, -1e4, 0.0);
+  vec4 A = uFlipA[gFlipSlot], B = uFlipB[gFlipSlot], C = uFlipC[gFlipSlot];
+  vec2 r = q - A.xy;
+  vec2 s = vec2(dot(r, A.zw), dot(r, vec2(-A.w, A.z))) * B.xy;
+  if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) return vec4(0.0, -1e4, -1e4, 0.0);
+  ivec2 sz = textureSize(uFlipH, 0);
+  ivec2 t = ivec2(floor((C.xy + s * C.zw) * vec2(sz)));
+  gFlipFirstAt = texelFetch(uFlipH, t, 0).x;   // (the first field's first surface there)
+  return texelFetch(uFlipH, t + ivec2(sz.x / 2, 0), 0);
+}
+// (step 8, the box edge) the cavity along the view, not straight down: from a mesh point, along the refracted view ray in
+// 0.1 m steps (2 m at most), the path to where the ray first stands in a column's cavity air (over its first surface,
+// under the lip's underside). -1: the ray goes down into the water under it first, or meets no cavity.
+float flipCavRay(vec3 o, vec3 d) {
+  for (int j = 0; j < 20; j += 1) {
+    float t = 0.05 + 0.1 * float(j);
+    vec3 q = o + d * t;
+    vec4 X = flipAuxAt(q.xz);
+    if (X.x > 0.3 && q.y > gFlipFirstAt && q.y < X.y) return t;
+    if (q.y < gFlipFirstAt) break;
+  }
+  return -1.0;
+}
+// (step 8) how much of the box's own lip a ray from o along d (unit) crosses: 10 steps of 0.3 m from 0.15 m on; the lip
+// is where a column's underside < y < its top (its cavity weight). -> 0..1
+float flipLipHit(vec3 o, vec3 d) {
+  float hit = 0.0;
+  for (int j = 0; j < 10; j += 1) {
+    vec3 q = o + d * (0.15 + 0.3 * float(j));
+    vec4 X = flipAuxAt(q.xz);
+    if (q.y > X.y && q.y < X.z) hit = max(hit, clamp(X.x * 2.0, 0.0, 1.0));
+  }
+  return hit;
+}
+vec4 flipZ() {
+  if (gFlipUV.x < 0.0) return vec4(0.0);
+  ivec2 sz = textureSize(uFlipH, 0);
+  vec2 q = gFlipUV * vec2(sz) - 0.5, q0 = floor(q), f = q - q0;
+  ivec2 a = clamp(ivec2(q0), ivec2(0), sz - 1), b = clamp(ivec2(q0) + 1, ivec2(0), sz - 1);
+  return mix(mix(flipDec(a), flipDec(ivec2(b.x, a.y)), f.x), mix(flipDec(ivec2(a.x, b.y)), flipDec(b), f.x), f.y);
+}
+// (brief 19, ?flipfullmesh=2) how much of the chosen place lies in the box's mesh region (flipBoxes.js meshMask: the third
+// channel's sign), filtered over the four texels as flipZ
+float flipMeshAt() {
+  if (gFlipUV.x < 0.0) return 0.0;
+  ivec2 sz = textureSize(uFlipH, 0);
+  vec2 q = gFlipUV * vec2(sz) - 0.5, q0 = floor(q), f = q - q0;
+  ivec2 a = clamp(ivec2(q0), ivec2(0), sz - 1), b = clamp(ivec2(q0) + 1, ivec2(0), sz - 1);
+  float m00 = step(texelFetch(uFlipH, a, 0).z, -0.5), m10 = step(texelFetch(uFlipH, ivec2(b.x, a.y), 0).z, -0.5);
+  float m01 = step(texelFetch(uFlipH, ivec2(a.x, b.y), 0).z, -0.5), m11 = step(texelFetch(uFlipH, b, 0).z, -0.5);
+  return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+}
+` : "";
+const FLIP_VERT_MAIN = FLIP_SEA ? `  vFlip = vec4(0.0); vFlipL = vec3(0.0); vFlipS = vec3(1.0, 0.0, 0.0);
+  if (uFlipM.x > 0.5) {
+    // a box's mesh: the sea's fields at its x, z, its own place and normal
+    // (step 4) Closed ends: no opacity fade. In the blend margin the vertex is drawn toward the blended sheet by
+    // (1 - weight), so the curl shrinks into the sheet (the sea's own height and normal at p are in vWorld, vNormal here).
+    // vFlip.x: 0 only on the rim that lies on the sheet; vFlip.y: 1 + the vertex's aeration (0..1).
+    float seaY = vWorld.y; vec3 seaN = vNormal;
+    gFlipUV = vec2(-1.0);
+    vec4 T = flipAt(p);
+    vec4 zF = flipZ();
+    vFlipL = vec3(zF.z, zF.w, zF.y) * T.y;
+
+    float qR = floor((meta.z + 2.0) / 8.0);          // aeration, 0..15
+    float mz = meta.z - 8.0 * qR;
+    float sN = mz > 2.0 ? -1.0 : 1.0;
+    float qA = floor((meta.y + 2.0) / 4.0);          // how clear of the sheet the vertex stands, 0..15 (flipBoxes.js useSnap)
+    vec2 nH = vec2(meta.y - 4.0 * qA, mz - (sN < 0.0 ? 4.0 : 0.0));
+    float yM = mix(mix(seaY, T.x, T.y), meta.x, T.y);
+    vWorld = vec3(p.x, yM, p.y);
+    vNormal = normalize(mix(seaN, vec3(nH.x, sN * sqrt(max(1.0 - dot(nH, nH), 0.0)), nH.y), T.y) + vec3(0.0, 1e-4, 0.0));
+    vSea.w = 0.0;
+    vSurfY = yM;
+    vFlipS.z = T.y;
+${FLIP_S8.shadow && FLIP_S8.thick ? "    if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow\n" : ""}${FLIP_S8.edge && FLIP_S8.thick ? `    if (gFlipAux${FLIP_FULLMESH_V ? " && meta.x - T.x > 0.35 * gFlipCell" : ""}) {   // (brief 15: under flipfullmesh not on the face, where its result is not used) (step 8) the cavity along the refracted view ray (flipCavRay), not the column straight down
+      vec3 Vv = normalize(eye - vWorld), nn = dot(vNormal, Vv) < 0.0 ? -vNormal : vNormal;
+      float cL = flipCavRay(vWorld, refract(-Vv, nn, 1.0 / 1.33));
+      // (round 5) where the ray finds none (a thin gap under the lip that a 0.1 m step jumps over), the column's own
+      // cavity straight down (step 7) stands
+      if (cL >= 0.0) vFlipL.xy = vec2(1.0, cL) * T.y;
+    }
+` : ""}${FLIP_FULLMESH_V ? "    vFlipL *= smoothstep(0.35 * gFlipCell, 1.1 * gFlipCell, meta.x - T.x);   // (brief 15) the cavity colour on the jet only, not the face\n" : ""}
+    // (step 6, brief item 2) the barrel's shade on the jet: full on its down-facing underside; its other faces over the
+    // cavity take ?flipshtop= of it (0.6, round 3): the sea's colour for a mesh pixel is a column of water from its height
+    // down to the sand, but a thin lip over the barrel shows the dark cavity behind it, not the bed
+    float nYm = sN * sqrt(max(1.0 - dot(nH, nH), 0.0));
+    vFlip = vec4(clamp(qA / 4.0, 0.0, 1.0) * step(0.004, T.y), 1.0 + qR / 15.0, gFlipFoam, T.y * zF.y * mix(${FLIP_SHTOP.toFixed(3)}, 1.0, 1.0 - smoothstep(-0.6, -0.05, nYm)));
+  } else if (meta.w < 2.5 && uIsland > 0.5) {
+    gFlipUV = vec2(-1.0);
+    vec4 T = flipAt(vWorld.xz);
+    vec4 zF = flipZ();
+    vFlip.z = gFlipFoam;
+${FLIP_FOAMOUT > 0 ? "    vFlip.x = 0.12 * gFlipFoamOut;   // (#155) past the box's ends: its whitewater carried on, fading (the sea's own sheet there)\n" : ""}    if (T.y > 0.0) {
+      float e = max(gFlipCell, 0.5 * spacing);
+      vec2 uv0 = gFlipUV; int sl0 = gFlipSlot; bool ax0 = gFlipAux;
+      vec4 a = flipAt(vWorld.xz - vec2(e, 0.0)), b = flipAt(vWorld.xz + vec2(e, 0.0));
+      vec4 c2 = flipAt(vWorld.xz - vec2(0.0, e)), d2 = flipAt(vWorld.xz + vec2(0.0, e));
+      gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0;   // (step 9) the vertex's own column again for flipAux
+      float hL = a.y > 0.0 ? a.x : T.x, hR = b.y > 0.0 ? b.x : T.x, hB = c2.y > 0.0 ? c2.x : T.x, hF = d2.y > 0.0 ? d2.x : T.x;
+${FLIP_SMOOTH === 1 ? `      {   // (step 9) onto the step's mid-height line along the slope (uphill = +), in e / 2 steps, at most 2 e
+        float hMn = min(min(min(hL, hR), min(hB, hF)), T.x), hMx = max(max(max(hL, hR), max(hB, hF)), T.x);
+        vec2 gD = vec2(hR - hL, hF - hB);
+        if (hMx - hMn > 0.5 + 1.5 * e && dot(gD, gD) > 1e-8) {
+          gD = normalize(gD); float hM = 0.5 * (hMn + hMx); bool hi = T.x > hM;
+          float sP = 0.0, hP = T.x, sH = 1e4;
+          for (int k = 1; k <= 4; k += 1) {
+            float sq = (hi ? -0.5 : 0.5) * e * float(k);
+            vec4 Q = flipAt(vWorld.xz + gD * sq);
+            float hq = Q.y > 0.0 ? Q.x : T.x;
+            if ((hq - hM) * (hP - hM) <= 0.0) { sH = mix(sP, sq, clamp((hM - hP) / (hq - hP + (hq >= hP ? 1e-6 : -1e-6)), 0.0, 1.0)); break; }
+            sP = sq; hP = hq;
+          }
+          gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0;
+          if (sH < 1e3) {
+            float s2 = sH + (hi ? 0.02 : -0.02);
+            vec4 Q = flipAt(vWorld.xz + gD * s2);
+            if (Q.y > 0.0) { vWorld.xz += gD * s2; T = Q; } else { gFlipUV = uv0; gFlipSlot = sl0; gFlipAux = ax0; }
+          }
+        }
+      }
+` : ""}${FLIP_SMOOTH >= 1 ? "      { float J = 0.5 + 1.5 * e; hL = clamp(hL, T.x - J, T.x + J); hR = clamp(hR, T.x - J, T.x + J); hB = clamp(hB, T.x - J, T.x + J); hF = clamp(hF, T.x - J, T.x + J); }   // (step 9) each side of a step keeps its own normal\n" : ""}${FLIP_SHEETCAV ? "      float cavW = gFlipAux ? smoothstep(0.3, 0.6, flipAux().x) : 0.0;\n" : ""}
+      vec3 nB = normalize(vec3(hL - hR, 2.0 * e, hB - hF));
+      vWorld.y = mix(vWorld.y, T.x, T.y);
+      vNormal = normalize(mix(vNormal, nB, T.y));
+      vSea.w *= 1.0 - T.y;
+      vFlip.x = zF.x * T.y;   // (step 4) the column's aeration: whitewater on the sheet
+      vFlip.w = zF.y * T.y;   // (step 6) the barrel's shade on the face under the box's own lip
+      vFlipS.z = T.y;${FLIP_LIGHTMESH_V ? " vFlipS.z *= flipMeshAt();   // (brief 19) the sheet gives way to the mesh in its region only" : ""}
+${FLIP_SHEETCAV && FLIP_S8.thick ? "      vFlipL = vec3(cavW, cavW * 3.0, zF.y) * T.y;   // (step 9) the tube's back wall: the cavity colour (the wave body's own water, in the lip's shade)\n" : ""}${FLIP_S8.shadow && FLIP_S8.thick ? "      if (gFlipAux && uFlipSun.y > 0.02) vFlipS.x = 1.0 - T.y * flipLipHit(vWorld, normalize(uFlipSun));   // (step 8) the lip's shadow on the cavity's floor and back wall\n" : ""}${FLIP_S8.mouth && FLIP_S8.thick ? `      // (step 8) the mouth: the face under the lip mirrors the lip's underside (water), not the sky
+      if (gFlipAux) { vec3 Rr = reflect(-normalize(eye - vWorld), vNormal); if (Rr.y > 0.02) vFlipS.y = T.y * flipLipHit(vWorld, Rr); }
+` : ""}
+    }
+  }
+  vNormalF = vNormal;
+` : "";
 const ISLAND_VERT_DECL = FFT_ISLAND ? `
 uniform float uIsland;
+uniform vec2 uFloorMain; // (#130) x: 1 for the main view's floor-grid draw, 0 for the scene pass; y: ?floorlift= metres (main view only)
 uniform vec2 uMapOrigin;
 uniform float uMapSpan;
 uniform float uHm;
@@ -191,7 +488,7 @@ uniform vec2 uSweOrigin;
 uniform float uSweSpan;
 uniform float uHs;
 uniform highp sampler2D coastState; // highp: the fragment stage reads it too (view.js, sweSmooth), and the two must agree
-out vec4 vCoast;
+${LAND_NEW ? "uniform float uLandOn; // (#139) 1 in the main view with the eye above the water: the land mesh is drawn, the sea is water only\nconst float LAND_BOTTOM_F = " + LAND_BOTTOM.toFixed(2) + ";\n" : ""}out vec4 vCoast;
 out vec2 vBedG;
 out float vFloorGrid;
 out float vEta;
@@ -252,19 +549,24 @@ float coastShadow(vec2 p) {
 // foot vertex is not pushed back up the face. Built into the rocky page's shader only: on the other types
 // rockXZ is the constant 1 and nothing of this is in the program.
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
+// Issue #10: ?crowngrey=old keeps the beach and reef floor grid at the bed on dry land (grey polygons on the crown).
+const CROWNGREY_OLD = new URLSearchParams(globalThis.location?.search ?? "").get("crowngrey") === "old";
 // The beach page's surf reads the swell's depth-limited height (view.js, surfLine): its own varying.
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// 0.10 #95: the swell's wave count is blended between its two arrivals (by their amplitudes), not switched where one passes a quarter of the other: the switch was a straight seam across the surf's
+// per-wave pattern. ?surffoam=old: the switch.
+const SURF10_V = BEACH_SURF && new URLSearchParams(globalThis.location?.search ?? "").get("surffoam") !== "old";
 // ?seamdbg=1..11 (beach page only; compiled out otherwise): see SEAM_DBG_V below and view.js.
 const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(new URLSearchParams(globalThis.location?.search ?? "").get("seamdbg")) || 0))) : 0;
 const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float rockXZ = 1.0;
   {
     vec2 rel = p - uIslandC;
     float rw = length(rel);
-    float th = atan(rel.y, rel.x);
+    float th = rw < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre)
     float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
     float r = rw / kL;
     float hS = 1.06 * spacing / kL;
-    if (rw > 1e-3 && r > uIsA.x - hS && r < uIsA.y + hS) {
+    if (${LAND_NEW ? "meta.w < 6.5 && " : ""}rw > 1e-3 && r > uIsA.x - hS && r < uIsA.y + hS) {
       r = r < 0.5 * (uIsA.x + uIsA.y) ? uIsA.x : uIsA.y;
       p = uIslandC + rel * (r * kL / rw);
     }
@@ -274,7 +576,7 @@ const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float
 const ISLAND_VERT_MAIN = FFT_ISLAND ? `
   vCoast = vec4(-depth, 0.0, 1.0, 0.0);
   vBedG = vec2(0.0);
-  vFloorGrid = meta.w > 5.5 ? 1.0 : 0.0;
+  vFloorGrid = meta.w > 5.5${LAND_NEW ? " && meta.w < 6.5" : ""} ? 1.0 : 0.0;
   vEta = 0.0;
   vWet = 0.0;
 ${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coast fetch. The fetch is what was
@@ -295,14 +597,14 @@ ${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coa
   // meta.w 2 is the wall top. It stays the wave at the cut, the same height
   // the surface edge already has. Sampling the atlas there is what pulled
   // the side faces up into wedges.
-  if (meta.w < 1.5) {
-    // Ease the chop to zero across the waterline. A hard hold tore a gap
+  if (meta.w < 1.5${LAND_NEW ? " || meta.w > 6.5" : ""}) {
+${LAND_NEW ? "    // (#139) the land mesh (meta.w 7): no chop, so it stays on its own x, z\n    float notLand = meta.w > 6.5 ? 0.0 : 1.0;\n" : "    const float notLand = 1.0;\n"}    // Ease the chop to zero across the waterline. A hard hold tore a gap
     // between the FFT surface and the sheet.
-    float join = smoothstep(0.02, 0.7, D);
+    float join = notLand * smoothstep(0.02, 0.7, D);
     vec2 xz = mix(p, xzWave, join * rockXZ);
     yBed = islandBed(xz);
     D = max(0.0, -yBed);
-    join = smoothstep(0.02, 0.7, D);
+    join = notLand * smoothstep(0.02, 0.7, D);
     xz = mix(p, xzWave, join * rockXZ);
     yBed = islandBed(xz);
     float yWave = yWave0 * join;
@@ -359,7 +661,7 @@ ${CIRC_DBG === 2 ? "    vSwS = vec3(sweEdge, sweWgt, 1.0 - tS * tS * (3.0 - 2.0 
 ${ROCKY_PAGE ? "    vBedG.x = (yBed > 0.0 && yBed + 0.02 >= yWave) ? 1.0 : 0.0;\n" : ""}    // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
     // A0b: central differences over 3 m of the solver's own surface (bed + h). The one-sided
     // 1 m step against the blended y picked up cell-scale steps and drew the reef in blotches.
-    float nS = sweWgt * smoothstep(-0.06, 0.4, D);
+    float nS = notLand * sweWgt * smoothstep(-0.06, 0.4, D);
     if (nS > 0.02) {
       float eS = 1.5;
       vec3 sxp = sweBlur(xz + vec2(eS, 0.0));
@@ -418,7 +720,7 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
 ` : ""}    }
     // Smooth onto the bed normal through the waterline. A hard yBed test
     // switched the normal per vertex and drew the mesh along the join.
-    float nK = smoothstep(-0.4, -0.02, yBed) * (1.0 - join);
+    float nK = ${LAND_NEW ? "notLand < 0.5 ? 1.0 : " : ""}smoothstep(-0.4, -0.02, yBed) * (1.0 - join);
     if (nK > 0.001) {
       float eN = 1.6;
       float bx = islandBed(xz + vec2(eN, 0.0)) - islandBed(xz - vec2(eN, 0.0));
@@ -427,7 +729,11 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
       vNormal = normalize(mix(vNormal, nBed, clamp(nK, 0.0, 1.0)));
       vSea.w *= 1.0 - clamp(nK, 0.0, 1.0);
     }
-  } else if (meta.w > 5.5) {
+${LAND_NEW ? `    // (#139) the land mesh lies on the bed, whatever the water does (vEta above keeps the live water level for the paint);
+    // the sea, in the land's footprint, stands at least 3 cm over it (where it is drier than 1 cm the fragment drops it)
+    if (notLand < 0.5) { vWorld.y = yBed; vBedG.y = 1.0; }
+    else if (uLandOn > 0.5 && yBed > LAND_BOTTOM_F) vWorld.y = max(vWorld.y, yBed + 0.03);
+` : ""}  } else if (meta.w > 5.5) {
     // Floor grid. The drawn bank is the physics bed through the visual map
     // (islandFloorV): real height in the shallows; squeezed onto the drawn 38%
     // floor only when the whole wall is on the shelf, the real bed otherwise.
@@ -440,7 +746,30 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
     // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
     // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
     // Its dry part is kept under the sea instead, out of sight under the crown.
-${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
+${ROCKY_PAGE ? (LAND_NEW ? `    // (#139) and in the main view 0.3 m under the bed wherever the land mesh covers it
+    vWorld.y = min(vWorld.y, -0.35) - uFloorMain.x * 0.3 * smoothstep(LAND_BOTTOM_F - 0.3, LAND_BOTTOM_F, vWorld.y);
+` : "    vWorld.y = min(vWorld.y, -0.35);\n") : ""}${!ROCKY_PAGE ? `    const float FLOOR_MAIN_DROP = 0.3;
+    // Issue #10: on the beach and reef pages the floor grid's dry part lay on the bed too, the same
+    // height as the land sheet (the surface mesh, drawn on the bed above the water) but on its own,
+    // coarser triangles: across the crown's relief one mesh's chords stood a few centimetres above the
+    // other's, and where the floor's won the depth test it showed through as flat grey polygons (1-3 m,
+    // straight edges; seafloorShade of a floor above the water). From 0.1 m above still water up the dry
+    // floor eases down to 0.15 m under the bed: it never meets the sheet on the crown, and the waterline,
+    // the swash band below 0.1 m and the floor seen through the shallows are the floor they were. It
+    // follows the crown rather than being flattened to -0.35 m (97a0102): flattened, it most likely stopped hiding
+    // the floor and coral heads behind the island in the opaque layer the blended sea is drawn over, and
+    // the ship's boat-cam view lost ~1.1 ms a frame shading them.
+    // (#130) In the main view (uFloorMain.x, never the scene pass, whose height the sea's refraction reads) the
+    // floor also drops 0.3 m under the bed from 0.1 m under still water up: the swash band between still
+    // water and +0.1 m was kept off the land sheet by polygonOffset alone, and where a GPU's depth test let
+    // the floor win it drew flat grey. Under -0.3 m the main view's floor is below 0.3 m of opaque sea, so
+    // nothing seen moves. The larger of the two drops, not their sum.
+    // (#139: with the land mesh, the main view's floor is under the bed wherever that mesh covers it, down to LAND_BOTTOM)
+    vWorld.y -= max(${CROWNGREY_OLD ? "0.0" : "0.15 * smoothstep(0.1, 0.45, vWorld.y)"}, uFloorMain.x * FLOOR_MAIN_DROP * ${LAND_NEW ? "smoothstep(LAND_BOTTOM_F - 0.3, LAND_BOTTOM_F, vWorld.y)" : "smoothstep(-0.3, -0.1, vWorld.y)"});
+    // ?floorlift= (dev, #130): lifts the main view's floor grid, to stand in for a GPU whose depth test
+    // loses the floor-vs-sheet fight (0 in the scene pass and by default).
+    vWorld.y += uFloorMain.y;
+` : ""}    vCoast = vec4(yBed, wI, shad, 0.0);
   } else if (meta.w > 2.5 && meta.w < 3.5) {
     // Wall bottom: the same drawn bank at its own (shifted) x, z, the point the
     // floor's edge also lies on, so the cut shows the profile with no step.
@@ -451,6 +780,17 @@ ${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}    vCoast = vec4(y
     vCoast = vec4(-depth, wI, 1.0, 0.0);
   }
 ${SHORE_DBG >= 0 ? `  { vec4 Bd = shoreTile(int(uShoreDbg.w), p); vShoreDbg = vec2(uShoreDbg.x * dot(uShoreDbg.yz, p) + Bd.x, Bd.y); }
+` : ""}${WRAP_DBG ? `  // ?wrapdebug=1 (#8): the wind sea's peak band (b1) as the bake turns it. x: its heading's turn off the wind
+  // (0 .. 1 for 0 .. 180 degrees, by amplitude over the two arrivals), y: their crests, z: the bake's share of the
+  // wind sea here (0 the FFT's straight sea, 1 all handed over), w: their rms amplitude (the open sea's 1).
+  { float hD; float wFd = shoreFade(p, hD); float tn = 0.0, aw = 0.0, cr = 0.0, a2 = 0.0;
+    for (int r = 0; r < 2; r += 1) {
+      vec4 B = shoreTile(2 + r, p); vec4 a = sw0[4]; vec2 d = r == 0 ? sw1[4].xy : sw1[4].zw;
+      vec2 kv = a.y * d + a.w * B.zw;
+      tn += B.y * acos(clamp(dot(kv / max(length(kv), 1e-5), uShoreWrapZ.xy), -1.0, 1.0)); aw += B.y; a2 += 0.5 * B.y * B.y;
+      cr += B.y * cos(a.y * dot(d, p) + a.w * B.x + float(r) * 1.9);
+    }
+    vWrapDbg = vec4(tn / max(aw, 1e-4) / 3.14159265, cr / max(aw, 1e-4), clamp((1.0 - wFd) / max(1.0 - uShoreAtlas.w, 1e-3), 0.0, 1.0), sqrt(a2)); }
 ` : ""}` : "";
 // The shore-wave layer (shoreBake.js, shoreWaves.js): ?island=1 only, off with ?shore=0. With it
 // off every string below is empty and VERT_FFT is the text it was.
@@ -511,11 +851,27 @@ vec2 shoreTurnSlope(vec2 p, vec2 slope, float w) {
   return mix(slope, sT, w) / pow(w * w + (1.0 - w) * (1.0 - w), 0.25);
 }
 ` : "";
+// #7 (34.35) the island's wind shadow (view.js has the story): 1 in the open, down to 1 - 0.7 LEE_K behind the
+// island, the land taken as its waterline circle; soft, wandering sides; turns with the wind (uLeeW, its heading).
+export const LEE_K = SHORE_ON ? Math.min(1, Math.max(0, Number(new URLSearchParams(globalThis.location?.search ?? "").get("lee") ?? 1))) : 0;
+export const LEE_FN_GLSL = LEE_K > 0 ? `uniform vec2 uLeeW;
+float leeCalm(vec2 p) {
+  vec2 r = p - uIslandC;
+  float a = dot(r, uLeeW), c = dot(r, vec2(-uLeeW.y, uLeeW.x)), R = max(uIsC.w, 1.0);
+  float x = max(a - sqrt(max(R * R - c * c, 0.0)), 0.0); // fetch from the lee shore, m
+  float wob = 0.85 + 0.15 * (sin(0.031 * a + 0.017 * c) + sin(0.043 * c - 0.011 * a + 1.7)) * 0.5 + 0.15;
+  float hw = R * (1.05 - 0.25 * smoothstep(0.0, 6.0 * R, x)); // the shelter narrows downwind as the wind fills in
+  float inW = 1.0 - smoothstep(0.45 * hw, 1.25 * hw, abs(c) * wob);
+  float on = smoothstep(-0.3 * R, 0.4 * R, a);
+  float rec = exp(-x / (5.0 * R * wob));
+  return 1.0 - ${(0.85 * LEE_K).toFixed(3)} * inW * on * rec;
+}
+` : "";
 const SHORE_VERT_GLSL = SHORE_ON ? `
 uniform float uShoreMix;  // 0 until a bake is in the atlas, then eased to 1
 uniform vec4 uShoreAtlas; // first bake row, cells per tile, fade depth (m), FFT floor
 uniform float uShoreSw;   // the swell's weight: 0 off, 1 on (its four components are the last four)
-float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out
+float gShoreEdge = 0.0;   // uShoreMix eased to 0 at the island map's edge, as shoreFade last worked it out${WRAP_ON ? "\nfloat gShoreWD = 1.0;     // (#8) the FFT's weight by depth alone, as shoreFade last worked it out (the chop's turn follows it, not the wrap zone)" : ""}
 // The swell alone at this vertex, in metres, before the depth cap: its height, and the same sum a
 // quarter of a cycle on. Their length is the swell's envelope here (half the height of the wave
 // passing now) and their angle its phase. z: its wavenumber here, rad/m (the mean of its
@@ -577,18 +933,18 @@ vec4 shoreTile(int b, vec2 p) { // b: tile, 2 x band + arrival
   vec4 d = texelFetch(coastState, o + i1, 0);
   return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
 }
-${SHORE_FADE_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
+${SHORE_FADE_GLSL}${SWELL_LIM_GLSL}// The FFT sea's weight at p (1 in the open sea), and the still depth there.
 float shoreFade(vec2 p, out float hh) {
-  hh = 0.0; gShoreEdge = 0.0;
+  hh = 0.0; gShoreEdge = 0.0;${WRAP_ON ? " gShoreWD = 1.0;" : ""}
   vec2 uv = (p - uMapOrigin) / uMapSpan;
   float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   if (e <= 0.0 || uShoreMix <= 0.0) return 1.0;
   hh = max(-islandBed(p), 0.0);
-  float wD = shoreFadeW(hh);
-  gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);
+  float wD = ${shoreFadeGLSL("hh", "p")};
+  gShoreEdge = uShoreMix * smoothstep(0.0, 0.08, e);${WRAP_ON ? "\n  gShoreWD = mix(1.0, shoreFadeW(hh), gShoreEdge);" : ""}
   return mix(1.0, wD, gShoreEdge);
 }
-${SHORE_ROT_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
+${SHORE_ROT_GLSL}${LEE_FN_GLSL}void shoreMod(vec2 p, inout float h, inout vec2 sh, inout vec3 n, inout vec2 sx) {
   float hh;
   gSwB = vec3(0.0); gSwA = 0.0; gWsB = vec3(0.0); gWsA = 0.0; gWcB = vec3(0.0); gWcA = 0.0; gSwU = vec3(0.0);${BEACH_SURF ? " gSwR = 0.0;" : ""}
   vec3 uA = vec3(0.0), uB = vec3(0.0), aA = vec3(0.0), aB = vec3(0.0);
@@ -643,23 +999,27 @@ ${BEACH_SURF ? `          float phU = phX + SHORE_PH0[4 * b + j] + float(r) * (1
   // fades out its k goes to 0 with it, so k (and e k, the gate's steepness) does not jump from 0 to the
   // train's full k between two vertices.
   { float aR = ${SURFGATE_OLD ? "1e-5" : "0.01"}; gSwB.z /= max(gSwA, aR); gWsB.z /= max(gWsA, aR); gWcB.z /= max(gWcA, aR); }${BEACH_SURF ? " gSwR = sqrt(gSwR);" : ""}
-  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;
-${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = min(1.0, 0.78 * hh / max(4.0 * sqrt(var), 1e-4));
+${SURF10_V ? `  // (the two counts are kept in step by SHORE_PH0 and the second arrival's lead, so they part by a part of a wave:
+  // a plain blend has no wrap to cross)
+  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), smoothstep(0.08, 0.6, aA / max(aB, vec3(1e-5)))) / 6.2831853;` : "  gSwU = mix(uB / max(aB, vec3(1e-5)), uA / max(aA, vec3(1e-5)), step(0.25 * aB, aA)) / 6.2831853;"}
+${SEAM_DBG ? "  gSwPick = step(0.25 * aB.x, aA.x);\n" : ""}  float cap = swellLim(hh, 4.0 * sqrt(var));
   // One sea, not two passing through each other: the wind sea rides the swell. Short waves on
   // the back of a long one are squeezed and stand higher on its crest, and are drawn out and
   // lie lower in its trough (Longuet-Higgins and Stewart), so the wind sea's height, shift and
   // slope, the FFT's and the layer's alike, are scaled by the swell's own height here: up to
   // half as much again on a crest, half in a trough. The swell's shift moves them with it.
-  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);
+  float mQ = 1.0 + clamp(uSwMod * hQ, -0.6, 0.6);${LEE_K > 0 ? `
+  // #7 the lee: the wind sea, the FFT's and the bake's, lies lower there (the swell does not)
+  { float lW = leeCalm(p); mQ *= lW; }` : ""}
   h = mQ * wF * h + cap * (mQ * hS + hQ);
   sh = mQ * wF * sh + cap * (mQ * shS + shQ);
   vec2 slF = -n.xz / max(n.y, 1e-3);
-${SHORE_ROT ? "  gShoreRot = shoreTurn(p, wF);\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n" : ""}  vec2 sl = mQ * wF * slF + cap * (mQ * slS + slQ);
+${SHORE_ROT ? `  gShoreRot = shoreTurn(p, ${WRAP_ON ? "gShoreWD" : "wF"});\n  slF = shoreTurnSlope(p, slF, gShoreRot);\n` : ""}  vec2 sl = mQ * wF * slF + cap * (mQ * slS + slQ);
   n = normalize(vec3(-sl.x, 1.0, -sl.y));
   sx += cap * (mQ * slS + slQ);
 }
 ${SHORE_DBG >= 0 ? `uniform vec4 uShoreDbg; // band's open-sea k, the arrival's heading cos, sin, its tile
-out vec2 vShoreDbg;` : ""}
+out vec2 vShoreDbg;` : ""}${WRAP_DBG ? "\nout vec4 vWrapDbg; // (?wrapdebug: the peak band's turn, crests, the bake's share, amplitude)" : ""}
 ` : "";
 const SHORE_TILEVERT = SHORE_ON ? "  shoreMod(p, h, sh, n, sx);\n" : "";
 const SHORE_TILE = SHORE_ON ? "    shoreMod(p, h, sh, n, slx);\n" : "";
@@ -712,8 +1072,8 @@ uniform float antiTile;  // 1: mixed copies away from the tile; 0: plain repeat 
 uniform float block;     // v29: 1 = the cut-away block (tile only, physics fields to the very edge, walls and floor)
 uniform float depth;     // v29: floor depth (the depth slider; the same value the physics uses)
 uniform float uCutT;     // #47 island off: 0 = floor and wall bottoms at 38% of the column, 1 = at the true depth (seabed.js cutT)
-${ISLAND_VERT_DECL}
-${BED_GLSL}${RIPPLE_GLSL}
+${ISLAND_VERT_DECL}${LIP_VERT_DECL}${FLIP_VERT_DECL}
+${BED_GLSL}${RIPPLE_GLSL}${SHIP_WAKE_GLSL}
 ${FFT_ISLAND ? ISLAND_VIS_GLSL + SWE_EDGE_GLSL : ""}${SHORE_VERT_GLSL}
 uniform highp int xCount;
 uniform vec4 x0[MAXX];   // amplitude, k, cos dir, sin dir
@@ -950,7 +1310,7 @@ ${FFT_ISLAND ? ROCKY_SNAP_GLSL : ""}  // footprint lod (the same function of pos
   // must not morph to open-sea neighbour averages (meta.yz) nor hang skirts: every edge vertex
   // reads its own physics texel, exactly like the wall-top vertex at the same x, z.
   vec2 mYZ = block > 0.5 ? vec2(0.0) : meta.yz;
-  bool tile = block > 0.5 || (p.x >= -half_ - 1e-3 && p.y >= -half_ - 1e-3 && p.x < half_ - 0.5 * spacing && p.y < half_ - 0.5 * spacing);
+${FLIP_SEA ? "  if (uFlipM.x > 0.5) mYZ = vec2(0.0); // (#131) a FLIP box's mesh: meta carries its height and normal\n" : ""}  bool tile = block > 0.5 || (p.x >= -half_ - 1e-3 && p.y >= -half_ - 1e-3 && p.x < half_ - 0.5 * spacing && p.y < half_ - 0.5 * spacing);
   float h; vec2 sh; vec2 sl; vec3 sq; vec3 n;
   vec2 slx = vec2(0.0); vec3 sqx = vec3(0.0); bool pixDone = false;
   // per-pixel normals: their detail is limited by the pixel footprint only (the mesh no
@@ -1095,8 +1455,8 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
   // v29: wall-top vertices (meta.w 2) are computed exactly like the surface vertex at the same
   // x, z (same code path), so the wall top IS the surface edge; wall-bottom (3) and floor (4)
   // vertices sit at the floor depth. Nothing here is written back to the physics.
-  vKind = meta.w > 3.5 ? 2.0 : meta.w > 1.5 ? 1.0 : 0.0;
-  if (meta.w < 2.5) vWorld.y += ripple(vWorld.xz).x; // v30.23 ripple touch / buoy wake (drawn only; not physics)
+  vKind = ${LAND_NEW ? "meta.w > 6.5 ? 0.0 : " : ""}meta.w > 3.5 ? 2.0 : meta.w > 1.5 ? 1.0 : 0.0;
+  if (meta.w < 2.5) vWorld.y += ripple(vWorld.xz).x + shipWake(vWorld.xz).x; // v30.23 ripple touch / buoy wake; #67 the ship's Kelvin wake (drawn only; not physics)
   // v29.1: the surface never dips through the floor (a 5 cm skin of water is always left); the
   // wall top follows the same clamp. A no-op at depth (troughs never reach -depth there).
   if (block > 0.5) { float bedH = -depth + bedRelief(vWorld.xz, depth); h = max(h, bedH + 0.05); vWorld.y = max(vWorld.y, bedH + 0.05); } // v30.23 seabed relief
@@ -1104,7 +1464,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
   // v29.1 fix2: the wall bottom (3) keeps the same horizontal shift as its wall-top vertex, so the
   // walls stay vertical under the stretched outline and the floor (a fan to those bottom vertices,
   // see buildBlockMesh) follows it: no gap, no sky under the water. The floor centre (4) stays put.
-  if (meta.w > 2.5) {
+  if (meta.w > 2.5${LAND_NEW ? " && meta.w < 6.5" : ""}) {
     // Visual cut only. Physics depth and the buoy HUD stay on the real depth.
     // The drawn floor and the wall bottom sit at 38% of the real column so
     // the side is not a 40 m slab. The island lift below puts the shallows back.
@@ -1122,7 +1482,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
     vWorld.y -= 0.3 + 0.0005 * d;
   }
   ${ISLAND_VERT_MAIN}
-  gl_Position = viewProj * vec4(vWorld, 1.0);
+${LIP_VERT_MAIN}${FLIP_VERT_MAIN}  gl_Position = viewProj * vec4(vWorld, 1.0);
 }
 `;
 // Beach page: the vertex's own bed at p, asked for by shoreFade (twice: shoreMod and the pixel weight),
@@ -1321,4 +1681,68 @@ export function visibleRanges(chunks, vp, m, eye = null, thinD = Infinity, f2b =
     }
   }
   return out;
+}
+
+// 0.13.1 #139: the land mesh (see LAND_NEW). Rings round the island centre at lump-normalised radii rho (the bed's own
+// radius: r = rho k(theta), k the 3-5-8 lobed lump of island.js), from a centre vertex out to where the bed is under
+// LAND_BOTTOM at every bearing. The rings are closer where the bed is steep (at most 8 cm of bed between two rings,
+// 0.3-1.0 m apart) and each ring has a vertex every ~0.5 m along it; neighbouring rings are stitched whatever their
+// counts. On the rocky island the crown edge (Rberm) and the cliff foot (Rshore) are rings, with five more across the
+// face, so the cliff is a clean wall that never moves. Only x, z here: the shader puts each vertex on the analytic bed.
+// meta (0, 0, 0, 7). I: the island profile (useIsland); bed(x, z): its bed (sandbarBed).
+export function buildLandMesh(I, depth, bed = (x, z) => sandbarBed(x, z, depth, I)) {
+  const kOf = (th) => Math.max(1 + 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4), 0.75);
+  const NB = 48, cx = I.cx || 0, cz = I.cz || 0;
+  const bedAt = (rho, th) => { const r = rho * kOf(th); return bed(cx + r * Math.cos(th), cz + r * Math.sin(th)); };
+  // out to the last radius where any bearing's bed is over LAND_BOTTOM (sandbars included), within half the box
+  // (#139) only where the solver is the drawn sea: inside LAND_SQ of its square (rho k <= LAND_SQ half; the cube-norm is at
+  // most the Euclidean). Sandbars past it stay under the FFT sea, which never drops under the bed.
+  const half = I.sweSpan > 0 ? 0.5 * I.sweSpan : 0.5 * (I.size || 250);
+  const sc = I.sweSpan > 0 ? [(I.sweOx ?? -half) + half, (I.sweOz ?? -half) + half] : [cx, cz];
+  const inSq = (x, z) => Math.cbrt(Math.abs(x - sc[0]) ** 3 + Math.abs(z - sc[1]) ** 3) < (LAND_SQ - 0.02) * half;
+  const rLim = Math.max(20, 0.5 * (I.size || 250));
+  let rhoMax = 0;
+  for (let b = 0; b < NB; b += 1) {
+    const th = (2 * Math.PI * b) / NB;
+    for (let rho = 0; rho < rLim; rho += 0.25) { const r = rho * kOf(th); if (!inSq(cx + r * Math.cos(th), cz + r * Math.sin(th))) break; if (bedAt(rho, th) > LAND_BOTTOM) rhoMax = Math.max(rhoMax, rho); }
+  }
+  rhoMax += 1.0;
+  const forced = [];
+  if (I.type === "rocky" && I.Rshore > I.Rberm) {
+    for (let i = 0; i <= 6; i += 1) forced.push(I.Rberm + ((I.Rshore - I.Rberm) * i) / 6);
+  }
+  const rings = [0];
+  let rho = 0;
+  while (rho < rhoMax) {
+    let sl = 0;
+    for (let b = 0; b < 16; b += 1) { const th = (2 * Math.PI * b) / 16; sl = Math.max(sl, Math.abs(bedAt(rho + 0.2, th) - bedAt(rho, th)) / 0.2); }
+    let next = rho + Math.min(1.0, Math.max(0.3, 0.08 / Math.max(sl, 1e-3)));
+    const f = forced.find((x) => x > rho + 1e-3 && x < next + 0.15);
+    if (f !== undefined) next = f;
+    rho = Math.min(next, rhoMax);
+    rings.push(rho);
+  }
+  const pos = [cx, cz], ring0 = [[0]];
+  for (let k = 1; k < rings.length; k += 1) {
+    const n = Math.min(4096, Math.max(8, 8 * Math.ceil((2 * Math.PI * rings[k] * 1.12) / 0.5 / 8)));
+    const ids = [];
+    for (let i = 0; i < n; i += 1) {
+      const th = (2 * Math.PI * i) / n, r = rings[k] * kOf(th);
+      ids.push(pos.length / 2); pos.push(cx + r * Math.cos(th), cz + r * Math.sin(th));
+    }
+    ring0.push(ids);
+  }
+  const index = [];
+  for (let k = 1; k < ring0.length; k += 1) {
+    const A = ring0[k - 1], B = ring0[k], nA = A.length, nB = B.length;
+    if (nA === 1) { for (let j = 0; j < nB; j += 1) index.push(A[0], B[j], B[(j + 1) % nB]); continue; }
+    let i = 0, j = 0;
+    while (i < nA || j < nB) {
+      if (i < nA && (j >= nB || (i + 1) / nA <= (j + 1) / nB)) { index.push(A[i], A[(i + 1) % nA], B[j % nB]); i += 1; }
+      else { index.push(A[i % nA], B[(j + 1) % nB], B[j]); j += 1; }
+    }
+  }
+  const nV = pos.length / 2, meta = new Float32Array(nV * 4);
+  for (let v = 0; v < nV; v += 1) meta[v * 4 + 3] = 7;
+  return { xz: new Float32Array(pos), meta, index: new Uint32Array(index), rings: rings.length, rhoMax, verts: nV };
 }

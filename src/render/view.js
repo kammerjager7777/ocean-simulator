@@ -1,26 +1,30 @@
-import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE } from "./fftView.js";
-import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK } from "../physics/shoreWaves.js";
-import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce } from "../physics/island.js";
+import { VERT_FFT, FRAG_FFT_NORMAL, buildFftMesh, visibleRanges, hazeOff, CREST_DIR, SHORE_SMUDGE, LEE_K, LEE_FN_GLSL, LAND_NEW, LAND_BOTTOM, LAND_SQ, buildLandMesh } from "./fftView.js";
+import { SHORE_ON, SHORE_DBG, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_GLSL, SWELL_BREAK, WRAP_DBG, SWASH_OLD, WRAPSEAM_OLD } from "../physics/shoreWaves.js";
+import { currentIsland, useIsland, sandbarBed, islandFloorVisual, setIslandUniforms, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, BEACH_SHELF10 } from "../physics/island.js";
 // The rocky island's paint and shading are built into the rocky page's shaders only (the type is fixed
 // for the page), so the reef and the beach pay nothing for them.
 const ROCKY_PAGE = ISLAND_PAGE_TYPE === "rocky";
 const REEF_PAGE = ISLAND_PAGE_TYPE === "reef";
 import { LOBE_GLSL } from "../physics/roughness.js";
 import { timed } from "../physics/passTimer.js";
-import { createBoatView, createBuoyView } from "./boatView.js";
+import { createBoatView, createBuoyView, SHIP_HELM } from "./boatView.js";
 import { BOAT_OLD, SHIP_RISE, SHIP_DRAFT } from "../physics/boat.js";
+import { buildCoralMeshes, packMesh, VARIANTS as CORAL_VARIANTS } from "./coralMesh.js";
+import { ASSETS_OLD, SAND_UNIT, SAND_TEX_GLSL, CLUSTER_DECL_GLSL, CLUSTER_READ, createSandArray } from "./sandTex.js";
 // #57 the water shade under the boat: semi-axes along / across the sun (m) and the height of the body
 // that casts it over the boat's origin. The 35 m pirate ship's, or the 8 m sloop's on ?boat=old.
 // #58 the ship rides SHIP_RISE (1.2 m) higher than 34.26, its shading body with it.
 const SHADE = BOAT_OLD ? { len: "5.2", wid: "2.3", up: 1.2 } : { len: "11.0", wid: "5.5", up: 2.6 + SHIP_RISE };
 import { BED_GLSL, bedRelief, setBedRippleDir, VISUAL_CUT, visualBedY, drawDepth, abyssOf, cutT, cutOf, openBedY, drawnDepth } from "./seabed.js";
 import { RIPPLE_GLSL, rippleUniforms } from "../physics/ripples.js";
+import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { WAVENUMBER_GLSL } from "../physics/spectrum.js";
-import { drawSkyDome, setV23Uniforms, setBedOnly } from "./v23hooks.js";
+import { drawSkyDome, setV23Uniforms, setBedOnly, drawSunLens } from "./v23hooks.js";
 import { createLightMaps, lightSampleGlsl, shadowGlsl, causLiveGlsl, CAUS_KNOBS, SHAFT_LOOK29, SHAFT_LOOK_FIX1, SHAFT_LOOK_FIX3 } from "./light.js";
 import { shaftVolGlsl } from "./shaftVol.js";
-import { godRaysGlsl, godRaysDeclGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
-import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater } from "./underwater.js";
+import { godRaysGlsl, godRaysDeclGlsl, uwShaftGlsl, createGodRays, RAYS_ON, invert4 } from "./godRays.js";
+import { UW_GLSL, UW_KNOBS, uwParams, createUnderwater, UW_ENV_DEF, uwEnvSampler, createUwEnv } from "./underwater.js";
+import { createUwIsland } from "./uwIsland.js";
 import { assertFragmentSamplers } from "./samplerBudget.js";
 // v32-bundle3 rays round 3 tuning knobs: a number from ?name= (clamped), or the default.
 const R3Q = (name, def, lo, hi) => { const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get(name) : null; const v = q === null ? NaN : Number(q); return (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def).toFixed(4); };
@@ -33,6 +37,15 @@ const BEACH_MODE = (() => {
 import { SEABED_LUT } from "./seabedLut.js";
 import { revzWanted, enableRevz, bindMain, presentMain, perspectiveFor, polyOffset, sceneDepthFormat } from "./depth.js";
 import { CURL_SHAPE_GLSL, CURL_SLOTS, curlX } from "../physics/gpuSurface.js";
+import { CURL_DBG } from "../physics/breakers.js";
+import { createBreakDebug } from "./breakDebug.js";
+import { ROCK_DBG } from "../physics/breakRock.js";
+import { LIP_ON } from "../physics/breakLip.js";
+import { FLIP_FULLMESH_MODE } from "../flip/flipFlags.js";
+import { createLipView, LIP_TEX_UNIT } from "./lipView.js";
+import { createRockView, ROCK_SPRAY_ON } from "./rockView.js";
+import { createRockSheet } from "./rockSheet.js";
+import { ROCK_SHEET_ON } from "../physics/breakRock.js";
 const FAR_HALVE_DEFAULT = 0; // 05:16 horizon bar: quarter-density far rings flattened the sun25 silhouette (?farhalve=1 to test)
 const CHUNK_DEFAULT = 1; // v28 chunk (Michael 09:23): only the one square tile of sea (size slider), no horizon rings (?chunk=0 for the full sea)
 const ONE_COPY_DEFAULT = 0; // GAD 01:08: onecopy=0 (all three FFT copies at every distance)
@@ -40,7 +53,10 @@ const TILE_THIN_DEFAULT = 1; // GAD 01:08: tile mesh at half density past ~100 m
 const TILE_THIN_D1 = 75; // = fftView.js TILE_THIN_D1
 // #34 Detail distance: the options-menu slider's live value (hud.js), read every frame. Every camera-distance
 // detail threshold is multiplied by it (footprint lods divide by it); 1 leaves every number as it was.
-const detailDist = () => { const v = Number(globalThis.__detailDist); return Number.isFinite(v) && v > 0 ? Math.min(3, Math.max(0.5, v)) : 1; };
+// #104 (0.11) Detail distance up to 6x (was 3x), and the fine detail fades by the pixel's footprint as well as by distance
+// (a top-down or zoomed view keeps it as far as a pixel can hold it). ?detail011=old: the 0.10 fades and 3x cap.
+const DETAIL011 = typeof location === "undefined" || new URLSearchParams(location.search).get("detail011") !== "old";
+const detailDist = () => { const v = Number(globalThis.__detailDist); return Number.isFinite(v) && v > 0 ? Math.min(DETAIL011 ? 6 : 3, Math.max(0.5, v)) : 1; };
 
 function lookAt(eye, center, up) {
   let z0 = eye[0] - center[0];
@@ -216,6 +232,12 @@ const STORM_WATER_DIM = 0.78;
 const lumOf = (a) => (0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]).toFixed(6);
 // STORM_SLATE_L(c): linear colour c rebuilt as slate at STORM_WATER_DIM of its luma, by uStorm.
 const STORM_SLATE_GLSL = `#define STORM_SLATE_L(c) mix(c, ${v3(STORM_SLATE_LIN)} * (${STORM_WATER_DIM.toFixed(4)} * dot(c, vec3(0.2126, 0.7152, 0.0722)) / ${lumOf(STORM_SLATE_LIN)}), uStorm)\n`;
+// #8 (34.35): the bed ripples turn the full angle round the island (sfSandTex); ?ripwrap=old is the 34.33 partial wrap.
+const RIPWRAP_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("ripwrap") === "old";
+// ?ripdebug=1 paints the ripple heading. The branch is compiled in only then: as a runtime branch on uRipDbg (0) with an
+// early return, Metal still took it at a few waterline pixels once #8 set lee 0 there (the debug colour, ~(170,162,37) for
+// a 45-degree heading, as yellow specks on the wet sand edge).
+const RIPDBG_Q = typeof location !== "undefined" && new URLSearchParams(location.search).get("ripdebug") === "1";
 const SEAFLOOR_FS = `
 varying float vKind;
 varying vec4 vSea; // (declared here so the wall shading can read it; dropped from FRAG_FFT_NORMAL below)
@@ -223,9 +245,8 @@ varying float vSurfY;
 uniform float block;
 uniform float uAbyss; // #11 deep floor: 0 on the shelf (and always with the island on), 1 in the abyss (#47: 250 m -> 1 by 500 m)
 uniform float uCutT;  // #47 island off: 0 = the slice drawn at 38% of the column, 1 = at its true depth (seabed.js cutT); 0 island on
-uniform sampler2D clusterTex;
-uniform vec3 clusterGrid;
-uniform sampler2D seabedLut;
+${ASSETS_OLD ? "uniform sampler2D clusterTex;\n" : ""}uniform vec3 clusterGrid;
+${CLUSTER_DECL_GLSL}uniform sampler2D seabedLut;
 const float SB_N = ${SEABED_LUT.n}.0;
 const float SB_DZ = ${SEABED_LUT.dz};
 const vec3 SB_FOG = ${v3(SEABED_LUT.fog)};
@@ -261,6 +282,22 @@ float sfOct(vec2 p, float f, float fp, float o) { return (sfNoise(p * f + o) - 0
 float sfGrain(vec2 p, float fp) {
   return 0.5 + 0.62 * sfOct(p, 40.0, fp, 0.0) + 0.42 * sfOct(p, 13.0, fp, 5.3) + 0.3 * sfOct(p, 4.1, fp, 11.7) + 0.2 * sfOct(p, 1.3, fp, 23.1);
 }
+// 0.11 #100: gradient noise (quintic fade, hashed unit gradients), 0..1 about 0.5, for the shore lace
+float sfGrad(vec2 p) { vec2 i = floor(p), f = fract(p), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float a0 = 6.2832 * sfHash(i), a1 = 6.2832 * sfHash(i + vec2(1, 0)), a2 = 6.2832 * sfHash(i + vec2(0, 1)), a3 = 6.2832 * sfHash(i + vec2(1, 1));
+  float n = mix(mix(dot(vec2(cos(a0), sin(a0)), f), dot(vec2(cos(a1), sin(a1)), f - vec2(1, 0)), u.x),
+                mix(dot(vec2(cos(a2), sin(a2)), f - vec2(0, 1)), dot(vec2(cos(a3), sin(a3)), f - vec2(1, 1)), u.x), u.y);
+  return 0.5 + 0.9 * n; }
+// the lace band's field: a 0.4 m and a 0.2 m octave on rotated lattices, warped by a slow 1 m field; the fine octave
+// goes to its mean as its cells shrink toward a pixel (fp, the pixel's footprint in metres)
+float sfLace(vec2 p, vec2 drift, float fp) {
+  const mat2 R1 = mat2(0.866, 0.5, -0.5, 0.866), R2 = mat2(0.276, -0.961, 0.961, 0.276);
+  vec2 w = vec2(sfGrad(p * 1.1 + drift * 0.5 + 3.1), sfGrad(p * 1.1 - drift * 0.5 + 7.7)) - 0.5;
+  vec2 q = p + 0.35 * w;
+  float a = sfGrad(R1 * q * 2.6 + drift), b = sfGrad(R2 * q * 5.1 - drift + 1.7);
+  float fb = 1.0 - smoothstep(0.3, 0.8, fp * 5.1), fa = 1.0 - smoothstep(0.3, 0.8, fp * 2.6);
+  return 0.5 + 1.0 * (a - 0.5) * fa + 0.65 * (b - 0.5) * fb; // (gradient noise has ~0.6 of value noise's spread: matched)
+}
 #endif
 vec3 sfAlbedo(vec2 q) {
 #ifdef ISLAND_ON
@@ -278,7 +315,7 @@ vec3 sfAlbedo(vec2 q) {
     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
       vec2 c = cell + vec2(float(i), float(j));
       if (c.x < 0.0 || c.y < 0.0 || c.x >= clusterGrid.z || c.y >= clusterGrid.z) continue;
-      vec4 e = texture2D(clusterTex, (c + 0.5) / clusterGrid.z);
+      vec4 e = ${CLUSTER_READ};
       if (e.w < 0.5) continue;
       vec2 ctr = clusterGrid.xx + (c + e.xy) * clusterGrid.y;
       float rad = e.z * 8.0;
@@ -300,7 +337,7 @@ uniform float uHasIsland;
 uniform vec2 uRipC;
 uniform float uRipBank;
 uniform float uRipFace;
-vec3 sfSandTex(vec2 sp, float bedY) {
+${SAND_TEX_GLSL}${RIPWRAP_OLD ? "" : "vec2 rot2(vec2 v, float a) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }\n"}vec3 sfSandTex(vec2 sp, float bedY) {
   vec2 worldXZ = vWorld.xz;
   float h = max(0.08, -bedY);
   vec2 travel = uRipDir;
@@ -311,7 +348,7 @@ vec3 sfSandTex(vec2 sp, float bedY) {
   wind = wlen > 0.1 ? wind / wlen : travel;
   bool dry = bedY > 0.02;
   vec2 dir = travel;
-  float lee = 0.0;
+  float lee = 0.0;${RIPWRAP_OLD ? "" : "\n  float rwT = 0.0, rwB = 0.0;"}
   if (uHasIsland > 0.5) {
     vec2 rel = worldXZ - uRipC;
     float r = length(rel);
@@ -322,12 +359,26 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     // included. Keep a partial wrap; the lee stays with the open-sea direction.
     // A stronger bend closed the crests into bullseyes around the bank and the mounds.
     dir = normalize(mix(travel, -radial, clamp(turn, 0.0, 0.12) * (1.0 - lee)));
+${RIPWRAP_OLD ? "" : `    // #8 (34.35) the full turn. The waves bend round both sides of the island to meet in the lee, and the
+    // ripples under them turn with them: by up to the point's whole bearing from the upwind side (rwB, 0
+    // upwind, +-pi straight downwind), all of it in the shallows near the shore, less with depth and out
+    // over the bank. A heading that turns from pixel to pixel bends a straight phase into a fan (the
+    // bullseyes the partial wrap kept clear of), so the heading is held in steps of 12 degrees (rwQ),
+    // each step's crests straight, the steps cross-faded over a third of a step with a wandering edge:
+    // where two steps meet the crests end and fork, as ripple defects do. In the lee the two sides'
+    // headings meet; within the seam (0.45 rad either side of the downwind line) the other side's ripples
+    // are laid across (rwO), a crossed field, not a kink.
+    rwT = (1.0 - smoothstep(1.5, 8.0, h)) * (1.0 - smoothstep(uRipBank, uRipBank + 6.0, r));
+    rwB = atan(travel.x * radial.y - travel.y * radial.x, -dot(travel, radial));
+    lee = 0.0;
+    dir = travel;`}
   }
-  if (uRipDbg > 0.5) {
-    float ang = atan(dir.y, dir.x);
+${RIPDBG_Q ? `  if (uRipDbg > 0.5) {
+    float ang = atan(dir.y, dir.x);${RIPWRAP_OLD ? "" : `
+    if (rwT > 0.001) { vec2 dd = rot2(travel, floor((rwT * rwB + 0.25 * (sfNoise(sp * 0.035 + 51.0) - 0.5)) / 0.2094395 + 0.5) * 0.2094395); ang = atan(dd.y, dd.x); }`}
     return vec3(0.5 + 0.5 * cos(ang), 0.5 + 0.5 * sin(ang), 0.25 + 0.5 * lee);
   }
-  float omega = 6.2831853 / max(uTp, 1.0);
+` : ""}  float omega = 6.2831853 / max(uTp, 1.0);
   float k = waveNumber(omega, h, 9.81);
   float L = 6.2831853 / max(k, 1e-3);
   float snh = max(sinh(k * h), 0.2);
@@ -372,10 +423,27 @@ vec3 sfSandTex(vec2 sp, float bedY) {
     // a few crests, about one crest), so crests curve and the spacing drifts; a half-wave slip across
     // a noise contour makes crests end and fork (defects, Y-junctions); the height is patchy. All of it
     // is static noise on the sea position, so the field is deterministic and only its heading eases.
-    float ph = dot(sp, dir) / lam + 1.6 * sfNoise(sp * 0.21) + 0.45 * sfNoise(sp * 0.9 + 9.0)
+    float phN = 1.6 * sfNoise(sp * 0.21) + 0.45 * sfNoise(sp * 0.9 + 9.0)
              + 0.35 * sfNoise(sp / (lam * 3.0) + 17.0);
-    ph += 0.5 * smoothstep(0.42, 0.58, sfNoise(sp / (lam * 6.0) + 31.0));
-    eta = sin(6.2831853 * ph);
+    phN += 0.5 * smoothstep(0.42, 0.58, sfNoise(sp / (lam * 6.0) + 31.0));
+    float ph = dot(sp, dir) / lam + phN;
+    eta = sin(6.2831853 * ph);${RIPWRAP_OLD ? "" : `
+    float rwSl = 0.0;
+    if (rwT > 0.001) {
+      float rwA = rwT * rwB + 0.25 * (sfNoise(sp * 0.035 + 51.0) - 0.5);
+      float rwQ = rwA / 0.2094395, rwF = floor(rwQ), rwW = smoothstep(0.33, 0.67, fract(rwQ));
+      vec2 rd0 = rot2(travel, rwF * 0.2094395), rd1 = rot2(travel, (rwF + 1.0) * 0.2094395);
+      float p0 = dot(sp, rd0) / lam + phN, p1 = dot(sp, rd1) / lam + phN + 0.37;
+      eta = mix(sin(6.2831853 * p0), sin(6.2831853 * p1), rwW);
+      rwSl = mix(cos(6.2831853 * p0), cos(6.2831853 * p1), rwW);
+      dir = normalize(mix(rd0, rd1, rwW));
+      ph = mix(p0, p1, rwW);
+      float rwS = smoothstep(3.14159265 - 0.45, 3.14159265, abs(rwB));
+      if (rwS > 0.0) {
+        vec2 rdO = rot2(travel, floor(rwT * (rwB - sign(rwB) * 6.2831853) / 0.2094395 + 0.5) * 0.2094395);
+        eta = mix(eta, 0.6 * eta + 0.6 * sin(6.2831853 * (dot(sp, rdO) / lam + phN + 0.21)), 0.5 * rwS);
+      }
+    }`}
     float cross = lee * sin(6.2831853 * dot(sp, vec2(-dir.y, dir.x)) / (lam * 1.7));
     eta = mix(eta, eta * 0.45 + cross, lee);
     amp = 0.15 * lam * rip * mix(1.0, 0.4, lee);
@@ -397,7 +465,7 @@ ${hazeOff("wet") ? "    wet *= 1.0 - smoothstep(-3.0, -2.5, bedY); // ?hazedbg=w
     // wet film cooled it toward grey: the grey band between the beach and the turquoise.
     vec3 carbonate = mix(dryC, dryC * vec3(0.86, 0.81, 0.72), wet * 0.3);
     col = carbonate * (0.88 + 0.24 * (grain - 0.5));
-    float slope = amp * 6.2831853 / max(lam, 0.05) * cos(6.2831853 * ph);
+    float slope = amp * 6.2831853 / max(lam, 0.05) * cos(6.2831853 * ph);${RIPWRAP_OLD ? "" : "\n    if (rwT > 0.001) slope = amp * 6.2831853 / max(lam, 0.05) * rwSl;"}
     // Ripple light and shade, faded in over the first metre of water: the swash and sheet-flow zone is
     // smooth, and a thin film over high-contrast ripple shading read as grey bars below the sand. The
     // fade goes to the flat sand's own shade, so the shallows neither brighten nor dim.
@@ -423,7 +491,7 @@ ${hazeOff("rip") ? "    shadeB = mix(1.0, shadeB, smoothstep(2.0, 2.6, h)); // ?
 #else
   col *= 1.0 + onWall * (0.11 * layer + 0.18 * (sfNoise(sp * gScale * 0.4 + 3.0) - 0.5));
 #endif
-  return col * sfAlbedo(sp) / vec3(0.76, 0.72, 0.64);
+${ASSETS_OLD ? "" : "  col *= sdSandMul(sp, fp, lightDir, dry ? 0.0 : h, onWall); // #116 the photo detail (sandTex.js)\n"}  return col * sfAlbedo(sp) / vec3(0.76, 0.72, 0.64);
 }
 // GAD 2.2 hard cap on sand (floor and the wall's floor slice): no channel above sRGB 194, luma <= 150
 vec3 sfCap(vec3 o) { o = min(o, vec3(194.0 / 255.0)); float l = dot(o, vec3(0.2126, 0.7152, 0.0722)); return l > 150.0 / 255.0 ? o * (150.0 / 255.0) / l : o; }
@@ -475,7 +543,7 @@ float sfRealBed(vec2 xz) {
 // the colour is returned as it was.
 ${ROCKY_PAGE ? `vec3 sfRock(vec2 sp, vec3 c, float y) {
   vec2 rel = sp - uIslandC;
-  float th = atan(rel.y, rel.x);
+  float th = length(rel) < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre is NaN)
   float lump = 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4);
   float r = length(rel) / max(1.0 + lump, 0.75);
   float w = 1.0 - smoothstep(uIsD.z - 0.25 * (uIsD.z - uIsD.x), uIsD.z, r);
@@ -484,8 +552,11 @@ ${ROCKY_PAGE ? `vec3 sfRock(vec2 sp, vec3 c, float y) {
   // Dark grey basalt, a little browner in broad patches, with a finer mottle; under water (y, the bed
   // height) cooler and greener (wet, with a film of algae), so the bench reads as rock, not a brown smear.
   float hue = smoothstep(0.3, 0.8, sfNoise(sp * 0.13 + 3.0));
-  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.65 + 0.7 * m);
-  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.7 + 0.6 * m), smoothstep(0.1, -0.6, y));
+${ASSETS_OLD ? `  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.65 + 0.7 * m);
+  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.7 + 0.6 * m), smoothstep(0.1, -0.6, y));` : `  // #116: the broad mottle stays (gentler), the Dark Rock photo carries the cracks, strata and relief
+  vec3 rock = mix(vec3(0.2, 0.2, 0.205), vec3(0.27, 0.23, 0.19), hue) * (0.75 + 0.5 * m);
+  rock = mix(rock, vec3(0.15, 0.17, 0.16) * (0.78 + 0.44 * m), smoothstep(0.1, -0.6, y));
+  rock *= sdRockMul(sp, y, lightDir, max(-y, 0.0));`}
   return mix(c, rock, 0.85 * w);
 }
 ` : "vec3 sfRock(vec2 sp, vec3 c, float y) { return c; }\n"}vec3 sfSandShore(vec2 sp, float b, float y) {
@@ -658,7 +729,7 @@ vec3 floorMul(vec3 bedP) {
 #define WALL_STREAK ${R3Q("wallstreak", 1.2, 0, 10)}
 #define STREAK_F ${R3Q("streakf", 3.5, 0.5, 20)}
 #define WALL_STREAK_D ${R3Q("wallstreakd", 7.0, 1, 30)}
-#define TOP_BOOST ${R3Q("topboost", 2.0, 0, 10)}
+#define TOP_BOOST ${R3Q("topboost", 1.0, 0, 10)} // #78: 2.0 -> 1 (no lift: from the air the beams are faint, as real ones)
 #define VOL_BOOST ${R3Q("volboost", 2.5, 0, 20)}
 #define WALL_VEIL ${R3Q("wallveil", 0.95, 0, 1)}
 #define WALL_VEIL_F ${R3Q("wallveilf", 0.75, 0.05, 1)}
@@ -1100,17 +1171,75 @@ float seafloorSeeThrough() {
 }
 `;
 
+// 0.10 #item7: ?perf10=old turns off the top-down / far-view savings (view.js, the floor behind the opaque sea).
+const PERF10_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("perf10") === "old";
+// #130 (dev): ?greyfix=old is 0.12.1's floor gate (10 m, no hysteresis), coral gated with the floor and no main-view
+// floor drop. ?floorlift=<m> lifts the main view's floor grid (uFloorMain.y), to stand in for a GPU that loses the
+// floor-vs-land-sheet depth fight in the swash band.
+const GREYFIX_OLD = typeof location !== "undefined" && new URLSearchParams(location.search).get("greyfix") === "old";
+const FLOOR_LIFT = (() => { const v = Number(typeof location !== "undefined" ? new URLSearchParams(location.search).get("floorlift") : 0); return Number.isFinite(v) ? v : 0; })();
+// #130: whether the main view's floor and walls were left out last frame (the hysteresis below).
+let floorHidden = false;
+// ?skippass=rays,scene,block,clusters,walls,fftMesh (diagnosis only): leave those render passes out, to weigh them by
+// A/B frame time where the GPU pass timers are not usable (headless ANGLE/Metal: queue-polluted, or not draining).
+const SKIPPASS = (typeof location !== "undefined" ? new URLSearchParams(location.search).get("skippass") || "" : "").split(",");
 const PHYS_Q = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
 const PQ = (k, d) => Number(PHYS_Q.get(k) ?? d).toFixed(4);
+// #89 the sun glitter: aimed at the visible body (the geometric sun, the moon by night: uGlintD, the dome's own
+// direction) with a brighter, near-white core. ?glint=old: the art-directed light and the old gain and tint.
+const GLINT_OLD = PHYS_Q.get("glint") === "old";
+const GLINT_GAIN = PQ("glgain", 4.0), GLINT_A0 = PQ("gla0", 0.03), GLINT_K = PQ("glk2", 6.0), GLINT_SUNK = PQ("glsk", 1.0);
+const GLINT_CORE0 = PQ("glc0", 0.3), GLINT_CORE1 = PQ("glc1", 1.5), GLINT_W0 = PQ("glw0", 1.2), GLINT_W1 = PQ("glw1", 3.0), GLINT_WMAX = PQ("glwm", 1.0);
 // v32-realism3 #35: ?shorecol=old is the 5e7e54f shallow water (the veil that held the shallows clear: no absorption under
 // ~1.7 m whatever the depth or the clarity). The new water is plain Beer-Lambert over the real optical path.
 const SHORE_OLD = PHYS_Q.get("shorecol") === "old";
-// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look).
+// Issue #44: ?crestfoam=old keeps the fresh crest foam as one closed white sheet (the 34.18 look); ?crestfoam=v19 is the
+// 34.19-34.33 broken sheet without the 34.35 lace.
 const CRESTFOAM_OLD = PHYS_Q.get("crestfoam") === "old";
+const CRESTFOAM_LACE = !CRESTFOAM_OLD && PHYS_Q.get("crestfoam") !== "v19";
+// #44 (34.35): the streak field for fresh foam. Ridged value noise (|2n - 1|, small along the noise's mid-contours), long
+// along the wind: "field < T" draws meandering streaks downwind, irregular in width, with no closed cells.
+const LACE44_GLSL = CRESTFOAM_LACE ? `
+float ridge44(vec2 p) { return abs(2.0 * valueNoise(p) - 1.0); }
+float streak44(vec2 qw, float fine) {
+  vec2 w = qw + vec2(6.0 * (valueNoise(vec2(qw.x / 20.0 + 3.1, qw.y / 8.0)) - 0.5), 2.5 * (valueNoise(vec2(qw.x / 20.0 + 9.7, qw.y / 8.0 + 4.2)) - 0.5));
+  float e = 0.65 * ridge44(w / vec2(18.0, 1.8)) + 0.25 * ridge44(w / vec2(7.2, 0.756) + vec2(5.3, 1.7))
+          + 0.1 * mix(0.34, ridge44(w / vec2(2.7, 0.306) + vec2(2.1, 8.3)), fine);
+  return e + 0.5 * max(valueNoise(vec2(qw.x / 10.0 + 21.0, qw.y / 3.5 + 7.0)) - 0.4, 0.0);
+}
+` : "";
 // ?shorepath= the optical path through the shallow column as a multiple of its depth (down for the sun, back up for
 // the eye, slanted); ?shorelift= how much of the old dry-sand lift is taken out in 0.03-0.6 m of water (1: all of it).
 // ?shorewl= the waterline line's opacity (0.75), ?shorewldark= the darkening just seaward of it (0.08).
 const SHORE_WL = SHORE_OLD ? 0 : Number(PQ("shorewl", 0.75)), SHORE_WL_DARK = Number(PQ("shorewldark", 0.08));
+// 0.9.1 #87 (Michael, top-down beach: "pixelated", "jagged", "two shorelines"): one shoreline. The wet sand is joined to
+// the live waterline, the swash read is barely warped, the cover has no part-sea strip over sand, the waterline foam is
+// anti-aliased lace and only at the live edge. ?shore091=0 is the 0.9.0 shoreline exactly (as is ?shorecol=old).
+const SHORE091 = !SHORE_OLD && PHYS_Q.get("shore091") !== "0";
+// 0.10 (Michael, shot B at wind 0: "no foam at the waterline with a 2.5 m swell"): the waterline lace is driven by the
+// waves that reach the shore, the swell as well as the wind sea (the open sea's Hs, uSurfA0), not by the wind alone,
+// which left a calm-wind beach under a big swell with no lace at all. The 0.9.1 anti-aliased lace is kept.
+// ?lace=old: wind only.
+const LACE10 = SHORE091 && SHORE_ON && PHYS_Q.get("lace") !== "old";
+// 0.10 #97 (the beach page; ?swash=old: as before): the swash sheet is drawn as water wherever it runs. The painted shore
+// took the film's thickness for the water's level on the face, so the sand covered the sheet wherever the bed stood
+// higher than the film was thick: a 10 cm sheet half a metre up the face (which the solver now sends there,
+// islandGpu.js SWASH10) drew as wet sand only, and the drawn waterline stayed within ~0.3 m of still water. Now, where
+// there is a sheet (over 0.4 to 3 cm), the level is the bed's own height plus the sheet: the waterline is the sheet's
+// landward edge, wherever on the face that is.
+const SWASH10 = SHORE091 && SHORE_ON && ISLAND_PAGE_TYPE === "beach" && !SWASH_OLD;
+// 0.10 #97 lace round 2 (review: at wind 0 with a swell the lace is too thin): a lacy band, not only the 3.5 cm line. ?lace2=old.
+const LACE2 = LACE10 && PHYS_Q.get("lace2") !== "old";
+// 0.11 #100 (Michael: "pixelated shore foam", flecks on dry sand): the lace band's breakup is rotated, domain-warped
+// gradient noise (no axis-aligned value-noise blocks), cut with a softer edge, its 0.2 m octave faded by the pixel's
+// footprint; the band and the up-rush flecks are drawn only over visible water (1 - cover), so they drain with the
+// backwash and none sit on sand drawn dry. ?foam011=old: as 0.10.
+const FOAM011 = LACE2 && PHYS_Q.get("foam011") !== "old";
+// #110 (0.11.1) the shore's foam (the waterline, its lace band and the up-rush sheet) in the whitecaps' own white: the
+// lit fresh-foam colour (before the open sea's bubble pits and thin-foam dulling, which the shore lace has its own
+// pattern for), laid fully opaque at the lace's core (it was 0.95 x that colour at 64% (band) or 90% (sheet) over the
+// water: grey-green), and not darkened by the deepening-water edge band under it. ?shorefoam=old: the 0.11 shore foam.
+const SHOREFOAM = PHYS_Q.get("shorefoam") !== "old";
 const SHORE_K = { path: Number(PQ("shorepath", 2.2)), liftCut: Number(PQ("shorelift", 0.7)) };
 // v32-realism3 shore round 2 (#35 follow-up): ?shorecol=r3 is the fed8196 shore (round 1); the default pushes the bank's
 // water toward the photo's turquoise (island scenes only). Knobs: ?s2ar= / ?s2ag= extra absorption, 1/m (red, green);
@@ -1121,6 +1250,17 @@ const SHORE2 = !SHORE_OLD && !SHORE_R3;
 // 38b5591 shore (round 2). The default widens the shallow-to-deep grade (see S3 below); island scenes only.
 const SHORE_R4 = PHYS_Q.get("shorecol") === "r4";
 const SHORE3 = SHORE2 && !SHORE_R4;
+const SHALLOWS_OLD = PHYS_Q.get("shallows") === "old"; // #94, see S2 below
+const SH10 = SHORE3 && !SHALLOWS_OLD;
+// 0.10 #94 round 2 (review: "the near-shore strip still reads teal, not sand"): 0.3-3 m of clear tropical water shows its
+// sand with a light aqua tint at most. Over the bank and only under ~3 m (deeper water keeps round 1's turquoise): the extra
+// red eased (0.4 under 1 m, full by 3.5 m), the camera's red band at 0.75 of pure water's 0.35 /m (its 580-620 nm
+// half, where water takes 0.1-0.3 /m), and the low-sheen sand band 1.2-4.2 m of still depth (a wide ease: a narrow one left a cyan stripe) (round 1: to 2.6 m).
+// No veil (no T = 1 clamp). ?shallows2=old: round 1 (?shallows=old: 0.9.2).
+const SH2 = SH10 && PHYS_Q.get("shallows2") !== "old";
+// 0.10 #94 round 3: the sand seen through 0.3-3 m of water is lifted and warmed (the light that leaves the water over a
+// pale bed), rather than the water's absorption cut (that greyed it, round 2). ?shallows3=old: round 2.
+const SH3 = SH2 && PHYS_Q.get("shallows3") !== "old";
 // ?s3sand= the sand under the shallows' brightness (round 2: s2sand 1.5); ?s3k0= / ?s3k1= the depths over which the
 // shallows' own sand gives way to the open bed's (round 2: 0.7-1.3 m, a tight step); ?s3lift= / ?s3lh0= / ?s3lh1= the
 // lift toward the wet sand colour, its peak and the depths it fades over (0.7, 0.1-0.9 m); ?s3wet= its wet tint (r, g, b);
@@ -1133,6 +1273,10 @@ const S3 = { sand: PQ("s3sand", 1.05), k0: PQ("s3k0", 0.5), k1: PQ("s3k1", 1.6),
   wet: (PHYS_Q.get("s3wet") || "0.86,0.92,0.76").split(",").map(Number), hmin: PQ("s3hmin", 0.35), ab: PQ("s3ab", 0.03), tb: PQ("s3tb", 0.2), deep: (PHYS_Q.get("s3deep") || "0.5,1.6,1.6").split(",").map(Number),
   far: PQ("s3far", 5), f0: PQ("s3f0", 3), f1: PQ("s3f1", 30), expo: PQ("s3expo", 0.9) };
 // ?s2sand= the sand under the shallows' brightness; ?s2wet= the wet tint of the lifted sand (r, g, b scale toward 1).
+// 0.10 #94 (Michael: "the shallows are too blue, I can't see the sand under a metre of water"): in true shallows the
+// water is clear tropical water (Kd(green) ~0.076 /m) over sand. The view leg is bounded (~2.8 H, not H / 0.08), and the
+// bank's extra red, the bed image's beam loss and the fake far column (S3.far) ease in with the real depth, so 0.3-3 m
+// shows its sand and the water grades to teal and blue past ~5-10 m. No veil (no T = 1). ?shallows=old: the 0.9.2 shallows.
 const S2 = { ar: PQ("s2ar", 1.4), ag: PQ("s2ag", 0.0), caus: PQ("s2caus", 0.6), sand: PQ("s2sand", 1.5), wet: PQ("s2wet", 0.5),
   // ?s2liftg= the gamma the lifted sand's water filter is taken to (2.2: display terms, 1: linear, stronger); ?s2lifth= the
   // depth by which the lift is cut (0.6 in round 1).
@@ -1159,7 +1303,9 @@ export function waterFromZsd(z) {
 const PHYS_DECL = `uniform highp sampler2D sceneTex;\nuniform mat4 viewProj;\nuniform float sceneOn;\nuniform highp sampler2D physK;\nuniform highp sampler2D physA;\nuniform vec2 foamOff;\nuniform float waterTurb;\nuniform vec2 waterSc;\nuniform highp sampler2D foamLace;\nuniform float foamT;\nuniform highp sampler2DArray physS;\nuniform float strandsOn;\nuniform float uAirOn;\nuniform float fineWin;\nuniform vec2 fineCam;\n#define WATER_TURB waterTurb\n#define WATER_SA waterSc.x\n#define WATER_SB waterSc.y\n#define SAND_ALBEDO vec3(${PQ("sandr", 0.26)}, ${PQ("sandg", 0.42)}, ${PQ("sandb", 0.34)})\n#define SAND_K ${PQ("sandk", 1.2)}\n#define WATER_E ${PQ("wate", 1.0)}\n#define PHYS_EXPO ${PQ("expo", 0.86)}\n#define PHYS_GLINT ${PQ("glk", 0.35)}\n#define FOAM_CELL ${PQ("fcell", 2.2)}\n#define WC_D ${PQ("wcd", 0.8)}\n#define WC_G ${PQ("wcg", 0.15)}\n#define WC_GE ${PQ("wcge", 0.8)}\n#define WC_HW ${PQ("wchw", 0.9)}\n#define WC_T0 ${PQ("wct0", 0.6)}\n#define WC_T1 ${PQ("wct1", 0.1)}\n#define LACE_FAR ${PQ("flf", PHYS_Q.get("fcov") === "0" ? 0.04 : 2.0)}\n#define FOAM_NEW ${PHYS_Q.get("fcov") === "0" ? "false" : "true"}\n#define LACE_YLO ${PQ("fly", 0.12)}\n#define LACE_SOFT ${PQ("lsoft", 0.8)}\n#define FAR_STREAK ${PQ("fstreak", 1.0)}\n#define FAR_MILK ${PQ("fmilk", PHYS_Q.get("fcov") === "0" ? 0.85 : 0.2)}\n#define WC_ON ${PHYS_Q.get("wc") === "0" ? "false" : "true"}\n#define FOAM_DEBUG ${PHYS_Q.get("foamdebug") === "1" ? "true" : "false"}\n`;
 const PHYS_SEA = String.raw`
   // ===== v30c physical sea colour + physics foam (replaces the v30a grade and v30b foam look) =====
+  float glWhite = 0.0; vec3 glWhiteC = vec3(1.0); // #89 the glint core, whitened after dayTint
   float foamDetailG = 0.5; vec3 foamWhiteG = vec3(0.9); // v32: the foam's detail and lit white, for the shore surf
+  vec3 foamWhiteS = vec3(0.9); float shoreFoamW = 0.0; // #110 the shore foam's white, and how much of the pixel it covers
   {
     float spK = fftL / float(physN);
     vec2 pk = vSea.xy - foamOff;
@@ -1211,7 +1357,7 @@ ${REEF_PAGE ? "    float reefFlatK = 0.0;\n" : ""}#ifdef ISLAND_ON
       float localH = max(vWorld.y - bedA, 0.15);
       float toe = 1.0 - smoothstep(uIsD.z - 6.0, uIsD.z + 3.0, length(vSea.xy - uIslandC));
       H = mix(openH, min(openH, localH), toe);
-      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${S3.k0}, ${S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
+      shoreK = toe * (1.0 - smoothstep(${SHORE3 ? `${SH2 ? "1.2" : S3.k0}, ${SH2 ? "4.2" : SH10 ? Number(PQ("sh10k1", 2.6)).toFixed(4) : S3.k1}` : "0.7, 1.3"}, H)) * step(0.5, uIsland);
       bankK = step(0.5, uIsland); // the whole island scene's water (a toe-weighted bank drew a hard disc on the open water)
 ${REEF_PAGE ? `      // Issue #6: 1 over the reef flat (still water deeper than 0.25 m), 0 on the beach face and its
       // swash (shallower than 5 cm). Below, the flat's thin water keeps more of its own look.
@@ -1236,8 +1382,8 @@ ${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red ban
     // some blue absorbed, so murky shallows go green and dull, not a brighter cyan.
     float murk = clamp((Kd.g - 0.0773) / (0.34 - 0.0773), 0.0, 1.0);
     // (The clarity's own absorption scale already takes red fast in murky water; the bank's extra red eases off there.)
-    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk), ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
-    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
+    aWW = aW + bankK * (vec3(${S2.ar} * (1.0 - 0.8 * murk)${SH2 ? " * mix(0.4, 1.0, smoothstep(1.0, 3.5, H))" : SH10 ? ` * mix(${Number(PQ("sh10ar", 0.3)).toFixed(4)}, 1.0, smoothstep(1.5, 5.0, H))` : ""}, ${S2.ag}, 0.0) + murk * vec3(0.0, 0.0, ${S2.mab})${SHORE3 ? ` + (1.0 - murk) * (1.0 - smoothstep(3.0, 10.0, H)) * vec3(0.0, 0.0, ${S3.ab})` : ""});
+${SH2 ? "    aWW.r *= mix(1.0, mix(0.75, 1.0, smoothstep(1.5, 3.5, H)), bankK); // #94 r2: the camera's red band in thin clear water\n" : ""}    vec3 bbW = bb + bankK * murk * ${S2.mb} * vec3(1.0, 0.9, 0.6);
     KdW = 1.15 * aWW + bbW;
     vec3 Rinf = 0.33 * bbW / (1.15 * aWW + bbW);         // deep-water irradiance reflectance
     // Shore round 2 (Michael t655u, "I can look really deep into the ocean" from an oblique view): Kd is the diffuse
@@ -1245,7 +1391,7 @@ ${SHORE2 ? `    // v32-realism3 shore round 2: over the bank the water's red ban
     // c = a + b, about 4 Kd at these Secchi depths (Zsd ~ 8.7 / (c + Kd), Kd = 1.7 / Zsd). Past the first 2 m of view
     // path (the shallows seen from above keep their sand), the bed fades at ${S2.beam} Kd into the water's own colour,
     // so a 10-25 m floor and the drop-off no longer show through the oblique ring.
-    #define s2View(pv) exp(-${S2.beam} * bankK * KdW.g * max((pv) - 2.0, 0.0))
+    #define s2View(pv) exp(-${S2.beam} * bankK * KdW.g * max((pv) - 2.0, 0.0)${SH10 ? " * smoothstep(2.0, 6.0, H)" : ""})
 ` : `    vec3 Rinf = 0.33 * bb / (1.15 * aW + bb);         // deep-water irradiance reflectance
 `}    // Ankle-deep water stays clear over the sand. Past the drop-off the
     // body shifts from turquoise toward deep blue. Clarity still drives Kd.
@@ -1263,7 +1409,7 @@ ${SHORE3 && S3.deep.some(v => v !== 1) ? `    // Shore round 3: past the drop-of
     // Beer-Lambert per channel; the water column in between adds its in-scatter Rinf (1 - T).
     vec3 dr = refract(-V, n, 1.0 / 1.33);
     float tb = H / max(-dr.y, 0.08);
-    vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
+${SH10 ? "    tb = mix(tb, min(tb, 2.8 * H), bankK); // #94: the view leg through the bank's water is bounded (a steep facet sent it to H / 0.08)\n" : ""}    vec4 cp = viewProj * vec4(vWorld + dr * tb, 1.0);
 ${SHORE_ON ? `#ifdef ISLAND_ON
     // v32-caustics2 (#40, made by Fable): the shore waves over this bed point, for the floor caustic (light.js,
     // causWave2). The three baked trains (the swell, the wind sea's longer waves, its chop: height now, a quarter
@@ -1336,7 +1482,15 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
       // The four texels are read one by one here: only the hits are averaged, and their share (cov)
       // blends the hit into the miss. The miss is shaded as a hit on the sand the scene pass would
       // have drawn at the same point (sfSandDetail, as albShore), so nothing marks the boundary.
-      float cov = 0.0;
+${SH3 ? `      // 0.10 #94 round 3 (the drone photo of a tropical beach: pale sand under 0.3-3 m of clear water, aqua only
+      // faintly): a sand hit over the bank under ~2-4 m of still depth goes over to the shore sand seen through clear
+      // water: pure water's absorption (0.35, 0.06, 0.03 /m: red first) down and back up (2 H), lit as the floor is, with
+      // a gain that brings it back to the dry sand's level (the body takes 0.54 of this), plus a little of the column's own
+      // light. ~0.5 m reads as cream sand, ~1.5 m as pale aqua sand, 3 m aqua, and the bank's turquoise takes over by
+      // 4 m. Rock and coral hits are left alone. Not a multiply of the water's colour (that went cyan).
+      #define SH3TC exp(-vec3(0.35, 0.06, 0.03) * ${PQ("sh3path", 2.0)} * H)
+      #define SH3MIX(R, k) mix(R, albShore * floorLight(causC, H, shB) * SH3TC * ${PQ("sh3gain", 1.8)} + Rcol * (1.0 - SH3TC) * 0.5, bankK * (k) * (1.0 - smoothstep(2.0, 4.0, H)) * smoothstep(0.05, 0.3, H))
+` : ""}      float cov = 0.0;
       vec4 sc = vec4(0.0);
       if (sceneOn > 0.5 && H < 200.0 && cp.w > 0.0 && all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
         vec2 sxy = suv * vec2(textureSize(sceneTex, 0)) - 0.5;
@@ -1372,7 +1526,7 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
         // rock in its own shadow a second time.
         float shF = sc.a > 0.001 ? 1.0 : shB;
         Rw = Rcol * (1.0 - T) + alb * T * floorLight(sc.a > 0.001 ? causRock : causC, H, shF);
-      }
+${SH3 ? "        Rw = SH3MIX(Rw, sandK);\n" : ""}      }
       if (cov < 0.999) {
         vec3 T = exp(-KdW * (H + mix(tb, min(tb, 2.0 * H), shoreK)))${SHORE2 ? " * s2View(mix(tb, min(tb, 2.0 * H), shoreK))" : ""};
         T = mix(vec3(1.0), T, veil);
@@ -1382,7 +1536,7 @@ ${SHORE3 && S3.tb > 0 ? `    // Shore round 3: the swash terrace (a ~0.12 m film
         vec3 albM = SAND_ALBEDO;
         if (sandW > 0.0) albM = mix(albM, clamp(sfSandDetail(vWorld.xz + dr.xz * tb), 0.0, 1.0) * SAND_K, sandW);
         albM = mix(albM, albShore, shoreK);
-        Rw = mix(Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB), Rw, cov);
+        Rw = mix(${SH3 ? "SH3MIX(Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB), shoreK)" : "Rcol * (1.0 - T) + albM * T * floorLight(causC, H, shB)"}, Rw, cov);
       }
     }
 #else
@@ -1429,10 +1583,10 @@ ${SHORE3 && (S3.far > 0 || S3.hmin > 0) ? `#ifdef ISLAND_ON
       float offS = length(vSea.xy - uIslandC) - uIsC.w;
       float xK = bankK * (1.0 - uIsF.w) * (1.0 - smoothstep(4.0, 8.0, depth)) * smoothstep(0.5, 1.2, H);
       float Hx = xK * (1.0 - murk) * ${S3.far} * smoothstep(${S3.f0}, ${S3.f1}, offS); // (murky water: its own Kd already closes it)
-      // The beach's swash terrace is a flat ~0.12 m film some metres wide that then drops to 0.5 m and more: drawn
+${SH10 ? "      Hx *= smoothstep(min(1.5, 0.6 * depth), min(3.0, 0.95 * depth), H); // #94: none over true shallows (only once the box's own cap is reached)\n" : ""}      // The beach's swash terrace is a flat ~0.12 m film some metres wide that then drops to 0.5 m and more: drawn
       // by its own depth, its sand stayed a pale grey-beige that ended at the knee in a hard edge to aqua. It is
       // filtered as at least ${S3.hmin} m of water (the waterline's own sand comes back through the lift below).
-      Hx += bankK * clamp(uIsC.x, 0.0, 1.0) * (1.0 - uIsF.w) * max(${S3.hmin} - H, 0.0); // beach type only (no terrace on reef / rocky)
+      Hx += bankK * clamp(uIsC.x, 0.0, 1.0) * (1.0 - uIsF.w) * max(${SH10 ? Number(PQ("sh10hmin", 0.0)).toFixed(4) : S3.hmin} - H, 0.0); // beach type only (no terrace on reef / rocky)
       vec3 Tx = exp(-2.0 * KdW * Hx);
       Rw = Rcol * (1.0 - Tx) + Rw * Tx;
     }
@@ -1566,7 +1720,10 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
       // pixel's own refracted path to the bed; in the sun's shadow and under foam they go, as before.
       float RAYS_SH = 1.0 - smoothstep(4.5, 7.0, H);
       shaftW.a = RAYS_TOP > 0 ? (1.0 - RAYS_SH) * raysTap(tb, 0.0) : 0.0;
-      lin += (1.0 - FrS) * RAYS_TOP_K * RAYS_TINT * shaftW.a * 0.54 * WATER_E * mix(vec3(1.0), uSunC, 0.7) * smoothstep(0.3, 0.9, H)
+      // #78: from the air the volume shafts are not added (RAYS_AIR_K 0, ?raysair=): seen down through the surface they
+      // are back scatter, the phase's weakest lobe, and the 34.33 gain (2.5) drew them as white streaks in the water.
+      shaftW.a *= step(1e-4, RAYS_AIR_K);
+      lin += (1.0 - FrS) * RAYS_AIR_K * RAYS_TINT * shaftW.a * 0.54 * WATER_E * mix(vec3(1.0), uSunC, 0.7) * smoothstep(0.3, 0.9, H)
            * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
 #endif
       // v32-realism3: over a shallow bed (to 4.5 m, gone by 7 m) the older from-above terms stay as they
@@ -1584,7 +1741,8 @@ ${REEF_PAGE ? `    // Issue #6: on the reef flat a bore leaves 5 to 15 cm of wat
       }
 #if SHAFT_VOL
       // v32-realism fix 4: the shafts as single scatter in the volume (shaftVol.js), toward the sun most.
-      if (deepF > 0.01 && RAYS_SH > 0.001) lin += RAYS_SH * (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+      // #78: the same additive volume term from the air: off with the rays (RAYS_AIR_K, relative to raystop's old 2.5).
+      if (RAYS_AIR_K > 0.0 && deepF > 0.01 && RAYS_SH > 0.001) lin += (RAYS_AIR_K / 2.5) * RAYS_SH * (1.0 - FrS) * 0.54 * WATER_E * uSunC * shaftVol(vWorld, dr, tb, Kd, bb, H) * VOL_BOOSTK * mix(0.3, 1.0, shSurf) * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
 #endif
     }
 ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?hazedbg=sheen: no Fresnel sky under ~3 m\n" : ""}    // v30.24 item 11 (Michael: the water must take on the sunrise / sunset colour, like the real photo): the warm horizon
@@ -1599,7 +1757,22 @@ ${hazeOff("sheen") ? "    lin = mix(body, lin, smoothstep(2.5, 3.5, H)); // ?haz
     }
     // v30.24: the glitter takes the sun's colour (warm path at sunset). v32 (A4, Atlas): foam is
     // rough, so there is no mirror glint on it (the foam itself is drawn below).
-    lin += vec3(glintRadiance) * PHYS_GLINT * uGlitM * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));
+${GLINT_OLD ? `    lin += vec3(glintRadiance) * PHYS_GLINT * uGlitM * (1.0 - smoothstep(0.05, 0.5, max(dense, resid)));` : `    // #89: brighter (GLINT_GAIN), and white in its core: the key's warm tint (uGlitM over its own peak) only on the
+    // dimmer outer path and sheen; a strong facet goes to white and, past the shoulder below, may clip.
+    // The Cox and Munk glint is (lobe peak) x (alignment): glintRadiance = gA x glintQ. Its peak runs ~100x from a high
+    // sun seen from above (Fresnel 2%) to a grazing sunset, so the peak is exposed on a saturating curve (GLINT_A0): a
+    // camera's sun path is blown out at either. The alignment, raised to GLINT_K, is what keeps the wave structure: only
+    // the facets that mirror the body go white, the rest of the lobe falls off instead of a milky sheet.
+    {
+      float gK = max(max(uGlitM.r, uGlitM.g), max(uGlitM.b, 1e-4));
+      float foamK = 1.0 - smoothstep(0.05, 0.5, max(dense, resid));
+      float gA = glintRadiance / max(glintQ, 1e-4);
+      float gR = ${GLINT_GAIN} * gK * foamK * (1.0 - exp(-gA / ${GLINT_A0})) * pow(glintQ, ${GLINT_K});
+      lin += gR * mix(uGlitM / gK, vec3(1.0), smoothstep(${GLINT_CORE0}, ${GLINT_CORE1}, gR));
+      // the core is white in display terms too (after the day's dimming, below): the peaks clip
+      glWhite = ${GLINT_WMAX} * foamK * smoothstep(${GLINT_W0}, ${GLINT_W1}, gR);
+      glWhiteC = mix(vec3(1.0), uGlitM / gK, 0.12);
+    }`}
     lin = STORM_SLATE_L(lin); // #43: under the storm sky the water (body, scatter, sheen) goes slate green-grey and darker (0 = unchanged)
     lin *= PHYS_EXPO${SHORE3 ? ` * mix(1.0, ${S3.expo}, bankK)` : ""};
     lin = lin / (1.0 + 0.35 * lin);                   // gentle shoulder
@@ -1675,7 +1848,18 @@ ${CRESTFOAM_OLD ? "" : `    // Issue #44: dense fresh foam drove the threshold 1
     float brkB = valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0);  // bands along the crest
     float brk = clamp(0.55 * strk + 0.45 * mix(0.5, brkB, oSm), 0.0, 1.0);
     float brkK = freshW * smoothstep(0.25, 0.8, Fm);
-    Fn = mix(Fn, min(Fn * (0.55 + 1.1 * smoothstep(0.25, 0.75, brk)), 0.9), brkK);
+${CRESTFOAM_LACE ? `    // #44 (34.35): the streak field (below, with the far foam) shapes the fresh mask here instead: the bubble detail
+    // still draws the foam, so the streaks keep their bubbly texture; their gaps take the mask down to 0.35 of itself,
+    // their middles up to 1.65 (the field's median splits them, so the mean holds); a whitecap's densest core is left alone.
+    float nsf44 = 1.0; // (the island page: 1 - the surf's share, swellFoamSea; the shore's surf keeps its own look)
+    vec2 lP = vec2(qw.x / 18.0, qw.y / 1.8);
+    float lFp = max(length(dFdx(lP)), length(dFdy(lP)));
+    float lW1 = nsf44 * (1.0 - smoothstep(0.25, 0.6, lFp)), lW3 = 1.0 - smoothstep(0.15, 0.4, 5.9 * lFp);
+    float lKn = lW1 * smoothstep(0.3, 0.7, freshW * smoothstep(0.1, 0.5, fFr)) * smoothstep(0.1, 0.35, Fn) * (1.0 - smoothstep(0.8, 0.95, Fn));
+    float le = 1.0;
+    if (lKn > 0.0) le = streak44(qw, lW3);
+    float sm = 1.0 - smoothstep(0.4174 - 0.08 - lFp, 0.4174 + 0.08 + lFp, le);
+    Fn = mix(Fn, min(Fn * (0.35 + 1.3 * sm), 0.95), lKn);` : `    Fn = mix(Fn, min(Fn * (0.55 + 1.1 * smoothstep(0.25, 0.75, brk)), 0.9), brkK);`}
 `}    float mT = 1.0 - Fn;
     float wE = mix(0.05, 0.15, oldK) + 0.1 * (1.0 - smoothstep(0.15, 0.6, halo)) + fwidth(detail)${CRESTFOAM_OLD ? "" : " + 0.08 * brkK"};
     float aN = smoothstep(mT - wE, mT + wE, detail) * smoothstep(0.0, 0.1, Fm);
@@ -1697,7 +1881,28 @@ ${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0
     float brkF = mix(0.5, 0.6 * valueNoise(vec2(qw.x / 16.0, qw.y / 2.2) + 71.0) + 0.4 * valueNoise(vec2(qw.x / 2.6, qw.y / 9.0) + 131.0), fSf);
     FmF = FmF * mix(1.0, 0.8 + 0.6 * smoothstep(0.2, 0.8, brkF), smoothstep(0.3, 0.8, FmF));
 `}    float fa = clamp(mix(aN, 0.9 * pow(FmF, 0.8), farW), 0.0, 1.0);
-    float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
+${CRESTFOAM_LACE ? `    // #44 (34.35, Michael's call: new shapes, not less foam; review round 2): fresh foam takes streaks instead of a sheet:
+    // long downwind, irregular widths, gaps, three scales (18 x 1.8 m, 7 x 0.76 m, 2.7 x 0.3 m while it resolves),
+    // warped, cut by a 10 x 3.5 m gap field (streak44). Near, they shape the bubble mask (above). In the mid range, where the
+    // far coverage takes over, the coverage is drawn as the streaks at the field's own quantile of it (a cubic fitted
+    // to 200k samples, tools/shot/lace-preview2.mjs), so it is a reshape, not a cut; the densest core (over ~0.7-0.9)
+    // stays solid. Residual (old, decaying) foam keeps its soft, low-opacity look. Past ~0.6 of a streak's width per
+    // pixel the far foam is exactly as before.
+    float fr44 = clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0);
+    float aT = clamp(${PQ("lacefar", 1.1)} * 0.9 * pow(FmF, 0.8) * (0.8 + 0.4 * valueNoise(vec2(qw.x / 30.0, qw.y / 12.0) + 51.0)), 0.0, 0.92);
+    float lK = farW * lW1 * smoothstep(0.08, 0.3, aT) * smoothstep(0.3, 0.7, fr44);
+    float lIn = 0.0;
+    if (lK > 0.0) {
+      if (le >= 1.0) le = streak44(qw, lW3);
+      float lT = (0.1089 + aT * (0.9518 + aT * (-1.073 + aT * 0.8063))) * smoothstep(0.0, 0.05, aT);
+      float lw = 0.06 + lFp;   // a soft edge, wider than a pixel
+      float aL = 1.0 - smoothstep(lT - lw, lT + lw, le);
+      lIn = smoothstep(0.0, 0.2, lT - le);   // 0 at a streak's edge, 1 in its middle
+      aL *= mix(0.7, 1.0, lIn);               // edges a thinner film
+      aL = max(aL, smoothstep(0.68, 0.9, aT)); // the whitecap's core stays solid
+      fa = mix(fa, aL, lK);
+    }
+` : ""}    float freshV = mix(freshW * smoothstep(0.1, 0.5, fFr), clamp(Kf.x / max(max(Kf.x, Kf.y), 1e-3), 0.0, 1.0), farW);
     // Lighting: wrap-Lambert on the wave normal plus the foam height bump (B channel), sun and sky.
     float e1 = 1.0 / 1024.0;
     float bh = t2.b, bhx = texture(foamLace, R2 * qs / 12.0 + 0.31 + vec2(e1, 0.0)).b, bhz = texture(foamLace, R2 * qs / 12.0 + 0.31 + vec2(0.0, e1)).b;
@@ -1710,8 +1915,9 @@ ${CRESTFOAM_OLD ? "" : `    // #44, mid range: the dense far coverage (a solid 0
     float sunT = clamp(dot(nF, L), 0.0, 1.0);
     vec3 foamC = mix(vec3(0.84, 0.87, 0.89), vec3(0.98, 0.99, 1.0) * mix(vec3(1.0), uSunC, 0.45), 0.55 + 0.45 * sunT);
     foamC = mix(foamC, foamC * (0.55 + 0.9 * uWarm.rgb * vec3(0.58, 0.72, 0.83)), 0.3 * uWarm.w); // a pink/orange cast at sunset
+    foamWhiteS = foamC; // #110
     foamC *= 1.0 - 0.22 * t3.a * o3 * freshV;                       // 1-3 cm bubble pits
-${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
+${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - smoothstep(0.2, 0.7, detail)); // #44: thin foam a little duller, so the sheet has texture\n"}${CRESTFOAM_LACE ? "    foamC *= mix(1.0, (0.88 + 0.12 * lIn) * (0.94 + 0.06 * detail), lK); // #44 streaks: edges a little greyer than their middles\n" : ""}    // A4: foam albedo ~0.45 for aged foam (Koepke 1984 via Dupuy-Bruneton), the active crest
     // brighter (~0.85). foamC above is the lit colour at fresh albedo, in display space.
     foamWhiteG = foamC; // the surf is fresh foam
     float alb = mix(0.45, 0.85, max(freshV, tip));
@@ -1722,6 +1928,7 @@ ${CRESTFOAM_OLD ? "" : "    foamC *= 1.0 - 0.1 * brkK * (1.0 - farW) * (1.0 - sm
     vec3 foamCol = mix(mix(milkyW, foamC, 0.55), foamC, max(freshV, smoothstep(0.5, 0.9, mix(Fm, FmF, farW))));
     vec3 waterB = mix(water, milkyW, 0.4 * halo * (1.0 - fa));
     color = mix(waterB, foamCol, fa);
+    glWhite *= 1.0 - clamp(fa, 0.0, 1.0); // #89 foam keeps its own white
     // ?shaftdbg=1: the shared shaft term, raw (the integrated signed focus, before any amplitude, sun,
     // clarity or depth fade): magenta for a gathered beam, green between beams, on black.
     if (SHAFT_DBG) color = vec3(max(shaftW.a, 0.0), max(-shaftW.a, 0.0) * 0.6, max(shaftW.a, 0.0));
@@ -1842,6 +2049,12 @@ const ISLE_FOAM = SHORE_ON && PHYS_Q.get("islefoam") !== "old";
 const SURF_DBG = SHORE_ON ? Math.max(0, Math.min(5, Math.round(Number(PHYS_Q.get("surfdbg")) || 0))) : 0;
 // The beach page's swell surf breaks where the bake has the swell breaking (surfLine, bk).
 const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
+// #4 (34.35): the inner surf's strength on the beach (1); ?innersurf=0 turns it off (the 34.33 beach).
+const INNER_SURF = BEACH_SURF ? Math.max(0, Number(PHYS_Q.get("innersurf") ?? 1)) : 0;
+// #5 (34.35): ?ride=0 takes the wind sea's ride on the swell out of the sea's drawing (height, slopes, whitecaps), for an
+// on/off comparison; ?ride=old is the 34.33 ride.
+const RIDE_OFF = PHYS_Q.get("ride") === "0", RIDE_OLD = PHYS_Q.get("ride") === "old";
+const RIDE_SH = Math.max(0, Number(PHYS_Q.get("rideshallow") ?? 1)).toFixed(3); // #5: the shallows' short wind sea (1)
 // #50 the bar's whitewater (sbB) and the thin old foam round it stood wherever the swell's rms envelope is over
 // 0.43 of the depth, whatever the phase: on the beach face that is every metre under ~0.6 m, so a 0.4 m swell
 // in a light breeze drew a static white ring right round the island, lee and all. Now only a surf that is
@@ -1849,6 +2062,12 @@ const BEACH_SURF = SHORE_ON && ISLAND_PAGE_TYPE === "beach";
 // crests; under it the foam comes in behind each crest and goes again, fainter and shorter, scaled to the
 // height. ?barfoam=old: as before.
 const BAR_OLD = PHYS_Q.get("barfoam") === "old";
+// 0.10 #95/#96 (Michael: "hard stop lines", "a foam-free moat", "a permanent ring"): the beach's surf foam is born where a
+// wave breaks and is carried in with it, fading softly and in clumps, over the bar's trough too, on into the inner surf
+// and the swash. Each wave breaks by its own height (a set of bigger waves every ~7, and one wave to the next drawn
+// afresh), so the outer bar's ring comes and goes with the waves and the sets instead of standing; no hard 0.43 gate,
+// no straight seam where the two arrivals' wave counts met. ?surffoam=old: the 0.9.2 surf foam.
+const SURF10 = BEACH_SURF && PHYS_Q.get("surffoam") !== "old";
 // ?seamdbg=1..11 (beach page only; compiled out otherwise): the boundaries under the surf, tinted.
 // 1: the foam's near (r) and far (b) path, farW, and the pixel footprint fpM / 1 m (g). 2: the tile
 // mesh: a vertex off the 2-cell lattice (r: a full-density or refined chunk shows a weave, a half-density
@@ -1864,6 +2083,15 @@ const BAR_OLD = PHYS_Q.get("barfoam") === "old";
 // swell's wave count took in the vertex stage (r), the shore bake's bilinear cell checker (g), the raw
 // polar angle round the island, 0 to 1 (b: its cut is the line out from the island's middle on -x).
 const SEAM_DBG = BEACH_SURF ? Math.max(0, Math.min(11, Math.round(Number(PHYS_Q.get("seamdbg")) || 0))) : 0;
+// #7 (34.35) The island's wind shadow. Downwind of the land the wind blows over a short fetch from the lee
+// shore, so the wind sea there is younger: lower and shorter, with few whitecaps, filling in again downwind and
+// in from the sides. leeCalm: 1 in the open, down to 0.3 behind the island. The land is taken as its
+// waterline circle (uIslandC, uIsC.w) and the shelter's sides are soft and wander (noise), so it is a lee and
+// not a wedge; it turns with the wind (uLeeW, the wind's heading). The swell and the shore bake's trains are
+// left alone (they have their own diffracted shadow, shoreBake.js); only the wind sea's own slopes (the FFT's,
+// the ripple patches') and the whitecaps are calmed here; the shore bake's wind-sea trains in fftView.js (shoreMod).
+// ?lee=0 turns it off, ?lee=<k> scales the calm. (leeCalm: fftView.js, LEE_FN_GLSL.)
+const LEE_GLSL = LEE_K > 0 ? LEE_FN_GLSL : "";
 const SWELL_FRAG_DECL = SHORE_ON ? `${BEACH_SURF ? "in float vSwR; // the swell's rms envelope, m (fftView.js)\nin float vShW; // the FFT sea's weight here over the shallows (fftView.js, shoreFade)\nuniform float uGridMss; // the FFT sea's resolved mean square slope (roughness.js, grid)\n" : ""}${SEAM_DBG ? "in vec4 vSeamDbg; // (?seamdbg: fftView.js)\n" : ""}in vec3 vSwB;
 in vec3 vWsB;
 in vec3 vWcB;
@@ -1940,7 +2168,13 @@ ${BEACH_SURF ? `
 // wave; e-folding tau waves): exp(-phC / tau), as it was, save that it rises to it over the first 2%
 // (under the roller) from what is left a whole wave on, exp(-1 / tau), so it is continuous across the
 // crest line, where phC wraps from 1 to 0.
-float surfAfter(float phC, float tau) {
+${SURF10 ? `// (#95) this pixel's swell Hs over the depth (the bake's, read in surfLine's caller), and each wave's own
+// height over the rms: about 0.72 to 1.22, a set of larger waves every 7 or so and each wave drawn afresh.
+float gBkR = 0.0, gBk1 = 1.0;
+float waveF(float lb) {
+  return 0.72 + 0.5 * (0.55 * hash(vec2(mod(lb, 61.0), 5.3)) + 0.45 * (0.5 + 0.5 * sin(0.8975979 * lb + 1.3)));
+}
+` : ""}float surfAfter(float phC, float tau) {
   float e1 = exp(-1.0 / tau);
   return e1 + smoothstep(0.0, 0.02, phC) * (exp(-phC / tau) - e1);
 }
@@ -1973,14 +2207,18 @@ void surfBar(vec4 T4, float gU, float lab, float zn, float th, float sat, float 
     vec4 pP = max(floor(vec4(1.0, 3.3, 1.7, 2.3) * pS + 0.5), 1.0);
     vec4 sP = pol.x * pP / cA;
     float mk = 0.68 * crestNoise(sP.x + ofs, 7.0 * sd.x + 3.1 * wv, pP.x) + 0.32 * crestNoise(sP.y - ofs, 11.0 + 5.0 * sd.x + 1.3 * wv, pP.y);
-    float m = smoothstep(th - 0.05, th + 0.2, mk);
-    float q = m * zn;
+    float m = smoothstep(th - 0.05, th + 0.2, mk);${SURF10 ? `
+    // (#95) this wave's own: its whitewater (memK) where its height reaches a quarter of the depth, its roller
+    // (brkK) where it is really breaking; zn came in at the most any wave here could (bk.x)
+    float rK = gBkR * waveF(lb), memK = smoothstep(0.26, 0.5, rK), brkK = smoothstep(0.43, 0.58, rK);
+    float q = m * zn * memK / max(gBk1, 1e-3);` : `
+    float q = m * zn;`}
     if (q < 0.002) continue;
     float x = (gU - lb - 0.5) * T4.z + 1.8 * (nB - 0.5) + 0.9 * (tex - 0.5) + 1.2 * (crestNoise(sP.z - ofs, 3.0 + wv, pP.z) - 0.5);
     float front = min(1.0, 2.0 * q) * smoothstep(-0.3, 0.0, x);
     float wR = (1.3 + 1.2 * sat) * (0.75 + 0.5 * nA) * (0.1 + 0.9 * smoothstep(0.0, 0.8, q)) * clamp(sqrt(d / 0.8), 0.6, 1.0)
              * (0.55 + 0.9 * crestNoise(sP.w + ofs, 19.0 + 2.0 * wv, pP.w));
-    if (k == 0) roll = max(roll, front * (1.0 - smoothstep(0.3 * wR, wR, x - 0.9 * wR * (tex - 0.5))));
+    if (k == 0) roll = max(roll, front${SURF10 ? " * brkK" : ""} * (1.0 - smoothstep(0.3 * wR, wR, x - 0.9 * wR * (tex - 0.5))));
     float xa = max(x - 0.5 * wR, 0.0);
     float dk = exp(-xa / (3.0 * T4.w)), dkF = exp(-xa / (8.0 * T4.w));
     near = max(near, front * smoothstep(0.05, 0.4, m - 0.35 * (1.0 - dk)) * (0.85 + 0.15 * sat) * dk * sqrt(dk));
@@ -2081,13 +2319,57 @@ vec4 surfTrain(vec3 B, float T, float d, float w, float tau, float inn) {
 // they are drawn out and laid flatter (down to a third of their slope, and the shortest of them
 // left out, by reading the slope maps up to 1.3 levels coarser): flatter, but not glass, in a
 // 12 m/s wind. Island on only.
-const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);
+// (#131 ?flip=1 with island=1: flipSeaFs below)
+// (step 6) ?flipsh= the barrel shade's strength (1; 0 off), ?flipshtint=r,g,b its colour at full shade (the drawn barrel's
+// inside against its face in off-q3-t09.25: about 0.16, 0.39, 0.43; round 2 0.14, 0.36, 0.4: the shade is seldom full)
+const FLIP_Q = typeof globalThis.location !== "undefined" ? new URLSearchParams(globalThis.location.search) : new URLSearchParams("");
+const FLIP_SH = Math.max(0, Math.min(1.5, Number(FLIP_Q.get("flipsh") ?? (FLIP_FULLMESH_MODE > 0 ? 0 : 1)) || 0));
+const FLIP_TINT = (() => { const v = (FLIP_Q.get("flipshtint") || "0.14,0.36,0.4").split(",").map(Number); return v.length === 3 && v.every((x) => Number.isFinite(x)) ? v.map((x) => Math.max(0, Math.min(1, x))) : [0.14, 0.36, 0.4]; })();
+const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
+const FLIP_FULLMESH = FLIP_FULLMESH_MODE > 0;   // (brief 15, #160) the box drawn by its own mesh only: no sheet inside it (flipBoxes.js FULLMESH)
+const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
+const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
+const FLIP_FOAM = FLIP_Q.get("foam") !== "0";   // (brief 26, #161) the box's aeration as broken lace, not a flat sheet (flipBoxes.js FOAM)
+// (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)
+// before the whitening ramps. 2 by default (round 10a: the splash-up's curtain white where it was grey-teal; the lip in
+// flight stays clear, it has no aeration); 0 = step 9
+const FLIP_WW = (() => { const v = Number(FLIP_Q.get("flipww") ?? 2); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 0; })();   // (step 7) the jet coloured by its real thickness (flipBoxes.js TH_ON)
+// (step 6, debug round) ?flipmeshdbg=1: the box's mesh in flat colour, opaque, no rim fade or discard: magenta where the eye
+// sees its outside (lit by its normal's height), yellow where it sees its inside (a back face); 2: the same without the depth test
+const FLIP_MESHDBG = Number(FLIP_Q.get("flipmeshdbg") || 0);
+const FLIP_FS = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("flip") === "1" && new URLSearchParams(globalThis.location.search).get("island") === "1";
+const SWELL_RIDE_NBIG = `float rideM = 1.0 + clamp(2.0 * uSwMod * vSwB.x, -0.65, 1.0);${LEE_K > 0 ? `
+  // #7 the lee: the FFT's slopes and the grid's normal lie flatter there, the short ripple patches keep more
+  // (rideP), so the sea behind the island is calmer and shorter.
+  float leeS = leeCalm(vSea.xy);
+  float rideP = rideM * mix(1.0, leeS, 0.6);
+  rideM *= leeS;` : `
+  float rideP = rideM;`}
   vec3 nPix = seaNormalPix(vSea.xy, vSea.z + 2.0 * max(1.0 - rideM, 0.0));
   nPix = normalize(vec3(rideM * nPix.x, nPix.y, rideM * nPix.z));
-  vec3 nBig = normalize(mix(normalize(vNormal), nPix, clamp(vSea.w, 0.0, 1.0)));`;
+  vec3 nV = normalize(vNormal);${LEE_K > 0 ? `
+  { float lV = mix(1.0, leeS, 0.6 * clamp(vSea.w, 0.0, 1.0)); nV = normalize(vec3(lV * nV.x, nV.y, lV * nV.z)); }` : ""}
+  vec3 nBig = normalize(mix(nV, nPix, clamp(vSea.w, 0.0, 1.0)));${RIDE_OLD ? "" : `
+  // #5 (34.35) Over the shallows the FFT's own slopes are faded out (vSea.w, shoreFade) and the shore bake's
+  // trains carry the sea, at the mesh's spacing: the short wind sea (a few metres and under) had gone, and with
+  // it nearly all the ride. Those short waves are deep-water waves still in 1-3 m of water, so here they are
+  // read back from the FFT's slope maps, its short end only (the slopes at this level less those 2.5 levels
+  // coarser), as much as the FFT was faded, and ridden on the swell: up to 2.3 times as steep and finer
+  // (read up to 0.6 levels finer) on a crest, half as steep and coarser in a trough, never glass.
+  { float shW = (1.0 - clamp(vSea.w, 0.0, 1.0)) * smoothstep(0.15, 0.6, -islandBed(vSea.xy));
+    if (shW > 0.01${FLIP_FS ? " && vFlip.y < 0.5" : ""}) {
+      float rS = 1.0 + clamp(2.6 * uSwMod * vSwB.x, -0.5, 1.3);
+      float lS = max(vSea.z - 0.6 * max(rS - 1.0, 0.0) + 1.2 * max(1.0 - rS, 0.0), 0.0);
+      vec3 sA = seaNormalPix(vSea.xy, lS), sB = seaNormalPix(vSea.xy, lS + 2.5);
+      vec2 sS = sA.xz / max(sA.y, 0.2) - sB.xz / max(sB.y, 0.2);
+      float nYb = max(nBig.y, 0.2);
+      nBig = normalize(vec3(nBig.x / nYb + ${RIDE_SH} * shW * rS${LEE_K > 0 ? " * mix(1.0, leeS, 0.55)" : ""} * sS.x, 1.0, nBig.z / nYb + ${RIDE_SH} * shW * rS${LEE_K > 0 ? " * mix(1.0, leeS, 0.55)" : ""} * sS.y));
+    } }`}`;
 function swellFoamSea(src) {
   if (!SHORE_ON) return src;
   const swap = (a, b) => { if (!src.includes(a)) throw new Error("swell-break foam: the sea shader changed under it"); src = src.replace(a, b); };
+  // #44: the crest-foam streaks are for the sea's whitecaps; the shore's surf (swFresh, swOld) has its own shapes.
+  if (CRESTFOAM_LACE) swap("float nsf44 = 1.0;", "float nsf44 = 1.0 - smoothstep(0.05, 0.3, max(swFresh, swOld));");
   if (ISLE_FOAM) swap("    float foamSh = mix(1.0, smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy)), step(0.5, uIsland));",
     `    // (#41) The island's own sea, read once here for the surf below. isE: the baked trains' energy flux,
     // A^2 cg (cg the shallow-water speed, at most the deep-water group speed g T / 4 pi), over the open
@@ -2153,11 +2435,15 @@ function swellFoamSea(src) {
       vec2 isQa = vec2(isA * isC, isRr), isQb = vec2(isB * isC, isRr);
       float isN1 = 0.0, isN0 = 0.0;
       for (int iw = 0; iw < 2; iw += 1) {
-        vec2 oW = 61.0 * fract((isNw - float(iw)) * vec2(0.618034, 0.414214));
+        vec2 oW = 61.0 * fract((isNw - float(iw)) * vec2(0.618034, 0.414214));${SURF10 ? `
+        // (0.10 #96) one read, periodic round the island (crestNoise: a whole number of cells), so there is no cut line
+        // and no half where two reads are cross-faded (and the streaks' contrast changed)
+        float cP = 6.2831853 * isC, pA = max(floor(cP / 10.0 + 0.5), 1.0), pB = max(floor(cP / 4.0 + 0.5), 1.0), tA = isA / 6.2831853;
+        float nz = 0.7 * crestNoise(tA * pA + oW.x, isRr / 2.5 + oW.y, pA) + 0.3 * mix(0.5, crestNoise(tA * pB + oW.y, isRr / 1.2 + oW.x + 7.0, pB), isK1);` : `
         float na = 0.7 * valueNoise(isQa / vec2(10.0, 2.5) + oW) + 0.3 * mix(0.5, valueNoise(isQa / vec2(4.0, 1.2) + oW.yx + 7.0), isK1);
         float nb = na;
         if (isBw > 0.0) nb = 0.7 * valueNoise(isQb / vec2(10.0, 2.5) + oW) + 0.3 * mix(0.5, valueNoise(isQb / vec2(4.0, 1.2) + oW.yx + 7.0), isK1);
-        float nz = 0.5 + (mix(na, nb, isBw) - 0.5) / sqrt(isBw * isBw + (1.0 - isBw) * (1.0 - isBw));
+        float nz = 0.5 + (mix(na, nb, isBw) - 0.5) / sqrt(isBw * isBw + (1.0 - isBw) * (1.0 - isBw));`}
         if (iw == 0) isN1 = nz; else isN0 = nz;
       }
       // sparser seaward: the threshold climbs as the waves fall away from breaking
@@ -2175,17 +2461,22 @@ function swellFoamSea(src) {
     `    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;
     // The wind sea rides the swell (fftView.js, shoreMod): it stands higher and steeper on a swell
     // crest and whitecaps more there, and lies lower in a trough and whitecaps less.
-    { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }
+    { float mQ = 1.0 + clamp(1.5 * uSwMod * vSwB.x, -0.7, 0.9); dense *= mQ; freshK *= mQ; resid *= 0.5 + 0.5 * mQ; }${LEE_K > 0 ? "\n    { float lF = leeCalm(vSea.xy); lF *= lF; dense *= lF; freshK *= lF; resid *= lF; halo *= lF; } // #7 few whitecaps in the lee" : ""}
     float swFresh = 0.0, swOld = 0.0, swRel = 0.0;${SURF_DBG ? " vec3 surfDbg = vec3(0.0);" : ""}${CIRC_DBG ? " vec3 circDbg = vec3(0.0);" : ""}${SEAM_DBG ? " vec2 seamBk = vec2(0.0); vec3 seamU = vec3(0.0), seamC = vec3(0.0), seamF = vec3(0.0);" : ""}
     {
       float dSw = -islandBed(vSea.xy);
-      float eSw = max(length(vSwB.xy), max(length(vWsB.xy), length(vWcB.xy)));
+      float eSw = max(length(vSwB.xy), max(length(vWsB.xy), length(vWcB.xy)));${SURF10 ? `
+      // (#95, the "capsule") the swell's two arrivals cross into a standing pattern: along its nodal lines, which run
+      // with the swell, their crests cancel and the envelope is near 0 (under the 0.04 gate here), a foam-free strip
+      // with a rounded end that never moved. A real swell's spread of directions has no fixed nodes: the gate and the
+      // bar read the rms height (vSwR) as well.
+      if (uIsC.x > 0.5) eSw = max(eSw, vSwR);` : ""}
       // where the solver's water is what is drawn and runs free of the baked sea (under a metre).
       // The baked surf gives way to it on the reef flat, where the solver's bores are the surf. On
       // the beach face the solver only has a bore at the waterline, so the baked surf carries on.
       float wSol = vSwS.z * (1.0 - smoothstep(1.2, 1.7, dSw));
       float wBk = 1.0 - (1.0 - uIsC.x) * vSwS.z * (1.0 - smoothstep(0.75, 1.05, dSw));
-${BEACH_SURF ? "      // (On the beach also wherever the bake has the swell breaking, Hs over 0.43 of the depth: surfLine, bk.)\n" : ""}      bool brk = eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && (${ISLE_FOAM ? "(2.0 * eSw + max(vSwB.x, 0.0)) * (0.9 + 0.25 * smoothstep(0.3, 2.0, gSurfE))" : "2.0 * eSw + max(vSwB.x, 0.0)"} > 0.5 * dSw || ${SURFGATE_STEEP} > 0.2${BEACH_SURF ? " || (uIsC.x > 0.5 && 2.8284 * vSwR > 0.43 * dSw)" : ""});
+${BEACH_SURF ? "      // (On the beach also wherever the bake has the swell breaking, Hs over 0.43 of the depth: surfLine, bk.)\n" : ""}      bool brk = eSw > 0.04 && dSw > 0.3 - 0.27 * uIsC.x && wBk > 0.01 && (${ISLE_FOAM ? "(2.0 * eSw + max(vSwB.x, 0.0)) * (0.9 + 0.25 * smoothstep(0.3, 2.0, gSurfE))" : "2.0 * eSw + max(vSwB.x, 0.0)"} > 0.5 * dSw || ${SURFGATE_STEEP} > 0.2${BEACH_SURF ? ` || (uIsC.x > 0.5 && 2.8284 * vSwR > ${SURF10 ? "0.19" : "0.43"} * dSw)` : ""});
       // a bore's face here, or the foam of one further in (under these the solver has no surf)
       bool sol = wSol > 0.01 && (vSwS.y > 0.01 || vSwS.x > 0.05 * max(dSw, 0.25));
 ${CIRC_DBG === 1 ? `      { float dC = max(dSw, 0.0);
@@ -2243,7 +2534,16 @@ ${BEACH_SURF ? "          if (uIsC.x > 0.5) uQ += surfMeander(pol); // (the beac
           ${SURF_DBG === 2 ? "vec3 g1 = vec3(0.0), g2 = vec3(0.0), g3 = vec3(0.0);\n          " : ""}${BEACH_SURF ? `// (the beach: how far into breaking the bake has the swell here (surfLine, bk); its rms run in
           // past the bake's end as eQ is. Only on the beach island: on the page's reef the bake does not break it.)
           float rQ = vSwR * (tau > 0.0 ? sqrt(max(dSw, 0.0) / 0.31) : 1.0);
-          vec2 bkQ = uIsC.x > 0.5 ? vec2(smoothstep(0.43, 0.55, 2.8284 * rQ / max(dSw, 0.02)), eQ / max(rQ, 1e-4)) : vec2(-1.0);
+          vec2 bkQ = uIsC.x > 0.5 ? vec2(smoothstep(0.43, 0.55, 2.8284 * rQ / max(dSw, 0.02)), eQ / max(rQ, 1e-4)) : vec2(-1.0);${SURF10 ? `
+          // (#95) the gate is each wave's (surfBar, waveF), on a ragged edge (the 9 m clumps): bkQ.x is now the most any
+          // wave here could break; bkI the 0.9.2 gate, which the inner surf still gives way to
+          float bkI = max(bkQ.x, 0.0);
+          gBkR = 2.8284 * rQ / max(dSw, 0.02) * (0.9 + 0.2 * nA);
+          // (the open box round the island holds the swell at the same stable 0.42 of its depth as a trough behind the bar
+          // does, but nothing has broken there: the surf and its foam are kept to the island's shoreface, water clearly
+          // shallower than the box, and the read there falls under any wave's threshold)
+          gBkR *= mix(0.6, 1.0, 1.0 - smoothstep(0.72, 0.88, dSw / max(depth, 0.5)));
+          if (uIsC.x > 0.5) { bkQ.x = smoothstep(0.26, 0.5, 1.22 * gBkR); gBk1 = bkQ.x; bkQ.y = max(bkQ.y, 0.6); eQ = max(eQ, 0.8 * rQ); }` : ""}
 ${SEAM_DBG ? "          seamBk = vec2(2.8284 * rQ / max(dSw, 0.02) / 0.78, bkQ.x);\n" : ""}          ` : ""}surfLine(tQ, uQ, eQ, vSwB.z, lS, 1.0, dSw, pol, vec3(0.11, 26.0, 0.0), nA, nB, tex, ${BEACH_SURF ? "bkQ, " : ""}clm, ${SURF_DBG === 2 ? "g1.x, g1.y, g1.z" : "roll, near, far"});
           // (the waves riding on the swell are not run on past the bake's end: in there one bore
           // a swell wave)
@@ -2263,7 +2563,13 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
           // it, and 1.04 times 6c41df8's over a wave (a node port of these lines, sections all breaking). (exp(-phC / 0.3) alone jumped from 0.04 to 1 at every crest, all along
           // it, wherever the bar breaks and not only where a roller is drawn: a straight seam across the surf
           // at each crest line, bright and fresh behind it, grey and old ahead.)
-          if (bkQ.x > 0.0) { float phC = fract(uQ - 0.5);${BAR_OLD ? `
+          if (bkQ.x > 0.0) { float phC = fract(uQ - 0.5);${SURF10 ? `
+            // (#95) the whitewater the last wave to pass left (its own height, waveF), fading over most of a wave: a
+            // thin floor only, so the bar is white after a big wave and nearly clear before the next
+            float hRun = 2.8284 * length(uSurfA0), amt = mix(0.3, 1.0, smoothstep(0.25, 1.6, hRun));
+            float rL = gBkR * waveF(floor(uQ - 0.5)), memL = smoothstep(0.26, 0.5, rL);
+            far = max(far, amt * 0.6 * memL * (0.15 + 0.85 * surfAfter(phC, 0.45)));
+            sbB = amt * memL * smoothstep(0.35, 0.55, rL) * (0.12 + 0.88 * surfAfter(phC, 0.25));` : BAR_OLD ? `
             far = max(far, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35))); sbB = bkQ.x * (0.52 + 0.48 * surfAfter(phC, 0.3));` : `
             // (#50) how much surf is running: the open sea's Hs, swell and wind sea (uSurfA0 is sqrt 2 sigma
             // each). (Not gSurfE: inside the surf zone the bake's energy is already spent, so it read a Trade
@@ -2272,7 +2578,37 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
             float stand = smoothstep(0.7, 1.6, hRun), amt = mix(0.3, 1.0, smoothstep(0.25, 1.6, hRun));
             far = max(far, amt * 0.6 * bkQ.x * (0.6 * stand + (1.0 - 0.6 * stand) * surfAfter(phC, mix(0.12, 0.35, stand))));
             sbB = amt * bkQ.x * (0.52 * stand + (1.0 - 0.52 * stand) * surfAfter(phC, mix(0.1, 0.3, stand)));`}${SEAM_DBG ? " seamC = vec3(phC, sbB, 0.6 * bkQ.x * (0.6 + 0.4 * surfAfter(phC, 0.35)));" : ""} }
-` : ""}        }
+${INNER_SURF ? `          // #4 (34.35) the inner surf: the last ~12 m before the sand (under ~0.6 m of still water) had only the
+          // solver's thin swash line where the bake's waves were spent (it holds their last phase from 0.3 m in).
+          // Broken waves go on in there as bores: thin fronts along the depth contours, one per wave of the
+          // train that carries most of the open sea's energy, advancing at the shallow-water speed (tauI: the
+          // time from 0.6 m of water to here, as tau above from 0.31 m), each front in sections that come and
+          // go wave by wave, with a short trail. Their amount follows the open sea's Hs (hRun) and the bake's
+          // amplitude here; they fade in from 0.6 m to 0.45 m and run on to the swash (0.03 m). Where the
+          // swell's own run-in already draws bores (bkQ.x) they give way to it.
+          if (inQ > 0.5 && dSw > 0.02 && dSw < 0.6) {
+            float dI = max(dSw, 0.02), tauI;
+            if (uIsG.y > 0.0) tauI = 2.0 * (0.7746 - sqrt(dI)) / (uIsB.z * 3.1321);
+            else {
+              float x23 = pow(uIsC.z, 2.0 / 3.0);
+              tauI = 2.0 * (pow(0.6 / uIsC.y + x23, 1.5) - pow(dI / uIsC.y + x23, 1.5)) / (3.1321 * (0.7746 + sqrt(dI)));
+            }
+            bool swD = uSurfA0.x >= 0.5 * uSurfA0.y;
+            float TI = swD ? uSwellT : uWindT, nI = swD ? uSurfN.x : uSurfN.y;
+            float phI = nI - tauI / TI + surfMeander(pol) + 0.25 * (nA - 0.5);
+            float wI = floor(phI), fI = fract(phI);
+            // sections along the shore (9 m and 3.5 m), drawn afresh for each wave
+            float secI = smoothstep(0.46, 0.62, 0.7 * valueNoise(vec2(pol.x / 9.0, wI * 3.7) + 13.0) + 0.3 * valueNoise(vec2(pol.x / 3.5, wI * 5.1) + 29.0));
+            float hRunI = 2.8284 * length(uSurfA0);
+            float aI = ${INNER_SURF.toFixed(3)} * smoothstep(0.35, 1.2, hRunI) * smoothstep(0.03, 0.12, eSw)
+                     * smoothstep(0.02, 0.06, dSw) * (1.0 - smoothstep(0.45, 0.6, dSw)) * (1.0 - ${SURF10 ? "bkI" : "bkQ.x"}) * secI;
+            float frontI = smoothstep(0.0, 0.012, fI) * (1.0 - smoothstep(0.025, 0.06, fI));
+            float trailI = exp(-fI / 0.1);
+            roll = max(roll, aI * frontI * (0.75 + 0.25 * tex));
+            near = max(near, 0.8 * aI * trailI * smoothstep(0.0, 0.01, fI));
+            far = max(far, 0.45 * aI * exp(-fI / 0.3) * smoothstep(0.0, 0.01, fI));
+          }
+` : ""}` : ""}        }
         if (sol) {
           // The solver's own water: a bore's face (its surface falling steeply toward the shore)
           // is the roller, and the water it has just crossed carries the foam it left.
@@ -2329,6 +2665,8 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
   swap("    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + 0.08 * bh * o2;", "    float hf = (0.3 * smoothstep(0.1, 0.8, fFr) + 0.15 * smoothstep(0.05, 0.5, fRe)) * rollH + swRel + 0.08 * bh * o2;");
   swap("    FmF *= foamSh;", ISLE_FOAM ? "    FmF = max(FmF * foamSh, max(max(swFresh, swOld), 0.6 * max(isWF, isWO)));" : "    FmF = max(FmF * foamSh, max(swFresh, swOld));");
   if (SURF_DBG && SURF_DBG <= 3) swap("    if (FOAM_DEBUG) color = ", "    color = surfDbg;\n    if (FOAM_DEBUG) color = ");
+  // #7 ?leedbg=1: the lee's calm in red (1 - leeCalm), over the sea
+  if (LEE_K > 0 && PHYS_Q.get("leedbg") === "1") swap("    if (FOAM_DEBUG) color = ", "    color = mix(color, vec3(1.0, 0.0, 0.0), 1.0 - leeCalm(vSea.xy));\n    if (FOAM_DEBUG) color = ");
   if (CIRC_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = circDbg;\n    if (FOAM_DEBUG) color = ");
   if (SEAM_DBG) swap("    if (FOAM_DEBUG) color = ", "    color = " + [
     "vec3(1.0 - farW, clamp(fpM, 0.0, 1.0), farW)",
@@ -2377,6 +2715,111 @@ ${SURF_DBG === 2 ? `          roll = max(g1.x, max(g2.x, g3.x)); near = max(g1.y
       freshV = max(freshV, farW * coreF * mix(0.6, 1.0, laceF));${SEAM_DBG === 9 ? "\n      seamF = vec3(clamp(fpM, 0.0, 1.0), clamp(fpS, 0.0, 1.0), nF);" : ""}
     }` : ""));
   return src;
+}
+// v0.14 #131 step 3 (?flip=1 with island=1 only): the sea's fragment stage also draws the FLIP boxes' meshes (fftView.js,
+// FLIP_VERT_MAIN). vFlip.y marks a mesh pixel: its normal is turned to the eye (a lip's underside, a barrel's roof)
+// and it is drawn with vFlip.x of its opacity. No sampler is added.
+function flipSeaFs(src) {
+  if (!FLIP_FS) return src;
+  const decl = "in vec3 vNormal;", head = "void main() {";
+  const i = src.indexOf(decl), m = src.lastIndexOf(head);
+  if (i < 0 || m < 0 || src.indexOf(decl, i + 1) >= 0) throw new Error("flip: the sea shader changed under it");
+  src = src.slice(0, m) + "void seaMainF() {" + src.slice(m + head.length);
+  src = src.replace(decl, "in vec3 vNormalF;\nin vec4 vFlip;\nin vec3 vFlipL;\nin vec3 vFlipS;\nvec3 vNormal;");
+  // (step 8) the lip's shadow (vFlipS.x: the sun past the box's own lip, fftView.js flipLipHit) on the bed under it and on
+  // the face's own sunlit body; the mouth (vFlipS.y): the face under the lip mirrors the lip's water, not the sky
+  for (const [a, b] of [["    float shB = shadowVis(vWorld + dr * tb);", "\n    shB *= clamp(vFlipS.x, 0.0, 1.0);"], ["    body *= mix(0.42, 1.0, shSurf);", ""], ["    float seen = smoothstep(-0.02, 0.06, Rr.y);", "\n    seen *= 1.0 - clamp(vFlipS.y, 0.0, 1.0);"]]) {
+    if (src.split(a).length !== 2) { console.info("[flip] sea shader: a step-8 hook was not found: " + a.trim()); continue; }
+    src = b ? src.replace(a, a + b) : src.replace(a, "    shSurf *= clamp(vFlipS.x, 0.0, 1.0);\n" + a);
+  }
+  // (step 7, brief: the jet coloured by its real thickness) A box's mesh pixel over the barrel's cavity (vFlipL, from the
+  // box's columns: the jet's underside over the first surface, fftView.js flipZ) is not a column of water down to the sand:
+  // the view goes through the lip's own water only (its thickness, along the refracted ray, at most 3 x it), then across
+  // the air of the cavity to the face's water beyond (the water's own colour, Rcol), which lies in the lip's shadow (the
+  // column's shade, the same tint the face under the lip takes). The bed, its sand and its marker are not seen through it.
+  const cv = "    // v30.6 aeration: bubbles are bright";
+  if (FLIP_THICK && src.split(cv).length === 2) src = src.replace(cv, `    if (vFlipL.x > 0.01) {
+      float cK = clamp(vFlipL.x, 0.0, 1.0), Lh = vFlipL.y / max(vFlipL.x, 1e-3);
+      float Lp = min(Lh / max(abs(dr.y), 0.2), 3.0 * Lh);
+      vec3 Tl = exp(-KdW * (Lh + Lp));
+      vec3 cav = Rcol * mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlipL.z, 0.0, 1.0));
+      Rw = mix(Rw, Rcol * (1.0 - Tl) + cav * Tl, cK);
+    }
+` + cv);
+  else if (FLIP_THICK) console.info("[flip] sea shader: the cavity hook was not found (the jet's thickness is off)");
+  // the sea's foam cover is faded out over the island's shallows (foamSh); where a box has laid its foam it is shown
+  const fo = "    dense *= foamSh; resid *= foamSh; freshK *= foamSh; halo *= foamSh;";
+  if (src.split(fo).length === 2) src = src.replace(fo, "    foamSh = max(foamSh, clamp(vFlip.z, 0.0, 1.0));\n" + fo);
+  // (step 4) whitewater from the box: a mesh pixel's aeration (vFlip.y - 1) and the sheet's column aeration (vFlip.x) are
+  // foam cover, drawn with the sea's own fresh-foam look (opaque, lit white). No sampler.
+  const fc = "    color = mix(waterB, foamCol, fa);";
+  if (src.split(fc).length === 2 && FLIP_FOAM) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
+      if (fwF > 0.0) {
+        // (brief 26) a world-anchored two-octave noise breaks the edge: thick aeration covers, thin only on the noise's peaks
+        // (lace with holes); a ring of lace at the leading edge; at most 0.9 so the water shows through
+        vec2 fp = vSea.xy * 1.6; float fn = 0.0, am = 0.6;
+        for (int k = 0; k < 2; k++) {
+          vec2 fi = floor(fp), ff = fract(fp); ff = ff * ff * (3.0 - 2.0 * ff);
+          float a00 = fract(sin(dot(fi, vec2(127.1, 311.7))) * 43758.5453), a10 = fract(sin(dot(fi + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
+          float a01 = fract(sin(dot(fi + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453), a11 = fract(sin(dot(fi + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+          fn += am * mix(mix(a00, a10, ff.x), mix(a01, a11, ff.x), ff.y); fp = fp * 2.3 + 7.1; am = 0.4;
+        }
+        float thr = 0.12 + 0.7 * (1.0 - fn);
+        float fwL = smoothstep(thr - 0.12, thr + 0.12, fwF);
+        float ring = smoothstep(0.05, 0.25, fwF) * (1.0 - smoothstep(0.3, 0.55, fwF)) * smoothstep(0.55, 0.72, fn);
+        float fw = max(fwL, ring);
+        // the inside of a thick patch is not flat paper either: the noise shades its white and its cover a little
+        foamCol = mix(foamCol, foamWhiteG, 0.9 * fw * (0.72 + 0.28 * fn)); fa = max(fa, 0.9 * fw * (0.8 + 0.2 * fn));
+      } }
+` + fc);
+  else if (src.split(fc).length === 2) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
+      if (fwF > 0.0) { foamCol = mix(foamCol, foamWhiteG, 0.85 * fwF); fa = max(fa, fwF); } }
+` + fc);
+  else console.info("[flip] sea shader: the foam hook was not found (whitewater from the box is off)");
+  return src + `
+void main() {
+  vNormal = vNormalF;
+${FLIP_FULLMESH ? "  if (vFlip.y < 0.5 && vFlipS.z > 0.985) discard;   // (brief 15) inside a box its mesh draws the water\n" : ""}  if (vFlip.y > 0.5) {
+    if (vFlip.x < 0.004${FLIP_MESHDBG ? " && false" : ""}) discard;
+    if (dot(vNormalF, eye - vWorld) < 0.0) vNormal = -vNormalF;
+  }
+  seaMainF();
+  if (vFlip.y > 0.5) fragColor.a *= clamp(vFlip.x, 0.0, 1.0);${FLIP_SH > 0 ? `
+  // (step 6, brief item 2) the box's own barrel: the face under its lip and the jet's underside are shaded by the water
+  // hanging over them (vFlip.w, from the box's columns: fftView.js flipZ), darker and bluer, as the drawn lip's
+  // barrel is (its skin and vLipSh)
+  fragColor.rgb *= mix(vec3(1.0), vec3(${FLIP_TINT.map((v) => v.toFixed(3)).join(", ")}), clamp(${FLIP_SH.toFixed(3)} * vFlip.w, 0.0, 1.0));` : ""}${FLIP_MESHDBG ? `
+  if (vFlip.y > 0.5) { bool fr = dot(vNormalF, eye - vWorld) > 0.0; float l = 0.45 + 0.55 * clamp(0.5 + 0.5 * (fr ? vNormalF.y : -vNormalF.y), 0.0, 1.0); fragColor = vec4((fr ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 0.9, 0.0)) * l, 1.0); }` : ""}${FLIP_DBG8 ? `
+  fragColor = vec4(vec3(clamp(vFlipL.x, 0.0, 1.0), clamp(vFlipS.z, 0.0, 1.0), 1.0 - clamp(vFlipS.x, 0.0, 1.0)) + vec3(clamp(vFlipS.y, 0.0, 1.0)) * 0.6, 1.0);
+  if (vFlip.y > 0.5) fragColor.rgb *= 0.5;` : ""}${FLIP_SHDBG ? `
+  // ?flipshdbg=1: red = the barrel shade, green = a box mesh pixel (blue where its own normal faces away from the eye)
+  fragColor.rgb = mix(fragColor.rgb, vec3(1.0, 0.0, 0.0), clamp(vFlip.w, 0.0, 1.0));
+  if (vFlip.y > 0.5) fragColor.rgb = mix(fragColor.rgb, dot(vNormalF, eye - vWorld) < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0), 0.35);` : ""}
+}
+`;
+}
+// v0.14 #131 step 6 (brief: transparency, a real see-through measure): ?seemark=1 (debug only; without it this adds no
+// source) puts up to two black-and-white checker patches (0.5 m squares) on the bed as the sea's refracted rays see it,
+// so a marker under a lip can be compared with and without, through the lip and through open water
+// (tools/flip-live-shots.mjs --mode seethru). uSeeMark[i] = (world x, z of the centre, half size m, 1 on, 2 on with the squares swapped).
+const SEEMARK = typeof globalThis.location !== "undefined" && new URLSearchParams(globalThis.location.search).get("seemark") === "1";
+function seeMarkFs(src) {
+  if (!SEEMARK) return src;
+  const head = "#version 300 es\n", a = "alb = mix(alb, albShore, sandK);", m = "albM = mix(albM, albShore, shoreK);";
+  if (!src.startsWith(head) || !src.includes(a) || !src.includes(m)) { console.info("[seemark] the sea shader changed: no marker"); return src; }
+  const fn = `uniform highp vec4 uSeeMark[2];
+highp vec3 seeMark(highp vec2 q, highp vec3 c) {
+  for (int i = 0; i < 2; i += 1) {
+    highp vec4 M = uSeeMark[i];
+    if (M.w < 0.5 || abs(q.x - M.x) > M.z || abs(q.y - M.y) > M.z) continue;
+    highp vec2 g = floor((q - M.xy) / 0.5);
+    bool w = (mod(g.x + g.y, 2.0) < 0.5) == (M.w > 1.5);
+    c = w ? vec3(0.9) : vec3(0.02);
+  }
+  return c;
+}
+`;
+  return head + fn + src.slice(head.length).split(a).join(a + " alb = seeMark(vWorld.xz + dr.xz * tb, alb);").split(m).join(m + " albM = seeMark(vWorld.xz + dr.xz * tb, albM);");
 }
 function toEs3(source, stage) {
   let out = source.replace(/^#extension[^\n]*\n/gm, "");
@@ -2458,7 +2901,7 @@ uniform float depth;
 uniform vec3 uSkyHorM; uniform vec3 uSkyZenM; uniform vec3 uGlitM; // v30.23 sky keys (1 at 11:00)
 ${STORM_DECL}
 uniform vec3 uSunC; uniform vec4 uWarm; uniform float uClarK; // v30.24: sun light colour / noon, warm horizon / noon + weight; clarity Kd scale for the seabed LUT
-${BED_GLSL}${RIPPLE_GLSL}
+${BED_GLSL}${RIPPLE_GLSL}${SHIP_WAKE_GLSL}
 uniform float showFlags;
 uniform vec2 travel;
 // The chop band's fine patch: slopes (dh/dx, its quarter-period partner, dh/dz, its
@@ -2572,7 +3015,9 @@ vec3 ndNoise(vec2 p) {
   return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * (vec2(b - a, c - a) + k * u.yx));
 }
 vec2 nearDetail(vec2 p, float d, float fw) {
-  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * (1.0 - smoothstep(12.0, 40.0, d));
+${DETAIL011 ? `  // #104: by distance (x Detail distance) or, nearer the camera's footprint, while its longest octave still has ~6 px
+  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * max(1.0 - smoothstep(12.0 * lodScale, 40.0 * lodScale, d), 1.0 - smoothstep(0.04, 0.07, fw / lodScale));`
+ : `  float amp = uNear.z * clamp((uNear.y - 1.0) / 9.0, 0.0, 1.3) * (1.0 - smoothstep(12.0, 40.0, d));`}
   if (amp <= 0.0) return vec2(0.0);
   vec2 w = travel / max(length(travel), 1e-4);
   vec2 s = vec2(0.0);
@@ -2616,6 +3061,15 @@ float keptAt(float kept[8], float level) {
 // horizon is exactly the sky we draw, deepening toward the zenith); rays reflected just
 // above the horizon mostly meet the next wave instead of the sky (skySeen). Returns the
 // reflected colour already weighted; w gets the weight.
+// #104 the touch ripples fade as their wavelength nears two pixels (they aliased into moire far off)
+float ripKeep(vec2 xz) {
+#ifdef HAS_DERIV
+  float lamR = 6.2832 / max(uRipP.x, 1e-3);
+  return 1.0 - smoothstep(0.25 * lamR, 0.5 * lamR, length(fwidth(xz)));
+#else
+  return 1.0;
+#endif
+}
 vec3 skyFacet(vec3 nn, vec3 V, out float w) {
   // v30a: the reflection sees a brighter, bluer sky than the drawn backdrop (GAD v30a).
   vec3 skyHorizon = vec3(REFL_HORIZON) * uSkyHorM;
@@ -2630,7 +3084,7 @@ vec3 skyFacet(vec3 nn, vec3 V, out float w) {
 ${LOBE_GLSL}
 uniform vec4 uBoat;
 uniform vec3 uShadeSun;
-float boatShade(vec2 xz, vec3 L) {
+${GLINT_OLD ? "" : "uniform vec3 uGlintD; // #89 the glitter's light: the sun or the moon where the dome draws it\n"}float boatShade(vec2 xz, vec3 L) {
   if (uBoat.w < 0.5 || L.y < 0.03) return 1.0;
   float horiz = max(length(L.xz), 1e-4);
   vec2 s = L.xz / horiz;
@@ -2645,8 +3099,9 @@ float boatShade(vec2 xz, vec3 L) {
 }
 void main() {
   vec3 nBig = normalize(vNormal);
-  { vec3 rp = ripple(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
+  { vec3 rp = ripple(vWorld.xz)${DETAIL011 ? " * ripKeep(vWorld.xz)" : ""} + shipWake(vWorld.xz); nBig = normalize(nBig + vec3(-rp.y, 0.0, -rp.z) * nBig.y * 1.35); } // v30.27 ripples: a little more slope so the ring reads in wind sea
   vec3 L = normalize(lightDir);
+  vec3 Lg = ${GLINT_OLD ? "L" : "dot(uGlintD, uGlintD) > 0.25 ? normalize(uGlintD) : L"}; // #89 the glint's light (the diffuse keeps L)
   // Fine chop shades the water per pixel on top of the big grid's normal (heights add,
   // so slopes add). It fades out with distance, after the texture's own mip levels
   // have already averaged away what a pixel cannot hold.
@@ -2658,6 +3113,11 @@ void main() {
   // (40 m), before its longest waves (1.05 m) shrink to a few pixels from the 6.8 m camera.
   // Foam shaping below keeps using the first patch alone (fs), so foam cover is unchanged.
   float fineFade = min(fineOn, 1.0) * (1.0 - smoothstep(FINE_FADE_NEAR * max(fineOn, 1.0), FINE_FADE_FAR * max(fineOn, 1.0), distEye)); // #74 fineOn > 1: light-air reach
+${DETAIL011 ? `#ifdef HAS_DERIV
+  // #104: or while the pixel is small against the finer patch's 1 m waves (top-down and zoomed views), whatever the distance
+  fineFade = max(fineFade, min(fineOn, 1.0) * (1.0 - smoothstep(0.05, 0.12, length(fwidth(vWorld.xz)) / lodScale)));
+#endif
+` : ""}
   // Always sampled (no branch), so its mip level comes from well-defined derivatives.
   vec2 ff = finerSlope(vWorld.xz) * fineFade;
 #if NEAR_DETAIL
@@ -2686,12 +3146,12 @@ void main() {
   // would show with no patch slope kept; outside the glint nothing changes, and foam
   // keeps using the unfaded patch slope (fs).
   vec3 V = normalize(eye - vWorld);
-  vec3 H = normalize(L + V);
+  vec3 H = normalize(Lg + V);
   vec3 nGrid = normalize(nBig);
   float mssGrid = max(lobeVariance(subMss, chopMss, 0.0, fineMss, 0.0, gridDx, gridDy), 1e-4);
   float cbG = max(dot(nGrid, H), 1e-3);
   float cbG2 = cbG * cbG;
-  float glintGrid = step(0.0, L.y) * SUN_IRRADIANCE * (0.02 + 0.98 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0))
+  float glintGrid = step(0.0, Lg.y) * SUN_IRRADIANCE * (0.02 + 0.98 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0))
                   * exp(-((1.0 - cbG2) / cbG2) / mssGrid) / (3.14159265 * mssGrid)
                   / (4.0 * max(dot(nGrid, V), 0.05) * cbG2 * cbG2);
   float glintWeight = glintGrid / (glintGrid + GLINT_FADE_REF);
@@ -2790,7 +3250,8 @@ void main() {
   float cb2 = cb * cb;
   float p = exp(-((1.0 - cb2) / cb2) / mss) / (3.14159265 * mss);
   float rhoSun = 0.02 + 0.98 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0);
-  float glintRadiance = step(0.0, L.y) * SUN_IRRADIANCE * rhoSun * p / (4.0 * max(dot(n, V), 0.05) * cb2 * cb2);
+  float glintRadiance = step(0.0, Lg.y) * SUN_IRRADIANCE * rhoSun * p / (4.0 * max(dot(n, V), 0.05) * cb2 * cb2);
+  float glintQ = exp(-((1.0 - cb2) / cb2) / mss); // #89 the facet's alignment with the mirror direction (1 at the lobe's centre)
   // Display: the glint is added on top of the water colour (white sunlight; the Fresnel
   // term already holds the reflectance, so there is no tint), then the water's luminance
   // rolls off softly above WATER_KNEE toward WATER_MAX. Below the knee nothing changes.
@@ -2803,7 +3264,7 @@ void main() {
   // compressing and shows its wave structure instead of pinning as a flat pale sheet, while
   // its brightest water still reaches above 120. The top (WATER_MAX) is the same everywhere.
   vec3 preGlint = color;
-  glintRadiance *= mix(1.0, SUN_GLINT_K, sunward); // v30a.3: narrower, dimmer sun path at a glancing look
+  glintRadiance *= mix(1.0, ${GLINT_OLD ? "SUN_GLINT_K" : GLINT_SUNK}, sunward); // v30a.3: narrower, dimmer sun path at a glancing look (#89: GLINT_SUNK)
   color += vec3(glintRadiance) * uGlitM;
   float waterY = dot(color, vec3(LUMA));
   float overKnee = max(waterY - WATER_KNEE, 0.0);
@@ -3180,7 +3641,9 @@ function compile(gl, type, source) {
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(shader) || "shader compile failed");
+    const log = gl.getShaderInfoLog(shader) || "shader compile failed";
+    console.error("sea shader compile failed:", log);
+    throw new Error(log);
   }
   return shader;
 }
@@ -3192,6 +3655,7 @@ export function seaFragmentSources(derivatives, island) {
   // GPU physics: the patches' slope variance per mip level comes from their stats textures
   // (level L's variance at texel L; kept = level L / level 0, as keptPerLevel computes),
   // so nothing is read back. The rest of the shader is the same text.
+  // (0.12 #119) the lip's shadow on the sea, from the vertex shader (fftView.js vLipSh); not under ?curl=old
   const gpu = toEs3(fragBody
     .replace("uniform float chopKept[8];\nuniform float fineKept[8];", "float chopKept[8];\nfloat fineKept[8];\nuniform highp sampler2D bandStats;")
     .replace("void main() {", `void main() {
@@ -3203,13 +3667,13 @@ export function seaFragmentSources(derivatives, island) {
       fineKept[i] = texelFetch(bandStats, ivec2(i, 1), 0).x / (f0 > 0.0 ? f0 : 1.0);
     }
   }`), "fragment");
-  const fft = toEs3((typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? "#define ISLAND_ON 1\n" : "") + fragBody
+  const fft = toEs3((typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1" ? "#define ISLAND_ON 1\n" : "") + (island && LIP_ON ? fragBody.replace("varying float vBroken;", "varying float vBroken;\nvarying float vLipSh;") : fragBody)
     .replace("uniform float chopKept[8];\nuniform float fineKept[8];", "float chopKept[8];\nfloat fineKept[8];\nuniform highp sampler2D bandStats;")
     .replace("uniform float subMss;", "uniform float subMssU;\nvarying float vLodLost;\nfloat subMss;")
     // v31.8: do not gate vThin through smoothstep(0.14, 0.18) * 4.2. That isosurface was a
     // second hard lip. The live colour is PHYS_SEA; this path stays the continuous transmission.
     .replace("vec3 nBig = normalize(vNormal);", SHORE_ON ? SWELL_RIDE_NBIG : "vec3 nBig = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0)));")
-    .replace("  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;", SHORE_ON ? "  vec2 fsN = fs * glintFade * rideM;\n  vec2 ffN = ff * glintFade * rideM;" : "  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;")
+    .replace("  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;", SHORE_ON ? "  vec2 fsN = fs * glintFade * rideP;\n  vec2 ffN = ff * glintFade * rideP;" : "  vec2 fsN = fs * glintFade;\n  vec2 ffN = ff * glintFade;")
     // GAD per-pixel foam (see foamPix in fftView.js): the foam varyings become globals set per pixel.
     .replace("varying float vFoam;", "varying float vFoam;\nfloat fFoam; float rawFoam() { return vFoam; }\n#define vFoam fFoam\n")
     .replace("varying float vFlag;", "varying float vFlag;\nfloat fFlag; float rawFlag() { return vFlag; }\n#define vFlag fFlag\n")
@@ -3270,9 +3734,11 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // bend into lobes and cusps, fixed to the sand, and nothing is added or taken away.
     vec2 wq = vec2(sfNoise(rest * 0.33 + 3.1), sfNoise(rest * 0.33 + 17.3)) - 0.5
             + 0.5 * (vec2(sfNoise(rest * 1.05 + 5.7), sfNoise(rest * 1.05 + 29.1)) - 0.5);
-    if (onFace > 0.0 && bedS < cap + 0.55) sweF = sweSmooth(rest + 1.4 * wq);
+    // (0.9.1 #87: up to ~1 m of warp cut the swash edge into lobes of its own, a second contour beside the
+    // water's. Now ~0.15 m at most: a slight cusp.)
+    if (onFace > 0.0 && bedS < cap + 0.55) sweF = ${LAND_NEW ? "shoreRead(rest)" : `sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq)`};
     float filmF = bedS > cap ? 0.0 : min(sweF.x, max(cap - bedS, 0.0));
-    float etaW = mix(vEta, filmF, onFace);
+    float etaW = mix(vEta, filmF${SWASH10 ? " + max(bedS, 0.0) * smoothstep(0.004, 0.03, filmF)" : ""}, onFace);
     float wetF = sweF.y;
 `}    // Issue #6: the live water depth over the smooth bed: the film on the beach face (etaW is the
     // film there), surface minus bed in the sea. Below the still waterline the grain only roughens the
@@ -3284,8 +3750,13 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // sampled it cut the still waterline into a stair of single pixels, a hard jagged line where the
     // dark wet sand meets the light swash water.)
     float fpG = length(fwidth(rest));
-    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) + (grit2 - 0.5) * 0.1) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
-    // Bed height above the live waterline. vEta is the free surface measured
+${SHORE091 ? `    // 0.9.1 #87: and at every zoom the grain is gone near the live waterline (bed within ~0.1 m of the surface), the
+    // mottle mostly so: zoomed in, the fine grain cut the contour into pixel stairs and the mottle into ~0.3 m teeth.
+    // A swash edge is a smooth curve.
+    float gK = smoothstep(0.04, 0.14, abs(bedS - etaW));
+    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) * gK + (grit2 - 0.5) * 0.1 * mix(0.25, 1.0, gK)) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
+` : `    float bedN = bedS + ((grit - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.06, fpG)) + (grit2 - 0.5) * 0.1) * (1.0 - smoothstep(0.02, 0.08, wD) * (1.0 - smoothstep(-0.05, 0.05, bedS)));
+`}    // Bed height above the live waterline. vEta is the free surface measured
     // from still water with the dry bed taken out (see the vertex shader): the
     // SWE η in the water, the film thickness on the beach face, 0 on dry sand
     // and on a still sea. So at 0 m/s rel is bedN, the still-water shore, and
@@ -3303,17 +3774,23 @@ ${ROCKY_PAGE ? `    // (Rocky: the cliff foot keeps the vertex stage's waterline
     // few cm; a thinner film is damp sand, which the damp term below already darkens).
     float dryK = smoothstep(0.0, 0.08, bedN) * (1.0 - smoothstep(0.02, 0.08, etaW));
     float cover = max(max(smoothstep(-0.1, 0.32, rel), inland), dryK);
-    // Issue #6: the swash sheet on the face, now (the solver's film over 4 mm to 3 cm). The sand stays
+${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: above the live waterline there is no water, so it is all sand; the ramp above left 30-100% sea
+    // pixel up to 0.32 m over the water (wet sand under a translucent, darker sheet: a second shoreline). Now the
+    // sand comes through the last 3 cm of water (thin swash is clear) and is whole at the waterline.
+    cover = max(cover, smoothstep(-0.03, 0.0, rel));
+` : ""}    // Issue #6: the swash sheet on the face, now (the solver's film over 4 mm to 3 cm). The sand stays
     // drawn under it (cover above): a sheet a few centimetres deep is sand seen through water, drawn
     // wet below, so its landward edge is the moving waterline.
     float filmNow = onFace * smoothstep(0.004, 0.03, filmF);
     // The rocky cliff face (vBedG.x, fftView): rock wherever a triangle reaches up to the cliff top.
-${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
+${LAND_NEW ? `    // 0.13.1 #139: the land mesh is all land (its own sand, rock and wet sand below); the sea pixel paints no rock face
+    if (vBedG.y > 0.5) cover = 1.0;
+` : ""}${ROCKY_PAGE && !LAND_NEW ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // ... and anything drawn inside the cliff foot (uIsA.y) more than ~0.2 m up is the face itself: thin
     // face triangles whose corners all sit near the foot ring left a few pale specks.
     {
       vec2 rq = rest - uIslandC;
-      float thq = atan(rq.y, rq.x);
+      float thq = length(rq) < 1e-3 ? 0.0 : atan(rq.y, rq.x); // (#140)
       float kq = max(1.0 + 0.055 * sin(3.0 * thq) + 0.032 * sin(5.0 * thq + 1.7) + 0.018 * sin(8.0 * thq + 0.4), 0.75);
       if (length(rq) / kq < uIsA.y + 0.1) cover = max(cover, smoothstep(0.1, 0.3, vWorld.y));
     }
@@ -3333,14 +3810,24 @@ ${ROCKY_PAGE ? `    cover = max(cover, smoothstep(0.0, 0.2, vBedG.x));
     // stays dry whatever the noise. The darkening is a wide smooth ramp of the memory, no threshold:
     // darkest where the sand was wetted a moment ago, fading over a few seconds as it drains.
     float lobe = 0.7 * sfNoise(rest * 1.7 + 11.0) + 0.3 * sfNoise(rest * 2.9 + 23.0);
-    float wetE = wetF * (0.75 + 0.5 * lobe);
+    float wetE = wetF * ${SHORE091 ? "(0.95 + 0.1 * lobe)" : "(0.75 + 0.5 * lobe)"};
     float wetMask = onFace * (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
     // Sand high on the face holds less water and drains first, so the wet band is darkest near the
     // water and pales up the face (to 60% at the run-up limit).
     float wetLive = smoothstep(0.02, 0.95, wetE) * wetMask * mix(1.0, 0.6, smoothstep(0.0, cap, bedS));
-    // Just wetted (the memory near 1): a little glossy (below, with the bed's normal).
+${SHORE091 && !ROCKY_PAGE ? `    // 0.9.1 #87: one shoreline. The memory's own edge (above) is a contour of its own, so the wet sand is now led by
+    // the live waterline: darkest at the water (rel 0) and fading up the face over ~2 m (rel 0.16), joined softly with
+    // the memory where the back-wash has just left. It darkens only the sand (cover), never the sea pixel under it.
+    {
+      // (On the smooth bed, without the grain: the grain cut this ramp into blotches.)
+      float nearW = 1.0 - smoothstep(0.0, 0.16, bedS - etaW);
+      float memW = 0.8 * smoothstep(0.05, 0.95, wetE) * onFace * mix(1.0, 0.55, smoothstep(0.0, cap, bedS));
+      wetLive = (1.0 - (1.0 - nearW) * (1.0 - memW)) * (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0)
+              * clamp(cover, 0.0, 1.0);
+    }
+` : ""}    // Just wetted (the memory near 1): a little glossy (below, with the bed's normal).
     float wetFresh = smoothstep(0.55, 1.0, wetE) * wetMask;
-    damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
+${SHORE091 && !ROCKY_PAGE ? "    wetFresh *= 1.0 - smoothstep(0.0, 0.1, bedS - etaW); // 0.9.1 #87: the water skin is at the edge, not over the whole band\n" : ""}    damp *= (1.0 - inland) * (uBeach > 0.5 && uBeach < 1.5 ? 0.0 : 1.0);
 ${hazeOff("wet") ? "    damp = 0.0; wetLive = 0.0; wetFresh = 0.0; filmNow = 0.0; // ?hazedbg=wet\n" : ""}    // Surf: a wide band around the *live* waterline, broken into rounded
     // blobs that drift. No film texel. Position follows incoming (refracted)
     // waves via rel; the fake time-varying still-water phase is gone.
@@ -3395,6 +3882,7 @@ ${ROCKY_PAGE ? `      {
         sand *= mix(crownK, (0.42 + 0.6 * ndlG) * (0.72 + 0.45 * stri), steep);
       }
 ` : ""}      color = mix(color, sand, clamp(cover, 0.0, 1.0));
+      glWhite *= 1.0 - clamp(cover, 0.0, 1.0); // #89 no glint core on the sand
       // Damp sand is darker and a little warmer (water in the pores), not a cool grey film.
       color = mix(color, color * vec3(0.76, 0.72, 0.66), damp * smoothstep(0.1, 0.6, cover) * 0.7);
       // (wetLive and filmNow are only on the face, above the still waterline: the sea pixel that shows
@@ -3414,7 +3902,10 @@ ${ROCKY_PAGE ? `      {
         vec3 Hw = normalize(Vw + normalize(lightDir));
         float spw = pow(max(dot(nBed, Hw), 0.0), 48.0);
         float frw = 0.02 + 0.98 * pow(1.0 - max(dot(nBed, Vw), 0.0), 5.0);
-        color += wetFresh * clamp(cover, 0.0, 1.0) * ${SHORE_OLD ? "1.0" : "1.4"} * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86)); // #35: glossier
+${SHORE091 ? `        // 0.9.1 #87: looking straight down the sky sheen on a flat skin is the sky overhead at normal incidence, a dull
+        // ~2% (frw) and the sun far off the half vector: the x1.4 boost read as blotchy white. Calmer as N.V nears 1.
+        float topK = mix(1.0, 0.35, smoothstep(0.8, 0.97, dot(nBed, Vw)));
+` : ""}        color += wetFresh * clamp(cover, 0.0, 1.0) * ${SHORE_OLD ? "1.0" : SHORE091 ? "1.1 * topK" : "1.4"} * (0.18 * spw * vec3(1.0, 0.96, 0.88) + 0.22 * frw * vec3(0.70, 0.78, 0.86)); // #35: glossier
       }
       // The milky aeration skirt belongs to the water: only on the part of the pixel that is still sea.
       vec3 milkyS = mix(color, vec3(0.60, 0.86, 0.85), 0.55);
@@ -3428,14 +3919,62 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
     // drifting noise and the foam detail so it is a lace, not an outline; and just seaward of it the water darkens a
     // touch where it first gets deep enough to absorb and refract. Off on dry sand, inland and up a rocky cliff.
     {
-      float wl = smoothstep(-0.055, -0.02, rel) * (1.0 - smoothstep(-0.012, 0.006, rel));
-      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
-      wl = max(wl, 0.8 * runF);
-      float brk = smoothstep(0.3, 0.7, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
-      float keep = (1.0 - inland) * smoothstep(0.3, 3.0, uWindU)${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
-      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * mix(0.3, 1.0, brk) * keep, 0.0, 0.85));
-      float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(-0.05, -0.015, rel));
-      color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland);
+${SHORE091 ? `      // 0.9.1 #87: thin (water 0 to 3.5 cm deep) and anti-aliased: both edges are ~2 px wide on screen (fwidth of
+      // rel), and once the line is under a pixel wide it fades by its coverage instead of aliasing into stairs.
+      float aw = clamp(fwidth(rel), 0.0005, 0.03);
+      float wl = (1.0 - smoothstep(0.0175 - aw, 0.0175 + aw, abs(rel + 0.0175))) * min(0.0175 / aw, 1.0);
+` : `      float wl = smoothstep(-0.055, -0.02, rel) * (1.0 - smoothstep(-0.012, 0.006, rel));
+`}      float runF = onFace * smoothstep(0.003, 0.012, filmF) * (1.0 - smoothstep(0.02, 0.05, filmF)) * smoothstep(0.3, 0.8, wetF);
+${SHORE091 ? "      // (0.9.1 #87: the fresh run-up film (runF) is no longer drawn as foam: over the whole wet band it was blotchy white.\n      // The line is only at the live edge.)\n" : "      wl = max(wl, 0.8 * runF);\n"}      float brk = smoothstep(${SHORE091 ? "0.35, 0.65" : "0.3, 0.7"}, 0.6 * sfNoise(rest * 2.3 + vec2(foamT * 0.11, -foamT * 0.07)) + 0.4 * foamDetailG);
+      float keep = (1.0 - inland) * ${LACE10 ? "max(smoothstep(0.3, 3.0, uWindU), smoothstep(0.25, 1.2, 2.8284 * length(uSurfA0)))" : "smoothstep(0.3, 3.0, uWindU)"}${ROCKY_PAGE ? " * (1.0 - smoothstep(0.1, 0.5, vBedG.x))" : ""};
+${LACE2 ? `      // 0.10 #97 round 2: the line alone (0-3.5 cm of water, broken by brk) read as a thin dotted thread at wind 0. Behind
+      // it, a lace band over the first ~40 cm of water at the live edge (rel follows the solver, so it runs up and drains
+      // with the swash): a noise field cut at a threshold that rises with depth, so it is dense at the edge and breaks into
+      // holes and threads seaward. The cut is anti-aliased by the field's own fwidth (the 0.9.1 lace), the band's landward
+      // edge by rel's, and it fades out by depth, so there is no hard white line. The line itself is less broken.
+      {
+        float dW = -rel;
+        float envL = smoothstep(-aw, aw, dW) * (1.0 - smoothstep(0.12, 0.42, dW));
+${FOAM011 ? `        float fpL = max(length(dFdx(rest)), length(dFdy(rest)));
+        float nL = 0.55 * sfLace(rest, vec2(-foamT * 0.09, foamT * 0.13), fpL) + 0.45 * foamDetailG;
+        float thL = mix(0.38, 0.7, smoothstep(0.0, 0.42, dW)), fnL = max(fwidth(nL) * 1.5, 0.05);
+        envL *= 1.0 - cover; // only over visible water
+` : `        float nL = 0.55 * sfNoise(rest * 5.1 + vec2(-foamT * 0.09, foamT * 0.13)) + 0.45 * foamDetailG;
+        float thL = mix(0.38, 0.7, smoothstep(0.0, 0.42, dW)), fnL = max(fwidth(nL), 0.002);
+`}
+        float laceL = smoothstep(thL - fnL, thL + fnL, nL) * mix(0.55, 1.0, smoothstep(0.25, 0.7, nL));
+        wl = max(wl * mix(0.3, 1.0, brk), 0.85 * envL * laceL);
+      }
+${SHOREFOAM ? `      shoreFoamW = clamp(1.25 * wl * keep, 0.0, 1.0); // #110: the lace's core (0.85) fully white
+      color = mix(color, foamWhiteS, shoreFoamW);
+` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * keep, 0.0, 0.85));
+`}` : `      color = mix(color, foamWhiteG * 0.95, clamp(${SHORE_WL.toFixed(3)} * wl * ${SHORE091 ? "brk" : "mix(0.3, 1.0, brk)"} * keep, 0.0, 0.85));
+`}
+${SWASH10 ? `      // 0.10 #97: the up-rush carries its foam. A bore that collapses on the face runs up as a thin sheet with a
+      // foaming front: lace, thick at the leading edge and thinning back to where the sheet is ~25 cm deep, there
+      // while the sheet runs up the face (the solver's own flow, toward the land at over ~0.3 m/s) and breaking up
+      // into a few drifting flecks once it turns and drains.
+      if (onFace > 0.0 && filmF > 0.003) {
+        vec2 inl = uIslandC - rest;
+        float uOn = dot(sweFlux(rest), inl / max(length(inl), 1e-3)) / max(filmF, 0.03);
+        float rush = max(smoothstep(0.3, 1.5, uOn), 0.22 * smoothstep(0.3, 0.8, wetF));
+        float nearE = 1.0 - smoothstep(0.02, 0.14, filmF);
+        float sheetF = onFace * smoothstep(0.003, 0.015, filmF) * (1.0 - smoothstep(0.08, 0.28, filmF)) * rush * (1.0 - inland)${FOAM011 ? " * (1.0 - cover)" : ""};
+        // (the sea foam's own bubble lace, foamLace: 0.6 m pits and 0.17 m pits, laid on the sand and broken into
+        // patches by a slow drifting noise)
+        const mat2 Rl2 = mat2(0.809, 0.588, -0.588, 0.809), Rl3 = mat2(0.276, -0.961, 0.961, 0.276);
+        vec4 l2 = texture(foamLace, Rl2 * rest / 12.0 + 0.31), l3 = texture(foamLace, Rl3 * rest / 3.5 + 0.67);
+        float lace = clamp(((0.5 * l2.a + 0.22 * l3.a) * (1.0 - 0.4 * l2.g) - 0.04) / 0.6, 0.0, 1.0);
+        lace = 0.7 * lace + 0.3 * sfNoise(rest * 0.9 + vec2(foamT * 0.13, -foamT * 0.08));
+        float th = mix(0.8, 0.22, sheetF * mix(0.5, 1.0, nearE));
+        float lw = 0.08 + 1.5 * fwidth(lace);
+${SHOREFOAM ? `        { float sw = smoothstep(0.0, 0.15, sheetF) * smoothstep(th - lw, th + lw, lace); shoreFoamW = max(shoreFoamW, sw); color = mix(color, foamWhiteS, sw); } // #110
+` : `        color = mix(color, foamWhiteG * 0.95, 0.9 * smoothstep(0.0, 0.15, sheetF) * smoothstep(th - lw, th + lw, lace));
+`}
+      }
+` : ""}
+      float edgeD = smoothstep(-0.3, -0.08, rel) * (1.0 - smoothstep(${SHORE091 ? "-0.05 - aw, -0.015 + aw" : "-0.05, -0.015"}, rel));
+      color *= 1.0 - ${SHORE_WL_DARK.toFixed(3)} * edgeD * (1.0 - inland)${SHOREFOAM ? " * (1.0 - shoreFoamW)" : ""};
     }
 `}${CREST_DIR ? `    // ?crestdir=1: colour the water by horizontal slope direction so reef-crest bending is obvious.
     {
@@ -3450,25 +3989,39 @@ ${SHORE_OLD ? "" : `    // v32-realism3 #35 (Michael: "the shoreline is super ha
     {
       vec3 oS = mix(vec3(0.03, 0.19, 0.42), vec3(0.97), 0.5 + 0.5 * cos(vShoreDbg.x));
       oS *= mix(0.3, 1.0, clamp(vShoreDbg.y, 0.0, 1.0));
-      oS = mix(oS, vec3(0.95, 0.22, 0.08), 0.6 * clamp(vShoreDbg.y - 1.0, 0.0, 1.0));
+${WRAPSEAM_OLD ? "" : `      // (0.10 #98 seam) no stripes where the bake hands the sea no wave at all (an arrival's cut line): the phase there is no wave's
+      oS = mix(vec3(0.05, 0.08, 0.13), oS, smoothstep(0.0, 0.12, vShoreDbg.y));
+`}      oS = mix(oS, vec3(0.95, 0.22, 0.08), 0.6 * clamp(vShoreDbg.y - 1.0, 0.0, 1.0));
       color = mix(color, oS, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
     }
+` : ""}${WRAP_DBG ? `    // ?wrapdebug=1 (#8): the wind sea's peak band as baked: hue its heading's turn off the wind (blue straight on,
+    // green turned 90 degrees, red turned back on itself), light and dark its crests, dimmed with its amplitude;
+    // grey where the FFT's straight sea is still drawn (the bake's share, vWrapDbg.z, low).
+    {
+      float tn = clamp(vWrapDbg.x, 0.0, 1.0);
+      vec3 hue = tn < 0.5 ? mix(vec3(0.15, 0.35, 1.0), vec3(0.1, 0.95, 0.25), 2.0 * tn) : mix(vec3(0.1, 0.95, 0.25), vec3(1.0, 0.15, 0.1), 2.0 * tn - 1.0);
+      vec3 oW = hue * (0.2 + 0.8 * (0.5 + 0.5 * clamp(vWrapDbg.y, -1.0, 1.0))) * mix(0.35, 1.0, clamp(vWrapDbg.w, 0.0, 1.0));
+      oW = mix(vec3(dot(oW, vec3(0.3, 0.5, 0.2))) * 0.6, oW, clamp(vWrapDbg.z, 0.0, 1.0));
+      color = mix(color, oW, 0.9 * (1.0 - smoothstep(0.2, 0.85, cover)));
+    }
 ` : ""}  }` : ""}
-  color *= dayTint;
+${island && LIP_ON ? "  color *= mix(vec3(1.0), vec3(0.44, 0.62, 0.67), vLipSh); // #119: in the lip's shadow the water is darker and bluer (less of the pale bed's light)\n" : ""}  color *= dayTint;
+  color = mix(color, glWhiteC, glWhite); // #89 (0 with ?glint=old)
 #if CAUS_DBG
   if (gCausDbg.x >= 0.0) color = vec3((CAUS_DBG == 3 ? 0.25 : 0.5) * dot(gCausDbg, vec3(0.2126, 0.7152, 0.0722))); // ?causdbg (issue #24)
 #endif
   gl_FragColor = vec4(color, 1.0);`)
-    .replace("void main() {", PHYS_DECL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
+    .replace("void main() {", PHYS_DECL + LACE44_GLSL + SEAFLOOR_FS + SHORE_FRAG_DECL + SWELL_FRAG_DECL + LEE_GLSL + "#define HAS_FOAMNEAR 1\n#define FOAM_PIX " + ((typeof location !== "undefined" && new URLSearchParams(location.search).get("foampix") === "0") ? "false" : "true") + "\n" + FRAG_FFT_NORMAL.replace("in vec4 vSea;\n", "").replace("uniform highp sampler2D physG;\n", "").replace(/\bphysG\b/g, "physK") + `in vec3 vCurl;
 uniform vec3 dayTint;
-${UW_GLSL}
+${UW_ENV_DEF}${UW_GLSL}
+${uwShaftGlsl()}
 // #76 the shafts (godRays.js) on an underwater eye's own path: the march starts at the eye (face 0, as the top's).
-vec3 uwRays(float len) { return RAYS_TOP_K * RAYS_TINT * raysTap(len, 0.0) * 0.54; }
+float uwRays(float len) { return raysTap(len, 0.0); }
 // 34.33 the surface from below: looking toward the refracted sun the view ray runs along the beams, so the march maps
 // all its samples onto one surface point and a defocusing crest there leaves no glow at all on that ray: dark holes
 // in the window (34.32's blotches, clusters up to ~300 px across). Toward the sun, the tap is filled up to most of the
 // brightest of eight taps on two rings (60 and 160 px) round it, the same buffer: no new sampler.
-vec3 uwRaysSun(float len, vec3 dir) {
+float uwRaysSun(float len, vec3 dir) {
   float r = raysTap(len, 0.0);
   float sw = smoothstep(0.62, 0.85, dot(dir, uwSunDown()));
   if (sw > 0.0) {
@@ -3479,7 +4032,7 @@ vec3 uwRaysSun(float len, vec3 dir) {
     }
     r = max(r, sw * 0.8 * m);
   }
-  return RAYS_TOP_K * RAYS_TINT * r * 0.54;
+  return r;
 }
 // #76 the floor seen directly from an eye under the water: the sand lit by the sun left at its drawn depth, with
 // the floor caustic and the sun shadow, then the water between it and the eye (uwFog), and the shafts on that path.
@@ -3494,7 +4047,30 @@ vec3 uwFloorLin() {
 #endif
   float sh = shadowVis(w);
   vec3 cm = floorMul(vec3(w.x, min(bedR, -0.02), w.z));
-  return uwBed(al, w, mix(vec3(1.0), cm, sh) * mix(0.45, 1.0, sh), SF_GAIN);
+  // Pass 2 (#78 addendum, Michael: at 75 m the rocks float on flat blue, no seabed). The floor was drawn, at its true
+  // depth, and was that blue (?uwnadir=0 leaves the frame unchanged: no veil in it), but lit by one uniform term: at
+  // 80 m the sun is gone (exp(-Kd z)) and the caustic is ~1, so the bed took only the overhead glow, the same on every
+  // slope; its bedforms (sfSandTex: shaded by the air sun and faded to 40% through deep water) and the reef heads' contact
+  // shadow (under the rock only) left nothing to read as a surface. Under the water the bed is now lit by the light that
+  // is there: from above and the refracted sun, by its own slope (the seabed.js dunes and megaripple, full strength), and
+  // the heads sit in a wider contact shade (the cluster table the sea already samples: no new sampler).
+  vec2 gU = bedReliefGrad(w.xz, depth, 1.0);
+  vec3 nU = normalize(vec3(-gU.x * UW_BED_RELIEF, 1.0, -gU.y * UW_BED_RELIEF));
+  vec3 Lu = normalize(uwSunDown() + vec3(0.0, 1.5, 0.0));
+  float shU = clamp(dot(nU, Lu) / Lu.y, 0.6, 1.4);
+  float aoU = 1.0;
+  if (clusterGrid.z > 0.5) {
+    vec2 cell = floor((w.xz - clusterGrid.xx) / clusterGrid.y);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+      vec2 c = cell + vec2(float(i), float(j));
+      if (c.x < 0.0 || c.y < 0.0 || c.x >= clusterGrid.z || c.y >= clusterGrid.z) continue;
+      vec4 e = ${CLUSTER_READ};
+      if (e.w < 0.5) continue;
+      float rad = e.z * 8.0;
+      aoU = min(aoU, 1.0 - UW_BED_AO * (1.0 - smoothstep(rad * 0.2, rad * 0.9, length(w.xz - clusterGrid.xx - (c + e.xy) * clusterGrid.y))));
+    }
+  }
+  return uwBed(al * shU * aoU, w, mix(vec3(1.0), cm, sh) * mix(0.45, 1.0, sh), SF_GAIN);
 }
 ${causLiveGlsl()}
 // Issues #14 / #23: the baked shaft fields (R3.yzw, SHAFT_FS in fftSea.js: the focus at 3, 6 and 12 m)
@@ -3515,7 +4091,7 @@ in vec2 vBedG;
 in float vFloorGrid;
 in float vEta;
 in float vWet;
-${SHORE_DBG >= 0 ? "in vec2 vShoreDbg;\n" : ""}uniform float uSteep;
+${SHORE_DBG >= 0 ? "in vec2 vShoreDbg;\n" : ""}${WRAP_DBG ? "in vec4 vWrapDbg;\n" : ""}uniform float uSteep;
 // 0 normal, 1 beach=nodamp, 2 beach=nosurf.
 uniform float uBeach;
 uniform float uWindU; // state.fx.speed (m/s); the analytic shore surf is off at calm wind
@@ -3576,12 +4152,37 @@ vec2 sweSmooth(vec2 world) {
   }
   return acc;
 }
-` : ""}
+// (0.10 #97) the solver's flow (depth x velocity, m^2/s) at a world point: one tap, bilinear where the atlas is
+// filtered (the nearest cell otherwise)
+vec2 sweFlux(vec2 world) {
+  vec2 g = (world - uSweOrigin) / max(uSweSpan, 1.0) * uSweN;
+  if (g.x < 1.0 || g.y < 1.0 || g.x > uSweN - 1.0 || g.y > uSweN - 1.0) return vec2(0.0);
+  vec2 f = uSweLin > 0.5 ? textureLod(coastState, (vec2(0.0, uHm) + g) / vec2(max(uAtlasW, 1.0), max(uAtlasH, 1.0)), 0.0).gb
+                         : texelFetch(coastState, ivec2(int(g.x), int(uHm) + int(g.y)), 0).gb;
+  return vec2(abs(f.x) < 1.0e3 ? f.x : 0.0, abs(f.y) < 1.0e3 ? f.y : 0.0);
+}
+${LAND_NEW ? `// 0.13.1 #139: the one swash read at a pixel (rest: its undisplaced x, z), shared by the sea's shape (water drawn only where
+// it is 1 cm deep or more) and the sand's colour (the film and the wetness memory on the face): sweSmooth, moved by the
+// same slight world-space warp the face's read always had. Computed once a pixel (gShoreOk).
+uniform float uLandOn;
+vec2 gShoreRd = vec2(0.0);
+float gShoreOk = 0.0;
+vec2 shoreRead(vec2 rest) {
+  if (gShoreOk > 0.5) return gShoreRd;
+  vec2 wq = vec2(sfNoise(rest * 0.33 + 3.1), sfNoise(rest * 0.33 + 17.3)) - 0.5
+          + 0.5 * (vec2(sfNoise(rest * 1.05 + 5.7), sfNoise(rest * 1.05 + 29.1)) - 0.5);
+  gShoreRd = sweSmooth(rest + ${SHORE091 ? "0.2" : "1.4"} * wq);
+  gShoreOk = 1.0;
+  return gShoreRd;
+}
+` : ""}` : ""}
 void main() {
   // #76 seen from under the water (uUW.x: the eye is in or at the water): the floor directly, through the water.
   if (vKind > 1.5 && uUW.x > 0.5 && sfRaw < 0.5 && uwWaterPx(normalize(vWorld - uUWEye)) > 0.5) {
     float dU = length(vWorld - uUWEye);
-    vec3 lin = uwFog(uwFloorLin(), vWorld) + uwRays(dU) * uwEdgeK(vWorld) * mix(1.0, 0.35, clamp((uUWEye.y - vWorld.y) / max(dU, 1e-3) * 2.5, 0.0, 1.0)); // shafts dimmer looking down
+    // #78: looking down (the sun behind) the shafts are dimmed by the march's own phase (g 0.87: back scatter), not a 0.35 floor
+    vec3 dirU = normalize(vWorld - uUWEye);
+    vec3 lin = uwShaft(uwFog(uwFloorLin(), vWorld), uwRays(dU) * uwEdgeK(vWorld), dirU);
     gl_FragColor = vec4(uwOut(lin), 1.0);
     return;
   }
@@ -3609,7 +4210,18 @@ void main() {
     gl_FragColor.rgb *= dayTint;
     return;
   }
-  // #76 the surface seen from below: Snell's window through the live normal (the grid's and the chop patch's),
+${LAND_NEW ? `  // 0.13.1 #139: the sea is water only. Over the land mesh's footprint, where the swash read says the water here is under
+  // 1 cm deep, there is no sea pixel: the land mesh under it shows. (Not the land mesh itself, vBedG.y 1.)
+  // Only inside the solver's square, well within its drawn edge (sweEdgeW's rounded square starts at 0.76; under 2 m of
+  // water the solver is the whole drawn surface there): outside it the read is 0 and the sea is the FFT's, over the bed.
+  if (uIsland > 0.5 && uLandOn > 0.5 && vBedG.y < 0.5) {
+    vec2 lq = abs(vSea.xy - (uSweOrigin + 0.5 * uSweSpan)) / max(0.5 * uSweSpan, 1.0);
+    if (lq.x * lq.x * lq.x + lq.y * lq.y * lq.y < ${(LAND_SQ ** 3).toFixed(6)}) {
+      float lbC = islandBed(vSea.xy);
+      if (lbC > ${LAND_BOTTOM.toFixed(2)} + 0.5 && shoreRead(vSea.xy).x < 0.01) discard;
+    }
+  }
+` : ""}  // #76 the surface seen from below: Snell's window through the live normal (the grid's and the chop patch's),
   // total internal reflection outside it, then the water on the way to the eye and its shafts.
   // Which side is the pixel's: below the waterline split (its ray starts in the water) every surface fragment is the
   // underside, whichever way its facet leans; above it an underside facet is left out (nothing added, no discard).
@@ -3622,13 +4234,25 @@ void main() {
     vFoam = pf.x * kp; vFade = pf.y * kp; vAge = pf.z; vAhead = pg.x; vRun = pg.y; vRecent = pg.z * kp; vFlag = pg.w * kp;
   } else { vFoam = rawFoam(); vFlag = rawFlag(); vRecent = rawRecent(); vFade = rawFade(); vAge = rawAge(); vAhead = rawAhead(); vRun = rawRun(); }
   if (uwP > 0.5) {
-    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(30.0, 120.0, length(vWorld - uUWEye)));
+    vec2 sU = fineSlope(vWorld.xz) * min(chopOn, 1.0) * (1.0 - smoothstep(${UW_KNOBS.v011 ? "60.0, 200.0" : "30.0, 120.0"}, length(vWorld - uUWEye))); // #99: further out (the window's ripple)
     vec3 nG = normalize(mix(normalize(vNormal), seaNormalPix(vSea.xy, vSea.z), clamp(vSea.w, 0.0, 1.0))); // the sea's own per-pixel normal
     vec3 nU = normalize(vec3(nG.x / max(nG.y, 0.2) - sU.x, 1.0, nG.z / max(nG.y, 0.2) - sU.y));
     float dU = length(vWorld - uUWEye);
     // the foam seen from below: soft and whitish (the daylight diffused through it), over the window and the mirror
     float fmU = smoothstep(0.05, 0.9, clamp(vFoam, 0.0, 1.0)) * 0.85;
-    vec3 lin = uwFog(mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU), vWorld) + uwRaysSun(dU, normalize(vWorld - uUWEye)) * uwEdgeK(vWorld);
+    vec3 dirU = normalize(vWorld - uUWEye);
+${UW_KNOBS.v011 ? `#ifdef HAS_DERIV
+    uwCiW = fwidth(dot(dirU, nU));
+#endif
+` : ""}    vec3 sU0 = mix(uwSurface(nU, vWorld), uwFoam(vWorld), fmU);
+#if UW_WINTR
+    // #108 pass 2: through the window the sky is what the water passes (uwFog); the sun's shafts are scattered light on
+    // that short path too, a few percent of the window's, so they are not added over it (they lifted it +60 green: cyan)
+    uwWin *= 1.0 - fmU;
+    vec3 lin = uwShaft(uwFog(sU0, vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld) * (1.0 - uwWin), dirU);
+#else
+    vec3 lin = uwShaft(uwFog(sU0, vWorld), uwRaysSun(dU, dirU) * uwEdgeK(vWorld), dirU);
+#endif
     gl_FragColor = vec4(uwOut(lin), 1.0);
     if (UW_DBG > 0) gl_FragColor = vec4(fmU, uwDbgT, sqrt(raysTap(dU, 0.0) * 4.0), 1.0);
     return;
@@ -3659,15 +4283,16 @@ void main() {
   })() : fft;
   // Beach page: the sea fragment's four beds at vSea.xy (the coast box's centre, rest, is that point) are one.
   const fftB = BEACH_SURF && fftM.includes("float islandBed(vec2 xz)") ? islandBedOnce(fftM, ["float bedA = islandBed(vSea.xy);", ISLE_FOAM ? "float isD = -islandBed(vSea.xy);" : "smoothstep(FOAM_SHOAL_LO, FOAM_SHOAL_HI, -islandBed(vSea.xy))", "float dSw = -islandBed(vSea.xy);", "float bC = islandBed(rest);"]) : fftM;
-  return { fragBody, cpu, gpu, fft: fftB };
+  return { fragBody, cpu, gpu, fft: flipSeaFs(seeMarkFs(fftB)) };
 }
 
 // v29 coral / rock clusters: instanced heads seated on the drawn floor (see buildClusters).
 // #45: the island page (?island=1 at load, as ISLAND_ON in the sea shader) stores the scene hits' height differently.
 const ISLAND_PAGE = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
-export const CLUSTER_VS = `#version 300 es
+const CLUSTER_VS_011 = `#version 300 es
 layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
 uniform mat4 viewProj; uniform float depth;
+uniform float uSeatK;   // #78 addendum: 1, or 1 / cutOf(D) with the eye under the water (the slice drawn at its true depth)
 out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
 void main() {
   // inst0.w is the stored height; buildClusters already fitted it to the drawn (visual) water column.
@@ -3680,7 +4305,7 @@ void main() {
   // island lift, at every depth) and sinks a few centimetres. No second
   // compression here: the old y < -4 m squash moved heads off a floor that
   // was already drawn at 38%, so shallow beds (5 m, 9 m) phased through it.
-  float fy = inst2.x;
+  float fy = inst2.x * max(uSeatK, 1.0);
   // (x, height, z). A vertex above still water is pulled back under it: a tip
   // at y > 0 is drawn at full colour on top of the sea (the floating reef).
   float y = min(fy + pos.y * h + 0.02, -0.04);
@@ -3688,7 +4313,7 @@ void main() {
   vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
   gl_Position = viewProj * vec4(vW, 1.0);
 }`;
-export const CLUSTER_FS = `#version 300 es
+const CLUSTER_FS_011 = `#version 300 es
 precision highp float;
 in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;
 out vec4 fragColor;
@@ -3713,6 +4338,7 @@ uniform sampler2D chopTex; uniform float chopSize, chopScale, chopN, chopOn;
 uniform sampler2D fineTex; uniform float fineSize, fineScale, fineN, fineOn;
 uniform float uCausPix; uniform vec3 uEye;
 ${UW_GLSL}
+${godRaysDeclGlsl()}${godRaysGlsl()}${uwShaftGlsl()}
 ${RIPPLE_GLSL}
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -3774,9 +4400,168 @@ ${CAUS_KNOBS.old ? "" : "    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.
   if (raw > 0.5) { fragColor = vec4(sfEncode(clamp(rho, 0.0, 1.0)), ${ISLAND_PAGE ? "clamp((vW.y + depth) / max(depth, 1.0), 1.0 / 255.0, 1.0)" : "clamp((vW.y + depth) / 4.0, 0.0, 1.0)"}); return; }
   float gain = SF_GAIN * mix(1.65, 1.35, rock);
   // #76 a head seen from under the water: lit at its depth, then the water between it and the eye
-  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { fragColor = vec4(uwOut(uwFog(uwBed(rho, vW, vec3(1.0), gain), vW)), 1.0); return; }
+  // #78 addendum: and the shafts in the water in front of it, as on the floor round it (uwShaft, the same ray buffer through
+  // the uLight sampler it already has). Without them a head was darker than the shaft-lit floor beside it by the whole
+  // shaft light: from near the surface, through 70+ m of water that hides the floor, the heads stood out as black
+  // floating rocks (Michael's "dark blobs"; ?uwdbg=1 shows no foam there).
+  if (uUW.x > 0.5 && uwWaterPx(normalize(vW - uUWEye)) > 0.5) { vec3 dW = normalize(vW - uUWEye); fragColor = vec4(uwOut(uwShaft(uwFog(uwBed(rho, vW, vec3(1.0), gain), vW), raysTap(length(vW - uUWEye), 0.0) * uwEdgeK(vW), dW)), 1.0); return; }
   fragColor = vec4(sfEncode(${UPWELL_GLSL} * (STORM_SLATE_L(texture(seabedLut, uA).rgb) + gain * rho * texture(seabedLut, uA + vec2(0.0, 1.0 / 3.0)).rgb)), 1.0);
 }`;
+
+// #113: how far behind a breaking crest the sea sheet's drop is put, in the sea mesh's own cells near the island
+const lipCell = (state) => { const f = state.gpu && state.gpu.fft; return f && f.L > 0 && f.N > 0 ? (0.75 * f.L) / f.N : 0.75; };
+
+// #117 the species' own surface, procedural (no sampler: the reef program keeps its 5). In the head's local metres
+// (lp: the unit point times its radius, so the patterns keep their size on every head), faded by the pixel's
+// footprint fp before they could alias. Out: x a height (m) for the bump, y an albedo factor, z how pale the
+// growing tips go, w < 0 to cut a hole (the sea fan's lattice).
+const CORAL_SURF_GLSL = `float cn3(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  float n = dot(i, vec3(1.0, 57.0, 113.0));
+  vec4 a = fract(sin(vec4(n, n + 1.0, n + 57.0, n + 58.0)) * 43758.5453);
+  vec4 b = fract(sin(vec4(n + 113.0, n + 114.0, n + 170.0, n + 171.0)) * 43758.5453);
+  vec4 m = mix(a, b, f.z);
+  vec2 q = mix(m.xy, m.zw, f.y);
+  return mix(q.x, q.y, f.x);
+}
+vec3 coralBump(vec3 n, float h) {
+  vec3 dpx = dFdx(vW), dpy = dFdy(vW);
+  float dhx = dFdx(h), dhy = dFdy(h);
+  vec3 r1 = cross(dpy, n), r2 = cross(n, dpx);
+  float det = dot(dpx, r1);
+  if (abs(det) < 1e-14) return n;
+  vec3 g = sign(det) * (dhx * r1 + dhy * r2);
+  vec3 o = abs(det) * n - g;
+  return dot(o, o) > 1e-30 ? normalize(o) : n;
+}
+// corallite cups: a lattice of dots about sp metres apart, warped so the rows wander
+float coralCups(vec3 lp, float sp) {
+  vec3 q = lp * (6.2831853 / sp) + 2.5 * vec3(cn3(lp * 7.0), cn3(lp * 7.0 + 11.0), cn3(lp * 7.0 + 23.0));
+  return sin(q.x) * sin(q.y) * sin(q.z);
+}
+vec4 coralSurf(int sp, vec3 w, vec3 p, float r, float seed, float fp) {
+  vec3 lp = p * r + seed * 17.0;
+  float h = 0.0, alb = 1.0, tip = 0.0, keep = 1.0;
+  float mott = cn3(lp * 4.0 + 3.0) - 0.5;                     // a broad mottle, every species
+  alb *= 1.0 + 0.22 * mott * (1.0 - smoothstep(0.05, 0.3, fp));
+  if (sp == 0) {
+    // brain: the meandering ridges and valleys, as the contour lines of a slow noise (a labyrinth of closed and
+    // winding valleys ~4-5 cm apart), the valleys darker
+    float m = cn3(lp * 6.5) + 0.45 * cn3(lp * 13.0 + 5.0);
+    float t = fract(m * 3.4), ridge = 1.0 - abs(2.0 * t - 1.0);
+    float k = 1.0 - smoothstep(0.006, 0.03, fp);
+    h = (ridge - 0.5) * 0.008 * k;
+    alb *= mix(0.93, mix(0.62, 1.1, smoothstep(0.15, 0.6, ridge)), k);
+  } else if (sp == 1 || sp == 6) {
+    // staghorn / elkhorn: corallite cups (1.6 cm) on the branches, the tips pale (axial polyps)
+    float k = 1.0 - smoothstep(0.003, 0.014, fp);
+    float c = coralCups(lp, 0.016);
+    h = smoothstep(0.2, 0.9, c) * 0.0025 * k;
+    alb *= 1.0 - 0.12 * smoothstep(0.4, 0.9, -c) * k;
+    tip = sp == 1 ? 1.0 : 0.6;
+  } else if (sp == 2) {
+    // table: radiating rows of cups over the plate, pale rim
+    float rr = length(p.xz) * r, th = atan(p.z, p.x);
+    float k = 1.0 - smoothstep(0.003, 0.016, fp), k2 = 1.0 - smoothstep(0.02, 0.1, fp);
+    float rows = sin(th * (rr * 6.2831853 / 0.022) + 3.0 * cn3(lp * 5.0)) * (0.6 + 0.4 * cn3(lp * 9.0));
+    h = (smoothstep(0.3, 0.95, rows) * 0.0012 + smoothstep(0.3, 0.9, coralCups(lp, 0.012)) * 0.0015) * k;
+    alb *= 1.0 + 0.04 * rows * k2;
+    tip = 0.7;
+  } else if (sp == 3) {
+    // sea fan: a net of branches and cross links in its plane (unit z, y), ~2-3 cm meshes; holes cut while a
+    // mesh is wider than ~3 pixels, then a solid, darker membrane (the holes averaged)
+    vec2 q = vec2(p.z, p.y - 0.1);
+    float ang = atan(q.x, q.y), rad = length(q);
+    float wv = cn3(vec3(q * 5.0, seed * 9.0));
+    float a1 = fract(ang * 30.0 / max(0.25, 0.4 + rad) + 1.5 * wv);
+    float a2 = fract(rad * r / 0.024 + 1.2 * cn3(vec3(q * 7.0, 3.0 + seed)));
+    float dl = min(0.5 - abs(a1 - 0.5), 0.5 - abs(a2 - 0.5)); // 0 on a branch, 0.5 mid-hole
+    float mesh = 0.024 / max(fp, 1e-4);
+    if (mesh > 3.0 && dl > 0.13) keep = -1.0;
+    float k = 1.0 - smoothstep(1.5, 4.0, mesh);
+    alb *= mix(1.0, 0.8, k);
+    h = mesh > 3.0 ? (0.13 - dl) * 0.01 : 0.0;
+    tip = 0.3;
+  } else if (sp == 4) {
+    // sponges: pores (dark pits ~1 cm) and a coarse ribbing up the tube
+    float k = 1.0 - smoothstep(0.003, 0.012, fp);
+    float pore = smoothstep(0.68, 0.8, cn3(lp * 70.0));
+    h = -pore * 0.003 * k + 0.002 * sin(lp.y * 140.0 + 4.0 * cn3(lp * 6.0)) * (1.0 - smoothstep(0.004, 0.015, fp));
+    alb *= 1.0 - 0.35 * pore * k;
+  } else if (sp == 5) {
+    // foliose plates: concentric growth ridges out from the core, rows of cups on them, the rim pale
+    float rr = length(p.xz) * r;
+    float g = sin(rr * 6.2831853 / 0.018 + 5.0 * cn3(lp * 4.0)) * smoothstep(0.25, 0.75, cn3(lp * 3.0 + 7.0));
+    float k = 1.0 - smoothstep(0.003, 0.014, fp);
+    h = g * 0.0008 * k;
+    alb *= 1.0 + 0.04 * g * (1.0 - smoothstep(0.01, 0.06, fp));
+    tip = 0.6;
+  } else if (sp == 7) {
+    // rock: grains and pits
+    float k = 1.0 - smoothstep(0.004, 0.03, fp);
+    float k0 = 1.0 - smoothstep(0.02, 0.1, fp);
+    h = (cn3(lp * 3.5) - 0.5) * 0.05 * k0 + ((cn3(lp * 11.0) - 0.5) * 0.014 + (cn3(lp * 37.0) - 0.5) * 0.004) * k;
+    alb *= 0.85 + 0.3 * cn3(lp * 5.0);
+  } else if (sp == 9) {
+    float th = atan(p.z, p.x);
+    h = 0.002 * sin(th * 16.0) * (1.0 - smoothstep(0.003, 0.012, fp));
+  }
+  return vec4(h, alb, tip, keep);
+}
+`;
+// #117 (0.12) the coral: smooth vertex normals (nrm), exposure / sheet (ex), the unit-space point for the species'
+// own surface (vP), and the LOD cross-fade: uLod 0 draws the near mesh, 1 the far one; each keeps its share of a
+// screen-door dither over [uLodD.x, uLodD.y] metres from the eye, so a head swaps without a pop.
+const CLUSTER_VS_012 = `#version 300 es
+layout(location=0) in vec3 pos; layout(location=1) in vec4 inst0; layout(location=2) in vec4 inst1; layout(location=3) in vec4 inst2;
+layout(location=4) in vec3 nrm; layout(location=5) in vec2 ex;
+uniform mat4 viewProj; uniform float depth;
+uniform float uSeatK;
+uniform vec3 uLodEye; uniform vec2 uLodD;
+out vec3 vW; out vec3 vN; out vec3 vCol; out float vY; out float vKind;
+out vec3 vP; out vec2 vEx; out float vFade; out float vR; out float vSeed;
+void main() {
+  float r = inst0.z, h = 1.8 * inst0.w, a = r * inst1.z;
+  float c = cos(inst1.w), s = sin(inst1.w);
+  vec2 l = vec2(pos.x * a, pos.z * r); l = vec2(c * l.x - s * l.y, s * l.x + c * l.y);
+  vec3 nl = vec3(nrm.x / a, nrm.y / h, nrm.z / r); nl.xz = vec2(c * nl.x - s * nl.z, s * nl.x + c * nl.z);
+  float fy = inst2.x * max(uSeatK, 1.0);
+  float y = min(fy + pos.y * h + 0.02, -0.04);
+  vW = vec3(inst0.x + l.x, y, inst0.y + l.y);
+  vN = normalize(nl); vCol = inst2.yzw * inst1.y; vY = pos.y; vKind = inst1.x;
+  vP = pos; vEx = ex; vR = r; vSeed = fract(sin(dot(inst0.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  vFade = smoothstep(uLodD.x, uLodD.y, length(uLodEye - vec3(inst0.x, fy + 0.5 * h, inst0.y)));
+  gl_Position = viewProj * vec4(vW, 1.0);
+}`;
+const CLUSTER_FS_012 = CLUSTER_FS_011
+  .replace("in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;", `in vec3 vW; in vec3 vN; in vec3 vCol; in float vY; in float vKind;
+in vec3 vP; in vec2 vEx; in float vFade; in float vR; in float vSeed;
+uniform float uSpecies; uniform float uLod;`)
+  .replace("void main() {\n  if (vW.y > -0.02) discard; // above still water: not a surface decal\n  vec3 rho = vCol;\n  // Face normal of this triangle, so a rock reads as a solid instead of a flat card.\n  vec3 nFace = normalize(cross(dFdx(vW), dFdy(vW)));",
+`${CORAL_SURF_GLSL}
+void main() {
+  if (vW.y > -0.02) discard; // above still water: not a surface decal
+  // LOD cross-fade (interleaved gradient noise): the near mesh keeps the pixels over vFade, the far one the rest
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  if (uLod < 0.5 ? ign < vFade : ign >= vFade) discard;
+  vec3 rho = vCol;
+  // #117: the smooth vertex normal (a thin sheet lit on the side that faces the eye), bumped by the species' surface
+  vec3 nFace = normalize(vN);
+  if (vEx.y > 0.5 && !gl_FrontFacing) nFace = -nFace;
+  float fpC = max(length(dFdx(vW)), length(dFdy(vW)));
+  vec4 surf = coralSurf(int(uSpecies + 0.5), vW, vP, vR, vSeed, fpC);
+  if (surf.w < 0.0) discard; // the sea fan's lattice
+  vec3 nB = coralBump(nFace, surf.x);
+  nFace = any(isnan(nB)) ? nFace : nB;
+  rho *= surf.y;
+  // occlusion inside the colony and down a tube; the growing tips paler
+  rho *= mix(0.42, 1.0, smoothstep(0.0, 1.0, vEx.x));
+  rho = mix(rho, rho * 0.55 + vec3(0.42, 0.40, 0.36), surf.z * smoothstep(0.8, 1.0, vEx.x));`);
+
+export const CLUSTER_VS = ASSETS_OLD ? CLUSTER_VS_011 : CLUSTER_VS_012;
+export const CLUSTER_FS = ASSETS_OLD ? CLUSTER_FS_011 : CLUSTER_FS_012;
+// #117 LOD band (m from the eye, times the detail distance): near mesh inside, far outside, dithered between. ?corallod=22,32
+const CORAL_LOD = (() => { const q = (typeof location !== "undefined" ? new URLSearchParams(location.search).get("corallod") : null) || ""; const v = q.split(",").map(Number); return v.length === 2 && v.every((x) => x >= 0) && v[1] > v[0] ? v : [22, 32]; })();
 
 export function createView(canvas) {
   // WebGL2 when available (GPU physics needs it); WebGL1 still draws the CPU physics.
@@ -3834,7 +4619,9 @@ export function createView(canvas) {
     gl.attachShader(program, frag);
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(program) || "program link failed");
+      const log = gl.getProgramInfoLog(program) || "program link failed";
+      console.error("sea program link failed:", log);
+      throw new Error(log);
     }
     return program;
   }
@@ -3852,10 +4639,20 @@ export function createView(canvas) {
   if (gpuProgram) samplerReports.gpu = assertFragmentSamplers(gl, gpuProgram, gpuText, "gpu");
   if (fftProgram) samplerReports.fft = assertFragmentSamplers(gl, fftProgram, fftText, islandDraw ? "fft+island" : "fft");
   globalThis.__samplerBudget = samplerReports;
+  for (const pr of [cpuProgram, gpuProgram, fftProgram]) uwEnvSampler(gl, pr); // #108
   const spray = webgl2 && SEA_PARAMS.get("spray") !== "0" ? createSpray(gl) : null;
   // The plunging curl sheet and the coarse lip ribbon are gone. Breaking stays
   // in the foam field, on the spectral surface.
   const curlSheet = null;
+  // 0.12 #112, ?curldbg=1: the break lines on the island's bed, by kind of breaker (breakDebug.js)
+  // (0.13 #129, ?rockdbg=1: the cliff points of the surging stretches too, breakRock.js)
+  const breakDbg = webgl2 && (CURL_DBG || ROCK_DBG) ? createBreakDebug(gl, { lines: !!CURL_DBG, rock: ROCK_DBG }) : null;
+  // 0.12 #113: the plunging breaker's own mesh (lipView.js); its stations' texture also reshapes the sea's sheet (fftView.js)
+  const lipView = webgl2 && LIP_ON && islandDraw ? createLipView(gl) : null;
+  // 0.13 #129 stage 3: the burst where a bore meets the cliff (rockView.js), from the same stations' texture
+  const rockView = lipView && ROCK_SPRAY_ON ? createRockView(gl) : null;
+  // stage 4: the run-up sheet on the face, the overtopping, the backwash and its foam (rockSheet.js)
+  const rockSheet = lipView && ROCK_SHEET_ON ? createRockSheet(gl) : null;
   const lip = null;
   // v29.1 fix5 review check (?edgecheck=1, off by default): runs the SAME vertex shader with the
   // same uniforms and textures over the surface tile vertices and the wall-top vertices through
@@ -3943,17 +4740,39 @@ export function createView(canvas) {
   const gpuLocs = gpuProgram ? locate(gpuProgram) : null;
   const fftLocs = fftProgram ? locate(fftProgram) : null;
   if (fftLocs) {
-    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
+    for (const name of ["physA", "physB", "physL", "physF", "physG", "physK", "foamLace", "foamT", "physS", "strandsOn", "crestLift", "physSF", "fineWin", "fineCam", "foamOff", "waterTurb", "waterSc", "sceneTex", "sceneOn", "sfRaw", "uFloorMain", "uLandOn", "physN", "foamDrift", "curlU", "physC", "dayTint", "bandStats", "fftR0", "fftR1", "fftR2", "fftR3", "fftStats", "fftLevels", "fftL", "choppiness", "pixAngle", "uCausPix", "lodBias", "minLod", "farHalve", "oneCopyFar", "tileThin", "ringLodAdd", "antiTile", "block", "xCount", "x0", "x1"]) {
       fftLocs[name] = gl.getUniformLocation(fftProgram, name);
     }
     fftLocs.subMss = gl.getUniformLocation(fftProgram, "subMssU");
     fftLocs.gridMss = gl.getUniformLocation(fftProgram, "uGridMss"); // (beach page only; null elsewhere)
     fftLocs.meta = gl.getAttribLocation(fftProgram, "meta");
     fftLocs.clusterTex = gl.getUniformLocation(fftProgram, "clusterTex");
+    fftLocs.sandArr = gl.getUniformLocation(fftProgram, "sandArr"); // #116 (null with ?assets=old)
+    fftLocs.uSandOn = gl.getUniformLocation(fftProgram, "uSandOn");
     fftLocs.clusterGrid = gl.getUniformLocation(fftProgram, "clusterGrid");
     fftLocs.seabedLut = gl.getUniformLocation(fftProgram, "seabedLut");
   }
+  // Explicit sampler units at link, including programs that are not drawn yet and the
+  // ?assets=old / ?curl=old variants (the location is null when that sampler is compiled out).
+  // sandArr is a sampler2DArray on SAND_UNIT (25). uLip is a sampler2D on LIP_TEX_UNIT (26).
+  {
+    const was = gl.getParameter(gl.CURRENT_PROGRAM);
+    for (const pr of [cpuProgram, gpuProgram, fftProgram]) {
+      if (!pr) continue;
+      gl.useProgram(pr);
+      const sand = gl.getUniformLocation(pr, "sandArr");
+      if (sand) gl.uniform1i(sand, SAND_UNIT);
+      const lip = gl.getUniformLocation(pr, "uLip");
+      if (lip) gl.uniform1i(lip, LIP_TEX_UNIT);
+      // sceneTex lives on unit 16 (see the scene pass). Left at 0 it shares chopTex's unit.
+      const sceneU = gl.getUniformLocation(pr, "sceneTex");
+      if (sceneU) gl.uniform1i(sceneU, 16);
+    }
+    gl.useProgram(was);
+  }
   const fftMesh = { xz: gl.createBuffer(), meta: gl.createBuffer(), index: gl.createBuffer(), count: 0, key: "" };
+  // 0.13.1 #139: the island's static land mesh (fftView.js buildLandMesh), drawn with the sea's program
+  const landMesh = LAND_NEW ? { xz: gl.createBuffer(), meta: gl.createBuffer(), index: gl.createBuffer(), count: 0, key: "" } : null;
   const fftParams = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
   const lodBias = Number(fftParams.get("lodBias") || 1);
   const minLod = Number(fftParams.get("minLod") || 0);
@@ -4017,6 +4836,7 @@ export function createView(canvas) {
   // size always gives the same reef. Visual only: nothing is read back by the physics.
   const CLUSTER_CELL = 9.9; // AO table cell: holds at most one reef patch centre
   const clusters = { key: "", count: 0, grid: [0, CLUSTER_CELL, 0], tex: gl.createTexture(), program: null, vao: null, inst: null, indexCount: 0 };
+  const sandArr = webgl2 ? createSandArray(gl) : null; // #116 the photo detail, and the cluster table's layer
   if (webgl2 && blockOn) {
     const vs = CLUSTER_VS, fs = CLUSTER_FS;
     const prog = gl.createProgram();
@@ -4027,6 +4847,7 @@ export function createView(canvas) {
     clusters.program = prog;
     clusters.viewProj = gl.getUniformLocation(prog, "viewProj"); clusters.lutLoc = gl.getUniformLocation(prog, "seabedLut"); clusters.depth = gl.getUniformLocation(prog, "depth"); clusters.raw = gl.getUniformLocation(prog, "raw");
     clusters.sun = gl.getUniformLocation(prog, "uSun");
+    clusters.seatK = gl.getUniformLocation(prog, "uSeatK");
     clusters.light = gl.getUniformLocation(prog, "uLight");
     clusters.shVP = gl.getUniformLocation(prog, "uShVP");
     clusters.causDay = gl.getUniformLocation(prog, "uCausDay");
@@ -4039,6 +4860,8 @@ export function createView(canvas) {
     clusters.causMss = gl.getUniformLocation(prog, "uCausMss");
     clusters.rip = gl.getUniformLocation(prog, "uRip"); clusters.ripP = gl.getUniformLocation(prog, "uRipP"); // #73
     clusters.causK = gl.getUniformLocation(prog, "uCausK");
+    clusters.lodLoc = gl.getUniformLocation(prog, "uLod"); clusters.spLoc = gl.getUniformLocation(prog, "uSpecies"); // #117 (null on ?assets=old)
+    clusters.lodEye = gl.getUniformLocation(prog, "uLodEye"); clusters.lodD = gl.getUniformLocation(prog, "uLodD");
     clusters.wave = Object.fromEntries(["fftR1", "fftR2", "fftL", "physN", "chopTex", "chopSize", "chopScale", "chopN", "chopOn", "fineTex", "fineSize", "fineScale", "fineN", "fineOn", "uCausPix", "uEye"].map((n) => [n, gl.getUniformLocation(prog, n)]));
     // unit dome: 10 segments x 3 rings + apex, base ring slightly flared, flattened top
     const SEG = 10, RINGS = 3, P = [], I = [];
@@ -4158,7 +4981,30 @@ export function createView(canvas) {
     }
     shellP.push(0, 0.22, 0);
     for (let i = 0; i < 8; i += 1) shellI.push(i, (i + 1) % 8, 8);
-    clusters.parts = {
+    // #117 the new coral: near and far meshes per species and variant, each its own instanced draw (the shadow pass
+    // draws every entry as it did the v011 parts)
+    if (!ASSETS_OLD) {
+      const meshes = buildCoralMeshes(), parts = {}, base = {}, tris = {}, tops = {};
+      for (const [key, e] of Object.entries(meshes)) {
+        base[key] = e.base; tops[key] = e.top; tris[key] = {};
+        for (const lod of [0, 1]) {
+          const pm = packMesh(lod ? e.far : e.near);
+          const vaoP = gl.createVertexArray(); gl.bindVertexArray(vaoP);
+          const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, pm.data, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+          gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 32, 12);
+          gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 2, gl.FLOAT, false, 32, 24);
+          const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, pm.index, gl.STATIC_DRAW);
+          const inst = gl.createBuffer();
+          bindInst(vaoP, inst);
+          parts[`${key}:${lod ? "f" : "n"}`] = { vao: vaoP, inst, indexCount: pm.index.length, count: 0, lod, sp: e.species, key };
+          tris[key][lod ? "far" : "near"] = pm.tris;
+        }
+      }
+      clusters.coral = { parts, base, tris, top: (k) => tops[k], all: {}, eye: null, dd: 0, D: CORAL_LOD.slice() };
+      globalThis.__coralTris = tris;
+    }
+    clusters.parts = clusters.coral ? clusters.coral.parts : {
       brain: { vao: clusters.vao, inst: clusters.inst, indexCount: clusters.indexCount, count: 0 },
       branch: partMesh(branchP, branchI),
       table: partMesh(tableP, tableI),
@@ -4187,6 +5033,39 @@ export function createView(canvas) {
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.activeTexture(gl.TEXTURE0);
   }
+  // #117 the near / far instance lists, cut round the eye with an 8 m margin either side of the dither band (the shader
+  // fades by the exact distance each frame), recut when the eye has moved 4 m or the detail distance changed.
+  function coralLod(eye) {
+    const C = clusters.coral; if (!C) return;
+    const dd = detailDist(), M = 8;
+    if (C.eye && C.dd === dd && Math.hypot(eye[0] - C.eye[0], eye[1] - C.eye[1], eye[2] - C.eye[2]) < M / 2) return;
+    C.eye = eye.slice(); C.dd = dd; C.D = [CORAL_LOD[0] * dd, CORAL_LOD[1] * dd];
+    const [D0, D1] = C.D;
+    for (const [key, data] of Object.entries(C.all)) {
+      const near = [], far = [];
+      for (let i = 0; i < data.length; i += 12) {
+        const h = 1.8 * data[i + 3], d = Math.hypot(eye[0] - data[i], eye[1] - (data[i + 8] + 0.5 * h), eye[2] - data[i + 1]);
+        if (d < D1 + M) near.push(i); if (d > D0 - M) far.push(i);
+      }
+      for (const [lod, list] of [["n", near], ["f", far]]) {
+        const part = C.parts[`${key}:${lod}`], buf = new Float32Array(list.length * 12);
+        list.forEach((i, k) => buf.set(data.subarray(i, i + 12), k * 12));
+        gl.bindBuffer(gl.ARRAY_BUFFER, part.inst); gl.bufferData(gl.ARRAY_BUFFER, buf, gl.DYNAMIC_DRAW);
+        part.count = list.length;
+      }
+    }
+    let nN = 0, nF = 0, tN = 0, tF = 0;
+    for (const p of Object.values(C.parts)) { if (p.lod) { nF += p.count; tF += p.count * p.indexCount / 3; } else { nN += p.count; tN += p.count * p.indexCount / 3; } }
+    globalThis.__coralLod = { D: C.D, near: nN, far: nF, nearTris: tN, farTris: tF };
+  }
+  // the reef draw (scene pass and the view): every part, with its LOD and species (#117)
+  function drawClusterParts(eye) {
+    if (clusters.lodEye) { gl.uniform3f(clusters.lodEye, eye[0], eye[1], eye[2]); gl.uniform2f(clusters.lodD, clusters.coral.D[0], clusters.coral.D[1]); }
+    for (const part of Object.values(clusters.parts)) if (part.count) {
+      if (clusters.lodLoc) { gl.uniform1f(clusters.lodLoc, part.lod); gl.uniform1f(clusters.spLoc, part.sp); }
+      gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count);
+    }
+  }
   function buildClusters(L, N, depthIn, islandIn) {
     const C = CLUSTER_CELL, n = Math.ceil(L / C), x0 = -n * C / 2, half = L / 2, GAP = 10;
     const cells = new Uint8Array(n * n * 4), heads = [];
@@ -4210,7 +5089,10 @@ export function createView(canvas) {
       shell: 0.08 - 0.12,
     };
     const SINK = 0.04; // metres the lowest vertex is set into the sand
-    const SLOPE_MAX = 0.5; // rise/run; steeper than this and a head cannot rest
+    // rise/run; steeper than this and a head cannot rest. 0.10 #item6: on the beach's deeper shelf, 0.25: its drop-off
+    // (up to 1:3.3) is bare sand, and a head seated at the foot of its footprint there stood 3-4 m tall, up into the
+    // swell's troughs, and read as a block.
+    const SLOPE_MAX = BEACH_SHELF10 && ISLAND_PAGE_TYPE === "beach" ? 0.25 : 0.5;
     // One floor vertex, the same y the block mesh writes: the visual cut
     // (VISUAL_CUT of the real column), then, island on, the drawn bank
     // (islandFloorV in fftView: the physics bed through the visual map).
@@ -4294,8 +5176,11 @@ export function createView(canvas) {
       // The tallest mesh point (1.25 h above its base) stays under the
       // surface cap, and a head takes at most 70% of the column it stands in.
       const rise = Math.max(1.25 - baseY, 0.2);
-      const hCap = (-0.06 - lowest + SINK) / rise;
-      let hShader = Math.min(1.8 * hWant * sc, 0.7 * -lowest, hCap);
+      // 0.10 #item6: on the beach's deeper shelf the heads on the bars stood up to 3 m and their tops came out in the
+      // swell's troughs: there they keep 0.8 m of water over them and are at most 2 m tall.
+      const SH6 = BEACH_SHELF10 && ISLAND_PAGE_TYPE === "beach";
+      const hCap = (-(SH6 ? 0.8 : 0.06) - lowest + SINK) / rise;
+      let hShader = Math.min(1.8 * hWant * sc, 0.7 * -lowest, hCap, SH6 ? 2.0 : Infinity);
       if (!(hShader >= 0.22)) return null;
       const stored = hShader / 1.8;
       const seat = lowest - SINK - baseY * hShader - 0.02;
@@ -4320,9 +5205,47 @@ export function createView(canvas) {
     const GRASSC = [[0.24, 0.40, 0.18], [0.30, 0.42, 0.16], [0.20, 0.34, 0.16]];
     const SHELLC = [[0.70, 0.62, 0.50], [0.62, 0.48, 0.40], [0.78, 0.72, 0.64], [0.58, 0.42, 0.38]];
     const bags = {};
-    for (const name of Object.keys(clusters.parts || {})) bags[name] = [];
+    for (const name of Object.keys(clusters.coral ? clusters.coral.base : clusters.parts || {})) bags[name] = [];
     const audit = [];
-    const put = (name, x, z, rad, h, kind, aspect, rot, rgb) => {
+    // #117: richer, per-species colours (linear albedo, as the v011 palette)
+    const CORAL2 = {
+      brain: [[0.62, 0.50, 0.30], [0.48, 0.50, 0.30], [0.70, 0.62, 0.42], [0.58, 0.38, 0.28], [0.50, 0.56, 0.40], [0.66, 0.46, 0.50]],
+      branch: [[0.62, 0.48, 0.32], [0.55, 0.42, 0.30], [0.68, 0.58, 0.40], [0.50, 0.34, 0.52], [0.46, 0.52, 0.60]],
+      table: [[0.52, 0.44, 0.30], [0.42, 0.48, 0.32], [0.60, 0.52, 0.36], [0.46, 0.50, 0.56], [0.62, 0.46, 0.48]],
+      fan: [[0.56, 0.24, 0.56], [0.82, 0.58, 0.22], [0.72, 0.26, 0.24], [0.62, 0.34, 0.64], [0.80, 0.72, 0.40]],
+      tube: [[0.46, 0.24, 0.56], [0.86, 0.46, 0.20], [0.80, 0.70, 0.30], [0.36, 0.50, 0.72], [0.62, 0.30, 0.30]],
+      plate: [[0.42, 0.46, 0.28], [0.66, 0.42, 0.48], [0.54, 0.44, 0.30], [0.48, 0.56, 0.40]],
+      elkhorn: [[0.68, 0.52, 0.30], [0.62, 0.46, 0.28], [0.72, 0.60, 0.40]],
+    };
+    // #117: the species by depth from one draw u (the v011 pick took one too, so the seeded stream and the layout are
+    // the v011 ones); old is the shape v011 drew from the same u, for the seat emulation in put.
+    const OLD5 = ["brain", "branch", "table", "fan", "tube"];
+    const SPEC7 = ["brain", "branch", "table", "fan", "tube", "plate", "elkhorn"];
+    const speciesFor = (u, still) => {
+      const d = Math.min(1, Math.max(0, (still - 3) / 15)); // 0 shallow (<3 m) .. 1 deep (>18 m)
+      const w = [2.5, 3 - 2 * d, 2.2 - 1 * d, 0.4 + 2.6 * d, 0.5 + 2.5 * d, 1 + 1.5 * d, 3 * (1 - d) * (1 - d)];
+      const tot = w.reduce((a, b) => a + b, 0);
+      let acc = 0, name = SPEC7[6];
+      for (let i = 0; i < 7; i += 1) { acc += w[i] / tot; if (u < acc) { name = SPEC7[i]; break; } }
+      return { name, old: OLD5[Math.min(4, Math.floor(u * 5))] };
+    };
+    const hashXZ = (x, z) => { let t = (Math.imul(Math.round(x * 1000), 374761393) + Math.imul(Math.round(z * 1000), 668265263)) >>> 0; t = Math.imul(t ^ (t >>> 13), 1274126177); return ((t ^ (t >>> 16)) >>> 0) / 4294967296; };
+    const put = (name, x, z, rad, h, kind, aspect, rot, rgb, oldName = name) => {
+      if (clusters.coral) {
+        const key = `${name}#${Math.floor(hashXZ(x, z) * (CORAL_VARIANTS[name] || 1))}`;
+        const bagN = bags[key]; if (!bagN) return;
+        // the v011 stream drew the colour scale only when its own mesh seated: emulate that draw, then seat the new mesh
+        const fitOld = fitHead(x, z, rad * sc, aspect, rot, h, MESH_BASE[oldName] ?? 0);
+        const cs = fitOld ? 0.85 + 0.3 * rng() : 0.85 + 0.3 * hashXZ(z, x);
+        const baseN = clusters.coral.base[key];
+        const fitN = fitHead(x, z, rad * sc, aspect, rot, h, baseN);
+        if (!fitN) return;
+        bagN.push(x, z, rad * sc, fitN.stored, kind, cs, aspect, rot, fitN.seat, rgb[0], rgb[1], rgb[2]);
+        const baseD = Math.min(fitN.seat + baseN * fitN.hShader + 0.02, -0.04);
+        const topD = Math.min(fitN.seat + clusters.coral.top(key) * fitN.hShader + 0.02, -0.04);
+        audit.push({ x, z, kind, name: key, bed: fitN.bed, base: baseD, gap: baseD - fitN.bed, top: topD });
+        return;
+      }
       const bag = bags[name]; if (!bag) return;
       const baseY = MESH_BASE[name] ?? 0;
       const fit = fitHead(x, z, rad * sc, aspect, rot, h, baseY);
@@ -4362,11 +5285,12 @@ export function createView(canvas) {
         const stillC = stillAt(cx, cz);
         const H = (0.35 + 0.75 * rng()) * (0.7 + 0.5 * rng());
         if (stillC >= 1) {
-          const shape = pick(["brain", "branch", "table", "fan", "tube"]);
+          const sp = clusters.coral ? speciesFor(rng(), stillC) : null;
+          const shape = sp ? sp.name : pick(["brain", "branch", "table", "fan", "tube"]);
           const nHeads = 1 + Math.floor(rng() * 3);
           for (let h = 0; h < nHeads; h += 1) {
             const th = rng() * 2 * Math.PI, dd = Math.sqrt(rng()) * rad * 0.55;
-            put(shape, cx + dd * Math.cos(th), cz + dd * Math.sin(th), rad * (0.45 + 0.4 * rng()), h === 0 ? H : H * (0.55 + 0.4 * rng()), 0, 0.7 + 0.6 * rng(), rng() * Math.PI * 2, pick(CORAL[shape]));
+            put(shape, cx + dd * Math.cos(th), cz + dd * Math.sin(th), rad * (0.45 + 0.4 * rng()), h === 0 ? H : H * (0.55 + 0.4 * rng()), 0, 0.7 + 0.6 * rng(), rng() * Math.PI * 2, pick(sp ? CORAL2[shape] : CORAL[shape]), sp ? sp.old : shape);
           }
           if (stillC < 10 && rng() < 0.4) put("grass", cx, cz, 0.7 + rng() * 0.6, 0.35 + 0.45 * rng(), 2, 1, rng() * Math.PI, pick(GRASSC));
         }
@@ -4384,9 +5308,18 @@ export function createView(canvas) {
     gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, cells);
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    // #116 set the 2D table's filters while it is still bound. sandArr.setCells()
+    // switches the active unit, and these texParameteri calls would then hit
+    // whatever 2D texture is on unit 0 (the sea's per-pixel normals), so Snell's
+    // window followed the coarse mesh facets.
+    if (sandArr) sandArr.setCells(n, cells);
     gl.activeTexture(gl.TEXTURE0);
     let headN = 0;
-    for (const [name, part] of Object.entries(clusters.parts)) {
+    if (clusters.coral) { // #117: every instance kept per mesh key; the near / far lists are cut round the eye (coralLod)
+      for (const [key, data] of Object.entries(bags)) { clusters.coral.all[key] = new Float32Array(data); headN += data.length / 12; }
+      clusters.coral.eye = null;
+    }
+    for (const [name, part] of Object.entries(clusters.coral ? {} : clusters.parts)) {
       const data = bags[name] || [];
       gl.bindBuffer(gl.ARRAY_BUFFER, part.inst);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
@@ -4404,7 +5337,7 @@ export function createView(canvas) {
       window.__reefAudit = audit;
       window.__reefSeat = { n: audit.length, maxGap: audit.length ? maxGap : 0, above, nan, sink: SINK };
     }
-    if (typeof window !== "undefined") window.__reefPatches = patches; window.__clusters = { patches: patches.length, clusters: nClusters, heads: clusters.count, perHundredM2: nClusters / (L * L) * 100, minGapM: GAP, parts: Object.fromEntries(Object.entries(clusters.parts).map(([k, p]) => [k, p.count])) };
+    if (typeof window !== "undefined") window.__reefPatches = patches; window.__clusters = { patches: patches.length, clusters: nClusters, heads: clusters.count, perHundredM2: nClusters / (L * L) * 100, minGapM: GAP, parts: clusters.coral ? Object.fromEntries(Object.entries(clusters.coral.all).map(([k, d]) => [k, d.length / 12])) : Object.fromEntries(Object.entries(clusters.parts).map(([k, p]) => [k, p.count])) };
   }
   // ?top=1: straight down from high up, for the tiling map (review only).
   const topView = fftParams.get("top") === "1";
@@ -4569,7 +5502,7 @@ export function createView(canvas) {
       if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
       gl.activeTexture(gl.TEXTURE0); window.__laceReady = true;
     };
-    img.src = "assets/foam-lace.png?v=34.33";
+    img.src = "assets/foam-lace.png?v=0.14.0";
     return laceT;
   }
   // Editing frame. 560 left the block small under the sky; 320 starts to clip a
@@ -4581,7 +5514,11 @@ export function createView(canvas) {
   // Fit (the HUD's Fit, __oceanViewCmd.fit()) frames the whole slice again.
   const OPEN_DIST = 460;
   const FIT_TALL = drawnDepth(40); // #47: the drawn height up to which Fit frames the top corners only (15.2 m)
-  const camera = { yaw: 0.75, pitch: 0.5, distance: OPEN_DIST };
+  // #88 the default orbit pitch: low enough that the true horizon sits in the upper third of the frame (vertical
+  // field 45 degrees: tan(0.15) / tan(22.5) puts it 32% down from the top), so a rising or setting sun is in view.
+  // It was 0.5, which put the horizon above the frame. It is also the drag's lower limit (PITCH_MIN).
+  const ORBIT_PITCH = 0.15;
+  const camera = { yaw: 0.75, pitch: ORBIT_PITCH, distance: OPEN_DIST };
   // Zoom: a few metres from the target at every Size, out to 5.6 x Size (1400 m at 250 m, as
   // before), so the whole slice plus the left-hand controls always fit (5600 m at 1000 m).
   const CAM_MIN = 4, CAM_MAX_K = 1400 / 250;
@@ -4654,7 +5591,7 @@ export function createView(canvas) {
     boatCam = { y: null, sea: null, t: 0 };
   };
   globalThis.__oceanViewCmd = {
-    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = 0.5; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
+    reset() { glideStart(); fpExit(false); boatCamOn(false); camera.yaw = 0.75; camera.pitch = ORBIT_PITCH; camera.distance = OPEN_DIST; camEase = null; for (let i = 0; i < 3; i++) camTarget[i] = homeTarget[i]; clampTarget(camTarget); },
     boat(on = true, o) { if (on) fpExit(false); boatCamOn(on, o); camModeEmit(); },
     // #21 (b): orbit | fit | boat | deck | chase | beach; returns the mode now in force
     mode(m) { return m === undefined ? camModeName() : camMode(m); },
@@ -4722,9 +5659,11 @@ export function createView(canvas) {
   const PITCH_MIN = 0.15, PITCH_MAX = 1.2;
   // #21 (b) first-person cameras: boat deck, boat chase and a walk on the beach (?cam=deck|chase|beach, the
   // HUD's Camera row, __oceanViewCmd.mode()). Entering one keeps the orbit view (FP.saved); Orbit or Esc puts it
-  // back. The boat cameras follow its heave, and a share (FP_ATT) of its pitch and roll, through critically
-  // damped springs (FP_T s), so the eye rides the sea without the full lurch. A drag looks round (FP.yaw,
-  // FP.pitch); the wheel sets the chase distance. The beach eye is 1.6 m over the island's ground (tide
+  // back. #81 (34.36): the boat cameras are fixed to the hull pose it is drawn with (boat.matrix(), the same
+  // state.boat in the same frame, after boat.step), with no spring and no lag: the deck eye is DECK_EYE in the
+  // body frame under the full yaw, pitch and roll, and the chase camera hangs off the hull origin on the hull's
+  // heading (a level arm, so an 80 m boom does not swing with the roll). A drag looks round (FP.yaw,
+  // FP.pitch; on deck in the hull's frame); the wheel sets the chase distance. The beach eye is 1.6 m over the island's ground (tide
   // included), walks on WASD or the arrows (1.4 m/s, Shift 4 m/s) and refuses a step into the water or off the slice.
   // #57 the ship: chase 80 m back on the same 15 degree rise, looking 11 m up the rig, so the 35 m hull
   // and its masts fit a 1280x800 frame; the deck eye on the main deck between the mizzen and the main
@@ -4735,27 +5674,20 @@ export function createView(canvas) {
   // water), the wheel's hub ~1 m over it at x -9.3, so the eye stands 0.8 m aft of the wheel, 1.68 m over the
   // planking (body frame: the still waterline at y 0). The sloop: the cockpit deck aft of the cabin is 0.63 m
   // (its SEC table), the eye 1.68 m over it, to starboard of the boom as before.
-  const EYE_HUMAN = 1.68, HELM_DECK = 6.44 - SHIP_DRAFT, SLOOP_DECK = 0.63;
-  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [-10.1, HELM_DECK + EYE_HUMAN, 0.0] };
+  const EYE_HUMAN = 1.68, HELM_DECK = SHIP_HELM[1], SLOOP_DECK = 0.63; // #118 the galleon's helm (v011: 6.44 - SHIP_DRAFT at x -10.1)
+  const SHIP_CAM = { chase: 80, min: 20, max: 180, lookUp: 11 + SHIP_RISE, deck: [SHIP_HELM[0], HELM_DECK + EYE_HUMAN, 0.0] };
   let fovyNow = Math.PI / 4; const HUMAN_FOVY = 62 * Math.PI / 180;
   const FP = { mode: null, yaw: 0, pitch: 0, chase: BOAT_OLD ? Math.hypot(22, 6) : SHIP_CAM.chase, saved: null, s: null, walk: null, keys: new Set(), pending: null, t: 0, run: false, free: null, prev: null, fov: Math.PI / 4 };
   // #75 photo mode's free camera: WASD fly in the look frame, Q / E straight down / up, Shift slow, a drag aims
   // (full pitch, the right vector from the yaw alone so the zenith and the nadir have a defined up), the wheel
   // sets the field of view (R puts back the default), and no water floor: the eye may go under the sea. It
   // stops 0.3 m over the drawn seabed / island ground inside the slice.
+  const FREE_EDGE_IN = 1, FREE_EDGE_SOFT = 6; // #79: the free camera's soft stop (m inside the edge, m to ease over)
   const FREE_SPEED = 5, FREE_SLOW = 0.8, FREE_FOV0 = Math.PI / 4, FREE_FOV_MIN = 20 * Math.PI / 180, FREE_FOV_MAX = 90 * Math.PI / 180;
   const DECK_EYE = BOAT_OLD ? [-2.6, SLOOP_DECK + EYE_HUMAN, 1.0] : SHIP_CAM.deck; // body frame (#63: was 2.6 on the sloop, 2 m over its deck)
-  const CHASE_UP = Math.atan2(6, 22), FP_ATT = 0.4, FP_T = 0.6, EYE_H = 1.6, LAND_MIN = 0.15;
+  const CHASE_UP = Math.atan2(6, 22), EYE_H = 1.6, LAND_MIN = 0.15;
   const FP_PITCH = 1.2, CHASE_MIN = BOAT_OLD ? 8 : SHIP_CAM.min, CHASE_MAX = BOAT_OLD ? 80 : SHIP_CAM.max, CHASE_LOOK = BOAT_OLD ? 1.2 : SHIP_CAM.lookUp;
   const camModeUrl = fftParams.get("cam");
-  // Game Programming Gems 4, 1.10: a critically damped spring toward g over about T seconds.
-  const smoothCD = (s, g, dt, T) => {
-    const w = 2 / T, x = w * dt, e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
-    const ch = s.v - g, tmp = (s.d + w * ch) * dt;
-    s.d = (s.d - w * tmp) * e; s.v = g + (ch + tmp) * e;
-  };
-  const sp = (v) => ({ v, d: 0 });
-  const unwrapTo = (a, ref) => { while (a - ref > Math.PI) a -= 2 * Math.PI; while (a - ref < -Math.PI) a += 2 * Math.PI; return a; };
   // the boat's body frame (boat.js world()): roll about x, pitch about z, then yaw about y
   const bodyToWorld = (p, yaw, pitch, roll, o) => {
     const cp = Math.cos(pitch), sp2 = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll), cy = Math.cos(yaw), sy = Math.sin(yaw);
@@ -4865,12 +5797,20 @@ export function createView(canvas) {
       const F = FP.free, k = FP.keys, P = F.pos;
       const d = dirOf(FP.yaw, FP.pitch), sy = Math.sin(FP.yaw), cy = Math.cos(FP.yaw), rt = [sy, 0, cy];
       const f = (k.has("f") ? 1 : 0) - (k.has("b") ? 1 : 0), r = (k.has("r") ? 1 : 0) - (k.has("l") ? 1 : 0), u = (k.has("u") ? 1 : 0) - (k.has("d") ? 1 : 0);
+      const h = (state.size || viewSize) / 2;
       if ((f || r || u) && dt > 0) {
         const v = (FP.run ? FREE_SLOW : FREE_SPEED) * dt / Math.hypot(f, r, u);
-        for (let i = 0; i < 3; i++) P[i] += (d[i] * f + rt[i] * r + (i === 1 ? u : 0)) * v;
+        const dv = [0, 1, 2].map((i) => (d[i] * f + rt[i] * r + (i === 1 ? u : 0)) * v);
+        // #79: a soft stop at the sea's edge (the live tile / block, state.size: 250 m, 1000 m for the storm, the island's
+        // own). Moving outward, x and z slow to nothing over the last FREE_EDGE_SOFT metres before FREE_EDGE_IN inside the
+        // edge; inward and along the edge stay free. An eye that starts outside (a pose from orbit far out, a URL) is not
+        // moved, it just cannot go further out.
+        for (const i of [0, 2]) if (dv[i] * P[i] > 0) dv[i] *= Math.min(1, Math.max(0, (h - FREE_EDGE_IN - Math.abs(P[i])) / FREE_EDGE_SOFT));
+        for (let i = 0; i < 3; i++) P[i] += dv[i];
       }
-      const h = (state.size || viewSize) / 2;
-      if (Math.abs(P[0]) <= h && Math.abs(P[2]) <= h) { const g = drawnFloorY(P[0], P[2], state) + 0.3; if (P[1] < g) P[1] = g; }
+      // #78 addendum: under the water the island-off slice is drawn at its true depth, so the eye stops on the true floor
+      // (the drawn cut floor stopped it at 67 m over an 80 m bed, 15 m over 40 m).
+      if (Math.abs(P[0]) <= h && Math.abs(P[2]) <= h) { const g = drawnFloorY(P[0], P[2], state) / (state.island && state.island.on ? 1 : cutOf(state.depth)) + 0.3; if (P[1] < g) P[1] = g; }
       P[1] = Math.min(P[1], 3000);
       // the drawn sea under the eye (probe slot 12, main.js), a frame or two old
       const pd = state.probe && state.probe.data, hs = pd && pd.length > 48 ? pd[48] : NaN;
@@ -4910,23 +5850,24 @@ export function createView(canvas) {
     }
     const b = state.boat;
     if (!b) { fpExit(true); return null; }
-    if (!FP.s) FP.s = { y: sp(b.y), p: sp(b.pitch * FP_ATT), r: sp(b.roll * FP_ATT), h: sp(b.yaw), sea: null };
+    if (!FP.s) FP.s = { sea: null };
     const S = FP.s;
-    smoothCD(S.y, b.y, dt, FP_T); smoothCD(S.p, b.pitch * FP_ATT, dt, FP_T); smoothCD(S.r, b.roll * FP_ATT, dt, FP_T);
-    smoothCD(S.h, unwrapTo(b.yaw, S.h.v), dt, 0.8);
     // the drawn sea under the eye (probe slot 12, main.js), up fast and down slowly
     const pd = state.probe && state.probe.data, hs = pd && pd.length > 48 ? pd[48] : NaN;
     if (Number.isFinite(hs) && Math.abs(hs) < 60) S.sea = S.sea === null ? hs : S.sea + (hs - S.sea) * (1 - Math.exp(-dt / (hs > S.sea ? 0.12 : 0.9)));
     let eye, look, up = [0, 1, 0];
     if (FP.mode === "deck") {
-      eye = bodyToWorld(DECK_EYE, S.h.v, S.p.v, S.r.v, [b.x, S.y.v, b.z]);
-      const P = Math.max(-FP_PITCH, Math.min(FP_PITCH, S.p.v + FP.pitch)), d = dirOf(S.h.v + FP.yaw, P);
+      // #81 rigid: the eye, the look and the up all go through the hull's own pose (boat.js world()), so the
+      // person at the helm stays on the planking; the drag's look round (FP.yaw, FP.pitch) is in the hull frame.
+      const o = [b.x, b.y, b.z], z0 = [0, 0, 0];
+      eye = bodyToWorld(DECK_EYE, b.yaw, b.pitch, b.roll, o);
+      const d = bodyToWorld(dirOf(FP.yaw, Math.max(-FP_PITCH, Math.min(FP_PITCH, FP.pitch))), b.yaw, b.pitch, b.roll, z0);
       look = [eye[0] + d[0] * 10, eye[1] + d[1] * 10, eye[2] + d[2] * 10];
-      const sr = Math.sin(S.r.v), cr = Math.cos(S.r.v);
-      up = [sr * Math.sin(S.h.v), cr, sr * Math.cos(S.h.v)];
+      up = bodyToWorld([0, 1, 0], b.yaw, b.pitch, b.roll, z0);
     } else {
-      const a = Math.max(0.02, Math.min(FP_PITCH, CHASE_UP + FP.pitch)), yaw = S.h.v + FP.yaw;
-      look = [b.x, S.y.v + CHASE_LOOK, b.z];
+      // #81 rigid: the look-at is the hull origin CHASE_LOOK up, on the hull's heading, this frame
+      const a = Math.max(0.02, Math.min(FP_PITCH, CHASE_UP + FP.pitch)), yaw = b.yaw + FP.yaw;
+      look = [b.x, b.y + CHASE_LOOK, b.z];
       eye = [look[0] - Math.cos(a) * Math.cos(yaw) * FP.chase, look[1] + Math.sin(a) * FP.chase, look[2] + Math.cos(a) * Math.sin(yaw) * FP.chase];
       if (S.sea !== null && eye[1] < S.sea + 2) eye[1] = S.sea + 2;
     }
@@ -4961,6 +5902,109 @@ export function createView(canvas) {
     addEventListener("blur", () => FP.keys.clear());
   }
   let drag = null;
+  // #88 sky follow: while the solar dial is being scrubbed (drag, wheel, keys, its coast, or __setTod: solar.js
+  // stamps __oceanTodScrubAt), the default orbit turns softly toward the sun (the moon by night) so the body stays in
+  // frame. Only the orbit camera, never while the camera itself is dragged. ?skyfollow=0 turns it off.
+  // #88 (0.9.2) it also lifts the view: at pitch 0.15 the sun was in frame only below ~14 degrees. The follow tilts
+  // the view up (skyTilt: the look direction turns up about the eye, so the eye stays where the orbit puts it) just
+  // enough to hold the body 40% of the half-frame below the top edge (about 14 degrees above the centre); higher, it
+  // keeps the horizon near the bottom edge while the body fits (up to ~38 degrees); above that the body wins. Meanwhile the orbit pitch eases to
+  // ORBIT_PITCH. When the scrub stops, the tilt (and any pitch left) ease back over SKY_BACK_MS (in-out cubic) to the
+  // plain pitch-0.15 orbit, keeping the new yaw.
+  // __oceanSkyFollow reports it (on, active, yaw, want, tilt, pitch, viewPitch) for the capture scripts.
+  // #102 (0.11) Automatic: off by default. ?skyfollow=0/1 wins over the stored choice (localStorage os.skyFollow,
+  // set by the View panel's Automatic row, which writes globalThis.__oceanSkyAuto; read live every frame).
+  // ?skyfollow=old is the 0.10 follow: on, with its framing (tilt about a low eye, the sky only near noon) and lag.
+  const SKY_Q = new URLSearchParams(location.search).get("skyfollow"), SKY_OLD = SKY_Q === "old";
+  {
+    let stored = null; try { stored = localStorage.getItem("os.skyFollow"); } catch { /* private mode */ }
+    const v = SKY_OLD ? "1" : SKY_Q === "0" || SKY_Q === "1" ? SKY_Q : stored === "0" || stored === "1" ? stored : "0";
+    globalThis.__oceanSkyAuto = v === "1";
+  }
+  const FOLLOW_TAU = SKY_OLD ? 0.45 : 0.25, FOLLOW_HOLD_MS = SKY_OLD ? 220 : 400, SKY_BACK_MS = 1500;
+  // #102 high sun: a body above ~38 degrees cannot share the 45 degree frame with the horizon. From SKY_HI0 to SKY_HI1
+  // elevation the framing turns from the body in the sky (horizon low in the frame) to facing it over the sea: the eye
+  // a little higher (SKY_HI_PITCH, looking that much down), the horizon about a quarter down from the top, the bright
+  // sky toward the body above it.
+  const SKY_HI0 = 0.55, SKY_HI1 = 0.85, SKY_HI_PITCH = 0.2;
+  let prevWant = null;
+  const T8 = Math.tan(Math.PI / 8); // the half-frame of the 45 degree field
+  const SKY_TOP = Math.atan(0.6 * T8), SKY_TOP_MAX = Math.atan(0.8 * T8), SKY_HZ = Math.atan(0.85 * T8);
+  const SKY_EL_MAX = 1.3; // a body higher than ~75 degrees is framed as if it were at 75 (no tilt toward the zenith)
+  let followT = 0, skyTilt = 0, skyBack = null, followed = false;
+  const skyFollow = (allowed, orbit) => {
+    const now = performance.now(), dt = followT ? Math.min(0.1, Math.max(0, (now - followT) / 1000)) : 0;
+    followT = now;
+    const at = globalThis.__oceanTodScrubAt, sk = globalThis.__oceanSky, dirs = sk && sk.dirs;
+    const active = globalThis.__oceanSkyAuto === true && allowed && !(sk && (+sk.storm || 0) >= 0.6) && Number.isFinite(at) && now - at < FOLLOW_HOLD_MS && !!dirs && dirs.distant !== false; // not ?sunarc=screen (its disc rides the camera)
+    let want = null;
+    if (!orbit) { skyTilt = 0; skyBack = null; followed = false; } // boat, deck, chase, beach, free and top views: never tilted
+    else if (active) {
+      skyBack = null; followed = true;
+      // the sun through twilight (its glow is on that side until it is 6 degrees down), else the moon opposite it
+      const b = dirs.sun[1] > -0.1 ? dirs.sun : dirs.moon;
+      const el = Math.asin(Math.max(-1, Math.min(1, b[1] / (Math.hypot(b[0], b[1], b[2]) || 1))));
+      // the orbit eye is target + d (cos p sin yaw, sin p, cos p cos yaw): it looks along -(sin yaw, cos yaw)
+      want = Math.atan2(-b[0], -b[2]);
+      const k = 1 - Math.exp(-dt / FOLLOW_TAU);
+      const gain = 1 - Math.min(1, Math.max(0, (el - 1.35) / 0.15)); // full to ~77 degrees, none near the zenith
+      if (!SKY_OLD && prevWant !== null) { // #102 feed forward the body's own swing (2.9x the hour rate at noon): no trailing
+        const dw = Math.atan2(Math.sin(want - prevWant), Math.cos(want - prevWant));
+        if (Math.abs(dw) < 0.3) camera.yaw += dw * gain;
+      }
+      prevWant = want;
+      const dy = Math.atan2(Math.sin(want - camera.yaw), Math.cos(want - camera.yaw));
+      camera.yaw += dy * k * gain;
+      const e = Math.min(el, SKY_EL_MAX);
+      if (SKY_OLD) {
+        camera.pitch += (ORBIT_PITCH - camera.pitch) * k;
+        // the view pitch (down from level): the body SKY_TOP above the centre; when that would drop the horizon below
+        // 85% of the lower half-frame, hold the horizon there while the body still fits under SKY_TOP_MAX; above that
+        // the body at SKY_TOP_MAX. Never steeper than the orbit.
+        const viewWant = Math.min(camera.pitch, Math.max(SKY_TOP - e, Math.min(-SKY_HZ, SKY_TOP_MAX - e)));
+        skyTilt += (Math.max(0, camera.pitch - viewWant) - skyTilt) * k;
+      } else {
+        // #102 low body: as 0.10 but the horizon never leaves the bottom 15% of the frame (the body fits to ~38 deg).
+        // High body: look SKY_HZ down at its glitter from a lifted eye, the horizon in the top 15%.
+        const lo = Math.max(-SKY_HZ, Math.max(SKY_TOP - e, Math.min(-SKY_HZ, SKY_TOP_MAX - e)));
+        const t = Math.min(1, Math.max(0, (e - SKY_HI0) / (SKY_HI1 - SKY_HI0))), s = t * t * (3 - 2 * t);
+        const viewWant = lo + (SKY_HI_PITCH - lo) * s;
+        const pitchWant = Math.max(ORBIT_PITCH, Math.min(PITCH_MAX, ORBIT_PITCH + (SKY_HI_PITCH - ORBIT_PITCH) * s));
+        camera.pitch += (pitchWant - camera.pitch) * k;
+        skyTilt += (Math.max(0, camera.pitch - Math.min(camera.pitch, viewWant)) - skyTilt) * k;
+      }
+    } else if (skyBack || followed) {
+      // the scrub has stopped: ease the tilt out and the pitch to ORBIT_PITCH (a camera drag meanwhile keeps its pitch)
+      if (!skyBack) { skyBack = { t0: now, tilt: skyTilt, pitch: camera.pitch, free: false }; followed = false; prevWant = null; }
+      const t = Math.min(1, (now - skyBack.t0) / SKY_BACK_MS), e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      if (drag) skyBack.free = true;
+      skyTilt = skyBack.tilt * (1 - e);
+      if (!skyBack.free) camera.pitch = skyBack.pitch + (ORBIT_PITCH - skyBack.pitch) * e;
+      if (t >= 1) { skyTilt = 0; skyBack = null; }
+    }
+    globalThis.__oceanSkyFollow = { on: globalThis.__oceanSkyAuto === true, old: SKY_OLD, active, yaw: camera.yaw, want, tilt: skyTilt, pitch: camera.pitch, viewPitch: camera.pitch - skyTilt, back: !!skyBack };
+  };
+  // turn the look point up by skyTilt about the eye (same bearing, same distance)
+  const skyLift = (eye, look) => {
+    if (!(skyTilt > 1e-5)) return look;
+    const dx = look[0] - eye[0], dy = look[1] - eye[1], dz = look[2] - eye[2], h = Math.hypot(dx, dz), d = Math.hypot(h, dy);
+    if (h < 1e-6) return look;
+    const e = Math.min(1.45, Math.atan2(dy, h) + skyTilt), c = Math.cos(e) * d / h;
+    return [eye[0] + dx * c, eye[1] + Math.sin(e) * d, eye[2] + dz * c];
+  };
+  // #82 drag direction. Inverted (the default): the camera turns with the pointer. Normal: the scene follows the
+  // pointer (#80, 34.36-34.37). ?invert=0 / ?invert=1 wins over the stored choice (localStorage os.invertDrag, set
+  // by the View panel's Invert drag row, which writes globalThis.__oceanInvertDrag). +1 grabs the scene, -1 turns.
+  {
+    const q = new URLSearchParams(location.search).get("invert");
+    let stored = null; try { stored = localStorage.getItem("os.invertDrag"); } catch { /* private mode */ }
+    const v = q === "0" || q === "1" ? q : stored === "0" || stored === "1" ? stored : "1";
+    globalThis.__oceanInvertDrag = v === "1";
+  }
+  const dragGrab = () => (globalThis.__oceanInvertDrag === false ? 1 : -1);
+  // #103 (0.11) the boat cameras (Boat deck, Boat chase) drag the other way on both axes from orbit, free and shore,
+  // under either Invert drag choice. ?boatdrag=old: as 0.10 (the same sign as every other camera).
+  const BOAT_DRAG_OLD = new URLSearchParams(location.search).get("boatdrag") === "old";
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
     // Left drag orbits (as before). Right drag, middle drag or Shift + left drag pans the target.
@@ -4987,12 +6031,17 @@ export function createView(canvas) {
     if (FP.mode) { // #21 (b) look round: grab the view
       // #75 the free camera: all the way up and down, slower at a narrow field of view
       const fk = FP.mode === "free" ? FP.fov / FREE_FOV0 : 1, lim = FP.mode === "free" ? Math.PI / 2 : FP_PITCH;
-      FP.yaw += dx * 0.004 * fk;
-      FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + dy * 0.004 * fk));
+      const g = dragGrab() * (!BOAT_DRAG_OLD && (FP.mode === "deck" || FP.mode === "chase") ? -1 : 1);
+      FP.yaw += g * dx * 0.004 * fk;
+      FP.pitch = Math.max(-lim, Math.min(lim, FP.pitch + g * dy * 0.004 * fk));
       return;
     }
-    camera.yaw -= dx * 0.005;
-    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch + dy * 0.004));
+    // #80 (34.36) grab the world: the scene follows the pointer (drag left, the sea and the horizon go left; drag
+    // down, they come down), as the first-person look round above already did. #82: that is now "Normal"; the
+    // default "Inverted" turns the camera with the pointer instead (the 34.35 orbit drag), in every camera.
+    const g = dragGrab();
+    camera.yaw += g * dx * 0.005;
+    camera.pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, camera.pitch - g * dy * 0.004));
   });
   // #21 wheel: a plain mouse wheel zooms (as before); a pinch (ctrlKey, as browsers send it) zooms by its
   // own amount; a two-finger trackpad scroll pans like a drag. A trackpad is told by a sideways delta or a
@@ -5126,6 +6175,8 @@ export function createView(canvas) {
   let lightMaps = null;
   let godRays = null; // v32-realism3 (#37): the in-volume ray pass (godRays.js)
   let uwR = null; // #76 the underwater backdrop, marine snow and waterline (underwater.js)
+  let uwIsle = null; // #108 pass 2 the island above the water, into that cube (uwIsland.js)
+  let uwEnv = null; // #108 the scene above the water for Snell's window (underwater.js createUwEnv)
   // Menu ink probe: up to 16 exact screen pixels, every 10th frame. A downscale blit of the
   // default framebuffer came back black on this GL, so these are direct reads (a few hundred bytes).
   const lumProbe = { buf: new Uint8Array(4), n: 0 };
@@ -5233,6 +6284,7 @@ export function createView(canvas) {
   // v33: every draw path ends by resolving the reversed-Z target into the canvas.
   function draw(state, showFlags) {
     drawScene(state, showFlags);
+    drawSunLens(gl); // #90 the lens sun, over the finished scene
     if (revz) presentMain(gl);
   }
   function drawScene(state, showFlags) {
@@ -5268,6 +6320,16 @@ export function createView(canvas) {
         gl.uniform1f(gl.getUniformLocation(program, "uSweSpan"), C.sweSpan || 180);
         { const ll = gl.getUniformLocation(program, "uSweLin"); if (ll) gl.uniform1f(ll, gl.getExtension("OES_texture_float_linear") ? 1 : 0); }
         gl.uniform1f(gl.getUniformLocation(program, "uHs"), C.hs > 0 ? C.hs : 0.2);
+        if (lipView) {
+          // #113 the breaker's stations for this frame, and the sea sheet's reshaping round it (fftView.js, breakerMove)
+          lipView.set(on ? state.lip || null : null);
+          const lu = gl.getUniformLocation(program, "uLip"), lc = gl.getUniformLocation(program, "uLipC");
+          if (lu) { gl.activeTexture(gl.TEXTURE0 + LIP_TEX_UNIT); gl.bindTexture(gl.TEXTURE_2D, lipView.texture); gl.uniform1i(lu, LIP_TEX_UNIT); gl.activeTexture(gl.TEXTURE0); }
+          if (lc) gl.uniform4f(lc, C.cx || 0, C.cz || 0, lipCell(state), lipView.ready ? 1.25 * (C.Rbank || 0) + 30 : 0);
+        }
+        if (globalThis.__flipSea) globalThis.__flipSea(gl, program); // #131 ?flip=1: the sheet takes a live FLIP box's surface (fftView.js, flipAt)
+        else { const lf = gl.getUniformLocation(program, "uFlipH"); if (lf) gl.uniform1i(lf, 15); } // (until the boxes are up: a unit that holds a 2D texture; no slot is on)
+        if (SEEMARK) { const l = gl.getUniformLocation(program, "uSeeMark"), v = globalThis.__seeMark; if (l) gl.uniform4fv(l, v && v.length === 8 ? v : [0, 0, 0, 0, 0, 0, 0, 0]); } // ?seemark=1 (step 6)
         {
           // Shore-wave layer (shoreWaves.js). No bake yet, or ?shore=0 (no such uniform): mix 0.
           const lm = gl.getUniformLocation(program, "uShoreMix");
@@ -5282,13 +6344,15 @@ export function createView(canvas) {
             { // waves gone by, for the surf to tell one wave from the next (kept small: a count of 1024 starts again)
               const nT = (T) => ((S ? S.t : 0) / T) % 1024;
               gl.uniform3f(gl.getUniformLocation(program, "uSurfN"), nT(S && S.swellT > 0 ? S.swellT : 10), nT(S && S.windT > 0 ? S.windT : 6), nT(S && S.chopT > 0 ? S.chopT : 4)); }
-            gl.uniform1f(gl.getUniformLocation(program, "uSwMod"), S ? S.swMod : 0);
+            gl.uniform1f(gl.getUniformLocation(program, "uSwMod"), S && !RIDE_OFF ? S.swMod : 0);
             { const la = gl.getUniformLocation(program, "uSurfA0"); // (#41) open-sea amplitudes the surf's energy is read against
               if (la) { let q = 0, w = 0; if (S && S.sw0) for (let i = 0; i < 16; i += 1) { const a = S.sw0[4 * i] || 0; if (i >= 12) q += a * a; else w += a * a; }
                 gl.uniform2f(la, Math.sqrt(2 * q) * (S ? S.swell || 0 : 0), Math.sqrt(2 * w)); } } // (x sqrt 2: each band comes in as two arrivals)
             if (S) {
               gl.uniform4fv(gl.getUniformLocation(program, "sw0"), S.sw0);
               gl.uniform4fv(gl.getUniformLocation(program, "sw1"), S.sw1);
+              { const ll = gl.getUniformLocation(program, "uLeeW"); if (ll) gl.uniform2f(ll, S.turn.wind[0], S.turn.wind[1]); }
+              { const lw = gl.getUniformLocation(program, "uShoreWrapZ"); if (lw && S.wrapZ) gl.uniform4f(lw, S.wrapZ[0], S.wrapZ[1], S.wrapZ[2], S.wrapZ[3]); }
               const lk = gl.getUniformLocation(program, "uShoreWind");
               if (lk) gl.uniform2f(lk, S.turn.wind[0], S.turn.wind[1]);
               const lc = gl.getUniformLocation(program, "uShoreC");
@@ -5336,6 +6400,18 @@ export function createView(canvas) {
       fftMesh.count = m.fullCount ?? m.index.length; // v28-lod: the thin tile lists sit after fullCount
       fftMesh.chunks = m.chunks;
       fftMesh.key = `${fft.N}/${fft.L}`;
+    }
+    if (fft && landMesh && state.island && state.island.on) {
+      const C = state.island, key = `${state.size || 250}/${state.depth}/${C.cx}/${C.cz}`;
+      if (landMesh.key !== key) {
+        const I = useIsland(state.size || 250, state.depth);
+        const m = buildLandMesh({ ...I, cx: C.cx || 0, cz: C.cz || 0, size: state.size || 250, sweSpan: C.sweSpan, sweOx: C.sweOx, sweOz: C.sweOz }, state.depth, (x, z) => sandbarBed(x, z, state.depth, I));
+        gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.xz); gl.bufferData(gl.ARRAY_BUFFER, m.xz, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.meta); gl.bufferData(gl.ARRAY_BUFFER, m.meta, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, landMesh.index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.index, gl.STATIC_DRAW);
+        landMesh.count = m.index.length; landMesh.key = key;
+        globalThis.__oceanLand = { verts: m.verts, tris: m.index.length / 3, rings: m.rings, rhoMax: m.rhoMax };
+      }
     }
     if (!fft && (builtFor !== state.n || builtSize !== state.size)) {
       buildGrid(state.n, state.size);
@@ -5389,6 +6465,7 @@ export function createView(canvas) {
       for (let i = 0; i < 3; i++) camTarget[i] = fpv.look[i];
       camDist = Math.hypot(fpv.look[0] - fpv.eye[0], fpv.look[1] - fpv.eye[1], fpv.look[2] - fpv.eye[2]);
     }
+    skyFollow(!topView && !fpv && !boatCam && !drag && !glide, !topView && !fpv && !boatCam && !glide);
     if (!topView && !fpv) {
       const s = Math.sin(camera.pitch);
       const eyeY = camTarget[1] + s * camDist;
@@ -5411,7 +6488,7 @@ export function createView(canvas) {
       const gY = sandbarBed(eye[0], eye[2], state.depth, currentIsland()) + 0.7;
       if (eye[1] < gY) eye[1] = gY;
     }
-    const look = topView ? [0, 0, 0] : camTarget.slice(), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
+    const look = topView ? [0, 0, 0] : skyLift(eye, camTarget.slice()), up = topView ? [0, 0, -1] : fpv ? fpv.up.slice() : [0, 1, 0];
     // #51 the mode glide (see glideStart): blend from the pose drawn when the change began to this live pose.
     let dest = null;
     if (glide && !topView) {
@@ -5435,7 +6512,7 @@ export function createView(canvas) {
     }
     lastDrawn = { eye: eye.slice(), look: look.slice(), up: up.slice() };
     const view = lookAt(eye, look, up);
-    globalThis.__oceanCam = topView ? [0, 0] : [look[0], look[2]]; // v30.14 fine foam window follows the camera
+    globalThis.__oceanCam = topView ? [0, 0] : fpv || glide ? [look[0], look[2]] : [camTarget[0], camTarget[2]]; // v30.14 fine foam window follows the camera
     // v28: the FFT sea reaches past 2 km.
     // v33: near 0.15 m with reversed-Z (float depth holds a 4 m close-up against a 2 km far plane);
     // the old standard path keeps its 1 m / 0.5 m near, eased in for a close camera.
@@ -5456,22 +6533,48 @@ export function createView(canvas) {
     let uw = null;
     if (fpv && fpv.free && webgl2 && fft && !topView) {
       const hS = FP.free && Number.isFinite(FP.free.sea) ? FP.free.sea : 0;
-      if (eye[1] < hS + UW_KNOBS.lens) { // above the lens every ray starts in the air: the 34.31 path, walls and all
+      // #79: and only inside the water volume: within the sea's x / z extent (state.size). Below sea level outside the
+      // block the eye is in the air (no water there): the above-water path.
+      const hE = (state.size || viewSize) / 2, inside = Math.abs(eye[0]) <= hE && Math.abs(eye[2]) <= hE;
+      if (inside && eye[1] < hS + UW_KNOBS.lens) { // above the lens every ray starts in the air: the 34.31 path, walls and all
         const sk = globalThis.__oceanSky, sa = globalThis.__oceanShadeSun || globalThis.__oceanSun || sun;
         const day = Math.max(0, Math.min(1, (sa[1] + 0.02) / 0.15)), dT = globalThis.__oceanDay;
-        const hB = Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth);
-        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, half: (state.size || viewSize) / 2, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen) };
+        // #78 addendum (depth): under the water the island-off slice is drawn at its true depth (uwTrueK below), so the
+        // floor under the eye is the true one too.
+        const isl0 = !!(state.island && state.island.on), k0 = isl0 ? 1 : cutOf(state.depth);
+        const hB = (Math.abs(eye[0]) <= (state.size || viewSize) / 2 && Math.abs(eye[2]) <= (state.size || viewSize) / 2 ? drawnFloorY(eye[0], eye[2], state) : -drawnDepth(state.depth)) / k0;
+        uw = { on: true, h: hS, eye: eye.slice(), floorY: hB, gain: SEAFLOOR.gain, half: (state.size || viewSize) / 2, boat: state.boat, p: uwParams(state.clarity ?? 22.3024, waterFromZsd, sa, sk && sk.sunC, day, dT ? [dT[0], dT[1], dT[2]] : null, sk && sk.reflHor, sk && sk.reflZen, { H: hS - hB, warm: sk && sk.warm, storm: sk && +sk.storm, slate: [STORM_SLATE_LIN, STORM_WATER_DIM] }) };
         if (!uwR) uwR = createUnderwater(gl);
       }
     }
     globalThis.__oceanUW = uw ? { h: uw.h, eye: uw.eye.slice(), under: uw.eye[1] < uw.h } : null;
     globalThis.__oceanUWFull = uw; // boatView's fog
+    // #108 under the water: the sky dome and the boat above the surface into the window's cube, from the surface over the eye
+    if (uw && UW_KNOBS.see && uw.eye[1] < uw.h) {
+      if (!uwEnv) uwEnv = createUwEnv(gl, sceneDepthFormat(gl));
+      const projE = perspectiveFor(gl, Math.PI / 2, 1, 0.1, 6000), sunE = globalThis.__oceanSun || sun, oE = [uw.eye[0], uw.h + 0.05, uw.eye[2]];
+      const uwWas = globalThis.__oceanUWFull; globalThis.__oceanUWFull = null; // the boat as seen in the air
+      uw.envOn = uwEnv.render(oE, (e, c, up) => multiply(projE, lookAt(e, c, up)), (vpE) => {
+        drawSkyDome(gl, vpE);
+        if (UW_KNOBS.p2 && UW_KNOBS.isle && state.island && state.island.on && webgl2) {
+          if (!uwIsle) uwIsle = createUwIsland(gl);
+          const skI = globalThis.__oceanSky, wI = skI && skI.warm;
+          uwIsle.draw(vpE, { I: currentIsland(), depth: state.depth, sun: sunE, sun11: sun, sunC: skI && skI.sunC, day: uw.p.sun[3],
+            amb: wI ? [0, 1, 2].map((i) => Math.min(1.5, wI[i])) : null, tint: globalThis.__oceanDay, storm: skI ? +skI.storm || 0 : 0 });
+        }
+        if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.setClip(uw.h - 0.02); boatView.draw(state.boat, vpE, sunE, state.fx || null, oE); boatView.setClip(null); }
+      });
+      globalThis.__oceanUWFull = uwWas;
+      gl.useProgram(program); if (vao) gl.bindVertexArray(vao);
+    }
     if (drawSkyDome(gl, vpMat)) { gl.useProgram(program); if (vao) gl.bindVertexArray(vao); } // v30.23 sky dome backdrop
     const vpInv = uw ? invert4(vpMat) : null;
     if (uw && vpInv) { uwR.backdrop(uw, vpInv); gl.useProgram(program); if (vao) gl.bindVertexArray(vao); }
     gl.uniformMatrix4fv(locs.viewProj, false, vpMat);
     const sunU = globalThis.__oceanSun || sun; // v30.21: time-of-day slider (identity at 11:00)
     gl.uniform3f(locs.lightDir, sunU[0], sunU[1], sunU[2]);
+    if (FLIP_FS) { const fs = gl.getUniformLocation(program, "uFlipSun"); if (fs) gl.uniform3f(fs, sunU[0], sunU[1], sunU[2]); } // (#131 step 8) the lip's shadow
+    if (lipView) { const ls = gl.getUniformLocation(program, "uLipSun"); if (ls) gl.uniform3f(ls, sunU[0], sunU[1], sunU[2]); } // #119
     {
       const bu = gl.getUniformLocation(program, "uBoat");
       const b = state && state.boat;
@@ -5491,7 +6594,12 @@ export function createView(canvas) {
     const rDepth = islandView ? state.depth : drawDepth(state.depth);
     gl.uniform1f(locs.depth, rDepth);
     { const ab = gl.getUniformLocation(program, "uAbyss"); if (ab) gl.uniform1f(ab, islandView ? 0 : abyssOf(state.depth)); }
-    { const ct = gl.getUniformLocation(program, "uCutT"); if (ct) gl.uniform1f(ct, islandView ? 0 : cutT(state.depth)); }
+    // #78 addendum (depth inversion): island off, the slice is drawn at cutOf(D) of its column (84% at 80 m, 38% to 40 m)
+    // while an eye under the water is in true metres. Near the surface the floor was only cutOf(D) x D away (seen far
+    // too clearly), and going down the eye passed under the drawn floor (67 m at 80 m) and saw the backdrop. With the eye
+    // in the water the slice is drawn at its true depth (uCutT 1); the reef heads' seats follow (uSeatK), the rays' cutK
+    // is 1. Island on is drawn at its true depth already. Above the water nothing changes.
+    { const ct = gl.getUniformLocation(program, "uCutT"); if (ct) gl.uniform1f(ct, islandView ? 0 : uw ? 1 : cutT(state.depth)); }
     if (locs.sceneOn) gl.uniform1f(locs.sceneOn, 0);
     gl.uniform1f(locs.showFlags, showFlags ? 1 : 0);
     { const af = gl.getUniformLocation(program, "uAirOn"); if (af) gl.uniform1f(af, globalThis.__airVis === 0 ? 0 : 1); }
@@ -5689,8 +6797,10 @@ export function createView(canvas) {
           gl.uniform1f(W.uCausPix, fovyNow / canvas.height / lodS); gl.uniform3f(W.uEye, eye[0], eye[1], eye[2]);
         };
         if (clusters.program && clusters.key !== reefKey) buildClusters(fft.L, fft.N, rDepth, state.island && state.island.on);
+        if (clusters.coral) coralLod(eye);
         gl.activeTexture(gl.TEXTURE14); gl.bindTexture(gl.TEXTURE_2D, clusters.tex); gl.activeTexture(gl.TEXTURE0);
         gl.uniform1i(locs.clusterTex, 14);
+        if (sandArr && locs.sandArr) { gl.activeTexture(gl.TEXTURE0 + SAND_UNIT); gl.bindTexture(gl.TEXTURE_2D_ARRAY, sandArr.tex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.sandArr, SAND_UNIT); gl.uniform1f(locs.uSandOn, sandArr.ready ? 1 : 0); }
         gl.activeTexture(gl.TEXTURE21); gl.bindTexture(gl.TEXTURE_2D, seabedTex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(locs.seabedLut, 21);
         gl.uniform3f(locs.clusterGrid, clusters.grid[0], clusters.grid[1], clusters.program ? clusters.grid[2] : 0);
         if (webgl2 && !lightMaps) lightMaps = createLightMaps(gl);
@@ -5728,7 +6838,7 @@ export function createView(canvas) {
           // v32-realism3 (#37): the in-volume god rays, marched at low resolution into the light atlas' free
           // block (godRays.js), before anything of the main view is drawn.
           if (RAYS_ON && !godRays) godRays = createGodRays(gl, lightMaps.tex);
-          if (godRays) timed("render:rays", () => {
+          if (godRays) timed("render:rays", SKIPPASS.includes("rays") ? () => {} : () => {
             const wz = waterFromZsd(state.clarity ?? 22.3024);
             const bbG = (0.0011 + 1.75 * (0.0035 + 0.012 * wz.t)) * wz.sb;
             const isl = state.island && state.island.on ? useIsland(state.size || fft.L, state.depth) : null;
@@ -5736,7 +6846,7 @@ export function createView(canvas) {
             const sd = globalThis.__oceanShadeSun;
             godRays.render({
               vp: vpMat, eye, cw: canvas.width, ch: canvas.height, L: fft.L, N: fft.N, depth: rDepth,
-              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : cutOf(state.depth), // #47: the island-off slice's drawn share
+              cutK: isl ? 1 + (VISUAL_CUT - 1) * sq : uw ? 1 : cutOf(state.depth), // #47: the island-off slice's drawn share (#78: true under the water)
               sun: sd && sd[1] > 0.02 ? sd : sunU, day: lightMaps.info.bisect > 0.5 && lightMaps.info.bisect < 1.5 ? 0 : lightMaps.info.day,
               kd: 1.15 * (0.06 + 0.05 * wz.t) * wz.sa + bbG, bb: bbG,
               fftR0: fft.R[0], fftR1: fft.R[1], fftR2: fft.R[2], chopTex: gpuChop ? gpuChop.slopeTex : chopTex.tex,
@@ -5773,7 +6883,7 @@ export function createView(canvas) {
         bindChop();
         // v30.5 scene pass: floor + rocks/corals as bare albedo (+ rock height in alpha) into sceneTex,
         // read by the surface at its refracted ray's hit point.
-        timed("render:scene", () => {
+        timed("render:scene", SKIPPASS.includes("scene") ? () => {} : () => {
           const w = canvas.width, h = canvas.height;
           if (!scene.fb || scene.w !== w || scene.h !== h) {
             if (scene.fb) { gl.deleteFramebuffer(scene.fb); gl.deleteTexture(scene.tex); gl.deleteRenderbuffer(scene.rb); }
@@ -5811,9 +6921,9 @@ export function createView(canvas) {
           gl.disable(gl.POLYGON_OFFSET_FILL);
           if (clusters.program && clusters.count > 0) {
             gl.useProgram(clusters.program);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
             gl.uniform1i(clusters.lutLoc, 15); gl.uniform1f(clusters.raw, 1);
-            for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
+            drawClusterParts(eye);
             gl.uniform1f(clusters.raw, 0);
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }
@@ -5826,7 +6936,25 @@ export function createView(canvas) {
           bindChop();
         });
         // v29.1 fix4: opaque floor first (the wall quads are the first 6P indices, the floor fan after)
-        timed("render:block", () => {
+        // 0.10 (perf): the sea is opaque (alpha 1; the see-through is the scene pass, read in its shader), so the floor, the
+        // coral and the walls drawn here only show through the box's outer side walls. With the eye in the air (10 m up and
+        // more) and inside the box's footprint no outer face can be seen: every one of their pixels is overdrawn by the sea,
+        // so they are not drawn (the scene pass, which the sea refracts through, still is). ?perf10=old draws them always.
+        // #130: with a hard 10 m line (and the footprint edge) a tiny camera move flipped the floor, coral and walls in and
+        // out. The gate now has hysteresis: hidden from 11 m up and 4 m inside the edge, shown again under 9 m or within 1 m.
+        const insideBox = (m) => Math.abs(eye[0]) < 0.5 * fft.L - m && Math.abs(eye[2]) < 0.5 * fft.L - m;
+        let hideFloor;
+        if (GREYFIX_OLD) hideFloor = !PERF10_OLD && !uw && eye[1] > 10 && insideBox(1);
+        else if (PERF10_OLD || uw) hideFloor = false;
+        else if (floorHidden) hideFloor = eye[1] > 9 && insideBox(1);
+        else hideFloor = eye[1] > 11 && insideBox(4);
+        floorHidden = hideFloor;
+        globalThis.__oceanFloorHidden = hideFloor;
+        // #130: the floor grid drawn here sits lower in the swash band than the scene pass's (fftView, uFloorMain). Only
+        // with the eye in the air, where the sea in front of it is opaque: from under the water the shallow floor is
+        // seen directly, and stays where it was.
+        gl.uniform2f(locs.uFloorMain, GREYFIX_OLD || uw ? 0 : 1, FLOOR_LIFT);
+        if (!hideFloor) timed("render:block", SKIPPASS.includes("block") ? () => {} : () => {
           gl.enable(gl.POLYGON_OFFSET_FILL);
           polyOffset(gl, 1.5, 2.0);
           if (vao) gl.bindVertexArray(vao);
@@ -5834,26 +6962,47 @@ export function createView(canvas) {
           gl.drawElements(gl.TRIANGLES, blockMesh.count - blockMesh.wallCount, gl.UNSIGNED_INT, blockMesh.wallCount * 4);
           gl.disable(gl.POLYGON_OFFSET_FILL);
         });
-        if (clusters.program && clusters.count > 0) {
-          timed("render:clusters", () => {
+        // #130: coral is drawn whenever the eye is above the water, whatever the floor gate: the opaque sea overdraws the
+        // submerged heads, and the ones standing out of the water no longer pop in and out with the gate. (Under the
+        // water the gate is never shut.) ?greyfix=old gates them with the floor again.
+        if (clusters.program && clusters.count > 0 && !(GREYFIX_OLD && hideFloor)) {
+          timed("render:clusters", SKIPPASS.includes("clusters") ? () => {} : () => {
             gl.useProgram(clusters.program);
             gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, seabedTex);
-            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
+            gl.uniformMatrix4fv(clusters.viewProj, false, vpMat); gl.uniform1f(clusters.depth, rDepth); gl.uniform1f(clusters.seatK, uw && !islandView ? 1 / cutOf(state.depth) : 1); setBedOnly(gl, clusters.program, state.size); bindClusterLight(); bindClusterWaves(); gl.uniform1i(clusters.lutLoc, 15);
             if (uwR) uwR.set(clusters.program, uw);
-            for (const part of Object.values(clusters.parts)) if (part.count) { gl.bindVertexArray(part.vao); gl.drawElementsInstanced(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0, part.count); }
+            if (godRays) godRays.bindSea(clusters.program); // #78 addendum: the shafts in front of a head seen from under the water
+            drawClusterParts(eye);
             gl.bindVertexArray(vao); gl.useProgram(program);
             if (coastTex) { gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D, coastTex); gl.activeTexture(gl.TEXTURE0); }
           });
         }
         // v29.1 fix4: walls after the floor and coral. Inner faces (front-facing, seen through the top)
         // opaque; outer faces (back-facing by the perimeter winding) blended over the real floor + coral.
-        if (!uw) timed("render:walls", () => { // #76: not from inside the water (no glowing box round the eye)
+        if (!uw && !hideFloor) timed("render:walls", SKIPPASS.includes("walls") ? () => {} : () => { // #76: not from inside the water (no glowing box round the eye)
           gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
           gl.drawElements(gl.TRIANGLES, blockMesh.wallCount, gl.UNSIGNED_INT, 0);
           gl.cullFace(gl.FRONT); gl.enable(gl.BLEND);
           gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
           gl.drawElements(gl.TRIANGLES, blockMesh.wallCount, gl.UNSIGNED_INT, 0);
           gl.disable(gl.BLEND); gl.cullFace(gl.BACK); gl.disable(gl.CULL_FACE);
+        });
+        gl.uniform2f(locs.uFloorMain, 0, 0);
+        // 0.13.1 #139: the land, a static mesh on the bed, before the sea (which is water only over it); pushed back a
+        // little so a thin sheet of water over it wins the depth test. From under the water: not drawn (#135).
+        const landOn = !!(landMesh && landMesh.count > 0 && !uw && state.island && state.island.on);
+        if (locs.uLandOn) gl.uniform1f(locs.uLandOn, landOn ? 1 : 0);
+        if (landOn) timed("render:land", SKIPPASS.includes("land") ? () => {} : () => {
+          if (vao) gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.xz);
+          gl.vertexAttribPointer(locs.xz, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, landMesh.meta);
+          gl.vertexAttribPointer(locs.meta, 4, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, landMesh.index);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          polyOffset(gl, 1.0, 1.0);
+          gl.drawElements(gl.TRIANGLES, landMesh.count, gl.UNSIGNED_INT, 0);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
         });
         gl.bindBuffer(gl.ARRAY_BUFFER, fftMesh.xz);
         gl.vertexAttribPointer(locs.xz, 2, gl.FLOAT, false, 0, 0);
@@ -5871,9 +7020,16 @@ export function createView(canvas) {
       // #58 dry hull: the ship's inside, dark and in the depth buffer, before the water (boatView.drawMask)
       // 34.33: not from under the water (the hull hides the inside from below; its near-black edge showed as a black seam)
       if (state.boat && webgl2 && !uw && boatView && boatView.drawMask(state.boat, vpMat)) { gl.bindVertexArray(vao); gl.useProgram(program); }
-      timed("render:fftMesh", () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
+      timed("render:fftMesh", SKIPPASS.includes("fftMesh") ? () => {} : () => { for (const [first, count] of ranges) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); });
+      // #131 ?flip=1: the FLIP boxes' overhangs (lip, barrel roof, detached sheets), through the sea's own program
+      if (globalThis.__flipSeaDraw) timed("render:flipsea", () => { globalThis.__flipSeaDraw(gl, program, locs.xz, locs.meta); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (spray && state.fx) /* v30.19: Break Flags only adds outlines */ timed("render:spray", () => { spray.draw(state, g, fft, vpMat, eye, fovyNow / canvas.height, uwR ? (p) => uwR.set(p, uw) : null); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (lip && state.fx) timed("render:lip", () => { lip.draw(state, g, fft, vpMat, eye); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (rockSheet && lipView.ready && state.rock) timed("render:rocksheet", () => { rockSheet.draw(state.rock, lipView.texture, vpMat, eye, sunU, state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (lipView && lipView.ready && !globalThis.__hideLip) timed("render:lip", () => { lipView.draw(vpMat, eye, sunU, lipCell(state), state.time || 0); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (globalThis.__flipDraw) timed("render:flip", () => { globalThis.__flipDraw(gl, vpMat, eye, sunU, fovyNow / canvas.height); gl.bindVertexArray(vao); gl.useProgram(program); }); // #131 ?flip=1: the FLIP boxes' spray (and the debug particles)
+      if (rockView && lipView.ready && state.rock) timed("render:rock", () => { const ws = state.fx && Number.isFinite(state.fx.speed) ? state.fx.speed : 0, wd = state.fx && Number.isFinite(state.fx.dir) ? state.fx.dir : 0; rockView.draw(lipView.texture, vpMat, eye, sunU, [ws * Math.cos(wd), ws * Math.sin(wd)], state.rock.t.T); gl.bindVertexArray(vao); gl.useProgram(program); });
+      if (breakDbg && state.breakers) { breakDbg.draw(state.breakers, vpMat, eye, fovyNow / canvas.height, state.rock || null); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (curlSheet && state.fx) timed("render:curl", () => { curlSheet.draw(state, g, fft, vpMat, eye, sunU, blockOn); gl.bindVertexArray(vao); gl.useProgram(program); });
       if (state.boat && webgl2) { if (!boatView) boatView = createBoatView(gl); boatView.draw(state.boat, vpMat, sunU, state.fx || null, eye); gl.bindVertexArray(vao); gl.useProgram(program); }
       if (globalThis.__oceanBuoy && webgl2) { if (!buoyView) buoyView = createBuoyView(gl); buoyView.draw(globalThis.__oceanBuoy, vpMat, sunU); gl.bindVertexArray(vao); gl.useProgram(program); } // v30.21

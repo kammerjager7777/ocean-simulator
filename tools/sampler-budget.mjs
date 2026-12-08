@@ -7,7 +7,7 @@ register("./query-loader.mjs", { parentURL: import.meta.url });
 
 const { seaFragmentSources, CLUSTER_FS } = await import("../src/render/view.js");
 const { fragmentSamplerNames } = await import("../src/render/samplerBudget.js");
-const { BOAT_FS } = await import("../src/render/boatView.js");
+const { BOAT_FS, BOAT_FS_TEX } = await import("../src/render/boatView.js");
 const { CAUST_FS, SH_FS } = await import("../src/render/light.js");
 
 const HEADROOM = 15;
@@ -31,6 +31,7 @@ for (const island of [false, true]) {
 }
 check("reef", CLUSTER_FS);
 check("boat", BOAT_FS);
+check("boat galleon", BOAT_FS_TEX);
 check("caust", CAUST_FS);
 check("shadow", SH_FS);
 

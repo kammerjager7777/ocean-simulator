@@ -1875,7 +1875,7 @@ void main() {
   function update(o) {
     const { physA, physB, physN, L, depth, boatView, buoyView, boat, buoy, clusters } = o;
     const lit = sunLit(o.sun);
-    info.day = globalThis.__oceanSky && globalThis.__oceanSky.storm ? 0 : lit.day; // #11 storm sky: overcast, no sun caustics or shafts
+    info.day = lit.day * (1 - Math.min(1, Math.max(0, +(globalThis.__oceanSky && globalThis.__oceanSky.storm) || 0))); // #11 storm sky: overcast, no sun caustics or shafts; #105 by degrees
     info.bisect = o.bisect || 0;
     info.sun = lit.dir;
     info.seaL = L;
