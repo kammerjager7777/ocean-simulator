@@ -137,7 +137,7 @@ const SWASH_GLSL = SWASH10 ? `uniform vec4 uSwash;
 uniform vec2 uSwashC;${RECEDE11 ? "\nuniform float uSwashT; // (#101) the wind sea's peak period (s)" : ""}
 float boreIn(vec2 p, float D, inout float eta) {
   vec2 rel = p - uSwashC;
-  float th = atan(rel.y, rel.x);
+  float th = length(rel) < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre is NaN)
   float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
   float gS = uSwash.w > 0.0 ? 1.0 - smoothstep(uSwash.z, uSwash.w, length(rel) / kL) : 1.0;
   if (gS <= 0.0) return 0.0;
@@ -180,10 +180,28 @@ ${SWELLWRAP_OLD ? `    float Hb = max(2.0 * A, uSwash.y * (D + setup) * clamp(2.
 // for 50-170 m/s; past the CFL bound the cells blew up, a column stood at the drawn bound (sweTop) and the
 // NaNs spread across the solver's square, which drew the sea down onto the bed there (the brown slab).
 // So on the rocky page (1) the forced crest and trough are both held to 0.45 D and the forced flux is the
-// linear one of that held height, and (2) every cell the pass writes is kept to the drawn bound (the
+// linear one of that held height (0.13.1 #141: only past the bench, over 3 to 5 m of water and deeper; see the
+// step's forcing and ROCKY_WALL_GLSL), and (2) every cell the pass writes is kept to the drawn bound (the
 // vertex shader's sweTop) and to a speed under 1.5 cMax less its wave speed, which keeps |u| + c inside
 // the CFL bound the step was sized for (main.js, CFL 0.25 of cMax). Neither binds on healthy water.
 const ROCKY_SWE = ISLAND_PAGE_TYPE === "rocky";
+// 0.13.1 #141: the bench runs free and the cliff reflects. The forcing above reached onto the bench (D > 1 m, tau
+// 0.22 s) and its 0.45 D cap held the 1.2-1.5 m bench to about +-0.55 m while the swell outside stood +-1.5-2.4 m: at a
+// crest the drawn water sloped down to the cliff, and the bench pumped in phase all round the island. Now the sea is
+// handed in on the drop only (the relaxation eased in over 3 to 5 m of water, the normal tau), the waves cross the bench
+// in the solver alone, and a face whose neighbour is the cliff (a dry cell, its bed more than a cell width above this
+// cell's and 0.3 m over its water) is a wall: the neighbour is this cell mirrored (the normal velocity reversed), so
+// the face passes no water and the crest reflects (a standing wave, up to twice the height at the face) instead of
+// draining into or piling against a dry cell. Once the water stands within 0.3 m of the cliff cell's bed it runs up
+// as before. ?rockswe=old: the 0.13.0 bench (forced from 1 m, no wall).
+const ROCKY_SWE_OLD = ROCKY_SWE && typeof location !== "undefined" && new URLSearchParams(location.search).get("rockswe") === "old";
+const ROCKY_WALL = ROCKY_SWE && !ROCKY_SWE_OLD;
+const ROCKY_WALL_GLSL = ROCKY_WALL ? `bool rockWall(Cell C, Cell N) {
+  return N.h < 0.02 && N.b - C.b > uDx && N.b > C.b + C.h + 0.3;
+}
+Cell mirX(Cell c) { c.u = -c.u; return c; }
+Cell mirY(Cell c) { c.v = -c.v; return c; }
+` : "";
 const ROCKY_GUARD_GLSL = ROCKY_SWE ? `vec4 sweGuard(vec4 s, float b) {
   float top = max(0.45 * uDHi, uR2) + uHs + 1.0;
   s.r = clamp(s.r, 0.0, max(0.0, top - b));
@@ -494,7 +512,7 @@ vec2 specFlux(vec2 world, float etaS, float D) {
   return inland * (etaS * uOmega / k) * faceW;
 }
 
-${SHORE_SWE_GLSL}${SWASH_GLSL}${ROCKY_GUARD_GLSL}
+${SHORE_SWE_GLSL}${SWASH_GLSL}${ROCKY_GUARD_GLSL}${ROCKY_WALL_GLSL}
 Cell specAt(vec2 world) {
   Cell c;
   c.b = bedAt(world);
@@ -540,7 +558,16 @@ ${SHORE_SWE ? `  if (D > 1.0 || w < 0.02) { etaS = shoreEta(world, etaS, D);${SW
   if (p.x == uN - 1) { RR = R; R = specAt(world + vec2(uDx, 0.0)); }
   if (p.y == 0) { BB = B; B = specAt(world - vec2(0.0, uDy)); }
   if (p.y == uN - 1) { TT = T; T = specAt(world + vec2(0.0, uDy)); }
-  float eLL = LL.h + LL.b, eL = L.h + L.b, eC = C.h + C.b, eR = R.h + R.b, eRR = RR.h + RR.b;
+${ROCKY_WALL ? `  // (#141) the cliff is a wall: a ghost of this cell, mirrored, in place of each cliff neighbour
+  {
+    bool wR = rockWall(C, R), wL = rockWall(C, L), wT = rockWall(C, T), wB = rockWall(C, B);
+    Cell nR = R, nL = L, nT = T, nB = B;
+    if (wR) { R = mirX(C); RR = mirX(nL); if (wL) RR = C; }
+    if (wL) { L = mirX(C); LL = mirX(nR); if (wR) LL = C; }
+    if (wT) { T = mirY(C); TT = mirY(nB); if (wB) TT = C; }
+    if (wB) { B = mirY(C); BB = mirY(nT); if (wT) BB = C; }
+  }
+` : ""}  float eLL = LL.h + LL.b, eL = L.h + L.b, eC = C.h + C.b, eR = R.h + R.b, eRR = RR.h + RR.b;
   float eBB = BB.h + BB.b, eB = B.h + B.b, eT = T.h + T.b, eTT = TT.h + TT.b;
   float fhR, fnR, ftR, hRkeep, fhL, fnL, ftL, hLkeep;
   float ghT, gnT, gtT, hTkeep, ghB, gnB, gtB, hBkeep;
@@ -623,7 +650,9 @@ ${SWASH10 ? `    // (#97) the sheet now stands and runs well above 0.25 m, so th
     // slower blend stays.
     float tau = D < 2.4 ? 0.22 : (D > uDHi ? 0.35 : 1.2);
     float a = 1.0 - exp(-uDt / tau);
-${ROCKY_SWE ? `    float crest = min(max(etaS, -0.45 * D), 0.45 * max(D, 0.3));
+${ROCKY_WALL ? `    // (#141) not on the bench: the sea is handed in on the drop, past 3-5 m of water, at the normal tau
+    a = (1.0 - exp(-uDt / (D > uDHi ? 0.35 : 1.2))) * smoothstep(3.0, 5.0, D);
+` : ""}${ROCKY_SWE ? `    float crest = min(max(etaS, -0.45 * D), 0.45 * max(D, 0.3));
     vec2 fC = specFlux(world, crest, D);` : SWASH10 ? `    // (#97) the bore's crest may stand to 0.8 of the water under it, on the set-up
     float crest = min(max(etaS, -0.9 * D), max(0.45 * max(D, 0.3), 0.8 * uSwash.y * (D + setup))) + setup;
     vec2 fC = flux;` : `    float crest = min(max(etaS, -0.9 * D), 0.45 * max(D, 0.3));

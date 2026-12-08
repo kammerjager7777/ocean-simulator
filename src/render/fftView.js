@@ -152,7 +152,7 @@ vec3 seaNormalPix(vec2 p, float lod) {
 `;
 
 import { BED_GLSL } from "./seabed.js";
-import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL } from "../physics/island.js";
+import { currentIsland, ISLAND_VIS_GLSL, ISLAND_PAGE_TYPE, islandBedOnce, SWE_EDGE_GLSL, sandbarBed } from "../physics/island.js";
 import { RIPPLE_GLSL } from "../physics/ripples.js";
 import { SHIP_WAKE_GLSL } from "../physics/shipFx.js";
 import { LIP_ON, LIP_SHAPE_GLSL } from "../physics/breakLip.js";
@@ -163,6 +163,23 @@ import { SHORE_ON, SHORE_DBG, SHORE_COMPS, SHORE_ROT, SHORE_WRAP_L, SHORE_WRAP_G
 // state is sampled here, in the vertex shader, and only when ?island=1, then
 // passed down as vCoast. The default ocean declares no extra sampler.
 const FFT_ISLAND = typeof location !== "undefined" && new URLSearchParams(location.search).get("island") === "1";
+// 0.13.1 #139: the land is its own static mesh (buildLandMesh, meta.w 7, drawn by view.js with this program) and the sea
+// is water only. Before, the sea sheet was also the land: land vertices sat on the bed (plus the swash film) and water
+// vertices on the moving sea, so triangles across the waterline stretched with the water corners and the sand painted
+// on them moved; on the rocky island the cliff was one band of sea triangles whose foot rode the water. Now:
+//  - LAND: rings round the island from the centre down to below the lowest trough (the bed at -2 m), on the analytic bed
+//    (islandBed in the shader), never moving; on the rocky island rings on the crown edge, across the face and on its
+//    foot, so the cliff is a fixed wall. It runs the sea's own island vertex code with no chop (join 0) and its height
+//    put back on the bed, and the sea fragment's own land paint with the cover forced to 1 (view.js): the same sand,
+//    rock, wet and damp sand (still from the live solver), shadows, sun and fog. vBedG.y is 1 on it.
+//  - SEA: in the land's footprint the sea vertex stands at least 3 cm over the bed, and its fragment is discarded where
+//    the solver's water at the pixel (shoreRead in view.js: the one read the wet sand also takes) is under 1 cm. Water
+//    meets land in the depth buffer; the land is drawn pushed back a little (polygon offset).
+//  - The floor grid, in the main view, sits 0.3 m under the bed wherever the land mesh covers it.
+// From under the water (uLandOn 0) the land mesh is not drawn and the sea is as it was (#135). ?land=old: 0.13.0.
+export const LAND_NEW = FFT_ISLAND && new URLSearchParams(globalThis.location?.search ?? "").get("land") !== "old";
+export const LAND_BOTTOM = -2.0; // the land mesh reaches down to this bed height (m), past the lowest trough
+export const LAND_SQ = 0.68; // ... and out to this cube-norm of the solver's half span (the solver is the drawn sea inside it)
 // A0: draw the existing SWE η on the reef (D < 2 m, blend 2–6 m). ?refract=0 restores the
 // film-only path. ?crestdir=1 colours the water by surface slope direction (bending debug).
 // ?circdbg=2 (v32-circle diagnosis): the vertex stage hands view.js the drawn solver's weights in vSwS.
@@ -215,7 +232,8 @@ vec3 lipMoveAt(int q, vec2 p, out float lat, out vec2 nrm, out float rst) {
 vec3 breakerMove(vec2 p) {
   vec2 d = p - uLipC.xy;
   float r = length(d);
-  if (uLipC.w <= 0.0 || r > uLipC.w) return vec3(0.0);
+  // (r < 1 mm: the vertex at the exact centre; atan(0, 0) is NaN on ANGLE/Metal and cut a hexagon hole, #140)
+  if (uLipC.w <= 0.0 || r > uLipC.w || r < 1e-3) return vec3(0.0);
   float th = atan(d.y, d.x);
   float qf = th / 6.28318531 * 720.0;
   float lat, rst; vec2 nrm;
@@ -470,7 +488,7 @@ uniform vec2 uSweOrigin;
 uniform float uSweSpan;
 uniform float uHs;
 uniform highp sampler2D coastState; // highp: the fragment stage reads it too (view.js, sweSmooth), and the two must agree
-out vec4 vCoast;
+${LAND_NEW ? "uniform float uLandOn; // (#139) 1 in the main view with the eye above the water: the land mesh is drawn, the sea is water only\nconst float LAND_BOTTOM_F = " + LAND_BOTTOM.toFixed(2) + ";\n" : ""}out vec4 vCoast;
 out vec2 vBedG;
 out float vFloorGrid;
 out float vEta;
@@ -544,11 +562,11 @@ const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float
   {
     vec2 rel = p - uIslandC;
     float rw = length(rel);
-    float th = atan(rel.y, rel.x);
+    float th = rw < 1e-3 ? 0.0 : atan(rel.y, rel.x); // (#140: atan(0, 0) at the centre)
     float kL = max(1.0 + 0.055 * sin(3.0 * th) + 0.032 * sin(5.0 * th + 1.7) + 0.018 * sin(8.0 * th + 0.4), 0.75);
     float r = rw / kL;
     float hS = 1.06 * spacing / kL;
-    if (rw > 1e-3 && r > uIsA.x - hS && r < uIsA.y + hS) {
+    if (${LAND_NEW ? "meta.w < 6.5 && " : ""}rw > 1e-3 && r > uIsA.x - hS && r < uIsA.y + hS) {
       r = r < 0.5 * (uIsA.x + uIsA.y) ? uIsA.x : uIsA.y;
       p = uIslandC + rel * (r * kL / rw);
     }
@@ -558,7 +576,7 @@ const ROCKY_SNAP_GLSL = !ROCKY_PAGE ? "  const float rockXZ = 1.0;\n" : `  float
 const ISLAND_VERT_MAIN = FFT_ISLAND ? `
   vCoast = vec4(-depth, 0.0, 1.0, 0.0);
   vBedG = vec2(0.0);
-  vFloorGrid = meta.w > 5.5 ? 1.0 : 0.0;
+  vFloorGrid = meta.w > 5.5${LAND_NEW ? " && meta.w < 6.5" : ""} ? 1.0 : 0.0;
   vEta = 0.0;
   vWet = 0.0;
 ${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coast fetch. The fetch is what was
@@ -579,14 +597,14 @@ ${SHORE_ON ? "  vSwS = vec3(0.0);\n" : ""}  // Wave height first, before any coa
   // meta.w 2 is the wall top. It stays the wave at the cut, the same height
   // the surface edge already has. Sampling the atlas there is what pulled
   // the side faces up into wedges.
-  if (meta.w < 1.5) {
-    // Ease the chop to zero across the waterline. A hard hold tore a gap
+  if (meta.w < 1.5${LAND_NEW ? " || meta.w > 6.5" : ""}) {
+${LAND_NEW ? "    // (#139) the land mesh (meta.w 7): no chop, so it stays on its own x, z\n    float notLand = meta.w > 6.5 ? 0.0 : 1.0;\n" : "    const float notLand = 1.0;\n"}    // Ease the chop to zero across the waterline. A hard hold tore a gap
     // between the FFT surface and the sheet.
-    float join = smoothstep(0.02, 0.7, D);
+    float join = notLand * smoothstep(0.02, 0.7, D);
     vec2 xz = mix(p, xzWave, join * rockXZ);
     yBed = islandBed(xz);
     D = max(0.0, -yBed);
-    join = smoothstep(0.02, 0.7, D);
+    join = notLand * smoothstep(0.02, 0.7, D);
     xz = mix(p, xzWave, join * rockXZ);
     yBed = islandBed(xz);
     float yWave = yWave0 * join;
@@ -643,7 +661,7 @@ ${CIRC_DBG === 2 ? "    vSwS = vec3(sweEdge, sweWgt, 1.0 - tS * tS * (3.0 - 2.0 
 ${ROCKY_PAGE ? "    vBedG.x = (yBed > 0.0 && yBed + 0.02 >= yWave) ? 1.0 : 0.0;\n" : ""}    // A0: on the reef, tilt the vertex normal to the SWE surface so bent crests shade.
     // A0b: central differences over 3 m of the solver's own surface (bed + h). The one-sided
     // 1 m step against the blended y picked up cell-scale steps and drew the reef in blotches.
-    float nS = sweWgt * smoothstep(-0.06, 0.4, D);
+    float nS = notLand * sweWgt * smoothstep(-0.06, 0.4, D);
     if (nS > 0.02) {
       float eS = 1.5;
       vec3 sxp = sweBlur(xz + vec2(eS, 0.0));
@@ -702,7 +720,7 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
 ` : ""}    }
     // Smooth onto the bed normal through the waterline. A hard yBed test
     // switched the normal per vertex and drew the mesh along the join.
-    float nK = smoothstep(-0.4, -0.02, yBed) * (1.0 - join);
+    float nK = ${LAND_NEW ? "notLand < 0.5 ? 1.0 : " : ""}smoothstep(-0.4, -0.02, yBed) * (1.0 - join);
     if (nK > 0.001) {
       float eN = 1.6;
       float bx = islandBed(xz + vec2(eN, 0.0)) - islandBed(xz - vec2(eN, 0.0));
@@ -711,7 +729,11 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
       vNormal = normalize(mix(vNormal, nBed, clamp(nK, 0.0, 1.0)));
       vSea.w *= 1.0 - clamp(nK, 0.0, 1.0);
     }
-  } else if (meta.w > 5.5) {
+${LAND_NEW ? `    // (#139) the land mesh lies on the bed, whatever the water does (vEta above keeps the live water level for the paint);
+    // the sea, in the land's footprint, stands at least 3 cm over it (where it is drier than 1 cm the fragment drops it)
+    if (notLand < 0.5) { vWorld.y = yBed; vBedG.y = 1.0; }
+    else if (uLandOn > 0.5 && yBed > LAND_BOTTOM_F) vWorld.y = max(vWorld.y, yBed + 0.03);
+` : ""}  } else if (meta.w > 5.5) {
     // Floor grid. The drawn bank is the physics bed through the visual map
     // (islandFloorV): real height in the shallows; squeezed onto the drawn 38%
     // floor only when the whole wall is on the shelf, the real bed otherwise.
@@ -724,7 +746,9 @@ ${CIRC_DBG === 2 ? "        }" : "        vSwS = clamp(nS * okN, 0.0, 1.0) * vec
     // Rocky: above the water the land is the surface mesh. The floor's cliff runs only 7-10 cm behind
     // that face, and at 150 m+ the two fought in the depth buffer (pale floor triangles on the rock).
     // Its dry part is kept under the sea instead, out of sight under the crown.
-${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE ? `    const float FLOOR_MAIN_DROP = 0.3;
+${ROCKY_PAGE ? (LAND_NEW ? `    // (#139) and in the main view 0.3 m under the bed wherever the land mesh covers it
+    vWorld.y = min(vWorld.y, -0.35) - uFloorMain.x * 0.3 * smoothstep(LAND_BOTTOM_F - 0.3, LAND_BOTTOM_F, vWorld.y);
+` : "    vWorld.y = min(vWorld.y, -0.35);\n") : ""}${!ROCKY_PAGE ? `    const float FLOOR_MAIN_DROP = 0.3;
     // Issue #10: on the beach and reef pages the floor grid's dry part lay on the bed too, the same
     // height as the land sheet (the surface mesh, drawn on the bed above the water) but on its own,
     // coarser triangles: across the crown's relief one mesh's chords stood a few centimetres above the
@@ -740,7 +764,8 @@ ${ROCKY_PAGE ? "    vWorld.y = min(vWorld.y, -0.35);\n" : ""}${!ROCKY_PAGE ? `  
     // water and +0.1 m was kept off the land sheet by polygonOffset alone, and where a GPU's depth test let
     // the floor win it drew flat grey. Under -0.3 m the main view's floor is below 0.3 m of opaque sea, so
     // nothing seen moves. The larger of the two drops, not their sum.
-    vWorld.y -= max(${CROWNGREY_OLD ? "0.0" : "0.15 * smoothstep(0.1, 0.45, vWorld.y)"}, uFloorMain.x * FLOOR_MAIN_DROP * smoothstep(-0.3, -0.1, vWorld.y));
+    // (#139: with the land mesh, the main view's floor is under the bed wherever that mesh covers it, down to LAND_BOTTOM)
+    vWorld.y -= max(${CROWNGREY_OLD ? "0.0" : "0.15 * smoothstep(0.1, 0.45, vWorld.y)"}, uFloorMain.x * FLOOR_MAIN_DROP * ${LAND_NEW ? "smoothstep(LAND_BOTTOM_F - 0.3, LAND_BOTTOM_F, vWorld.y)" : "smoothstep(-0.3, -0.1, vWorld.y)"});
     // ?floorlift= (dev, #130): lifts the main view's floor grid, to stand in for a GPU whose depth test
     // loses the floor-vs-sheet fight (0 in the scene pass and by default).
     vWorld.y += uFloorMain.y;
@@ -1430,7 +1455,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
   // v29: wall-top vertices (meta.w 2) are computed exactly like the surface vertex at the same
   // x, z (same code path), so the wall top IS the surface edge; wall-bottom (3) and floor (4)
   // vertices sit at the floor depth. Nothing here is written back to the physics.
-  vKind = meta.w > 3.5 ? 2.0 : meta.w > 1.5 ? 1.0 : 0.0;
+  vKind = ${LAND_NEW ? "meta.w > 6.5 ? 0.0 : " : ""}meta.w > 3.5 ? 2.0 : meta.w > 1.5 ? 1.0 : 0.0;
   if (meta.w < 2.5) vWorld.y += ripple(vWorld.xz).x + shipWake(vWorld.xz).x; // v30.23 ripple touch / buoy wake; #67 the ship's Kelvin wake (drawn only; not physics)
   // v29.1: the surface never dips through the floor (a 5 cm skin of water is always left); the
   // wall top follows the same clamp. A no-op at depth (troughs never reach -depth there).
@@ -1439,7 +1464,7 @@ ${SHORE_PIXW}${SEAM_DBG_V}  // v29.1 fix2: edge vertices move with the full chop
   // v29.1 fix2: the wall bottom (3) keeps the same horizontal shift as its wall-top vertex, so the
   // walls stay vertical under the stretched outline and the floor (a fan to those bottom vertices,
   // see buildBlockMesh) follows it: no gap, no sky under the water. The floor centre (4) stays put.
-  if (meta.w > 2.5) {
+  if (meta.w > 2.5${LAND_NEW ? " && meta.w < 6.5" : ""}) {
     // Visual cut only. Physics depth and the buoy HUD stay on the real depth.
     // The drawn floor and the wall bottom sit at 38% of the real column so
     // the side is not a 40 m slab. The island lift below puts the shallows back.
@@ -1656,4 +1681,68 @@ export function visibleRanges(chunks, vp, m, eye = null, thinD = Infinity, f2b =
     }
   }
   return out;
+}
+
+// 0.13.1 #139: the land mesh (see LAND_NEW). Rings round the island centre at lump-normalised radii rho (the bed's own
+// radius: r = rho k(theta), k the 3-5-8 lobed lump of island.js), from a centre vertex out to where the bed is under
+// LAND_BOTTOM at every bearing. The rings are closer where the bed is steep (at most 8 cm of bed between two rings,
+// 0.3-1.0 m apart) and each ring has a vertex every ~0.5 m along it; neighbouring rings are stitched whatever their
+// counts. On the rocky island the crown edge (Rberm) and the cliff foot (Rshore) are rings, with five more across the
+// face, so the cliff is a clean wall that never moves. Only x, z here: the shader puts each vertex on the analytic bed.
+// meta (0, 0, 0, 7). I: the island profile (useIsland); bed(x, z): its bed (sandbarBed).
+export function buildLandMesh(I, depth, bed = (x, z) => sandbarBed(x, z, depth, I)) {
+  const kOf = (th) => Math.max(1 + 0.055 * Math.sin(3 * th) + 0.032 * Math.sin(5 * th + 1.7) + 0.018 * Math.sin(8 * th + 0.4), 0.75);
+  const NB = 48, cx = I.cx || 0, cz = I.cz || 0;
+  const bedAt = (rho, th) => { const r = rho * kOf(th); return bed(cx + r * Math.cos(th), cz + r * Math.sin(th)); };
+  // out to the last radius where any bearing's bed is over LAND_BOTTOM (sandbars included), within half the box
+  // (#139) only where the solver is the drawn sea: inside LAND_SQ of its square (rho k <= LAND_SQ half; the cube-norm is at
+  // most the Euclidean). Sandbars past it stay under the FFT sea, which never drops under the bed.
+  const half = I.sweSpan > 0 ? 0.5 * I.sweSpan : 0.5 * (I.size || 250);
+  const sc = I.sweSpan > 0 ? [(I.sweOx ?? -half) + half, (I.sweOz ?? -half) + half] : [cx, cz];
+  const inSq = (x, z) => Math.cbrt(Math.abs(x - sc[0]) ** 3 + Math.abs(z - sc[1]) ** 3) < (LAND_SQ - 0.02) * half;
+  const rLim = Math.max(20, 0.5 * (I.size || 250));
+  let rhoMax = 0;
+  for (let b = 0; b < NB; b += 1) {
+    const th = (2 * Math.PI * b) / NB;
+    for (let rho = 0; rho < rLim; rho += 0.25) { const r = rho * kOf(th); if (!inSq(cx + r * Math.cos(th), cz + r * Math.sin(th))) break; if (bedAt(rho, th) > LAND_BOTTOM) rhoMax = Math.max(rhoMax, rho); }
+  }
+  rhoMax += 1.0;
+  const forced = [];
+  if (I.type === "rocky" && I.Rshore > I.Rberm) {
+    for (let i = 0; i <= 6; i += 1) forced.push(I.Rberm + ((I.Rshore - I.Rberm) * i) / 6);
+  }
+  const rings = [0];
+  let rho = 0;
+  while (rho < rhoMax) {
+    let sl = 0;
+    for (let b = 0; b < 16; b += 1) { const th = (2 * Math.PI * b) / 16; sl = Math.max(sl, Math.abs(bedAt(rho + 0.2, th) - bedAt(rho, th)) / 0.2); }
+    let next = rho + Math.min(1.0, Math.max(0.3, 0.08 / Math.max(sl, 1e-3)));
+    const f = forced.find((x) => x > rho + 1e-3 && x < next + 0.15);
+    if (f !== undefined) next = f;
+    rho = Math.min(next, rhoMax);
+    rings.push(rho);
+  }
+  const pos = [cx, cz], ring0 = [[0]];
+  for (let k = 1; k < rings.length; k += 1) {
+    const n = Math.min(4096, Math.max(8, 8 * Math.ceil((2 * Math.PI * rings[k] * 1.12) / 0.5 / 8)));
+    const ids = [];
+    for (let i = 0; i < n; i += 1) {
+      const th = (2 * Math.PI * i) / n, r = rings[k] * kOf(th);
+      ids.push(pos.length / 2); pos.push(cx + r * Math.cos(th), cz + r * Math.sin(th));
+    }
+    ring0.push(ids);
+  }
+  const index = [];
+  for (let k = 1; k < ring0.length; k += 1) {
+    const A = ring0[k - 1], B = ring0[k], nA = A.length, nB = B.length;
+    if (nA === 1) { for (let j = 0; j < nB; j += 1) index.push(A[0], B[j], B[(j + 1) % nB]); continue; }
+    let i = 0, j = 0;
+    while (i < nA || j < nB) {
+      if (i < nA && (j >= nB || (i + 1) / nA <= (j + 1) / nB)) { index.push(A[i], A[(i + 1) % nA], B[j % nB]); i += 1; }
+      else { index.push(A[i % nA], B[(j + 1) % nB], B[j]); j += 1; }
+    }
+  }
+  const nV = pos.length / 2, meta = new Float32Array(nV * 4);
+  for (let v = 0; v < nV; v += 1) meta[v * 4 + 3] = 7;
+  return { xz: new Float32Array(pos), meta, index: new Uint32Array(index), rings: rings.length, rhoMax, verts: nV };
 }
