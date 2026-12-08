@@ -180,7 +180,7 @@ void main() {
   float life = aPos.w - (mist ? 1.0 : spray ? 0.35 : bub ? 0.25 : 1.0) * tau;
   float age = clamp(1.0 - life / 2.8, 0.0, 1.0);
   float m = mist ? uMist.y : spray ? 0.10 * (fly ? uLipSz : 1.0) : bub ? 0.5 : mix(0.3, 0.7, age);
-  float cap = spray || mist ? 10.0 : 28.0;
+  float cap = spray || mist ? 10.0 : 18.0;   // (round 26d: 28 px dipped the min fps under 12 in 2 reps of 3)
   float px = m / max(gl_Position.w * uPx, 1e-5), ps = clamp(px, 1.5, cap);
   gl_PointSize = ps;
   // the weight falls by the area the cap took off (thin far foam, not a bigger blob near the camera)
