@@ -487,8 +487,8 @@ export const BUOY_LAMP_Y = 4.4;
 // ones first, then the double-sided ones (drawn with the back faces' normals turned round).
 // SHIP_LIFT: the hull, the black sails and the rigging are 0.000-0.024 linear; +0.008 keeps their hue and
 // keeps them from going flat black in Storm's light (the white and the deck's brown barely move).
-const SHIP_URL = "assets/ship.glb?v=0.13.1", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
-const GALLEON_URL = "assets/galleon.glb?v=0.13.1";
+const SHIP_URL = "assets/ship.glb?v=0.14.0", SHIP_S = 0.59, SHIP_CX = -1.6, SHIP_KEEL = 0.26, SHIP_LIFT = 0.008;
+const GALLEON_URL = "assets/galleon.glb?v=0.14.0";
 let shipMesh = null, shipLoad = null;
 function loadShip() {
   if (shipLoad || typeof fetch !== "function") return;
@@ -929,7 +929,7 @@ function loadShipTex(gl, layers) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null); gl.activeTexture(gl.TEXTURE0);
       if (--st.left === 0) finish();
     });
-  const base = "assets/", v = "?v=0.13.1";
+  const base = "assets/", v = "?v=0.14.0";
   Promise.all([...A.map((f, i) => put(st.a, i, base + f + v)), ...S.map((f, i) => put(st.s, i, base + f + v))])
     .catch((e) => console.warn("galleon textures not loaded:", e && e.message));
   return st;

@@ -18,6 +18,8 @@ Versioning reset in Dec 2026: 0.9.0 alpha follows 34.38. Semantic versioning fro
 
 0.11.1: the sea under water the colour it is from above (#107), a see-through Snell window with the sky, clouds and the ship above the water (#108), the right-hand cards and Stats in Layers, no Solo, a tidier menu (#109), shore foam as white as the whitecaps (#110), a dashed ghost while dragging the seabed depth (#111).
 
+0.14.0: FLIP breaking waves, opt-in with `?flip=1` on an island (a particle-water box at each breaking crest: the lip, the barrel and the splash), with lace foam on its broken water by default (`?foam=0` the old look, `?foamtail=1` a long tail) (#131, #161); on the beach a 4 m default swell, a 4 m swell cap and a gentler seabed to the sandbar; and the 0.13.1 shore fixes below (#139-#141). FLIP debug views (box, particles, FLIP anywhere, slow-mo) show with `?fliptest=1` (#158).
+
 0.13.1: the island shore holds still and the rock bench runs free, on top of 0.13.0:
 - the land is a static mesh on the bed and the sea is water only, one swash read for its shape and colour; `?land=old` brings back the 0.13.0 shore (#139).
 - no hexagon hole at the island centre: atan(0, 0) there went NaN (#140).
