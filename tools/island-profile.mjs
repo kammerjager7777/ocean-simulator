@@ -25,8 +25,10 @@ const { bedRelief, VISUAL_CUT, cutOf, cutT, drawnDepth, abyssOf, openBedY, bedY 
 const { islandAt, sandbarBed, islandVisMap, islandFloorSink, islandDrawnShelf, islandUniformVecs, islandCoreGlsl, ISLAND_DEFAULTS, SHELF_DEFAULT, maxShelfDepth, clampShelfDepth, SHELF_MIN, SHELF_FINE, SHELF_MAX } = I_;
 
 const fails = [];
-// Brief 24: BEDRAMP=1 node tools/island-profile.mjs runs every check with the beach's two-part toe (?bedramp=1).
-const RAMP = process.env.BEDRAMP ? { slope: Number(process.env.BEDRAMP) === 1 ? 0.2 : Number(process.env.BEDRAMP), knee: Number(process.env.BEDRAMPD) || 5 } : null;
+// Brief 24/25: the beach's two-part toe is on by default (?bedramp, 0.2 to 5 m); BEDRAMP=0 runs every check with the
+// old toe (?bedramp=0); BEDRAMP=<slope> (and BEDRAMPD=<knee m>) another ramp.
+const RAMP_V = process.env.BEDRAMP === undefined || process.env.BEDRAMP === "" ? 1 : Number(process.env.BEDRAMP);
+const RAMP = RAMP_V > 0 ? { slope: RAMP_V === 1 ? 0.2 : RAMP_V, knee: Number(process.env.BEDRAMPD) || 5 } : null;
 const setReefMode = (m) => I_.setReefMode({ ...m, ramp: RAMP });
 setReefMode({ old: false });
 const fail = (msg) => { fails.push(msg); };

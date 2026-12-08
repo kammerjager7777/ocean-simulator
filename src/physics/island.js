@@ -87,7 +87,7 @@ let reefSeed = REEF_SEED;
 // before it counts as forced, and the 1:10 nearshore zone ends by half the room (was 3/4), so the drop-off starts there.
 const BEACH_SHELF_OLD = REEF_Q.get("beachshelf") === "old";
 let beachShelfOld = BEACH_SHELF_OLD;
-// Brief 24 (#159), ?bedramp= (beach only, off by default): the toe seaward of the bar is a two-part
+// Brief 24 (#159), ?bedramp= (beach only; brief 25: on by default, ?bedramp=0 the old toe): the toe seaward of the bar is a two-part
 // approach, a gentle ramp at a slope of BED_RAMP.slope (?bedramp=1: 0.2; or the slope itself, 0.05-0.5)
 // from the end of the nearshore zone (Rt0) down to BED_RAMP.knee m (?bedrampd=, default 5), then a
 // steeper scarp to the shelf, its foot at the shallowest wall radius (Rwall) instead of Rland. The bar,
@@ -95,8 +95,9 @@ let beachShelfOld = BEACH_SHELF_OLD;
 // the two parts fit in the room (islandShape). The worker gets it from the bake (setReefMode).
 const BED_RAMP_Q = REEF_Q.get("bedramp");
 const BED_RAMP = (() => {
-  const v = Number(BED_RAMP_Q);
-  if (BED_RAMP_Q === null || BED_RAMP_Q === "" || !Number.isFinite(v) || v <= 0) return null;
+  // Brief 25: on by default (no ?bedramp, or not a number = 0.2 / 5 m); ?bedramp=0 the old toe exactly.
+  const v = BED_RAMP_Q === null || BED_RAMP_Q === "" || !Number.isFinite(Number(BED_RAMP_Q)) ? 1 : Number(BED_RAMP_Q);
+  if (v <= 0) return null;
   const kq = Number(REEF_Q.get("bedrampd"));
   return { slope: v === 1 ? 0.2 : Math.min(0.5, Math.max(0.05, v)), knee: Number.isFinite(kq) && kq > 0 ? Math.min(15, Math.max(2, kq)) : 5 };
 })();
