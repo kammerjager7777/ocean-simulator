@@ -2329,7 +2329,7 @@ const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
 const FLIP_FULLMESH = FLIP_FULLMESH_MODE > 0;   // (brief 15, #160) the box drawn by its own mesh only: no sheet inside it (flipBoxes.js FULLMESH)
 const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
 const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
-const FLIP_FOAM = FLIP_Q.get("foam") === "1";   // (brief 26, #161) the box's aeration as broken lace, not a flat sheet (flipBoxes.js FOAM)
+const FLIP_FOAM = FLIP_Q.get("foam") !== "0";   // (brief 26, #161) the box's aeration as broken lace, not a flat sheet (flipBoxes.js FOAM)
 // (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)
 // before the whitening ramps. 2 by default (round 10a: the splash-up's curtain white where it was grey-teal; the lip in
 // flight stays clear, it has no aeration); 0 = step 9

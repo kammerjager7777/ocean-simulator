@@ -358,12 +358,12 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   // lip still in the air as well: the breaking lip throws spray before the splash-up. 0 = step 6's rule (spray only where the
   // lip has landed). The lip's own water and its aeration are not touched.
   const LIPSPRAY = clamp(num("fliplipspray", 0), 0, 4);
-  const FOAM = q.get("foam") === "1";
+  const FOAM = q.get("foam") !== "0";   // (brief 27) on by default; ?foam=0 the old look exactly
   // (brief 26 stage 2) with ?foam=1 a freed stretch's foam mask stays ~30 s (its fade 5 s -> 12 s, kept 30 s), and layFoam
   // lays more, smaller, lace-broken patches: up to 32 a frame (192 at free), each a 0.5-1.2 m splat and a smaller satellite
   // off it, brighter fresh and heavier residual; columns already dense with foam are picked less (the emission limit)
-  // (?foamtail=0: stage 1 only)
-  const FOAM2 = FOAM && q.get("foamtail") !== "0";
+  // (brief 27) the long tail only with ?foamtail=1 (and never with ?foam=0)
+  const FOAM2 = FOAM && q.get("foamtail") === "1";
   const GHOST_T = FOAM2 ? 30 : GHOST_T0, MASK_T = FOAM2 ? 12 : 5;   // (brief 26, #161) whitewater look (FOAM_VS / FOAM_FS; view.js FLIP_FOAM); off by default
   // ?fliplipsz= the in-flight spray's sprite size (x; its weight / the same): 1 = the landed spray's (round 11d: rows of bright dots along the lip from q3)
   const LIPSZ = clamp(num("fliplipsz", 1), 1, 6);

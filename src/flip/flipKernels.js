@@ -202,7 +202,7 @@ const AI32 = "array<atomic<i32>>", AU32 = "array<atomic<u32>>";
 // x/z walls are open, and it has four more kernels: relax, relaxP, shift, fracK. Without it: the tank's, as in 2a.
 // (brief 26 stage 2, #161) ?foam=1: the splash-up. Trapped air (in water that has been through the jet's impact, the
 // impact rows) rolls 2.6 x instead of 1.5 x, so the second plume throws spray and foam. Box only; off: the same text.
-const FOAM_SPLASH = typeof location !== "undefined" && new URLSearchParams(location.search).get("foam") === "1" && new URLSearchParams(location.search).get("foamtail") !== "0";
+const FOAM_SPLASH = typeof location !== "undefined" && new URLSearchParams(location.search).get("foam") !== "0" && new URLSearchParams(location.search).get("foamtail") === "1";   // (brief 27: ?foamtail=1 only)
 export function flipKernels(bedWgsl, { box = false } = {}) {
   const K = {};
   const BOX = !!box;
