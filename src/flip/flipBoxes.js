@@ -156,6 +156,61 @@ void main() {
   vAl *= spray ? uKinds.x : uKinds.y;
   if (aPos.w <= 0.0 || kind < 0.5 || kind > 2.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }`;
+
+// (brief 26, #161) ?foam=1: the diffuse particles as whitewater. Foam is a lit white lace sprite (0.3-0.7 m, growing as
+// it ages; the lace is the particle's own noise, so it does not crawl as the foam moves), alpha only builds to opaque
+// where sprites overlap; spray small and bright; bubbles (kind 3) a faint blue-white additive haze under the surface,
+// drawn a little toward the eye so the haze shows through the top of the water. One pass, premultiplied alpha.
+const FOAM_VS = `#version 300 es
+layout(location = 0) in vec4 aPos; layout(location = 1) in vec4 aVel;
+uniform mat4 viewProj; uniform vec4 uFrame; uniform float uTau; uniform float uPx; uniform float uK;
+uniform vec2 uLand; uniform vec2 uKinds; uniform float uLip; uniform float uLipSz; uniform vec2 uMist; uniform vec3 uEye;
+out float vAl; out float vKind; out float vSeed;
+void main() {
+  bool mist = aVel.w > 9.5;
+  float kind = aVel.w - (mist ? 10.0 : 0.0), tau = uTau;
+  bool spray = kind < 1.5, bub = kind > 2.5;
+  vec3 q = aPos.xyz + aVel.xyz * min(tau, spray ? 3.0 : 0.25);
+  if (spray) q.y -= mist ? 2.0 * tau * tau : 4.905 * tau * tau;
+  vec2 ex = uFrame.zw, ez = vec2(-ex.y, ex.x);
+  vec3 w = vec3(uFrame.x + q.x * ex.x + q.z * ez.x, q.y, uFrame.y + q.x * ex.y + q.z * ez.y);
+  if (bub) w += normalize(uEye - w) * 0.6;
+  gl_Position = viewProj * vec4(w, 1.0);
+  bool fly = aPos.z < uLand.x || aPos.z > uLand.y;
+  float life = aPos.w - (mist ? 1.0 : spray ? 0.35 : bub ? 0.25 : 1.0) * tau;
+  float age = clamp(1.0 - life / 2.8, 0.0, 1.0);
+  float m = mist ? uMist.y : spray ? 0.10 * (fly ? uLipSz : 1.0) : bub ? 0.5 : mix(0.3, 0.7, age);
+  float cap = spray || mist ? 10.0 : 28.0;
+  float px = m / max(gl_Position.w * uPx, 1e-5), ps = clamp(px, 1.5, cap);
+  gl_PointSize = ps;
+  // the weight falls by the area the cap took off (thin far foam, not a bigger blob near the camera)
+  float cov = clamp(px * px / 2.25, 0.0, 1.0) * min(1.0, ps * ps / max(px * px, 1e-6) * 4.0);
+  vAl = uK * (spray ? 0.85 : bub ? 0.07 : 0.34) * cov * smoothstep(0.0, 0.3, life);
+  if (fly && !mist) vAl *= spray ? uLip : 0.0;
+  if (mist) vAl = min(vAl * (kind < 1.5 ? 0.35 / 0.85 : 0.0) * uMist.x, 0.9);
+  vAl *= spray ? uKinds.x : uKinds.y;
+  vKind = kind; vSeed = fract(float(gl_VertexID) * 0.6180339) * 97.0;
+  if (aPos.w <= 0.0 || kind < 0.5 || kind > 3.5 || vAl <= 0.003) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+}`;
+const FOAM_FS = `#version 300 es
+precision highp float;
+uniform vec3 dayTint;
+in float vAl; in float vKind; in float vSeed; out vec4 o;
+float h2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h2(i), h2(i + vec2(1.0, 0.0)), f.x), mix(h2(i + vec2(0.0, 1.0)), h2(i + vec2(1.0, 1.0)), f.x), f.y); }
+void main() {
+  vec2 c = gl_PointCoord * 2.0 - 1.0; float r2 = dot(c, c);
+  if (r2 > 1.0 || vAl <= 0.003) discard;
+  vec3 lit = clamp(dayTint + vec3(0.22, 0.25, 0.30), 0.0, 1.0);   // the sun's tint with a sky-ambient floor: white, never grey-blue
+  if (vKind > 2.5) { float a = vAl * (1.0 - r2) * (1.0 - r2); o = vec4(vec3(0.6, 0.88, 0.92) * lit * a, 0.0); return; }
+  if (vKind < 1.5) { float a = vAl * exp(-3.0 * r2); o = vec4(lit * a, a); return; }
+  vec2 p = c * 2.6 + vSeed;
+  float n = 0.6 * vn(p) + 0.4 * vn(p * 2.3 + 7.1);
+  float lace = smoothstep(0.42, 0.62, n + 0.3 * (1.0 - r2) - 0.12);
+  float a = vAl * lace * (1.0 - smoothstep(0.55, 1.0, r2));
+  o = vec4(lit * a, a);
+}`;
 const PART_VS = `#version 300 es
 layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aVel; layout(location = 2) in uint aFlags;
 uniform mat4 viewProj; uniform vec4 uFrame; uniform vec2 uPx; uniform float uC; uniform vec2 uClip; uniform vec2 uSz;
@@ -303,6 +358,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   // lip still in the air as well: the breaking lip throws spray before the splash-up. 0 = step 6's rule (spray only where the
   // lip has landed). The lip's own water and its aeration are not touched.
   const LIPSPRAY = clamp(num("fliplipspray", 0), 0, 4);
+  const FOAM = q.get("foam") === "1";   // (brief 26, #161) whitewater look (FOAM_VS / FOAM_FS; view.js FLIP_FOAM); off by default
   // ?fliplipsz= the in-flight spray's sprite size (x; its weight / the same): 1 = the landed spray's (round 11d: rows of bright dots along the lip from q3)
   const LIPSZ = clamp(num("fliplipsz", 1), 1, 6);
   // (brief 12, #157) ?flipmist=k: the solver sheds fine mist off the wave crest (flipKernels g2p) at k x the crest's spray rate:
@@ -388,8 +444,8 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     await flipCompileAll(device, [...flipSolverSources(BOX_BED_WGSL, { box: true }), ...flipSurfaceSources(flipPrelude(BOX_BED_WGSL), VCAP, ICAP, { box: true, blob: BLOB, thin: LIPFOAM !== 2 })]);
     sprayProg = glProgram(gl, SPRAY_VS, SPRAY_FS, "flip spray");
     for (const k of ["viewProj", "uTau", "uPx", "uK", "dayTint", "uFr", "uLand", "uLip", "uLipSz"]) SU[k] = gl.getUniformLocation(sprayProg, k);
-    diffProg = glProgram(gl, DIFF_VS, SPRAY_FS, "flip diffuse");
-    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand", "uKinds", "uLip", "uLipSz", "uMist"]) DU[k] = gl.getUniformLocation(diffProg, k);
+    diffProg = FOAM ? glProgram(gl, FOAM_VS, FOAM_FS, "flip foam") : glProgram(gl, DIFF_VS, SPRAY_FS, "flip diffuse");
+    for (const k of ["viewProj", "uFrame", "uTau", "uPx", "uK", "dayTint", "uLand", "uKinds", "uLip", "uLipSz", "uMist", ...(FOAM ? ["uEye"] : [])]) DU[k] = gl.getUniformLocation(diffProg, k);
     // the sea's atlas of stretch fields (RGBA16F, filtered): height, weight, overhang, foam mask
     { const t0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
       atlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, atlas);
@@ -2089,6 +2145,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
       }
       // (step 4) the diffuse particles: spray and foam sprites
       gl.useProgram(diffProg);
+      if (FOAM) { gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); gl.uniform3f(DU.uEye, eye[0], eye[1], eye[2]); }
       gl.uniform2f(DU.uKinds, NOSPR.includes("spray") ? 0 : 1, NOSPR.includes("foam") ? 0 : 1);
       gl.uniformMatrix4fv(DU.viewProj, false, vp); gl.uniform1f(DU.uPx, radPx > 0 ? radPx : 0.001);
       gl.uniform3f(DU.dayTint, day ? day[0] : 1, day ? day[1] : 1, day ? day[2] : 1); gl.uniform1f(DU.uLip, LIPSPRAY); gl.uniform1f(DU.uLipSz, LIPSZ); gl.uniform2f(DU.uMist, MIST > 0 ? MIST_W : 0, MIST_SZ);

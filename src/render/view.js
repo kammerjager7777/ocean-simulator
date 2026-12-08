@@ -2329,6 +2329,7 @@ const FLIP_SHDBG = FLIP_Q.get("flipshdbg") === "1";
 const FLIP_FULLMESH = FLIP_FULLMESH_MODE > 0;   // (brief 15, #160) the box drawn by its own mesh only: no sheet inside it (flipBoxes.js FULLMESH)
 const FLIP_DBG8 = FLIP_Q.get("flipshdbg") === "2";   // (step 8) red = the cavity weight (a mesh pixel's), green = the stretch's weight, blue = the lip's shadow (sun cut) / white = the mouth's reflection on the lip; a mesh pixel at half brightness
 const FLIP_THICK = FLIP_Q.get("flipthick") !== "0";
+const FLIP_FOAM = FLIP_Q.get("foam") === "1";   // (brief 26, #161) the box's aeration as broken lace, not a flat sheet (flipBoxes.js FOAM)
 // (brief 10, #154) ?flipww=k: the box's whitewater (its aeration: impact foam on landed rows only, mesh and sheet) x (1 + k)
 // before the whitening ramps. 2 by default (round 10a: the splash-up's curtain white where it was grey-teal; the lip in
 // flight stays clear, it has no aeration); 0 = step 9
@@ -2752,7 +2753,25 @@ function flipSeaFs(src) {
   // (step 4) whitewater from the box: a mesh pixel's aeration (vFlip.y - 1) and the sheet's column aeration (vFlip.x) are
   // foam cover, drawn with the sea's own fresh-foam look (opaque, lit white). No sampler.
   const fc = "    color = mix(waterB, foamCol, fa);";
-  if (src.split(fc).length === 2) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
+  if (src.split(fc).length === 2 && FLIP_FOAM) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
+      if (fwF > 0.0) {
+        // (brief 26) a world-anchored two-octave noise breaks the edge: thick aeration covers, thin only on the noise's peaks
+        // (lace with holes); a ring of lace at the leading edge; at most 0.9 so the water shows through
+        vec2 fp = vSea.xy * 1.6; float fn = 0.0, am = 0.6;
+        for (int k = 0; k < 2; k++) {
+          vec2 fi = floor(fp), ff = fract(fp); ff = ff * ff * (3.0 - 2.0 * ff);
+          float a00 = fract(sin(dot(fi, vec2(127.1, 311.7))) * 43758.5453), a10 = fract(sin(dot(fi + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
+          float a01 = fract(sin(dot(fi + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453), a11 = fract(sin(dot(fi + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+          fn += am * mix(mix(a00, a10, ff.x), mix(a01, a11, ff.x), ff.y); fp = fp * 2.3 + 7.1; am = 0.4;
+        }
+        float thr = 0.12 + 0.7 * (1.0 - fn);
+        float fwL = smoothstep(thr - 0.12, thr + 0.12, fwF);
+        float ring = smoothstep(0.05, 0.25, fwF) * (1.0 - smoothstep(0.3, 0.55, fwF)) * smoothstep(0.55, 0.72, fn);
+        float fw = max(fwL, ring);
+        foamCol = mix(foamCol, foamWhiteG, 0.9 * fw); fa = max(fa, 0.9 * fw);
+      } }
+` + fc);
+  else if (src.split(fc).length === 2) src = src.replace(fc, `    { float fwF = vFlip.y > 0.5 ? smoothstep(0.08, 0.5, ${(1 + FLIP_WW).toFixed(3)} * (vFlip.y - 1.0)) : smoothstep(0.05, 0.6, ${(1 + FLIP_WW).toFixed(3)} * vFlip.x);
       if (fwF > 0.0) { foamCol = mix(foamCol, foamWhiteG, 0.85 * fwF); fa = max(fa, fwF); } }
 ` + fc);
   else console.info("[flip] sea shader: the foam hook was not found (whitewater from the box is off)");
