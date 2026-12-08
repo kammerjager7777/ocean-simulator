@@ -84,8 +84,12 @@ const KEYS_HTML = `<div class="hk-head"><span class="l1 plate">Keyboard controls
 // Swell-row slider shape (a16ee5e): a value at the right of the row, dragged left and right (v23.css .hrow.hsl)
 const slideRowHtml = (id, name, label) => `<div class="hrow hsl" id="${id}" role="slider" tabindex="0" aria-label="${label}"><span class="nm l1"><span class="plate">${name}</span></span><span class="n4 plate val" id="${id}-v"></span></div>`;
 // #52 the settings groups: the top level is these rows; each opens its own panel over the whole column
-// #158 (temporary) ?flip=1 adds a "FLIP test" group after Boat; without it GROUPS and the HUD's DOM are as before
-const FLIP_HUD = new URLSearchParams(location.search).get("flip") === "1";
+// #158 (temporary) ?flip=1 with ?fliptest=1 or any FLIP debug flag (flipanywhere, flipshowbox, flipshowpart, fliptime) adds a
+// "FLIP test" group after Boat; without it GROUPS and the HUD's DOM are as before (the flags still work from the URL)
+const FLIP_HUD = (() => {
+  const p = new URLSearchParams(location.search);
+  return p.get("flip") === "1" && (p.get("fliptest") === "1" || ["flipanywhere", "flipshowbox", "flipshowpart", "fliptime"].some((k) => p.has(k)));
+})();
 const GROUPS = [["view", "View"], ["island", "Island"], ["ocean", "Ocean"], ["boat", "Boat"], ...(FLIP_HUD ? [["flip", "FLIP test"]] : []), ["info", "Info"]];
 const backRow = (g, name) => `<div class="hrow hg-back" id="hg-${g}-back" role="button" tabindex="0" aria-label="Back to settings"><span class="nm l1"><span class="plate">${BACK}${name}</span></span></div>`;
 // #109 (0.11.1) the tidier menu: Layers is a top-level row (it opens the sheet; the Ocean group held nothing else), the
@@ -533,7 +537,7 @@ function slideRow(id, get, set, { step, big, px }) {
 }
 slideRow("#hr-lod", () => globalThis.__detailDist, setLodManual, { step: 0.1, big: 0.5, px: 12 });
 syncLod();
-// #158 (temporary, ?flip=1 only) the FLIP test group: main.js __flipDbg holds the slow-mo and, once FLIP is up, its debug API
+// #158 (temporary, FLIP_HUD only) the FLIP test group: main.js __flipDbg holds the slow-mo and, once FLIP is up, its debug API
 // (flipBoxes.js debug). The box and particle switches show the URL's start (?flipshowbox, ?flipshowpart) greyed until then.
 if (FLIP_HUD) {
   const fq = new URLSearchParams(location.search), fdbg = () => globalThis.__flipDbg, fapi = () => (fdbg() ? fdbg().debug : null);
