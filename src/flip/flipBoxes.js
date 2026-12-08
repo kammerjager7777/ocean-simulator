@@ -362,7 +362,9 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
   // (brief 26 stage 2) with ?foam=1 a freed stretch's foam mask stays ~30 s (its fade 5 s -> 12 s, kept 30 s), and layFoam
   // lays more, smaller, lace-broken patches: up to 32 a frame (192 at free), each a 0.5-1.2 m splat and a smaller satellite
   // off it, brighter fresh and heavier residual; columns already dense with foam are picked less (the emission limit)
-  const GHOST_T = FOAM ? 30 : GHOST_T0, MASK_T = FOAM ? 12 : 5;   // (brief 26, #161) whitewater look (FOAM_VS / FOAM_FS; view.js FLIP_FOAM); off by default
+  // (?foamtail=0: stage 1 only)
+  const FOAM2 = FOAM && q.get("foamtail") !== "0";
+  const GHOST_T = FOAM2 ? 30 : GHOST_T0, MASK_T = FOAM2 ? 12 : 5;   // (brief 26, #161) whitewater look (FOAM_VS / FOAM_FS; view.js FLIP_FOAM); off by default
   // ?fliplipsz= the in-flight spray's sprite size (x; its weight / the same): 1 = the landed spray's (round 11d: rows of bright dots along the lip from q3)
   const LIPSZ = clamp(num("fliplipsz", 1), 1, 6);
   // (brief 12, #157) ?flipmist=k: the solver sheds fine mist off the wave crest (flipKernels g2p) at k x the crest's spray rate:
@@ -965,7 +967,7 @@ const SH_ON = num("flipsh", FLIP_FULLMESH_MODE > 0 ? 0 : 1) > 0,   // (brief 19)
     if (!n || !b.snap || !b.foamList) return;
     const want = last ? Math.min(96, n) : Math.min(12, n), x0 = b.snap.shift * b.h, k = last ? 1 : b.kNow;
     if (k < 0.05) return;
-    if (FOAM) { layFoamLace(b, last, n, x0, k); return; }
+    if (FOAM2) { layFoamLace(b, last, n, x0, k); return; }
     for (let e = 0; e < want; e += 1) {
       const j = Math.min(n - 1, Math.floor(frnd() * n)), m = b.foamList[j * 2], cnt = b.foamList[j * 2 + 1];
       const i = m % b.nx, kz = (m - i) / b.nx;
